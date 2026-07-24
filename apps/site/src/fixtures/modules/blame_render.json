@@ -8,9 +8,9 @@
   "prompt": {
     "file": "blame_render.napl",
     "path": "cli/blame_render.napl",
-    "content": "---\nmodule: blame_render\ndeps: [blame, schemas_journal]\ntargets: [rust]\ntests:\n  - name: mode_str maps every journal mode to its lowercase label\n    given: { modes: [full, incremental, reconcile, move] }\n    expect: { labels: [\"full\", \"incremental\", \"reconcile\", \"move\"] }\n  - name: a blame row is two-space separated\n    given:\n      line: { line: 4, gen: 7, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", text: \"export function greet() {\" }\n    expect: { row: \"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {\" }\n  - name: why_line is initial generation for an empty diff\n    given: { prompt_diff: \"\" }\n    expect: { why: \"initial generation\" }\n  - name: why_line reports the first added prompt line\n    given: { prompt_diff: \"@@ -1,1 +1,2 @@\\n context\\n+the new behavior line\\n\" }\n    expect: { why: \"the new behavior line\" }\n  - name: rendering a missing gen exits one with a not-found message\n    given: { entries: [{ gen: 1 }], gen: 9 }\n    expect: { text: \"napl blame: no journal entry for gen #9\", exit_code: 1 }\n  - name: rendering an initial full gen with no files\n    given:\n      entry: { gen: 1, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", target: \"typescript\", mode: full, prompt_diff: \"\", files: [] }\n      gen: 1\n    expect:\n      text: \"gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)\"\n      exit_code: 0\n---\n# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\nThis module composes on two **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\nDepending on a sibling by path only reads it; leave both sibling crates\nuntouched.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n"
+    "content": "---\nmodule: blame_render\ndeps: [blame, schemas_journal]\ntargets: [rust]\ntests:\n  - name: mode_str maps every journal mode to its lowercase label\n    given: { modes: [full, incremental, reconcile, move] }\n    expect: { labels: [\"full\", \"incremental\", \"reconcile\", \"move\"] }\n  - name: a blame row is two-space separated\n    given:\n      line: { line: 4, gen: 7, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", text: \"export function greet() {\" }\n    expect: { row: \"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {\" }\n  - name: why_line is initial generation for an empty diff\n    given: { prompt_diff: \"\" }\n    expect: { why: \"initial generation\" }\n  - name: why_line reports the first added prompt line\n    given: { prompt_diff: \"@@ -1,1 +1,2 @@\\n context\\n+the new behavior line\\n\" }\n    expect: { why: \"the new behavior line\" }\n  - name: rendering a missing gen exits one with a not-found message\n    given: { entries: [{ gen: 1 }], gen: 9 }\n    expect: { text: \"napl blame: no journal entry for gen #9\", exit_code: 1 }\n  - name: rendering an initial full gen with no files\n    given:\n      entry: { gen: 1, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", target: \"typescript\", mode: full, prompt_diff: \"\", files: [] }\n      gen: 1\n    expect:\n      text: \"gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)\"\n      exit_code: 0\n---\n# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n"
   },
-  "promptAtGen": "# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\nThis module composes on two **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\nDepending on a sibling by path only reads it; leave both sibling crates\nuntouched.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n",
+  "promptAtGen": "# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n",
   "summary": "Rendering `napl blame` output",
   "files": [
     {
@@ -37,12 +37,12 @@
         1,
         5
       ],
-      "note": "module doc: pure rendering core, no I/O"
+      "note": "module doc: pure blame render core"
     },
     {
       "promptLines": [
-        24,
-        27
+        20,
+        20
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -53,116 +53,128 @@
     },
     {
       "promptLines": [
-        28,
-        33
+        24,
+        29
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         8,
         8
       ],
-      "note": "import JournalEntry, JournalMode from schemas_journal"
+      "note": "import JournalEntry and JournalMode"
     },
     {
       "promptLines": [
-        38,
-        44
+        31,
+        31
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         11,
-        18
+        11
       ],
-      "note": "mode_str maps each JournalMode variant to lowercase label"
+      "note": "mode_str signature returns &'static str"
     },
     {
       "promptLines": [
-        40,
-        40
+        33,
+        33
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         13,
-        14
+        13
       ],
-      "note": "Full->full, Incremental->incremental"
+      "note": "Full maps to \"full"
     },
     {
       "promptLines": [
-        41,
-        41
+        33,
+        34
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
-        15,
-        16
+        14,
+        15
       ],
-      "note": "Reconcile->reconcile, Move->move"
+      "note": "Incremental/Reconcile labels"
     },
     {
       "promptLines": [
-        46,
-        53
+        34,
+        37
+      ],
+      "file": "blame_render/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "Move maps to \"move\", exhaustive match"
+    },
+    {
+      "promptLines": [
+        39,
+        39
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         21,
-        26
+        21
       ],
-      "note": "format_blame_row: two-space separated gen/timestamp/module/text"
+      "note": "format_blame_row signature"
     },
     {
       "promptLines": [
-        55,
-        61
+        41,
+        46
+      ],
+      "file": "blame_render/src/lib.rs",
+      "lines": [
+        22,
+        25
+      ],
+      "note": "format row with two-space separators"
+    },
+    {
+      "promptLines": [
+        48,
+        48
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         29,
-        36
+        29
       ],
-      "note": "why_line: first_prompt_diff_line, empty -> initial generation"
+      "note": "why_line signature"
     },
     {
       "promptLines": [
-        57,
-        57
+        50,
+        50
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         30,
         30
       ],
-      "note": "call blame::first_prompt_diff_line"
+      "note": "call first_prompt_diff_line"
     },
     {
       "promptLines": [
-        58,
-        58
+        51,
+        52
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         31,
-        32
+        35
       ],
-      "note": "empty result returns initial generation"
+      "note": "empty result -> initial generation else unchanged"
     },
     {
       "promptLines": [
-        58,
-        59
-      ],
-      "file": "blame_render/src/lib.rs",
-      "lines": [
-        33,
-        34
-      ],
-      "note": "otherwise return result unchanged"
-    },
-    {
-      "promptLines": [
-        63,
-        67
+        56,
+        56
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -173,20 +185,20 @@
     },
     {
       "promptLines": [
-        65,
-        66
+        58,
+        59
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         40,
         43
       ],
-      "note": "BlameGenRender struct with text and exit_code fields"
+      "note": "BlameGenRender struct with text and exit_code"
     },
     {
       "promptLines": [
-        69,
-        69
+        62,
+        62
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -197,32 +209,32 @@
     },
     {
       "promptLines": [
-        71,
-        73
+        64,
+        66
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         48,
         52
       ],
-      "note": "no match: error text, exit_code 1"
+      "note": "no match -> error text, exit_code 1"
     },
     {
       "promptLines": [
-        75,
-        77
+        68,
+        69
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         54,
         54
       ],
-      "note": "build lines vector"
+      "note": "accumulate lines to join with newlines"
     },
     {
       "promptLines": [
-        79,
-        81
+        72,
+        74
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -233,8 +245,8 @@
     },
     {
       "promptLines": [
-        82,
-        82
+        75,
+        75
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -245,44 +257,44 @@
     },
     {
       "promptLines": [
-        83,
-        83
+        76,
+        76
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         65,
         65
       ],
-      "note": "prompt edit: label"
+      "note": "\"prompt edit:\" line"
     },
     {
       "promptLines": [
-        84,
-        85
+        77,
+        78
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         67,
         68
       ],
-      "note": "trimmed-empty diff -> initial generation line"
+      "note": "trimmed empty diff -> initial generation"
     },
     {
       "promptLines": [
-        86,
-        88
+        79,
+        81
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         69,
         73
       ],
-      "note": "split diff on newline, prefix each piece two spaces"
+      "note": "split diff on newline, prefix each with two spaces"
     },
     {
       "promptLines": [
-        89,
-        89
+        82,
+        82
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -293,44 +305,44 @@
     },
     {
       "promptLines": [
-        90,
-        90
+        83,
+        83
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         76,
         76
       ],
-      "note": "files touched: label"
+      "note": "\"files touched:\" line"
     },
     {
       "promptLines": [
-        91,
-        91
+        84,
+        84
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         78,
         79
       ],
-      "note": "empty files -> (none) line"
+      "note": "empty files -> (none)"
     },
     {
       "promptLines": [
-        92,
-        93
+        85,
+        86
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
         80,
-        83
+        84
       ],
       "note": "one line per file path, two-space prefix"
     },
     {
       "promptLines": [
-        75,
-        76
+        68,
+        69
       ],
       "file": "blame_render/src/lib.rs",
       "lines": [
@@ -340,40 +352,31 @@
       "note": "join lines with newline, exit_code 0"
     }
   ],
-  "attributionYaml": "module: blame_render\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 7\n    file: blame_render/src/lib.rs\n    lines:\n      - 1\n      - 5\n    note: \"module doc: pure rendering core, no I/O\"\n  - promptLines:\n      - 24\n      - 27\n    file: blame_render/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: import BlameLine from blame crate\n  - promptLines:\n      - 28\n      - 33\n    file: blame_render/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: import JournalEntry, JournalMode from schemas_journal\n  - promptLines:\n      - 38\n      - 44\n    file: blame_render/src/lib.rs\n    lines:\n      - 11\n      - 18\n    note: mode_str maps each JournalMode variant to lowercase label\n  - promptLines:\n      - 40\n      - 40\n    file: blame_render/src/lib.rs\n    lines:\n      - 13\n      - 14\n    note: Full->full, Incremental->incremental\n  - promptLines:\n      - 41\n      - 41\n    file: blame_render/src/lib.rs\n    lines:\n      - 15\n      - 16\n    note: Reconcile->reconcile, Move->move\n  - promptLines:\n      - 46\n      - 53\n    file: blame_render/src/lib.rs\n    lines:\n      - 21\n      - 26\n    note: \"format_blame_row: two-space separated gen/timestamp/module/text\"\n  - promptLines:\n      - 55\n      - 61\n    file: blame_render/src/lib.rs\n    lines:\n      - 29\n      - 36\n    note: \"why_line: first_prompt_diff_line, empty -> initial generation\"\n  - promptLines:\n      - 57\n      - 57\n    file: blame_render/src/lib.rs\n    lines:\n      - 30\n      - 30\n    note: call blame::first_prompt_diff_line\n  - promptLines:\n      - 58\n      - 58\n    file: blame_render/src/lib.rs\n    lines:\n      - 31\n      - 32\n    note: empty result returns initial generation\n  - promptLines:\n      - 58\n      - 59\n    file: blame_render/src/lib.rs\n    lines:\n      - 33\n      - 34\n    note: otherwise return result unchanged\n  - promptLines:\n      - 63\n      - 67\n    file: blame_render/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: render_blame_gen signature\n  - promptLines:\n      - 65\n      - 66\n    file: blame_render/src/lib.rs\n    lines:\n      - 40\n      - 43\n    note: BlameGenRender struct with text and exit_code fields\n  - promptLines:\n      - 69\n      - 69\n    file: blame_render/src/lib.rs\n    lines:\n      - 47\n      - 47\n    note: find first entry matching gen\n  - promptLines:\n      - 71\n      - 73\n    file: blame_render/src/lib.rs\n    lines:\n      - 48\n      - 52\n    note: \"no match: error text, exit_code 1\"\n  - promptLines:\n      - 75\n      - 77\n    file: blame_render/src/lib.rs\n    lines:\n      - 54\n      - 54\n    note: build lines vector\n  - promptLines:\n      - 79\n      - 81\n    file: blame_render/src/lib.rs\n    lines:\n      - 56\n      - 63\n    note: \"header line: gen/timestamp/module (target) mode\"\n  - promptLines:\n      - 82\n      - 82\n    file: blame_render/src/lib.rs\n    lines:\n      - 64\n      - 64\n    note: empty line\n  - promptLines:\n      - 83\n      - 83\n    file: blame_render/src/lib.rs\n    lines:\n      - 65\n      - 65\n    note: \"prompt edit: label\"\n  - promptLines:\n      - 84\n      - 85\n    file: blame_render/src/lib.rs\n    lines:\n      - 67\n      - 68\n    note: trimmed-empty diff -> initial generation line\n  - promptLines:\n      - 86\n      - 88\n    file: blame_render/src/lib.rs\n    lines:\n      - 69\n      - 73\n    note: split diff on newline, prefix each piece two spaces\n  - promptLines:\n      - 89\n      - 89\n    file: blame_render/src/lib.rs\n    lines:\n      - 75\n      - 75\n    note: empty line\n  - promptLines:\n      - 90\n      - 90\n    file: blame_render/src/lib.rs\n    lines:\n      - 76\n      - 76\n    note: \"files touched: label\"\n  - promptLines:\n      - 91\n      - 91\n    file: blame_render/src/lib.rs\n    lines:\n      - 78\n      - 79\n    note: empty files -> (none) line\n  - promptLines:\n      - 92\n      - 93\n    file: blame_render/src/lib.rs\n    lines:\n      - 80\n      - 83\n    note: one line per file path, two-space prefix\n  - promptLines:\n      - 75\n      - 76\n    file: blame_render/src/lib.rs\n    lines:\n      - 86\n      - 89\n    note: join lines with newline, exit_code 0\n",
+  "attributionYaml": "module: blame_render\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 7\n    file: blame_render/src/lib.rs\n    lines:\n      - 1\n      - 5\n    note: \"module doc: pure blame render core\"\n  - promptLines:\n      - 20\n      - 20\n    file: blame_render/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: import BlameLine from blame crate\n  - promptLines:\n      - 24\n      - 29\n    file: blame_render/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: import JournalEntry and JournalMode\n  - promptLines:\n      - 31\n      - 31\n    file: blame_render/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: mode_str signature returns &'static str\n  - promptLines:\n      - 33\n      - 33\n    file: blame_render/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: Full maps to \"full\"\n  - promptLines:\n      - 33\n      - 34\n    file: blame_render/src/lib.rs\n    lines:\n      - 14\n      - 15\n    note: Incremental/Reconcile labels\n  - promptLines:\n      - 34\n      - 37\n    file: blame_render/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: Move maps to \"move\", exhaustive match\n  - promptLines:\n      - 39\n      - 39\n    file: blame_render/src/lib.rs\n    lines:\n      - 21\n      - 21\n    note: format_blame_row signature\n  - promptLines:\n      - 41\n      - 46\n    file: blame_render/src/lib.rs\n    lines:\n      - 22\n      - 25\n    note: format row with two-space separators\n  - promptLines:\n      - 48\n      - 48\n    file: blame_render/src/lib.rs\n    lines:\n      - 29\n      - 29\n    note: why_line signature\n  - promptLines:\n      - 50\n      - 50\n    file: blame_render/src/lib.rs\n    lines:\n      - 30\n      - 30\n    note: call first_prompt_diff_line\n  - promptLines:\n      - 51\n      - 52\n    file: blame_render/src/lib.rs\n    lines:\n      - 31\n      - 35\n    note: empty result -> initial generation else unchanged\n  - promptLines:\n      - 56\n      - 56\n    file: blame_render/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: render_blame_gen signature\n  - promptLines:\n      - 58\n      - 59\n    file: blame_render/src/lib.rs\n    lines:\n      - 40\n      - 43\n    note: BlameGenRender struct with text and exit_code\n  - promptLines:\n      - 62\n      - 62\n    file: blame_render/src/lib.rs\n    lines:\n      - 47\n      - 47\n    note: find first entry matching gen\n  - promptLines:\n      - 64\n      - 66\n    file: blame_render/src/lib.rs\n    lines:\n      - 48\n      - 52\n    note: no match -> error text, exit_code 1\n  - promptLines:\n      - 68\n      - 69\n    file: blame_render/src/lib.rs\n    lines:\n      - 54\n      - 54\n    note: accumulate lines to join with newlines\n  - promptLines:\n      - 72\n      - 74\n    file: blame_render/src/lib.rs\n    lines:\n      - 56\n      - 63\n    note: \"header line: gen/timestamp/module (target) mode\"\n  - promptLines:\n      - 75\n      - 75\n    file: blame_render/src/lib.rs\n    lines:\n      - 64\n      - 64\n    note: empty line\n  - promptLines:\n      - 76\n      - 76\n    file: blame_render/src/lib.rs\n    lines:\n      - 65\n      - 65\n    note: '\"prompt edit:\" line'\n  - promptLines:\n      - 77\n      - 78\n    file: blame_render/src/lib.rs\n    lines:\n      - 67\n      - 68\n    note: trimmed empty diff -> initial generation\n  - promptLines:\n      - 79\n      - 81\n    file: blame_render/src/lib.rs\n    lines:\n      - 69\n      - 73\n    note: split diff on newline, prefix each with two spaces\n  - promptLines:\n      - 82\n      - 82\n    file: blame_render/src/lib.rs\n    lines:\n      - 75\n      - 75\n    note: empty line\n  - promptLines:\n      - 83\n      - 83\n    file: blame_render/src/lib.rs\n    lines:\n      - 76\n      - 76\n    note: '\"files touched:\" line'\n  - promptLines:\n      - 84\n      - 84\n    file: blame_render/src/lib.rs\n    lines:\n      - 78\n      - 79\n    note: empty files -> (none)\n  - promptLines:\n      - 85\n      - 86\n    file: blame_render/src/lib.rs\n    lines:\n      - 80\n      - 84\n    note: one line per file path, two-space prefix\n  - promptLines:\n      - 68\n      - 69\n    file: blame_render/src/lib.rs\n    lines:\n      - 86\n      - 89\n    note: join lines with newline, exit_code 0\n",
   "mapl": [
+    {
+      "promptLines": [
+        18,
+        29
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No source change — prompt edit dropped only redundant prose; dep wiring still mandated and already realized.",
+      "reasoning": "Changes were \"NO CHANGES\". The prompt diff removed two non-normative paragraphs that merely explained adding path dependencies in Cargo.toml and told the author to leave sibling crates untouched. Every normative requirement survived byte-identical: these bullets still mandate using blame::BlameLine, blame::first_prompt_diff_line, schemas_journal::JournalEntry and JournalMode, which forces the crate to keep its path deps on ../blame and ../schemas_journal — removing them would break compilation. Existing source already satisfies the current prompt (cargo test -p blame_render: 10 passed). Editing would move code away from the prompt, so a no-op regen is correct. "
+    },
     {
       "promptLines": [
         11,
         16
       ],
-      "kind": "no-op",
-      "severity": "warning",
-      "message": "Crate said to be \"created\" but agent made NO CHANGES — module already present and matching spec.",
-      "reasoning": "The prompt reads as a creation task (\"Create this module as its own member crate ... blame_render/Cargo.toml and blame_render/src/lib.rs\"), yet the agent produced NO CHANGES, reporting that the code already exists, matches every function spec exactly, and all 10 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source. Worth confirming the crate truly exists at blame_render/ and that `cargo test` from the workspace root passes, since a creation prompt yielding zero diff is surprising. "
-    },
-    {
-      "promptLines": [
-        84,
-        88
-      ],
       "kind": "note",
       "severity": "info",
-      "message": "prompt_diff emptiness uses trimmed check here, but why_line relies on blame::first_prompt_diff_line's own empty result.",
-      "reasoning": "render_blame_gen decides \"initial generation\" by trimming surrounding whitespace on entry.prompt_diff (line 84), while why_line (lines 57-59) decides emptiness from the return of blame::first_prompt_diff_line without an explicit trim. The two \"empty\" notions are defined by different mechanisms; they likely agree but are not the same test. Since NO CHANGES were made this was not exercised — flagging so the author confirms both paths behave as intended. "
-    },
-    {
-      "promptLines": [
-        86,
-        88
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "Trailing newline in a non-empty prompt_diff yields a final two-space line — confirm this is intended output.",
-      "reasoning": "Line 87-88 states that splitting prompt_diff on \"\\n\" and prefixing each piece with two spaces means \"a trailing newline in the diff yields a final `  ` two-space line.\" This produces a dangling two-space line in the rendered block. The prompt asserts it explicitly, so it was treated as intended rather than an oversight, but it is unusual output worth a second look."
+      "message": "Cargo.toml path deps on sibling crates are implied, never stated in the surviving prompt body.",
+      "reasoning": "The prose that explicitly instructed adding path dependencies was removed in this prompt revision. The requirement now survives only implicitly: to call the sibling crates' public items (lines 18-29) the crate must depend on them. A future edit that trims the module bullets could silently drop the only remaining signal that these path deps must exist. Worth surfacing so the dependency requirement is made explicit if the bullets ever change.\n",
+      "suggestion": "Add one line under \"Where this code lives\": \"blame_render/Cargo.toml must declare path dependencies on the sibling crates ../blame and ../schemas_journal.\""
     }
   ],
-  "maplContent": "module: blame_render\ntarget: rust\nentries:\n  - promptLines:\n      - 11\n      - 16\n    kind: no-op\n    message: Crate said to be \"created\" but agent made NO CHANGES — module already present and matching spec.\n    reasoning: 'The prompt reads as a creation task (\"Create this module as its own member crate ... blame_render/Cargo.toml and blame_render/src/lib.rs\"), yet the agent produced NO CHANGES, reporting that the code already exists, matches every function spec exactly, and all 10 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source. Worth confirming the crate truly exists at blame_render/ and that `cargo test` from the workspace root passes, since a creation prompt yielding zero diff is surprising.\n'\n  - promptLines:\n      - 84\n      - 88\n    kind: note\n    message: prompt_diff emptiness uses trimmed check here, but why_line relies on blame::first_prompt_diff_line's own empty result.\n    reasoning: 'render_blame_gen decides \"initial generation\" by trimming surrounding whitespace on entry.prompt_diff (line 84), while why_line (lines 57-59) decides emptiness from the return of blame::first_prompt_diff_line without an explicit trim. The two \"empty\" notions are defined by different mechanisms; they likely agree but are not the same test. Since NO CHANGES were made this was not exercised — flagging so the author confirms both paths behave as intended.\n'\n  - promptLines:\n      - 86\n      - 88\n    kind: assumption\n    message: Trailing newline in a non-empty prompt_diff yields a final two-space line — confirm this is intended output.\n    reasoning: Line 87-88 states that splitting prompt_diff on \"\\n\" and prefixing each piece with two spaces means \"a trailing newline in the diff yields a final `  ` two-space line.\" This produces a dangling two-space line in the rendered block. The prompt asserts it explicitly, so it was treated as intended rather than an oversight, but it is unusual output worth a second look.\n",
+  "maplContent": "module: blame_render\ntarget: rust\nentries:\n  - promptLines:\n      - 18\n      - 29\n    kind: no-op\n    message: No source change — prompt edit dropped only redundant prose; dep wiring still mandated and already realized.\n    reasoning: 'Changes were \"NO CHANGES\". The prompt diff removed two non-normative paragraphs that merely explained adding path dependencies in Cargo.toml and told the author to leave sibling crates untouched. Every normative requirement survived byte-identical: these bullets still mandate using blame::BlameLine, blame::first_prompt_diff_line, schemas_journal::JournalEntry and JournalMode, which forces the crate to keep its path deps on ../blame and ../schemas_journal — removing them would break compilation. Existing source already satisfies the current prompt (cargo test -p blame_render: 10 passed). Editing would move code away from the prompt, so a no-op regen is correct.\n'\n  - promptLines:\n      - 11\n      - 16\n    kind: note\n    message: Cargo.toml path deps on sibling crates are implied, never stated in the surviving prompt body.\n    reasoning: \"The prose that explicitly instructed adding path dependencies was removed in this prompt revision. The requirement now survives only implicitly: to call the sibling crates' public items (lines 18-29) the crate must depend on them. A future edit that trims the module bullets could silently drop the only remaining signal that these path deps must exist. Worth surfacing so the dependency requirement is made explicit if the bullets ever change.\\n\"\n    suggestion: 'Add one line under \"Where this code lives\": \"blame_render/Cargo.toml must declare path dependencies on the sibling crates ../blame and ../schemas_journal.\"'\n",
   "maplFile": "blame_render.mapl",
   "journal": [
     {
@@ -407,6 +410,13 @@
       "mode": "incremental",
       "promptHash": "e97118c4bf71f4f22a034d9d6d1c3f196540fdcedc94fc8583fd0fdd14cc2a9a",
       "files": []
+    },
+    {
+      "gen": 105,
+      "timestamp": "2026-07-24T15:25:54.486Z",
+      "mode": "incremental",
+      "promptHash": "6eb0febd9e8cf4e6660bc6b8ba0a6dcb52f2633f97a31ac06ea360f3b6c0bfe9",
+      "files": []
     }
   ],
   "lock": [
@@ -422,7 +432,7 @@
   "session": {
     "task": "napl gen rust → blame_render",
     "files": {
-      "blame_render.napl": "---\nmodule: blame_render\ndeps: [blame, schemas_journal]\ntargets: [rust]\ntests:\n  - name: mode_str maps every journal mode to its lowercase label\n    given: { modes: [full, incremental, reconcile, move] }\n    expect: { labels: [\"full\", \"incremental\", \"reconcile\", \"move\"] }\n  - name: a blame row is two-space separated\n    given:\n      line: { line: 4, gen: 7, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", text: \"export function greet() {\" }\n    expect: { row: \"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {\" }\n  - name: why_line is initial generation for an empty diff\n    given: { prompt_diff: \"\" }\n    expect: { why: \"initial generation\" }\n  - name: why_line reports the first added prompt line\n    given: { prompt_diff: \"@@ -1,1 +1,2 @@\\n context\\n+the new behavior line\\n\" }\n    expect: { why: \"the new behavior line\" }\n  - name: rendering a missing gen exits one with a not-found message\n    given: { entries: [{ gen: 1 }], gen: 9 }\n    expect: { text: \"napl blame: no journal entry for gen #9\", exit_code: 1 }\n  - name: rendering an initial full gen with no files\n    given:\n      entry: { gen: 1, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", target: \"typescript\", mode: full, prompt_diff: \"\", files: [] }\n      gen: 1\n    expect:\n      text: \"gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)\"\n      exit_code: 0\n---\n# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\nThis module composes on two **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\nDepending on a sibling by path only reads it; leave both sibling crates\nuntouched.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n"
+      "blame_render.napl": "---\nmodule: blame_render\ndeps: [blame, schemas_journal]\ntargets: [rust]\ntests:\n  - name: mode_str maps every journal mode to its lowercase label\n    given: { modes: [full, incremental, reconcile, move] }\n    expect: { labels: [\"full\", \"incremental\", \"reconcile\", \"move\"] }\n  - name: a blame row is two-space separated\n    given:\n      line: { line: 4, gen: 7, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", text: \"export function greet() {\" }\n    expect: { row: \"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {\" }\n  - name: why_line is initial generation for an empty diff\n    given: { prompt_diff: \"\" }\n    expect: { why: \"initial generation\" }\n  - name: why_line reports the first added prompt line\n    given: { prompt_diff: \"@@ -1,1 +1,2 @@\\n context\\n+the new behavior line\\n\" }\n    expect: { why: \"the new behavior line\" }\n  - name: rendering a missing gen exits one with a not-found message\n    given: { entries: [{ gen: 1 }], gen: 9 }\n    expect: { text: \"napl blame: no journal entry for gen #9\", exit_code: 1 }\n  - name: rendering an initial full gen with no files\n    given:\n      entry: { gen: 1, timestamp: \"2026-07-24T00:00:00.000Z\", module: \"greeting\", target: \"typescript\", mode: full, prompt_diff: \"\", files: [] }\n      gen: 1\n    expect:\n      text: \"gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)\"\n      exit_code: 0\n---\n# Rendering `napl blame` output\n\nThis module is the **pure** rendering core of the CLI's blame command: given\njournal and blame data that the I/O shell has already read from disk, it produces\nthe exact text the command prints. It is pure — no filesystem access, no process\nspawning. The shell reads the journal, computes blame, then calls these functions\nand prints their strings.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame_render/`: `blame_render/Cargo.toml`\n(package name `blame_render`) and `blame_render/src/lib.rs`. Touch nothing\noutside `blame_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `blame` and `schemas_journal` modules of this workspace\n\n- `blame` lives at `../blame`. Use its public `BlameLine` struct (fields `line:\n  usize`, `gen: i64`, `timestamp: String`, `module: String`, `text: String`) and\n  its public `first_prompt_diff_line(prompt_diff: &str) -> String` function. Do\n  not reimplement either.\n- `schemas_journal` lives at `../schemas_journal`. Use its public `JournalEntry`\n  struct (fields include `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_diff: String`, `mode: JournalMode`, and `files:\n  Vec<JournalFile>` where each `JournalFile` has a `path: String` field) and its\n  public `JournalMode` enum (variants `Full`, `Incremental`, `Reconcile`,\n  `Move`). Do not reimplement them.\n\n## `mode_str(mode: JournalMode) -> &'static str`\n\nMap a journal mode to its lowercase label: `Full` → `\"full\"`, `Incremental` →\n`\"incremental\"`, `Reconcile` → `\"reconcile\"`, `Move` → `\"move\"`. The `Move`\nvariant records a location-heal (a generated file moved to track a renamed\nprompt); it renders as the lowercase label `\"move\"`, and the match over\n`JournalMode` is exhaustive so every variant — including `Move` — is handled.\n\n## `format_blame_row(entry: &BlameLine) -> String`\n\nRender one blame row as exactly `\"gen #{gen}  {timestamp}  {module}  {text}\"`,\nwhere each `{…}` is the corresponding `BlameLine` field and the separators are\n**two spaces**. For a line with `gen = 7`, `timestamp =\n\"2026-07-24T00:00:00.000Z\"`, `module = \"greeting\"`, `text = \"export function\ngreet() {\"`, the row is\n`gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {`.\n\n## `why_line(prompt_diff: &str) -> String`\n\nExplain why a line exists. Call `blame::first_prompt_diff_line(prompt_diff)`; if\nthe result is the empty string, return `\"initial generation\"`, otherwise return\nthe result unchanged. So an empty prompt diff yields `\"initial generation\"`, and a\ndiff whose first added hunk line is `the new behavior line` yields `the new\nbehavior line`.\n\n## `render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender`\n\nExpose a public struct `BlameGenRender` with public fields `text: String` and\n`exit_code: i32`. This function renders the single-generation summary the command\nprints for `napl blame --gen <n>`.\n\nFind the first entry in `entries` whose `gen` equals the requested `gen`.\n\n**When no entry matches**, return `BlameGenRender { text: format!(\"napl blame: no\njournal entry for gen #{gen}\"), exit_code: 1 }` — the text is exactly\n`napl blame: no journal entry for gen #{gen}` with the requested number.\n\n**When an entry matches**, build the text as a sequence of lines joined by single\nnewlines (`\\n`), with **no trailing newline**, and `exit_code: 0`. The lines are,\nin order:\n\n1. `gen #{gen}  {timestamp}  {module} ({target})  mode: {mode}` — the entry's\n   `gen`, `timestamp`, `module`, `target`, and `mode_str(entry.mode)`, with two\n   spaces between the segments and the target in parentheses.\n2. an empty line.\n3. `prompt edit:`.\n4. the prompt-diff block: if `entry.prompt_diff` is empty **after trimming\n   surrounding whitespace**, a single line `  initial generation` (two leading\n   spaces); otherwise, split `entry.prompt_diff` on `\\n` and emit one line per\n   piece, each prefixed with two spaces (so a trailing newline in the diff yields a\n   final `  ` two-space line).\n5. an empty line.\n6. `files touched:`.\n7. the files block: if `entry.files` is empty, a single line `  (none)` (two\n   leading spaces); otherwise one line per file, each `  {path}` (two leading\n   spaces then the file's `path`).\n\nFor an entry with `gen = 1`, `timestamp = \"2026-07-24T00:00:00.000Z\"`, `module =\n\"greeting\"`, `target = \"typescript\"`, `mode = Full`, an empty `prompt_diff`, and\nno files, the text is exactly:\n\n`gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\\n\\nprompt edit:\\n  initial generation\\n\\nfiles touched:\\n  (none)`\n\nThe shell prints this text with a single trailing newline and exits with\n`exit_code`.\n"
     },
     "events": [
       {
@@ -464,12 +474,12 @@
               1,
               5
             ],
-            "note": "module doc: pure rendering core, no I/O"
+            "note": "module doc: pure blame render core"
           },
           {
             "promptLines": [
-              24,
-              27
+              20,
+              20
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -480,116 +490,128 @@
           },
           {
             "promptLines": [
-              28,
-              33
+              24,
+              29
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               8,
               8
             ],
-            "note": "import JournalEntry, JournalMode from schemas_journal"
+            "note": "import JournalEntry and JournalMode"
           },
           {
             "promptLines": [
-              38,
-              44
+              31,
+              31
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               11,
-              18
+              11
             ],
-            "note": "mode_str maps each JournalMode variant to lowercase label"
+            "note": "mode_str signature returns &'static str"
           },
           {
             "promptLines": [
-              40,
-              40
+              33,
+              33
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               13,
-              14
+              13
             ],
-            "note": "Full->full, Incremental->incremental"
+            "note": "Full maps to \"full"
           },
           {
             "promptLines": [
-              41,
-              41
+              33,
+              34
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
-              15,
-              16
+              14,
+              15
             ],
-            "note": "Reconcile->reconcile, Move->move"
+            "note": "Incremental/Reconcile labels"
           },
           {
             "promptLines": [
-              46,
-              53
+              34,
+              37
+            ],
+            "file": "blame_render/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "Move maps to \"move\", exhaustive match"
+          },
+          {
+            "promptLines": [
+              39,
+              39
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               21,
-              26
+              21
             ],
-            "note": "format_blame_row: two-space separated gen/timestamp/module/text"
+            "note": "format_blame_row signature"
           },
           {
             "promptLines": [
-              55,
-              61
+              41,
+              46
+            ],
+            "file": "blame_render/src/lib.rs",
+            "lines": [
+              22,
+              25
+            ],
+            "note": "format row with two-space separators"
+          },
+          {
+            "promptLines": [
+              48,
+              48
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               29,
-              36
+              29
             ],
-            "note": "why_line: first_prompt_diff_line, empty -> initial generation"
+            "note": "why_line signature"
           },
           {
             "promptLines": [
-              57,
-              57
+              50,
+              50
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               30,
               30
             ],
-            "note": "call blame::first_prompt_diff_line"
+            "note": "call first_prompt_diff_line"
           },
           {
             "promptLines": [
-              58,
-              58
+              51,
+              52
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               31,
-              32
+              35
             ],
-            "note": "empty result returns initial generation"
+            "note": "empty result -> initial generation else unchanged"
           },
           {
             "promptLines": [
-              58,
-              59
-            ],
-            "file": "blame_render/src/lib.rs",
-            "lines": [
-              33,
-              34
-            ],
-            "note": "otherwise return result unchanged"
-          },
-          {
-            "promptLines": [
-              63,
-              67
+              56,
+              56
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -600,20 +622,20 @@
           },
           {
             "promptLines": [
-              65,
-              66
+              58,
+              59
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               40,
               43
             ],
-            "note": "BlameGenRender struct with text and exit_code fields"
+            "note": "BlameGenRender struct with text and exit_code"
           },
           {
             "promptLines": [
-              69,
-              69
+              62,
+              62
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -624,32 +646,32 @@
           },
           {
             "promptLines": [
-              71,
-              73
+              64,
+              66
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               48,
               52
             ],
-            "note": "no match: error text, exit_code 1"
+            "note": "no match -> error text, exit_code 1"
           },
           {
             "promptLines": [
-              75,
-              77
+              68,
+              69
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               54,
               54
             ],
-            "note": "build lines vector"
+            "note": "accumulate lines to join with newlines"
           },
           {
             "promptLines": [
-              79,
-              81
+              72,
+              74
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -660,8 +682,8 @@
           },
           {
             "promptLines": [
-              82,
-              82
+              75,
+              75
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -672,44 +694,44 @@
           },
           {
             "promptLines": [
-              83,
-              83
+              76,
+              76
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               65,
               65
             ],
-            "note": "prompt edit: label"
+            "note": "\"prompt edit:\" line"
           },
           {
             "promptLines": [
-              84,
-              85
+              77,
+              78
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               67,
               68
             ],
-            "note": "trimmed-empty diff -> initial generation line"
+            "note": "trimmed empty diff -> initial generation"
           },
           {
             "promptLines": [
-              86,
-              88
+              79,
+              81
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               69,
               73
             ],
-            "note": "split diff on newline, prefix each piece two spaces"
+            "note": "split diff on newline, prefix each with two spaces"
           },
           {
             "promptLines": [
-              89,
-              89
+              82,
+              82
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -720,44 +742,44 @@
           },
           {
             "promptLines": [
-              90,
-              90
+              83,
+              83
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               76,
               76
             ],
-            "note": "files touched: label"
+            "note": "\"files touched:\" line"
           },
           {
             "promptLines": [
-              91,
-              91
+              84,
+              84
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               78,
               79
             ],
-            "note": "empty files -> (none) line"
+            "note": "empty files -> (none)"
           },
           {
             "promptLines": [
-              92,
-              93
+              85,
+              86
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
               80,
-              83
+              84
             ],
             "note": "one line per file path, two-space prefix"
           },
           {
             "promptLines": [
-              75,
-              76
+              68,
+              69
             ],
             "file": "blame_render/src/lib.rs",
             "lines": [
@@ -773,13 +795,13 @@
         "path": "blame_render.mapl",
         "entry": {
           "promptLines": [
-            11,
-            16
+            18,
+            29
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "Crate said to be \"created\" but agent made NO CHANGES — module already present and matching spec.",
-          "reasoning": "The prompt reads as a creation task (\"Create this module as its own member crate ... blame_render/Cargo.toml and blame_render/src/lib.rs\"), yet the agent produced NO CHANGES, reporting that the code already exists, matches every function spec exactly, and all 10 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source. Worth confirming the crate truly exists at blame_render/ and that `cargo test` from the workspace root passes, since a creation prompt yielding zero diff is surprising. "
+          "message": "No source change — prompt edit dropped only redundant prose; dep wiring still mandated and already realized.",
+          "reasoning": "Changes were \"NO CHANGES\". The prompt diff removed two non-normative paragraphs that merely explained adding path dependencies in Cargo.toml and told the author to leave sibling crates untouched. Every normative requirement survived byte-identical: these bullets still mandate using blame::BlameLine, blame::first_prompt_diff_line, schemas_journal::JournalEntry and JournalMode, which forces the crate to keep its path deps on ../blame and ../schemas_journal — removing them would break compilation. Existing source already satisfies the current prompt (cargo test -p blame_render: 10 passed). Editing would move code away from the prompt, so a no-op regen is correct. "
         }
       },
       {
@@ -787,27 +809,14 @@
         "path": "blame_render.mapl",
         "entry": {
           "promptLines": [
-            84,
-            88
+            11,
+            16
           ],
           "kind": "note",
           "severity": "info",
-          "message": "prompt_diff emptiness uses trimmed check here, but why_line relies on blame::first_prompt_diff_line's own empty result.",
-          "reasoning": "render_blame_gen decides \"initial generation\" by trimming surrounding whitespace on entry.prompt_diff (line 84), while why_line (lines 57-59) decides emptiness from the return of blame::first_prompt_diff_line without an explicit trim. The two \"empty\" notions are defined by different mechanisms; they likely agree but are not the same test. Since NO CHANGES were made this was not exercised — flagging so the author confirms both paths behave as intended. "
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "blame_render.mapl",
-        "entry": {
-          "promptLines": [
-            86,
-            88
-          ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "Trailing newline in a non-empty prompt_diff yields a final two-space line — confirm this is intended output.",
-          "reasoning": "Line 87-88 states that splitting prompt_diff on \"\\n\" and prefixing each piece with two spaces means \"a trailing newline in the diff yields a final `  ` two-space line.\" This produces a dangling two-space line in the rendered block. The prompt asserts it explicitly, so it was treated as intended rather than an oversight, but it is unusual output worth a second look."
+          "message": "Cargo.toml path deps on sibling crates are implied, never stated in the surviving prompt body.",
+          "reasoning": "The prose that explicitly instructed adding path dependencies was removed in this prompt revision. The requirement now survives only implicitly: to call the sibling crates' public items (lines 18-29) the crate must depend on them. A future edit that trims the module bullets could silently drop the only remaining signal that these path deps must exist. Worth surfacing so the dependency requirement is made explicit if the bullets ever change.\n",
+          "suggestion": "Add one line under \"Where this code lives\": \"blame_render/Cargo.toml must declare path dependencies on the sibling crates ../blame and ../schemas_journal.\""
         }
       },
       {

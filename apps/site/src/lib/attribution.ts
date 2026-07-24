@@ -1,10 +1,5 @@
 import type {HighlightRange} from '@napl/editor'
-import {
-  attributionAtFileLine,
-  attributionAtPromptLine,
-  bodyLineToDocLine,
-  docLineToBodyLine,
-} from './napl-wasm.browser'
+import {attributionAtFileLine, attributionAtPromptLine, bodyLineToDocLine, docLineToBodyLine} from './napl-wasm.browser'
 
 export interface ResolvedSpan {
   file: string
@@ -15,11 +10,7 @@ export interface ResolvedSpan {
   sentence: string
 }
 
-const bodyRangeToDocRange = (
-  promptContent: string,
-  start: number,
-  end: number,
-): [number, number] => {
+const bodyRangeToDocRange = (promptContent: string, start: number, end: number): [number, number] => {
   const docStart = bodyLineToDocLine(promptContent, start)
   const docEnd = bodyLineToDocLine(promptContent, end)
   if (docStart == null || docEnd == null) return [start, end]
@@ -63,9 +54,7 @@ export const resolvePromptHover = (
 ): ResolvedSpan[] => {
   const bodyLine = docLineToBodyLine(promptContent, docLine0)
   if (bodyLine == null) return []
-  return attributionAtPromptLine(attributionYaml, bodyLine).map((span) =>
-    build(promptContent, promptAtGen, span),
-  )
+  return attributionAtPromptLine(attributionYaml, bodyLine).map((span) => build(promptContent, promptAtGen, span))
 }
 
 export const resolveGeneratedHover = (
@@ -80,8 +69,7 @@ export const resolveGeneratedHover = (
   )
 }
 
-export const promptHighlightsFor = (spans: ResolvedSpan[]): HighlightRange[] =>
-  spans.map((span) => span.promptDocLines)
+export const promptHighlightsFor = (spans: ResolvedSpan[]): HighlightRange[] => spans.map((span) => span.promptDocLines)
 
 export const fileHighlightsFor = (spans: ResolvedSpan[], file: string): HighlightRange[] =>
   spans.filter((span) => span.file === file).map((span) => span.lines)

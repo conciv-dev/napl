@@ -8,9 +8,9 @@
   "prompt": {
     "file": "prompts.napl",
     "path": "core/prompts.napl",
-    "content": "---\nmodule: prompts\ndeps: [schemas_attribution, schemas_frontmatter, schemas_line_range, targets]\ntargets: [rust]\ntests:\n  - name: the full-generation task names the module and embeds the spec\n    given: { module: greeting, body: \"Greet a person by name.\" }\n    expect: { contains: [\"implementing the module \\\"greeting\\\"\", \"Greet a person by name.\"], not_contains: [\"INCREMENTAL update\"] }\n  - name: a prior failure appends the failure block\n    given: { failure: \"FAIL boom\" }\n    expect: { contains: [\"A previous attempt FAILED its tests.\", \"FAIL boom\"] }\n  - name: the incremental task carries the diff and the intersecting region\n    given: { region: \"greet.ts lines 1-1 note 'builds greeting'\" }\n    expect: { contains: [\"INCREMENTAL update\", \"-Greet a person by name.\", \"+Greet a person by name, loudly.\", \"greet.ts lines 1-1 — builds greeting\"] }\n  - name: the reconcile task carries the prompt file, body, and per-file diff\n    given: { prompt_file: \"examples/greeting.napl\", file: \".napl/src/typescript/greet.ts\" }\n    expect: { contains: [\"reconciling hand edits\", \"Prompt file to amend: examples/greeting.napl\", \"=== FILE: .napl/src/typescript/greet.ts ===\", \"+HELLO\", \"NEVER touch the generated source\"] }\n  - name: the change-required retry appends the critical escalation\n    given: { base: \"BASE\" }\n    expect: { starts_with: \"BASE\", contains: [\"CRITICAL: A previous attempt made NO source changes\"] }\n  - name: the derivation system prompts carry their routing markers\n    given: {}\n    expect: { ir_contains: \"intermediate representation\", ml_contains: \"MACHINE LAYER\", attribution_has_neither: true }\n  - name: the machine-layer user prompt marks NO CHANGES and empty output\n    given: { change_summary: \"NO CHANGES\", agent_output: \"\" }\n    expect: { contains: [\"NO CHANGES\", \"(no output captured)\"] }\n---\n# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement them or\ndepend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n"
+    "content": "---\nmodule: prompts\ndeps: [schemas_attribution, schemas_frontmatter, schemas_line_range, targets]\ntargets: [rust]\ntests:\n  - name: the full-generation task names the module and embeds the spec\n    given: { module: greeting, body: \"Greet a person by name.\" }\n    expect: { contains: [\"implementing the module \\\"greeting\\\"\", \"Greet a person by name.\"], not_contains: [\"INCREMENTAL update\"] }\n  - name: a prior failure appends the failure block\n    given: { failure: \"FAIL boom\" }\n    expect: { contains: [\"A previous attempt FAILED its tests.\", \"FAIL boom\"] }\n  - name: the incremental task carries the diff and the intersecting region\n    given: { region: \"greet.ts lines 1-1 note 'builds greeting'\" }\n    expect: { contains: [\"INCREMENTAL update\", \"-Greet a person by name.\", \"+Greet a person by name, loudly.\", \"greet.ts lines 1-1 — builds greeting\"] }\n  - name: the reconcile task carries the prompt file, body, and per-file diff\n    given: { prompt_file: \"examples/greeting.napl\", file: \".napl/src/typescript/greet.ts\" }\n    expect: { contains: [\"reconciling hand edits\", \"Prompt file to amend: examples/greeting.napl\", \"=== FILE: .napl/src/typescript/greet.ts ===\", \"+HELLO\", \"NEVER touch the generated source\"] }\n  - name: the change-required retry appends the critical escalation\n    given: { base: \"BASE\" }\n    expect: { starts_with: \"BASE\", contains: [\"CRITICAL: A previous attempt made NO source changes\"] }\n  - name: the derivation system prompts carry their routing markers\n    given: {}\n    expect: { ir_contains: \"intermediate representation\", ml_contains: \"MACHINE LAYER\", attribution_has_neither: true }\n  - name: the machine-layer user prompt marks NO CHANGES and empty output\n    given: { change_summary: \"NO CHANGES\", agent_output: \"\" }\n    expect: { contains: [\"NO CHANGES\", \"(no output captured)\"] }\n---\n# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n"
   },
-  "promptAtGen": "# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement them or\ndepend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n",
+  "promptAtGen": "# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n",
   "summary": "Coding-agent task and derivation-prompt builders",
   "files": [
     {
@@ -29,32 +29,32 @@
   "attribution": [
     {
       "promptLines": [
-        53,
-        56
+        50,
+        53
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         9,
         15
       ],
-      "note": "last_chars returns last count chars by scalar value"
+      "note": "last_chars returns last count Unicode chars"
     },
     {
       "promptLines": [
-        43,
-        44
+        40,
+        41
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         17,
         21
       ],
-      "note": "DepSummary struct with module and summary"
+      "note": "DepSummary struct with module/summary"
     },
     {
       "promptLines": [
-        45,
-        47
+        42,
+        44
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -65,8 +65,8 @@
     },
     {
       "promptLines": [
-        48,
-        49
+        45,
+        46
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -77,20 +77,20 @@
     },
     {
       "promptLines": [
-        85,
-        85
+        82,
+        82
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         37,
         47
       ],
-      "note": "failure block builder with 6000 char cap"
+      "note": "shared failure block builder"
     },
     {
       "promptLines": [
-        60,
-        60
+        57,
+        57
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -101,20 +101,44 @@
     },
     {
       "promptLines": [
-        64,
-        66
+        61,
+        61
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         58,
-        69
+        61
       ],
-      "note": "opening intro lines"
+      "note": "module implementing header line 1"
     },
     {
       "promptLines": [
-        67,
-        67
+        62,
+        62
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        62,
+        65
+      ],
+      "note": "source code text line 2"
+    },
+    {
+      "promptLines": [
+        63,
+        63
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        66,
+        69
+      ],
+      "note": "durable source of truth line 3"
+    },
+    {
+      "promptLines": [
+        64,
+        64
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -125,27 +149,87 @@
     },
     {
       "promptLines": [
-        68,
-        69
+        65,
+        65
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         71,
-        72
+        71
       ],
-      "note": "idiom guidance heading and value"
+      "note": "Target idiom guidance label"
     },
     {
       "promptLines": [
-        70,
-        71
+        66,
+        66
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        72,
+        72
+      ],
+      "note": "adapter idiom_guidance"
+    },
+    {
+      "promptLines": [
+        67,
+        67
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         73,
+        73
+      ],
+      "note": "empty line"
+    },
+    {
+      "promptLines": [
+        68,
+        68
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        74,
         74
       ],
-      "note": "empty line and Module line"
+      "note": "Module line"
+    },
+    {
+      "promptLines": [
+        69,
+        69
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        76,
+        81
+      ],
+      "note": "declared dependencies if deps non-empty"
+    },
+    {
+      "promptLines": [
+        70,
+        70
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        83,
+        89
+      ],
+      "note": "context deps block"
+    },
+    {
+      "promptLines": [
+        71,
+        71
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        91,
+        91
+      ],
+      "note": "empty line"
     },
     {
       "promptLines": [
@@ -154,10 +238,10 @@
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        76,
-        81
+        92,
+        92
       ],
-      "note": "declared dependencies if non-empty"
+      "note": "Specification header"
     },
     {
       "promptLines": [
@@ -166,39 +250,111 @@
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        83,
-        89
+        93,
+        93
       ],
-      "note": "other modules context deps block"
+      "note": "triple quote open"
     },
     {
       "promptLines": [
         74,
-        78
+        74
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        91,
-        95
+        94,
+        94
       ],
-      "note": "spec heading and quoted body"
+      "note": "trimmed body"
     },
     {
       "promptLines": [
-        79,
-        84
+        75,
+        75
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        95,
+        95
+      ],
+      "note": "triple quote close"
+    },
+    {
+      "promptLines": [
+        76,
+        76
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         96,
-        107
+        96
       ],
-      "note": "requirements lines"
+      "note": "empty line"
     },
     {
       "promptLines": [
-        85,
-        85
+        77,
+        77
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        97,
+        97
+      ],
+      "note": "Requirements header"
+    },
+    {
+      "promptLines": [
+        78,
+        78
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        98,
+        101
+      ],
+      "note": "test_command_label requirement"
+    },
+    {
+      "promptLines": [
+        79,
+        79
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        102,
+        102
+      ],
+      "note": "test suite requirement"
+    },
+    {
+      "promptLines": [
+        80,
+        80
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        103,
+        103
+      ],
+      "note": "functions/named exports requirement"
+    },
+    {
+      "promptLines": [
+        81,
+        81
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        104,
+        107
+      ],
+      "note": "node_modules requirement"
+    },
+    {
+      "promptLines": [
+        82,
+        82
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -209,20 +365,8 @@
     },
     {
       "promptLines": [
-        61,
-        61
-      ],
-      "file": "prompts/src/lib.rs",
-      "lines": [
-        113,
-        113
-      ],
-      "note": "join with newline"
-    },
-    {
-      "promptLines": [
-        89,
-        89
+        86,
+        86
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -233,44 +377,116 @@
     },
     {
       "promptLines": [
-        92,
-        95
+        89,
+        89
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         125,
-        140
+        128
       ],
-      "note": "incremental intro lines"
+      "note": "incremental header line 1"
     },
     {
       "promptLines": [
-        96,
-        99
+        90,
+        90
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        141,
-        144
+        129,
+        132
       ],
-      "note": "idiom guidance block"
+      "note": "already exists line 2"
     },
     {
       "promptLines": [
-        100,
-        103
+        91,
+        91
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        133,
+        136
+      ],
+      "note": "CHANGED line 3"
+    },
+    {
+      "promptLines": [
+        92,
+        92
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        137,
+        140
+      ],
+      "note": "do not restructure line 4"
+    },
+    {
+      "promptLines": [
+        94,
+        95
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        142,
+        143
+      ],
+      "note": "idiom guidance label and value"
+    },
+    {
+      "promptLines": [
+        97,
+        97
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         145,
-        148
+        145
       ],
-      "note": "diff heading and fenced diff"
+      "note": "Unified diff label"
     },
     {
       "promptLines": [
-        104,
-        104
+        98,
+        98
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        146,
+        146
+      ],
+      "note": "diff fence open"
+    },
+    {
+      "promptLines": [
+        99,
+        99
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        147,
+        147
+      ],
+      "note": "trimmed diff"
+    },
+    {
+      "promptLines": [
+        100,
+        100
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        148,
+        148
+      ],
+      "note": "closing fence"
+    },
+    {
+      "promptLines": [
+        101,
+        101
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -281,8 +497,20 @@
     },
     {
       "promptLines": [
-        105,
-        105
+        101,
+        101
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        157,
+        167
+      ],
+      "note": "per-entry line with optional note"
+    },
+    {
+      "promptLines": [
+        102,
+        102
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -293,44 +521,56 @@
     },
     {
       "promptLines": [
-        106,
-        110
+        104,
+        104
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        178,
+        179,
+        179
+      ],
+      "note": "full current prompt body header"
+    },
+    {
+      "promptLines": [
+        105,
+        107
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        180,
         182
       ],
-      "note": "full prompt body block"
+      "note": "quoted trimmed body"
     },
     {
       "promptLines": [
-        111,
-        116
+        109,
+        113
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
-        183,
+        184,
         197
       ],
-      "note": "incremental requirements"
+      "note": "incremental requirements block"
     },
     {
       "promptLines": [
-        117,
-        117
+        114,
+        114
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         199,
         201
       ],
-      "note": "failure block if Some"
+      "note": "append failure block if Some"
     },
     {
       "promptLines": [
-        121,
-        121
+        118,
+        118
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -341,80 +581,116 @@
     },
     {
       "promptLines": [
-        124,
-        127
+        121,
+        121
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         214,
+        216
+      ],
+      "note": "reconcile header module line"
+    },
+    {
+      "promptLines": [
+        122,
+        122
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        217,
+        220
+      ],
+      "note": "developer edited files line"
+    },
+    {
+      "promptLines": [
+        123,
+        123
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        221,
+        224
+      ],
+      "note": "amend prompt file line"
+    },
+    {
+      "promptLines": [
+        124,
+        124
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        225,
         228
       ],
-      "note": "reconcile intro lines"
+      "note": "edit only prompt files warning"
+    },
+    {
+      "promptLines": [
+        126,
+        126
+      ],
+      "file": "prompts/src/lib.rs",
+      "lines": [
+        230,
+        230
+      ],
+      "note": "Prompt file to amend line"
     },
     {
       "promptLines": [
         128,
-        130
-      ],
-      "file": "prompts/src/lib.rs",
-      "lines": [
-        229,
-        231
-      ],
-      "note": "prompt file to amend line"
-    },
-    {
-      "promptLines": [
-        131,
-        135
+        131
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         232,
-        236
+        235
       ],
-      "note": "current prompt body block"
+      "note": "current prompt body quoted block"
     },
     {
       "promptLines": [
-        136,
-        136
+        133,
+        133
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         237,
         237
       ],
-      "note": "observed edits heading"
+      "note": "observed source edits header"
     },
     {
       "promptLines": [
-        137,
-        137
+        134,
+        134
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         239,
         244
       ],
-      "note": "per-file diff blocks"
+      "note": "per-file diff block"
     },
     {
       "promptLines": [
-        138,
-        143
+        136,
+        140
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         246,
         263
       ],
-      "note": "reconcile requirements"
+      "note": "reconcile requirements block"
     },
     {
       "promptLines": [
-        147,
-        147
+        144,
+        144
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -425,8 +701,8 @@
     },
     {
       "promptLines": [
-        149,
-        155
+        146,
+        152
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -437,68 +713,68 @@
     },
     {
       "promptLines": [
-        159,
-        162
+        156,
+        159
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         286,
         299
       ],
-      "note": "build_ir_derivation_user"
+      "note": "build_ir_derivation_user assembly"
     },
     {
       "promptLines": [
-        164,
-        167
+        161,
+        164
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         301,
         312
       ],
-      "note": "build_attribution_user"
+      "note": "build_attribution_user assembly"
     },
     {
       "promptLines": [
-        169,
-        171
+        166,
+        168
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         314,
         321
       ],
-      "note": "trim, first 4000 chars, trim again"
+      "note": "previous trimmed, first 4000, trimmed"
     },
     {
       "promptLines": [
-        171,
-        177
+        168,
+        174
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         323,
         341
       ],
-      "note": "attribution repair body lines"
+      "note": "attribution repair lines assembly"
     },
     {
       "promptLines": [
-        179,
-        180
+        176,
+        177
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         344,
         350
       ],
-      "note": "ml derivation signature and last_chars output"
+      "note": "ml derivation output last_chars 4000"
     },
     {
       "promptLines": [
-        185,
-        186
+        182,
+        183
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -509,20 +785,20 @@
     },
     {
       "promptLines": [
-        181,
-        186
+        178,
+        183
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         357,
         372
       ],
-      "note": "ml derivation user body"
+      "note": "ml derivation user assembly"
     },
     {
       "promptLines": [
-        195,
-        210
+        192,
+        207
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -533,8 +809,8 @@
     },
     {
       "promptLines": [
-        212,
-        229
+        209,
+        226
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -545,8 +821,8 @@
     },
     {
       "promptLines": [
-        231,
-        263
+        228,
+        260
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
@@ -557,31 +833,32 @@
     },
     {
       "promptLines": [
-        265,
-        268
+        262,
+        265
       ],
       "file": "prompts/src/lib.rs",
       "lines": [
         381,
         381
       ],
-      "note": "YAML_STRICTNESS two newlines then text"
+      "note": "YAML_STRICTNESS two newlines plus line"
     }
   ],
-  "attributionYaml": "module: prompts\ntarget: rust\nentries:\n  - promptLines:\n      - 53\n      - 56\n    file: prompts/src/lib.rs\n    lines:\n      - 9\n      - 15\n    note: last_chars returns last count chars by scalar value\n  - promptLines:\n      - 43\n      - 44\n    file: prompts/src/lib.rs\n    lines:\n      - 17\n      - 21\n    note: DepSummary struct with module and summary\n  - promptLines:\n      - 45\n      - 47\n    file: prompts/src/lib.rs\n    lines:\n      - 23\n      - 29\n    note: IncrementalTaskInput struct\n  - promptLines:\n      - 48\n      - 49\n    file: prompts/src/lib.rs\n    lines:\n      - 31\n      - 35\n    note: ReconcileFile struct\n  - promptLines:\n      - 85\n      - 85\n    file: prompts/src/lib.rs\n    lines:\n      - 37\n      - 47\n    note: failure block builder with 6000 char cap\n  - promptLines:\n      - 60\n      - 60\n    file: prompts/src/lib.rs\n    lines:\n      - 49\n      - 55\n    note: build_agent_task signature\n  - promptLines:\n      - 64\n      - 66\n    file: prompts/src/lib.rs\n    lines:\n      - 58\n      - 69\n    note: opening intro lines\n  - promptLines:\n      - 67\n      - 67\n    file: prompts/src/lib.rs\n    lines:\n      - 70\n      - 70\n    note: empty line\n  - promptLines:\n      - 68\n      - 69\n    file: prompts/src/lib.rs\n    lines:\n      - 71\n      - 72\n    note: idiom guidance heading and value\n  - promptLines:\n      - 70\n      - 71\n    file: prompts/src/lib.rs\n    lines:\n      - 73\n      - 74\n    note: empty line and Module line\n  - promptLines:\n      - 72\n      - 72\n    file: prompts/src/lib.rs\n    lines:\n      - 76\n      - 81\n    note: declared dependencies if non-empty\n  - promptLines:\n      - 73\n      - 73\n    file: prompts/src/lib.rs\n    lines:\n      - 83\n      - 89\n    note: other modules context deps block\n  - promptLines:\n      - 74\n      - 78\n    file: prompts/src/lib.rs\n    lines:\n      - 91\n      - 95\n    note: spec heading and quoted body\n  - promptLines:\n      - 79\n      - 84\n    file: prompts/src/lib.rs\n    lines:\n      - 96\n      - 107\n    note: requirements lines\n  - promptLines:\n      - 85\n      - 85\n    file: prompts/src/lib.rs\n    lines:\n      - 109\n      - 111\n    note: append failure block if Some\n  - promptLines:\n      - 61\n      - 61\n    file: prompts/src/lib.rs\n    lines:\n      - 113\n      - 113\n    note: join with newline\n  - promptLines:\n      - 89\n      - 89\n    file: prompts/src/lib.rs\n    lines:\n      - 116\n      - 122\n    note: build_incremental_task signature\n  - promptLines:\n      - 92\n      - 95\n    file: prompts/src/lib.rs\n    lines:\n      - 125\n      - 140\n    note: incremental intro lines\n  - promptLines:\n      - 96\n      - 99\n    file: prompts/src/lib.rs\n    lines:\n      - 141\n      - 144\n    note: idiom guidance block\n  - promptLines:\n      - 100\n      - 103\n    file: prompts/src/lib.rs\n    lines:\n      - 145\n      - 148\n    note: diff heading and fenced diff\n  - promptLines:\n      - 104\n      - 104\n    file: prompts/src/lib.rs\n    lines:\n      - 150\n      - 168\n    note: intersecting entries owned regions block\n  - promptLines:\n      - 105\n      - 105\n    file: prompts/src/lib.rs\n    lines:\n      - 170\n      - 176\n    note: owned files block\n  - promptLines:\n      - 106\n      - 110\n    file: prompts/src/lib.rs\n    lines:\n      - 178\n      - 182\n    note: full prompt body block\n  - promptLines:\n      - 111\n      - 116\n    file: prompts/src/lib.rs\n    lines:\n      - 183\n      - 197\n    note: incremental requirements\n  - promptLines:\n      - 117\n      - 117\n    file: prompts/src/lib.rs\n    lines:\n      - 199\n      - 201\n    note: failure block if Some\n  - promptLines:\n      - 121\n      - 121\n    file: prompts/src/lib.rs\n    lines:\n      - 206\n      - 211\n    note: build_reconcile_task signature\n  - promptLines:\n      - 124\n      - 127\n    file: prompts/src/lib.rs\n    lines:\n      - 214\n      - 228\n    note: reconcile intro lines\n  - promptLines:\n      - 128\n      - 130\n    file: prompts/src/lib.rs\n    lines:\n      - 229\n      - 231\n    note: prompt file to amend line\n  - promptLines:\n      - 131\n      - 135\n    file: prompts/src/lib.rs\n    lines:\n      - 232\n      - 236\n    note: current prompt body block\n  - promptLines:\n      - 136\n      - 136\n    file: prompts/src/lib.rs\n    lines:\n      - 237\n      - 237\n    note: observed edits heading\n  - promptLines:\n      - 137\n      - 137\n    file: prompts/src/lib.rs\n    lines:\n      - 239\n      - 244\n    note: per-file diff blocks\n  - promptLines:\n      - 138\n      - 143\n    file: prompts/src/lib.rs\n    lines:\n      - 246\n      - 263\n    note: reconcile requirements\n  - promptLines:\n      - 147\n      - 147\n    file: prompts/src/lib.rs\n    lines:\n      - 268\n      - 268\n    note: build_change_required_retry signature\n  - promptLines:\n      - 149\n      - 155\n    file: prompts/src/lib.rs\n    lines:\n      - 269\n      - 283\n    note: change-required escalation lines\n  - promptLines:\n      - 159\n      - 162\n    file: prompts/src/lib.rs\n    lines:\n      - 286\n      - 299\n    note: build_ir_derivation_user\n  - promptLines:\n      - 164\n      - 167\n    file: prompts/src/lib.rs\n    lines:\n      - 301\n      - 312\n    note: build_attribution_user\n  - promptLines:\n      - 169\n      - 171\n    file: prompts/src/lib.rs\n    lines:\n      - 314\n      - 321\n    note: trim, first 4000 chars, trim again\n  - promptLines:\n      - 171\n      - 177\n    file: prompts/src/lib.rs\n    lines:\n      - 323\n      - 341\n    note: attribution repair body lines\n  - promptLines:\n      - 179\n      - 180\n    file: prompts/src/lib.rs\n    lines:\n      - 344\n      - 350\n    note: ml derivation signature and last_chars output\n  - promptLines:\n      - 185\n      - 186\n    file: prompts/src/lib.rs\n    lines:\n      - 351\n      - 355\n    note: no output captured fallback\n  - promptLines:\n      - 181\n      - 186\n    file: prompts/src/lib.rs\n    lines:\n      - 357\n      - 372\n    note: ml derivation user body\n  - promptLines:\n      - 195\n      - 210\n    file: prompts/src/lib.rs\n    lines:\n      - 375\n      - 375\n    note: IR_DERIVATION_SYSTEM constant\n  - promptLines:\n      - 212\n      - 229\n    file: prompts/src/lib.rs\n    lines:\n      - 377\n      - 377\n    note: ATTRIBUTION_SYSTEM constant\n  - promptLines:\n      - 231\n      - 263\n    file: prompts/src/lib.rs\n    lines:\n      - 379\n      - 379\n    note: ML_DERIVATION_SYSTEM constant\n  - promptLines:\n      - 265\n      - 268\n    file: prompts/src/lib.rs\n    lines:\n      - 381\n      - 381\n    note: YAML_STRICTNESS two newlines then text\n",
+  "attributionYaml": "module: prompts\ntarget: rust\nentries:\n  - promptLines:\n      - 50\n      - 53\n    file: prompts/src/lib.rs\n    lines:\n      - 9\n      - 15\n    note: last_chars returns last count Unicode chars\n  - promptLines:\n      - 40\n      - 41\n    file: prompts/src/lib.rs\n    lines:\n      - 17\n      - 21\n    note: DepSummary struct with module/summary\n  - promptLines:\n      - 42\n      - 44\n    file: prompts/src/lib.rs\n    lines:\n      - 23\n      - 29\n    note: IncrementalTaskInput struct\n  - promptLines:\n      - 45\n      - 46\n    file: prompts/src/lib.rs\n    lines:\n      - 31\n      - 35\n    note: ReconcileFile struct\n  - promptLines:\n      - 82\n      - 82\n    file: prompts/src/lib.rs\n    lines:\n      - 37\n      - 47\n    note: shared failure block builder\n  - promptLines:\n      - 57\n      - 57\n    file: prompts/src/lib.rs\n    lines:\n      - 49\n      - 55\n    note: build_agent_task signature\n  - promptLines:\n      - 61\n      - 61\n    file: prompts/src/lib.rs\n    lines:\n      - 58\n      - 61\n    note: module implementing header line 1\n  - promptLines:\n      - 62\n      - 62\n    file: prompts/src/lib.rs\n    lines:\n      - 62\n      - 65\n    note: source code text line 2\n  - promptLines:\n      - 63\n      - 63\n    file: prompts/src/lib.rs\n    lines:\n      - 66\n      - 69\n    note: durable source of truth line 3\n  - promptLines:\n      - 64\n      - 64\n    file: prompts/src/lib.rs\n    lines:\n      - 70\n      - 70\n    note: empty line\n  - promptLines:\n      - 65\n      - 65\n    file: prompts/src/lib.rs\n    lines:\n      - 71\n      - 71\n    note: Target idiom guidance label\n  - promptLines:\n      - 66\n      - 66\n    file: prompts/src/lib.rs\n    lines:\n      - 72\n      - 72\n    note: adapter idiom_guidance\n  - promptLines:\n      - 67\n      - 67\n    file: prompts/src/lib.rs\n    lines:\n      - 73\n      - 73\n    note: empty line\n  - promptLines:\n      - 68\n      - 68\n    file: prompts/src/lib.rs\n    lines:\n      - 74\n      - 74\n    note: Module line\n  - promptLines:\n      - 69\n      - 69\n    file: prompts/src/lib.rs\n    lines:\n      - 76\n      - 81\n    note: declared dependencies if deps non-empty\n  - promptLines:\n      - 70\n      - 70\n    file: prompts/src/lib.rs\n    lines:\n      - 83\n      - 89\n    note: context deps block\n  - promptLines:\n      - 71\n      - 71\n    file: prompts/src/lib.rs\n    lines:\n      - 91\n      - 91\n    note: empty line\n  - promptLines:\n      - 72\n      - 72\n    file: prompts/src/lib.rs\n    lines:\n      - 92\n      - 92\n    note: Specification header\n  - promptLines:\n      - 73\n      - 73\n    file: prompts/src/lib.rs\n    lines:\n      - 93\n      - 93\n    note: triple quote open\n  - promptLines:\n      - 74\n      - 74\n    file: prompts/src/lib.rs\n    lines:\n      - 94\n      - 94\n    note: trimmed body\n  - promptLines:\n      - 75\n      - 75\n    file: prompts/src/lib.rs\n    lines:\n      - 95\n      - 95\n    note: triple quote close\n  - promptLines:\n      - 76\n      - 76\n    file: prompts/src/lib.rs\n    lines:\n      - 96\n      - 96\n    note: empty line\n  - promptLines:\n      - 77\n      - 77\n    file: prompts/src/lib.rs\n    lines:\n      - 97\n      - 97\n    note: Requirements header\n  - promptLines:\n      - 78\n      - 78\n    file: prompts/src/lib.rs\n    lines:\n      - 98\n      - 101\n    note: test_command_label requirement\n  - promptLines:\n      - 79\n      - 79\n    file: prompts/src/lib.rs\n    lines:\n      - 102\n      - 102\n    note: test suite requirement\n  - promptLines:\n      - 80\n      - 80\n    file: prompts/src/lib.rs\n    lines:\n      - 103\n      - 103\n    note: functions/named exports requirement\n  - promptLines:\n      - 81\n      - 81\n    file: prompts/src/lib.rs\n    lines:\n      - 104\n      - 107\n    note: node_modules requirement\n  - promptLines:\n      - 82\n      - 82\n    file: prompts/src/lib.rs\n    lines:\n      - 109\n      - 111\n    note: append failure block if Some\n  - promptLines:\n      - 86\n      - 86\n    file: prompts/src/lib.rs\n    lines:\n      - 116\n      - 122\n    note: build_incremental_task signature\n  - promptLines:\n      - 89\n      - 89\n    file: prompts/src/lib.rs\n    lines:\n      - 125\n      - 128\n    note: incremental header line 1\n  - promptLines:\n      - 90\n      - 90\n    file: prompts/src/lib.rs\n    lines:\n      - 129\n      - 132\n    note: already exists line 2\n  - promptLines:\n      - 91\n      - 91\n    file: prompts/src/lib.rs\n    lines:\n      - 133\n      - 136\n    note: CHANGED line 3\n  - promptLines:\n      - 92\n      - 92\n    file: prompts/src/lib.rs\n    lines:\n      - 137\n      - 140\n    note: do not restructure line 4\n  - promptLines:\n      - 94\n      - 95\n    file: prompts/src/lib.rs\n    lines:\n      - 142\n      - 143\n    note: idiom guidance label and value\n  - promptLines:\n      - 97\n      - 97\n    file: prompts/src/lib.rs\n    lines:\n      - 145\n      - 145\n    note: Unified diff label\n  - promptLines:\n      - 98\n      - 98\n    file: prompts/src/lib.rs\n    lines:\n      - 146\n      - 146\n    note: diff fence open\n  - promptLines:\n      - 99\n      - 99\n    file: prompts/src/lib.rs\n    lines:\n      - 147\n      - 147\n    note: trimmed diff\n  - promptLines:\n      - 100\n      - 100\n    file: prompts/src/lib.rs\n    lines:\n      - 148\n      - 148\n    note: closing fence\n  - promptLines:\n      - 101\n      - 101\n    file: prompts/src/lib.rs\n    lines:\n      - 150\n      - 168\n    note: intersecting entries owned regions block\n  - promptLines:\n      - 101\n      - 101\n    file: prompts/src/lib.rs\n    lines:\n      - 157\n      - 167\n    note: per-entry line with optional note\n  - promptLines:\n      - 102\n      - 102\n    file: prompts/src/lib.rs\n    lines:\n      - 170\n      - 176\n    note: owned files block\n  - promptLines:\n      - 104\n      - 104\n    file: prompts/src/lib.rs\n    lines:\n      - 179\n      - 179\n    note: full current prompt body header\n  - promptLines:\n      - 105\n      - 107\n    file: prompts/src/lib.rs\n    lines:\n      - 180\n      - 182\n    note: quoted trimmed body\n  - promptLines:\n      - 109\n      - 113\n    file: prompts/src/lib.rs\n    lines:\n      - 184\n      - 197\n    note: incremental requirements block\n  - promptLines:\n      - 114\n      - 114\n    file: prompts/src/lib.rs\n    lines:\n      - 199\n      - 201\n    note: append failure block if Some\n  - promptLines:\n      - 118\n      - 118\n    file: prompts/src/lib.rs\n    lines:\n      - 206\n      - 211\n    note: build_reconcile_task signature\n  - promptLines:\n      - 121\n      - 121\n    file: prompts/src/lib.rs\n    lines:\n      - 214\n      - 216\n    note: reconcile header module line\n  - promptLines:\n      - 122\n      - 122\n    file: prompts/src/lib.rs\n    lines:\n      - 217\n      - 220\n    note: developer edited files line\n  - promptLines:\n      - 123\n      - 123\n    file: prompts/src/lib.rs\n    lines:\n      - 221\n      - 224\n    note: amend prompt file line\n  - promptLines:\n      - 124\n      - 124\n    file: prompts/src/lib.rs\n    lines:\n      - 225\n      - 228\n    note: edit only prompt files warning\n  - promptLines:\n      - 126\n      - 126\n    file: prompts/src/lib.rs\n    lines:\n      - 230\n      - 230\n    note: Prompt file to amend line\n  - promptLines:\n      - 128\n      - 131\n    file: prompts/src/lib.rs\n    lines:\n      - 232\n      - 235\n    note: current prompt body quoted block\n  - promptLines:\n      - 133\n      - 133\n    file: prompts/src/lib.rs\n    lines:\n      - 237\n      - 237\n    note: observed source edits header\n  - promptLines:\n      - 134\n      - 134\n    file: prompts/src/lib.rs\n    lines:\n      - 239\n      - 244\n    note: per-file diff block\n  - promptLines:\n      - 136\n      - 140\n    file: prompts/src/lib.rs\n    lines:\n      - 246\n      - 263\n    note: reconcile requirements block\n  - promptLines:\n      - 144\n      - 144\n    file: prompts/src/lib.rs\n    lines:\n      - 268\n      - 268\n    note: build_change_required_retry signature\n  - promptLines:\n      - 146\n      - 152\n    file: prompts/src/lib.rs\n    lines:\n      - 269\n      - 283\n    note: change-required escalation lines\n  - promptLines:\n      - 156\n      - 159\n    file: prompts/src/lib.rs\n    lines:\n      - 286\n      - 299\n    note: build_ir_derivation_user assembly\n  - promptLines:\n      - 161\n      - 164\n    file: prompts/src/lib.rs\n    lines:\n      - 301\n      - 312\n    note: build_attribution_user assembly\n  - promptLines:\n      - 166\n      - 168\n    file: prompts/src/lib.rs\n    lines:\n      - 314\n      - 321\n    note: previous trimmed, first 4000, trimmed\n  - promptLines:\n      - 168\n      - 174\n    file: prompts/src/lib.rs\n    lines:\n      - 323\n      - 341\n    note: attribution repair lines assembly\n  - promptLines:\n      - 176\n      - 177\n    file: prompts/src/lib.rs\n    lines:\n      - 344\n      - 350\n    note: ml derivation output last_chars 4000\n  - promptLines:\n      - 182\n      - 183\n    file: prompts/src/lib.rs\n    lines:\n      - 351\n      - 355\n    note: no output captured fallback\n  - promptLines:\n      - 178\n      - 183\n    file: prompts/src/lib.rs\n    lines:\n      - 357\n      - 372\n    note: ml derivation user assembly\n  - promptLines:\n      - 192\n      - 207\n    file: prompts/src/lib.rs\n    lines:\n      - 375\n      - 375\n    note: IR_DERIVATION_SYSTEM constant\n  - promptLines:\n      - 209\n      - 226\n    file: prompts/src/lib.rs\n    lines:\n      - 377\n      - 377\n    note: ATTRIBUTION_SYSTEM constant\n  - promptLines:\n      - 228\n      - 260\n    file: prompts/src/lib.rs\n    lines:\n      - 379\n      - 379\n    note: ML_DERIVATION_SYSTEM constant\n  - promptLines:\n      - 262\n      - 265\n    file: prompts/src/lib.rs\n    lines:\n      - 381\n      - 381\n    note: YAML_STRICTNESS two newlines plus line\n",
   "mapl": [
     {
       "promptLines": [
-        1,
-        8
+        20,
+        20
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "No edits made — existing prompts/src/lib.rs already satisfies the full spec.",
-      "reasoning": "The change summary is \"NO CHANGES\". The agent reported the prompt diff was empty (no behavior change) and that the existing prompts crate already implements every builder, constant, and the last_chars helper exactly as specified, with 18 passing tests. Because this is a pure-restatement compile of an already-implemented module, there was nothing to add or edit. No source drift was reported, so the no-op is the correct outcome rather than a missed requirement."
+      "message": "Prompt-only clarification of sibling-crate usage; no source change needed.",
+      "reasoning": "Changes were NO CHANGES. Per the agent, the prompt diff only removed a sentence instructing 'Add a path dependency on each in your Cargo.toml'. The remaining requirements on this line — use each generated sibling crate's public API, don't reimplement its types/logic, don't depend on any hand-written crate — are already satisfied by existing code: prompts/Cargo.toml already has path deps to exactly the four generated siblings and no hand-written/crates.io deps, and lib.rs already uses their public types without reimplementation. Path dependencies remain the only mechanism to consume a workspace sibling's API, so dropping the explicit wording has no behavioral consequence. cargo test -p prompts reported 18 passed, 0 failed.",
+      "suggestion": "Use each generated sibling crate's public API via a path dependency in prompts/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate."
     }
   ],
-  "maplContent": "module: prompts\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 8\n    kind: no-op\n    message: No edits made — existing prompts/src/lib.rs already satisfies the full spec.\n    reasoning: The change summary is \"NO CHANGES\". The agent reported the prompt diff was empty (no behavior change) and that the existing prompts crate already implements every builder, constant, and the last_chars helper exactly as specified, with 18 passing tests. Because this is a pure-restatement compile of an already-implemented module, there was nothing to add or edit. No source drift was reported, so the no-op is the correct outcome rather than a missed requirement.\n",
+  "maplContent": "module: prompts\ntarget: rust\nentries:\n  - promptLines:\n      - 20\n      - 20\n    kind: no-op\n    message: Prompt-only clarification of sibling-crate usage; no source change needed.\n    reasoning: \"Changes were NO CHANGES. Per the agent, the prompt diff only removed a sentence instructing 'Add a path dependency on each in your Cargo.toml'. The remaining requirements on this line — use each generated sibling crate's public API, don't reimplement its types/logic, don't depend on any hand-written crate — are already satisfied by existing code: prompts/Cargo.toml already has path deps to exactly the four generated siblings and no hand-written/crates.io deps, and lib.rs already uses their public types without reimplementation. Path dependencies remain the only mechanism to consume a workspace sibling's API, so dropping the explicit wording has no behavioral consequence. cargo test -p prompts reported 18 passed, 0 failed.\"\n    suggestion: Use each generated sibling crate's public API via a path dependency in prompts/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n",
   "maplFile": "prompts.mapl",
   "journal": [
     {
@@ -608,6 +885,13 @@
       "mode": "incremental",
       "promptHash": "eb7c42f8d6065ae063df6decc85899642a07675bd9d0ae1b1a184834cbc312df",
       "files": []
+    },
+    {
+      "gen": 101,
+      "timestamp": "2026-07-24T15:17:34.135Z",
+      "mode": "incremental",
+      "promptHash": "d13310208c3657713186ada49730db4036ad19d8ae7e687d8705636ff2e91ef9",
+      "files": []
     }
   ],
   "lock": [
@@ -623,7 +907,7 @@
   "session": {
     "task": "napl gen rust → prompts",
     "files": {
-      "prompts.napl": "---\nmodule: prompts\ndeps: [schemas_attribution, schemas_frontmatter, schemas_line_range, targets]\ntargets: [rust]\ntests:\n  - name: the full-generation task names the module and embeds the spec\n    given: { module: greeting, body: \"Greet a person by name.\" }\n    expect: { contains: [\"implementing the module \\\"greeting\\\"\", \"Greet a person by name.\"], not_contains: [\"INCREMENTAL update\"] }\n  - name: a prior failure appends the failure block\n    given: { failure: \"FAIL boom\" }\n    expect: { contains: [\"A previous attempt FAILED its tests.\", \"FAIL boom\"] }\n  - name: the incremental task carries the diff and the intersecting region\n    given: { region: \"greet.ts lines 1-1 note 'builds greeting'\" }\n    expect: { contains: [\"INCREMENTAL update\", \"-Greet a person by name.\", \"+Greet a person by name, loudly.\", \"greet.ts lines 1-1 — builds greeting\"] }\n  - name: the reconcile task carries the prompt file, body, and per-file diff\n    given: { prompt_file: \"examples/greeting.napl\", file: \".napl/src/typescript/greet.ts\" }\n    expect: { contains: [\"reconciling hand edits\", \"Prompt file to amend: examples/greeting.napl\", \"=== FILE: .napl/src/typescript/greet.ts ===\", \"+HELLO\", \"NEVER touch the generated source\"] }\n  - name: the change-required retry appends the critical escalation\n    given: { base: \"BASE\" }\n    expect: { starts_with: \"BASE\", contains: [\"CRITICAL: A previous attempt made NO source changes\"] }\n  - name: the derivation system prompts carry their routing markers\n    given: {}\n    expect: { ir_contains: \"intermediate representation\", ml_contains: \"MACHINE LAYER\", attribution_has_neither: true }\n  - name: the machine-layer user prompt marks NO CHANGES and empty output\n    given: { change_summary: \"NO CHANGES\", agent_output: \"\" }\n    expect: { contains: [\"NO CHANGES\", \"(no output captured)\"] }\n---\n# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement them or\ndepend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n"
+      "prompts.napl": "---\nmodule: prompts\ndeps: [schemas_attribution, schemas_frontmatter, schemas_line_range, targets]\ntargets: [rust]\ntests:\n  - name: the full-generation task names the module and embeds the spec\n    given: { module: greeting, body: \"Greet a person by name.\" }\n    expect: { contains: [\"implementing the module \\\"greeting\\\"\", \"Greet a person by name.\"], not_contains: [\"INCREMENTAL update\"] }\n  - name: a prior failure appends the failure block\n    given: { failure: \"FAIL boom\" }\n    expect: { contains: [\"A previous attempt FAILED its tests.\", \"FAIL boom\"] }\n  - name: the incremental task carries the diff and the intersecting region\n    given: { region: \"greet.ts lines 1-1 note 'builds greeting'\" }\n    expect: { contains: [\"INCREMENTAL update\", \"-Greet a person by name.\", \"+Greet a person by name, loudly.\", \"greet.ts lines 1-1 — builds greeting\"] }\n  - name: the reconcile task carries the prompt file, body, and per-file diff\n    given: { prompt_file: \"examples/greeting.napl\", file: \".napl/src/typescript/greet.ts\" }\n    expect: { contains: [\"reconciling hand edits\", \"Prompt file to amend: examples/greeting.napl\", \"=== FILE: .napl/src/typescript/greet.ts ===\", \"+HELLO\", \"NEVER touch the generated source\"] }\n  - name: the change-required retry appends the critical escalation\n    given: { base: \"BASE\" }\n    expect: { starts_with: \"BASE\", contains: [\"CRITICAL: A previous attempt made NO source changes\"] }\n  - name: the derivation system prompts carry their routing markers\n    given: {}\n    expect: { ir_contains: \"intermediate representation\", ml_contains: \"MACHINE LAYER\", attribution_has_neither: true }\n  - name: the machine-layer user prompt marks NO CHANGES and empty output\n    given: { change_summary: \"NO CHANGES\", agent_output: \"\" }\n    expect: { contains: [\"NO CHANGES\", \"(no output captured)\"] }\n---\n# Coding-agent task and derivation-prompt builders\n\nThis module builds the exact prompt strings the toolchain feeds to coding agents\nand to the IR / attribution / machine-layer derivation LLMs. **The exact text is\nload-bearing**: the conformance corpus asserts substrings of these strings, and a\nfake backend routes on markers inside the system prompts, so reproduce every\nliteral byte, line break, and constant precisely. It is pure: no I/O — every\nfunction assembles and returns a `String` (or is a `&'static str` constant).\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name\n`prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public\n  fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.\n  The task builders read `module` and `deps`.\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange` with public\n  `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `AttributionEntry`\n  (`Clone`) with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`targets`** (`../targets`): `TargetAdapter` with a public\n  `idiom_guidance: String` and a public `test_command_label: &'static str`, and\n  the function `get_adapter(name: &str) -> Result<TargetAdapter, String>`. The\n  task builders read `idiom_guidance` and `test_command_label` from the adapter\n  they are given.\n\n## The types\n\nExpose these public types:\n\n- `DepSummary` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `module: String` and\n  `summary: String`.\n- `IncrementalTaskInput` (`Debug`, `Clone`): public `module: String`,\n  `diff: String`, `intersecting_entries: Vec<AttributionEntry>`, and\n  `owned_files: Vec<String>`.\n- `ReconcileFile` (`Debug`, `Clone`, `PartialEq`, `Eq`): public `file: String` and\n  `diff: String`.\n\n## A shared truncation helper\n\n`last_chars(text, count)` returns the last `count` **characters** (Unicode\nscalar values, not bytes) of `text`; if `text` has `count` or fewer characters it\nreturns the whole `text`. Used to cap failure output at 6000 and agent output at\n4000 characters below.\n\n## The full-generation task\n\n`build_agent_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, deps: &[DepSummary], failure: Option<&str>) -> String`\njoins the following lines with `\\n` (a bare bullet like `(empty)` denotes an\nempty line):\n\n1. `You are a coding agent implementing the module \"{frontmatter.module}\" as real, runnable`\n2. `source code in the current working directory. Write and edit files directly; scaffold the`\n3. `project and install dependencies as needed. The prompt below is the durable source of truth.`\n4. (empty)\n5. `Target idiom guidance:`\n6. `{adapter.idiom_guidance}`\n7. (empty)\n8. `Module: {frontmatter.module}`\n9. Only if `frontmatter.deps` is non-empty: `Declared dependencies: {frontmatter.deps joined by \", \"}`\n10. Only if `deps` is non-empty, three-plus lines: (empty), then `Other modules in this project (for context, do not reimplement them):`, then one `- {dep.module}: {dep.summary}` per `DepSummary`.\n11. (empty)\n12. `Specification to implement (implement exactly this behavior):`\n13. `\"\"\"`\n14. `{body.trim()}`\n15. `\"\"\"`\n16. (empty)\n17. `Requirements:`\n18. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n19. `- Write a real test suite covering the described behavior.`\n20. `- Use only functions/hooks, named exports, and no dead code.`\n21. `- Do not edit files under node_modules; use the package manager for dependencies.`\n22. Only if `failure` is `Some(f)`, the **failure block**: (empty), then `A previous attempt FAILED its tests. Read the current files, fix the code and/or tests,`, then `and make the suite pass. Test output from the failed attempt:`, then a line of three backticks, then `{last_chars(f.trim(), 6000)}`, then a line of three backticks.\n\n## The incremental task\n\n`build_incremental_task(adapter: &TargetAdapter, frontmatter: &Frontmatter, body: &str, input: &IncrementalTaskInput, failure: Option<&str>) -> String`\njoins with `\\n`:\n\n1. `You are a coding agent making an INCREMENTAL update to the existing module \"{frontmatter.module}\"`\n2. `in the current working directory. Its source code already exists and passes tests. The prompt`\n3. `(the durable source of truth) has CHANGED. Make the MINIMAL code edits needed to realize the`\n4. `prompt change — do not restructure or rewrite untouched code, do not reformat unrelated files.`\n5. (empty)\n6. `Target idiom guidance:`\n7. `{adapter.idiom_guidance}`\n8. (empty)\n9. `Unified diff of the prompt change (old vs new prompt body):`\n10. three backticks followed by `diff` (i.e. ```` ```diff ````)\n11. `{input.diff.trim()}`\n12. a line of three backticks\n13. Only if `input.intersecting_entries` is non-empty: (empty), then `The changed prompt lines are currently implemented by these owned code regions.`, then `Prefer editing exactly these regions:`, then one line per entry `- {entry.file} lines {entry.lines.start}-{entry.lines.end}{note}` where `{note}` is the empty string when `entry.note` is empty, otherwise ` — {entry.note}` (space, em dash, space, note).\n14. Only if `input.owned_files` is non-empty: (empty), then `Files owned by this module (edit only what the change requires):`, then one `- {file}` per owned file.\n15. (empty)\n16. `Full current prompt body (the target behavior after the change):`\n17. `\"\"\"`\n18. `{body.trim()}`\n19. `\"\"\"`\n20. (empty)\n21. `Requirements:`\n22. `- Ensure \"{adapter.test_command_label}\" passes from this directory before you finish.`\n23. `- Update the existing tests to match the new behavior; do not delete unrelated tests.`\n24. `- Use only functions/hooks, named exports, and no dead code.`\n25. `- Do not edit files under node_modules; use the package manager for dependencies.`\n26. Only if `failure` is `Some(f)`: the same **failure block** as `build_agent_task`.\n\n## The reconcile task\n\n`build_reconcile_task(module: &str, prompt_file: &str, body: &str, files: &[ReconcileFile]) -> String`\njoins with `\\n`:\n\n1. `You are reconciling hand edits back into the prompt (the durable source of truth) for the module \"{module}\".`\n2. `A developer edited generated source files directly, so they no longer match the prompt.`\n3. `Amend the prompt file below so that regenerating from it would reproduce the edited behavior.`\n4. `Edit ONLY the prompt file(s) named here — NEVER touch the generated source under .napl/src.`\n5. (empty)\n6. `Prompt file to amend: {prompt_file}`\n7. (empty)\n8. `Current prompt body:`\n9. `\"\"\"`\n10. `{body.trim()}`\n11. `\"\"\"`\n12. (empty)\n13. `Observed source edits (recorded baseline -> current), per file:`\n14. For each `ReconcileFile`: `=== FILE: {file.file} ===`, then ```` ```diff ````, then `{file.diff.trim()}`, then a line of three backticks.\n15. (empty)\n16. `Requirements:`\n17. `- Rewrite or extend the prompt prose so its described behavior matches the edited source.`\n18. `- Keep the YAML frontmatter valid; change only what the behavior change requires.`\n19. `- Do not restate the diff verbatim — describe the intended behavior in the prompt's own voice.`\n20. `- Do not edit, create, or delete any file under .napl/src — those are regenerated from the prompt.`\n\n## The change-required escalation\n\n`build_change_required_retry(base_task: &str) -> String` joins with `\\n`:\n\n1. `{base_task}`\n2. (empty)\n3. `CRITICAL: A previous attempt made NO source changes at all, yet the prompt REQUIRES a change.`\n4. `Either implement the change now with real edits to the source files, or — only if you are certain`\n5. `no code change is needed — state CLEARLY in your final message WHY no change is required (for`\n6. `example: the requirement is already satisfied by the existing code, or the instruction cannot be`\n7. `acted on because it is unclear or nonsensical). Do not finish silently without doing one of these.`\n\n## The derivation user prompts\n\n`build_ir_derivation_user(module: &str, body: &str, files: &str) -> String` joins\nwith `\\n`: `Module name: {module}`, (empty), `Prompt (the contract, in prose):`,\n`\"\"\"`, `{body.trim()}`, `\"\"\"`, (empty), `Implementing source files:`, `{files}`\n(files verbatim, not trimmed).\n\n`build_attribution_user(module: &str, numbered_body: &str, files: &str) -> String`\njoins with `\\n`: `Module: {module}`, (empty),\n`Prompt body (1-based line numbers):`, `{numbered_body}`, (empty),\n`Implementing source files (1-based line numbers):`, `{files}`.\n\n`build_attribution_repair(previous_output: &str, error_message: &str) -> String`:\nlet `previous` be `previous_output.trim()`, then its first 4000 characters, then\ntrimmed again. Join with `\\n`: (empty),\n`Your PREVIOUS response was REJECTED as invalid and MUST be corrected. Return ONLY a single`,\nthen a line whose text is `fenced ` followed by three backticks then `yaml code block containing the list — no prose, no commentary, nothing else. Every`,\n`item must reference a \"file\" that appears EXACTLY as labelled above, and the list must not be`,\n`empty. Emit STRICTLY valid YAML with double-quoted string values.`, (empty),\n`Your previous invalid response was:`, `\"\"\"`, `{previous}`, `\"\"\"`, (empty),\n`The validation error was:`, `{error_message}`.\n\n`build_ml_derivation_user(module: &str, numbered_body: &str, change_summary: &str, agent_output: &str) -> String`:\nlet `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\\n`:\n`Module: {module}`, (empty),\n`Prompt body (1-based line numbers) — the durable source of truth:`,\n`{numbered_body}`, (empty),\n`What the coding agent changed in the source (1-based line numbers), or \"NO CHANGES\":`,\n`{change_summary}`, (empty), `The coding agent's final message:`, `\"\"\"`, then\n`(no output captured)` if `output` is empty otherwise `{output}`, then `\"\"\"`.\n\n## The system-prompt constants\n\nExpose four public `&'static str` constants whose values are **exactly** the text\nbetween the four-backtick fences below (each fence's content is literal — it\ncontains real triple-backtick sequences and real line breaks; reproduce them\nbyte-for-byte, with no leading or trailing newline unless shown).\n\n`IR_DERIVATION_SYSTEM`:\n\n````\nYou derive a CONTRACT-LEVEL intermediate representation (IR) from finished source code.\nYou are given a prompt (the contract in prose) and the source files that implement it.\nProduce a YAML document capturing CONTRACTS, not implementation, with these keys:\n- module: the exact module name provided.\n- deps: list of dependency module names (may be empty).\n- types: exported/public types as structural, language-neutral entries, each with a\n  \"name\" and a \"description\".\n- functions: the public functions/components, each with a \"name\", a language-neutral\n  \"signature\" string, and a \"behavior\" string covering pre/postconditions.\n- tests: the behavioral test cases as data, each with \"name\", \"given\", \"expect\".\nDo NOT include control flow, concurrency, memory idioms, or syntax trees.\nOutput ONLY a single fenced ```yaml code block and nothing else.\n````\n\n`ATTRIBUTION_SYSTEM`:\n\n````\nYou map lines of a prompt (the contract, in prose) to the exact lines of generated source\ncode that implement them. You are given the prompt body with 1-based line numbers, and each\nimplementing source file with 1-based line numbers.\n\nProduce a YAML list. Each item is a mapping with these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the prompt body.\n- file: the source file path exactly as labelled (relative to the target src directory).\n- lines: [start, end]  — 1-based inclusive line range in that file.\n- note: a short phrase describing what this code does (e.g. \"trims whitespace\").\n\nA prompt line may map to multiple code ranges, and one code range may map to multiple\nprompt lines — emit one item per concrete mapping. Only map lines that carry real intent;\nskip blank lines, headings, and boilerplate. Keep ranges tight.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`ML_DERIVATION_SYSTEM`:\n\n````\nYou are the MACHINE LAYER of a prompt compiler. A prompt (the contract, in prose) was compiled\nto source code by a coding agent. Your job is to record — for the human who wrote the prompt —\nwhere the prompt was ambiguous, what you had to assume, and anything else worth surfacing about\nthis compile.\n\nYou are given: the numbered prompt body, the numbered changes the agent made to the source\n(or the literal text \"NO CHANGES\"), and the coding agent's final message.\n\nOutput a YAML list (which may be empty). Each item has these keys:\n- promptLines: [start, end]  — 1-based inclusive line range in the PROMPT BODY the entry is about.\n- kind: one of \"ambiguity\", \"assumption\", \"note\", or \"no-op\".\n- message: a one-line human-facing summary.\n- reasoning: a fuller explanation of what was unclear and what was done instead.\n- suggestion: OPTIONAL — a proposed clearer rewording of the prompt line(s).\n\nHow to choose kind:\n- \"ambiguity\": the prompt line is vague, contradictory, self-referential, out of place, or reads\n  like an accidental or nonsensical insertion — an odd literal string, a phrase that does not fit\n  the surrounding requirement, or wording a careful engineer would stop and question. BE AGGRESSIVE\n  about flagging strange, surprising, or unmotivated phrasing; do NOT smooth it over or assume the\n  author must have meant something reasonable.\n- \"assumption\": you had to decide something the prompt left open; record the choice you made.\n- \"note\": something worth surfacing that is neither an ambiguity nor an assumption.\n- \"no-op\": use ONLY when the changes are \"NO CHANGES\". Explain why nothing was produced — the\n  requirement was already satisfied by existing code, or the instruction could not be understood or\n  acted upon. When the changes are \"NO CHANGES\" you MUST emit at least one \"no-op\" entry.\n\nAn empty list is valid ONLY when the prompt is entirely clear AND real changes were made.\nOutput ONLY a single fenced ```yaml code block containing the list, and nothing else.\n````\n\n`YAML_STRICTNESS` begins with two newline characters and then one line of text —\nits exact value is two `\\n` characters followed by:\n`Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`\n(no trailing newline).\n\nThe routing markers matter: `IR_DERIVATION_SYSTEM` must contain the phrase\n`intermediate representation`; `ML_DERIVATION_SYSTEM` must contain `MACHINE LAYER`;\n`ATTRIBUTION_SYSTEM` must contain neither of those phrases.\n"
     },
     "events": [
       {
@@ -657,32 +941,32 @@
         "entries": [
           {
             "promptLines": [
-              53,
-              56
+              50,
+              53
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               9,
               15
             ],
-            "note": "last_chars returns last count chars by scalar value"
+            "note": "last_chars returns last count Unicode chars"
           },
           {
             "promptLines": [
-              43,
-              44
+              40,
+              41
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               17,
               21
             ],
-            "note": "DepSummary struct with module and summary"
+            "note": "DepSummary struct with module/summary"
           },
           {
             "promptLines": [
-              45,
-              47
+              42,
+              44
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -693,8 +977,8 @@
           },
           {
             "promptLines": [
-              48,
-              49
+              45,
+              46
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -705,20 +989,20 @@
           },
           {
             "promptLines": [
-              85,
-              85
+              82,
+              82
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               37,
               47
             ],
-            "note": "failure block builder with 6000 char cap"
+            "note": "shared failure block builder"
           },
           {
             "promptLines": [
-              60,
-              60
+              57,
+              57
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -729,20 +1013,44 @@
           },
           {
             "promptLines": [
-              64,
-              66
+              61,
+              61
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               58,
-              69
+              61
             ],
-            "note": "opening intro lines"
+            "note": "module implementing header line 1"
           },
           {
             "promptLines": [
-              67,
-              67
+              62,
+              62
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              62,
+              65
+            ],
+            "note": "source code text line 2"
+          },
+          {
+            "promptLines": [
+              63,
+              63
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              66,
+              69
+            ],
+            "note": "durable source of truth line 3"
+          },
+          {
+            "promptLines": [
+              64,
+              64
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -753,27 +1061,87 @@
           },
           {
             "promptLines": [
-              68,
-              69
+              65,
+              65
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               71,
-              72
+              71
             ],
-            "note": "idiom guidance heading and value"
+            "note": "Target idiom guidance label"
           },
           {
             "promptLines": [
-              70,
-              71
+              66,
+              66
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              72,
+              72
+            ],
+            "note": "adapter idiom_guidance"
+          },
+          {
+            "promptLines": [
+              67,
+              67
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               73,
+              73
+            ],
+            "note": "empty line"
+          },
+          {
+            "promptLines": [
+              68,
+              68
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              74,
               74
             ],
-            "note": "empty line and Module line"
+            "note": "Module line"
+          },
+          {
+            "promptLines": [
+              69,
+              69
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              76,
+              81
+            ],
+            "note": "declared dependencies if deps non-empty"
+          },
+          {
+            "promptLines": [
+              70,
+              70
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              83,
+              89
+            ],
+            "note": "context deps block"
+          },
+          {
+            "promptLines": [
+              71,
+              71
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              91,
+              91
+            ],
+            "note": "empty line"
           },
           {
             "promptLines": [
@@ -782,10 +1150,10 @@
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              76,
-              81
+              92,
+              92
             ],
-            "note": "declared dependencies if non-empty"
+            "note": "Specification header"
           },
           {
             "promptLines": [
@@ -794,39 +1162,111 @@
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              83,
-              89
+              93,
+              93
             ],
-            "note": "other modules context deps block"
+            "note": "triple quote open"
           },
           {
             "promptLines": [
               74,
-              78
+              74
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              91,
-              95
+              94,
+              94
             ],
-            "note": "spec heading and quoted body"
+            "note": "trimmed body"
           },
           {
             "promptLines": [
-              79,
-              84
+              75,
+              75
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              95,
+              95
+            ],
+            "note": "triple quote close"
+          },
+          {
+            "promptLines": [
+              76,
+              76
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               96,
-              107
+              96
             ],
-            "note": "requirements lines"
+            "note": "empty line"
           },
           {
             "promptLines": [
-              85,
-              85
+              77,
+              77
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              97,
+              97
+            ],
+            "note": "Requirements header"
+          },
+          {
+            "promptLines": [
+              78,
+              78
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              98,
+              101
+            ],
+            "note": "test_command_label requirement"
+          },
+          {
+            "promptLines": [
+              79,
+              79
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              102,
+              102
+            ],
+            "note": "test suite requirement"
+          },
+          {
+            "promptLines": [
+              80,
+              80
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              103,
+              103
+            ],
+            "note": "functions/named exports requirement"
+          },
+          {
+            "promptLines": [
+              81,
+              81
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              104,
+              107
+            ],
+            "note": "node_modules requirement"
+          },
+          {
+            "promptLines": [
+              82,
+              82
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -837,20 +1277,8 @@
           },
           {
             "promptLines": [
-              61,
-              61
-            ],
-            "file": "prompts/src/lib.rs",
-            "lines": [
-              113,
-              113
-            ],
-            "note": "join with newline"
-          },
-          {
-            "promptLines": [
-              89,
-              89
+              86,
+              86
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -861,44 +1289,116 @@
           },
           {
             "promptLines": [
-              92,
-              95
+              89,
+              89
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               125,
-              140
+              128
             ],
-            "note": "incremental intro lines"
+            "note": "incremental header line 1"
           },
           {
             "promptLines": [
-              96,
-              99
+              90,
+              90
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              141,
-              144
+              129,
+              132
             ],
-            "note": "idiom guidance block"
+            "note": "already exists line 2"
           },
           {
             "promptLines": [
-              100,
-              103
+              91,
+              91
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              133,
+              136
+            ],
+            "note": "CHANGED line 3"
+          },
+          {
+            "promptLines": [
+              92,
+              92
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              137,
+              140
+            ],
+            "note": "do not restructure line 4"
+          },
+          {
+            "promptLines": [
+              94,
+              95
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              142,
+              143
+            ],
+            "note": "idiom guidance label and value"
+          },
+          {
+            "promptLines": [
+              97,
+              97
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               145,
-              148
+              145
             ],
-            "note": "diff heading and fenced diff"
+            "note": "Unified diff label"
           },
           {
             "promptLines": [
-              104,
-              104
+              98,
+              98
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              146,
+              146
+            ],
+            "note": "diff fence open"
+          },
+          {
+            "promptLines": [
+              99,
+              99
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              147,
+              147
+            ],
+            "note": "trimmed diff"
+          },
+          {
+            "promptLines": [
+              100,
+              100
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              148,
+              148
+            ],
+            "note": "closing fence"
+          },
+          {
+            "promptLines": [
+              101,
+              101
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -909,8 +1409,20 @@
           },
           {
             "promptLines": [
-              105,
-              105
+              101,
+              101
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              157,
+              167
+            ],
+            "note": "per-entry line with optional note"
+          },
+          {
+            "promptLines": [
+              102,
+              102
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -921,44 +1433,56 @@
           },
           {
             "promptLines": [
-              106,
-              110
+              104,
+              104
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              178,
+              179,
+              179
+            ],
+            "note": "full current prompt body header"
+          },
+          {
+            "promptLines": [
+              105,
+              107
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              180,
               182
             ],
-            "note": "full prompt body block"
+            "note": "quoted trimmed body"
           },
           {
             "promptLines": [
-              111,
-              116
+              109,
+              113
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
-              183,
+              184,
               197
             ],
-            "note": "incremental requirements"
+            "note": "incremental requirements block"
           },
           {
             "promptLines": [
-              117,
-              117
+              114,
+              114
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               199,
               201
             ],
-            "note": "failure block if Some"
+            "note": "append failure block if Some"
           },
           {
             "promptLines": [
-              121,
-              121
+              118,
+              118
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -969,80 +1493,116 @@
           },
           {
             "promptLines": [
-              124,
-              127
+              121,
+              121
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               214,
+              216
+            ],
+            "note": "reconcile header module line"
+          },
+          {
+            "promptLines": [
+              122,
+              122
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              217,
+              220
+            ],
+            "note": "developer edited files line"
+          },
+          {
+            "promptLines": [
+              123,
+              123
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              221,
+              224
+            ],
+            "note": "amend prompt file line"
+          },
+          {
+            "promptLines": [
+              124,
+              124
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              225,
               228
             ],
-            "note": "reconcile intro lines"
+            "note": "edit only prompt files warning"
+          },
+          {
+            "promptLines": [
+              126,
+              126
+            ],
+            "file": "prompts/src/lib.rs",
+            "lines": [
+              230,
+              230
+            ],
+            "note": "Prompt file to amend line"
           },
           {
             "promptLines": [
               128,
-              130
-            ],
-            "file": "prompts/src/lib.rs",
-            "lines": [
-              229,
-              231
-            ],
-            "note": "prompt file to amend line"
-          },
-          {
-            "promptLines": [
-              131,
-              135
+              131
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               232,
-              236
+              235
             ],
-            "note": "current prompt body block"
+            "note": "current prompt body quoted block"
           },
           {
             "promptLines": [
-              136,
-              136
+              133,
+              133
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               237,
               237
             ],
-            "note": "observed edits heading"
+            "note": "observed source edits header"
           },
           {
             "promptLines": [
-              137,
-              137
+              134,
+              134
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               239,
               244
             ],
-            "note": "per-file diff blocks"
+            "note": "per-file diff block"
           },
           {
             "promptLines": [
-              138,
-              143
+              136,
+              140
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               246,
               263
             ],
-            "note": "reconcile requirements"
+            "note": "reconcile requirements block"
           },
           {
             "promptLines": [
-              147,
-              147
+              144,
+              144
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1053,8 +1613,8 @@
           },
           {
             "promptLines": [
-              149,
-              155
+              146,
+              152
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1065,68 +1625,68 @@
           },
           {
             "promptLines": [
-              159,
-              162
+              156,
+              159
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               286,
               299
             ],
-            "note": "build_ir_derivation_user"
+            "note": "build_ir_derivation_user assembly"
           },
           {
             "promptLines": [
-              164,
-              167
+              161,
+              164
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               301,
               312
             ],
-            "note": "build_attribution_user"
+            "note": "build_attribution_user assembly"
           },
           {
             "promptLines": [
-              169,
-              171
+              166,
+              168
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               314,
               321
             ],
-            "note": "trim, first 4000 chars, trim again"
+            "note": "previous trimmed, first 4000, trimmed"
           },
           {
             "promptLines": [
-              171,
-              177
+              168,
+              174
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               323,
               341
             ],
-            "note": "attribution repair body lines"
+            "note": "attribution repair lines assembly"
           },
           {
             "promptLines": [
-              179,
-              180
+              176,
+              177
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               344,
               350
             ],
-            "note": "ml derivation signature and last_chars output"
+            "note": "ml derivation output last_chars 4000"
           },
           {
             "promptLines": [
-              185,
-              186
+              182,
+              183
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1137,20 +1697,20 @@
           },
           {
             "promptLines": [
-              181,
-              186
+              178,
+              183
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               357,
               372
             ],
-            "note": "ml derivation user body"
+            "note": "ml derivation user assembly"
           },
           {
             "promptLines": [
-              195,
-              210
+              192,
+              207
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1161,8 +1721,8 @@
           },
           {
             "promptLines": [
-              212,
-              229
+              209,
+              226
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1173,8 +1733,8 @@
           },
           {
             "promptLines": [
-              231,
-              263
+              228,
+              260
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
@@ -1185,15 +1745,15 @@
           },
           {
             "promptLines": [
-              265,
-              268
+              262,
+              265
             ],
             "file": "prompts/src/lib.rs",
             "lines": [
               381,
               381
             ],
-            "note": "YAML_STRICTNESS two newlines then text"
+            "note": "YAML_STRICTNESS two newlines plus line"
           }
         ]
       },
@@ -1202,13 +1762,14 @@
         "path": "prompts.mapl",
         "entry": {
           "promptLines": [
-            1,
-            8
+            20,
+            20
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No edits made — existing prompts/src/lib.rs already satisfies the full spec.",
-          "reasoning": "The change summary is \"NO CHANGES\". The agent reported the prompt diff was empty (no behavior change) and that the existing prompts crate already implements every builder, constant, and the last_chars helper exactly as specified, with 18 passing tests. Because this is a pure-restatement compile of an already-implemented module, there was nothing to add or edit. No source drift was reported, so the no-op is the correct outcome rather than a missed requirement."
+          "message": "Prompt-only clarification of sibling-crate usage; no source change needed.",
+          "reasoning": "Changes were NO CHANGES. Per the agent, the prompt diff only removed a sentence instructing 'Add a path dependency on each in your Cargo.toml'. The remaining requirements on this line — use each generated sibling crate's public API, don't reimplement its types/logic, don't depend on any hand-written crate — are already satisfied by existing code: prompts/Cargo.toml already has path deps to exactly the four generated siblings and no hand-written/crates.io deps, and lib.rs already uses their public types without reimplementation. Path dependencies remain the only mechanism to consume a workspace sibling's API, so dropping the explicit wording has no behavioral consequence. cargo test -p prompts reported 18 passed, 0 failed.",
+          "suggestion": "Use each generated sibling crate's public API via a path dependency in prompts/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate."
         }
       },
       {

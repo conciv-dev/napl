@@ -13,9 +13,7 @@ const waitForReady = async (url: string, timeoutMs: number): Promise<void> => {
     try {
       const response = await fetch(url, {redirect: 'manual'})
       if (response.status < 500) return
-    } catch {
-      // server not up yet
-    }
+    } catch {}
     await new Promise((r) => setTimeout(r, 500))
   }
   throw new Error(`dev server did not become ready at ${url}`)

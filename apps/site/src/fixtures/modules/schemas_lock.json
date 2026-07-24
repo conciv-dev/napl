@@ -8,9 +8,9 @@
   "prompt": {
     "file": "schemas_lock.napl",
     "path": "schemas/schemas_lock.napl",
-    "content": "---\nmodule: schemas_lock\ndeps: [extensions]\ntargets: [rust]\ntests:\n  - name: backend defaults to claude-cli when absent\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\"}\" }\n    expect: { backend: claude-cli }\n  - name: an explicit anthropic-api backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\",\\\"backend\\\":\\\"anthropic-api\\\"}\" }\n    expect: { backend: anthropic-api }\n  - name: an explicit claude-cli backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-opus-5\\\",\\\"backend\\\":\\\"claude-cli\\\"}\" }\n    expect: { backend: claude-cli, model: claude-opus-5 }\n  - name: an unknown backend is rejected\n    given: { json: \"{\\\"model\\\":\\\"x\\\",\\\"backend\\\":\\\"openai\\\"}\" }\n    expect: { accepts: false }\n  - name: corrupt json is rejected\n    given: { json: \"{not json\" }\n    expect: { accepts: false }\n  - name: an empty model is rejected\n    given: { json: \"{\\\"model\\\":\\\"\\\"}\" }\n    expect: { accepts: false }\n  - name: prompt aliases default to the curated list when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { promptAliases: curated-default }\n  - name: a valid prompt-alias override is kept verbatim\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".🧑\\\",\\\".🤠\\\"]}\" }\n    expect: { promptAliases: [\".🧑\", \".🤠\"] }\n  - name: an alias without a leading dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\"🧑\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias with more than two code points after the dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".abc\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias containing a ZWJ sequence is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".👨‍💻\\\"]}\" }\n    expect: { accepts: false }\n  - name: the agent config defaults to the claude preset when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { agentPreset: claude }\n  - name: the codex preset is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"codex\\\"}}\" }\n    expect: { agentPreset: codex }\n  - name: the custom preset with a command is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[\\\"mycli\\\",\\\"--task-file\\\",\\\"{task}\\\"]}}\" }\n    expect: { agentPreset: custom, command: [\"mycli\", \"--task-file\", \"{task}\"] }\n  - name: an unknown preset is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"gpt\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset without a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset with an empty command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[]}}\" }\n    expect: { accepts: false }\n  - name: the claude preset with a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"command\\\":[\\\"x\\\"]}}\" }\n    expect: { accepts: false }\n  - name: an unknown field inside the agent config is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"extra\\\":1}}\" }\n    expect: { accepts: false }\n---\n# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml`\n(depend on the `extensions` crate by path — it lives one directory up and over,\nat `../extensions`) and call its `default_prompt_aliases()` for the curated\ndefault below. Do **not** reimplement the curated alias list here, and do not\ndepend on any hand-written crate — depend only on the generated sibling\n`extensions` member crate. This sibling path dependency is part of the same\nworkspace, not an external crates.io dependency, so add it even though the\ngeneral guidance is to avoid outside dependencies.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n"
+    "content": "---\nmodule: schemas_lock\ndeps: [extensions]\ntargets: [rust]\ntests:\n  - name: backend defaults to claude-cli when absent\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\"}\" }\n    expect: { backend: claude-cli }\n  - name: an explicit anthropic-api backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\",\\\"backend\\\":\\\"anthropic-api\\\"}\" }\n    expect: { backend: anthropic-api }\n  - name: an explicit claude-cli backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-opus-5\\\",\\\"backend\\\":\\\"claude-cli\\\"}\" }\n    expect: { backend: claude-cli, model: claude-opus-5 }\n  - name: an unknown backend is rejected\n    given: { json: \"{\\\"model\\\":\\\"x\\\",\\\"backend\\\":\\\"openai\\\"}\" }\n    expect: { accepts: false }\n  - name: corrupt json is rejected\n    given: { json: \"{not json\" }\n    expect: { accepts: false }\n  - name: an empty model is rejected\n    given: { json: \"{\\\"model\\\":\\\"\\\"}\" }\n    expect: { accepts: false }\n  - name: prompt aliases default to the curated list when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { promptAliases: curated-default }\n  - name: a valid prompt-alias override is kept verbatim\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".🧑\\\",\\\".🤠\\\"]}\" }\n    expect: { promptAliases: [\".🧑\", \".🤠\"] }\n  - name: an alias without a leading dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\"🧑\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias with more than two code points after the dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".abc\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias containing a ZWJ sequence is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".👨‍💻\\\"]}\" }\n    expect: { accepts: false }\n  - name: the agent config defaults to the claude preset when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { agentPreset: claude }\n  - name: the codex preset is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"codex\\\"}}\" }\n    expect: { agentPreset: codex }\n  - name: the custom preset with a command is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[\\\"mycli\\\",\\\"--task-file\\\",\\\"{task}\\\"]}}\" }\n    expect: { agentPreset: custom, command: [\"mycli\", \"--task-file\", \"{task}\"] }\n  - name: an unknown preset is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"gpt\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset without a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset with an empty command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[]}}\" }\n    expect: { accepts: false }\n  - name: the claude preset with a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"command\\\":[\\\"x\\\"]}}\" }\n    expect: { accepts: false }\n  - name: an unknown field inside the agent config is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"extra\\\":1}}\" }\n    expect: { accepts: false }\n---\n# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nCall that generated sibling crate's `default_prompt_aliases()` for the curated default below — do not reimplement the alias list here, and do not depend on any hand-written crate.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n"
   },
-  "promptAtGen": "# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml`\n(depend on the `extensions` crate by path — it lives one directory up and over,\nat `../extensions`) and call its `default_prompt_aliases()` for the curated\ndefault below. Do **not** reimplement the curated alias list here, and do not\ndepend on any hand-written crate — depend only on the generated sibling\n`extensions` member crate. This sibling path dependency is part of the same\nworkspace, not an external crates.io dependency, so add it even though the\ngeneral guidance is to avoid outside dependencies.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n",
+  "promptAtGen": "# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nCall that generated sibling crate's `default_prompt_aliases()` for the curated default below — do not reimplement the alias list here, and do not depend on any hand-written crate.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n",
   "summary": "The lock document: model / backend / agent / prompt-alias configuration",
   "files": [
     {
@@ -37,72 +37,108 @@
         3,
         3
       ],
-      "note": "brings in serde derive traits"
+      "note": "imports serde traits"
     },
     {
       "promptLines": [
-        25,
-        27
-      ],
-      "file": "schemas_lock/src/lib.rs",
-      "lines": [
-        138,
-        138
-      ],
-      "note": "calls extensions crate default_prompt_aliases"
-    },
-    {
-      "promptLines": [
-        38,
-        41
+        31,
+        34
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         11,
         16
       ],
-      "note": "Backend enum, kebab-case, copy/eq derives"
+      "note": "Backend enum with two variants"
     },
     {
       "promptLines": [
-        42,
-        43
+        32,
+        33
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        12,
+        12
+      ],
+      "note": "kebab-case serde rename"
+    },
+    {
+      "promptLines": [
+        34,
+        34
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        11,
+        11
+      ],
+      "note": "derives Eq and Copy"
+    },
+    {
+      "promptLines": [
+        35,
+        36
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         18,
         24
       ],
-      "note": "AgentPreset enum, lowercase serde"
+      "note": "AgentPreset enum three variants"
     },
     {
       "promptLines": [
-        44,
-        48
+        36,
+        36
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        19,
+        19
+      ],
+      "note": "lowercase serde rename"
+    },
+    {
+      "promptLines": [
+        37,
+        41
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         26,
         32
       ],
-      "note": "AgentConfig struct, deny_unknown_fields, optional command"
+      "note": "AgentConfig struct"
     },
     {
       "promptLines": [
-        45,
-        46
+        37,
+        37
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        29,
+        29
+      ],
+      "note": "public preset field"
+    },
+    {
+      "promptLines": [
+        38,
+        39
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         30,
         31
       ],
-      "note": "command skipped when None, defaults None"
+      "note": "optional command, skipped/default None"
     },
     {
       "promptLines": [
-        46,
-        48
+        39,
+        41
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -113,44 +149,68 @@
     },
     {
       "promptLines": [
-        49,
-        50
+        42,
+        46
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         34,
-        36
+        43
       ],
-      "note": "HlLock struct with model String"
+      "note": "HlLock struct"
     },
     {
       "promptLines": [
-        50,
-        50
+        42,
+        42
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        36,
+        36
+      ],
+      "note": "public model string"
+    },
+    {
+      "promptLines": [
+        43,
+        43
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         37,
         38
       ],
-      "note": "backend defaults to claude-cli when absent"
+      "note": "backend defaults to claude-cli"
     },
     {
       "promptLines": [
-        51,
-        52
+        43,
+        43
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        45,
+        47
+      ],
+      "note": "default backend value fn"
+    },
+    {
+      "promptLines": [
+        44,
+        45
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         39,
         40
       ],
-      "note": "promptAliases camelCase key, omitted when absent"
+      "note": "prompt_aliases camelCase key, omitted when absent"
     },
     {
       "promptLines": [
-        53,
-        53
+        46,
+        46
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -166,18 +226,6 @@
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
-        45,
-        47
-      ],
-      "note": "default_backend_value helper"
-    },
-    {
-      "promptLines": [
-        57,
-        57
-      ],
-      "file": "schemas_lock/src/lib.rs",
-      "lines": [
         7,
         7
       ],
@@ -185,8 +233,8 @@
     },
     {
       "promptLines": [
-        58,
-        58
+        51,
+        51
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -197,8 +245,8 @@
     },
     {
       "promptLines": [
-        59,
-        59
+        52,
+        52
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -209,56 +257,56 @@
     },
     {
       "promptLines": [
-        60,
-        60
+        53,
+        53
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         49,
         54
       ],
-      "note": "default_agent_config: claude preset, no command"
+      "note": "default_agent_config: claude, no command"
     },
     {
       "promptLines": [
-        64,
-        67
+        57,
+        60
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         113,
         114
       ],
-      "note": "parse_lock deserializes JSON, error not panic"
+      "note": "parse_lock deserialize with error mapping"
     },
     {
       "promptLines": [
-        69,
-        69
+        62,
+        62
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         116,
         118
       ],
-      "note": "empty model is validation error"
+      "note": "empty model validation error"
     },
     {
       "promptLines": [
-        70,
-        70
+        63,
+        63
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         120,
         126
       ],
-      "note": "validate each prompt alias if present"
+      "note": "validate each prompt alias"
     },
     {
       "promptLines": [
-        71,
-        71
+        64,
+        64
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -269,32 +317,32 @@
     },
     {
       "promptLines": [
-        64,
-        64
+        68,
+        75
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
-        132,
-        132
+        83,
+        95
       ],
-      "note": "returns validated lock"
+      "note": "is_valid_prompt_alias"
     },
     {
       "promptLines": [
-        77,
-        77
+        70,
+        70
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         84,
         86
       ],
-      "note": "alias must start with dot"
+      "note": "must start with dot"
     },
     {
       "promptLines": [
-        78,
-        79
+        71,
+        72
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -305,8 +353,20 @@
     },
     {
       "promptLines": [
-        80,
-        82
+        73,
+        75
+      ],
+      "file": "schemas_lock/src/lib.rs",
+      "lines": [
+        91,
+        93
+      ],
+      "note": "reject ZWJ anywhere"
+    },
+    {
+      "promptLines": [
+        73,
+        73
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -317,32 +377,32 @@
     },
     {
       "promptLines": [
-        80,
-        82
+        82,
+        87
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
-        91,
-        93
+        97,
+        111
       ],
-      "note": "reject aliases containing ZWJ"
+      "note": "validate_agent_config by preset"
     },
     {
       "promptLines": [
-        91,
-        92
+        84,
+        85
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
         99,
         102
       ],
-      "note": "custom preset requires non-empty command"
+      "note": "custom requires non-empty command"
     },
     {
       "promptLines": [
-        93,
-        94
+        86,
+        87
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -353,8 +413,8 @@
     },
     {
       "promptLines": [
-        100,
-        102
+        93,
+        95
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -365,8 +425,8 @@
     },
     {
       "promptLines": [
-        103,
-        104
+        96,
+        97
       ],
       "file": "schemas_lock/src/lib.rs",
       "lines": [
@@ -376,53 +436,31 @@
       "note": "resolve_agent_config override or default"
     }
   ],
-  "attributionYaml": "module: schemas_lock\ntarget: rust\nentries:\n  - promptLines:\n      - 6\n      - 6\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: brings in serde derive traits\n  - promptLines:\n      - 25\n      - 27\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 138\n      - 138\n    note: calls extensions crate default_prompt_aliases\n  - promptLines:\n      - 38\n      - 41\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 11\n      - 16\n    note: Backend enum, kebab-case, copy/eq derives\n  - promptLines:\n      - 42\n      - 43\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 18\n      - 24\n    note: AgentPreset enum, lowercase serde\n  - promptLines:\n      - 44\n      - 48\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 26\n      - 32\n    note: AgentConfig struct, deny_unknown_fields, optional command\n  - promptLines:\n      - 45\n      - 46\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 30\n      - 31\n    note: command skipped when None, defaults None\n  - promptLines:\n      - 46\n      - 48\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 27\n      - 27\n    note: deny unknown fields\n  - promptLines:\n      - 49\n      - 50\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 34\n      - 36\n    note: HlLock struct with model String\n  - promptLines:\n      - 50\n      - 50\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 37\n      - 38\n    note: backend defaults to claude-cli when absent\n  - promptLines:\n      - 51\n      - 52\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 39\n      - 40\n    note: promptAliases camelCase key, omitted when absent\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: optional agent omitted when absent\n  - promptLines:\n      - 50\n      - 50\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 45\n      - 47\n    note: default_backend_value helper\n  - promptLines:\n      - 57\n      - 57\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: DEFAULT_MODEL constant\n  - promptLines:\n      - 58\n      - 58\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: DEFAULT_BACKEND constant\n  - promptLines:\n      - 59\n      - 59\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 9\n      - 9\n    note: DEFAULT_AGENT_PRESET constant\n  - promptLines:\n      - 60\n      - 60\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 49\n      - 54\n    note: \"default_agent_config: claude preset, no command\"\n  - promptLines:\n      - 64\n      - 67\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 113\n      - 114\n    note: parse_lock deserializes JSON, error not panic\n  - promptLines:\n      - 69\n      - 69\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 116\n      - 118\n    note: empty model is validation error\n  - promptLines:\n      - 70\n      - 70\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 120\n      - 126\n    note: validate each prompt alias if present\n  - promptLines:\n      - 71\n      - 71\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 128\n      - 130\n    note: validate agent if present\n  - promptLines:\n      - 64\n      - 64\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 132\n      - 132\n    note: returns validated lock\n  - promptLines:\n      - 77\n      - 77\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 84\n      - 86\n    note: alias must start with dot\n  - promptLines:\n      - 78\n      - 79\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 87\n      - 90\n    note: 1 or 2 code points after dot\n  - promptLines:\n      - 80\n      - 82\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 5\n      - 5\n    note: ZWJ constant U+200D\n  - promptLines:\n      - 80\n      - 82\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: reject aliases containing ZWJ\n  - promptLines:\n      - 91\n      - 92\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 99\n      - 102\n    note: custom preset requires non-empty command\n  - promptLines:\n      - 93\n      - 94\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 103\n      - 109\n    note: claude/codex must not carry command\n  - promptLines:\n      - 100\n      - 102\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 135\n      - 139\n    note: resolve_prompt_aliases override or curated default\n  - promptLines:\n      - 103\n      - 104\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 141\n      - 143\n    note: resolve_agent_config override or default\n",
+  "attributionYaml": "module: schemas_lock\ntarget: rust\nentries:\n  - promptLines:\n      - 6\n      - 6\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: imports serde traits\n  - promptLines:\n      - 31\n      - 34\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 11\n      - 16\n    note: Backend enum with two variants\n  - promptLines:\n      - 32\n      - 33\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: kebab-case serde rename\n  - promptLines:\n      - 34\n      - 34\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: derives Eq and Copy\n  - promptLines:\n      - 35\n      - 36\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 18\n      - 24\n    note: AgentPreset enum three variants\n  - promptLines:\n      - 36\n      - 36\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 19\n      - 19\n    note: lowercase serde rename\n  - promptLines:\n      - 37\n      - 41\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 26\n      - 32\n    note: AgentConfig struct\n  - promptLines:\n      - 37\n      - 37\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 29\n      - 29\n    note: public preset field\n  - promptLines:\n      - 38\n      - 39\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 30\n      - 31\n    note: optional command, skipped/default None\n  - promptLines:\n      - 39\n      - 41\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 27\n      - 27\n    note: deny unknown fields\n  - promptLines:\n      - 42\n      - 46\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 34\n      - 43\n    note: HlLock struct\n  - promptLines:\n      - 42\n      - 42\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 36\n      - 36\n    note: public model string\n  - promptLines:\n      - 43\n      - 43\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 37\n      - 38\n    note: backend defaults to claude-cli\n  - promptLines:\n      - 43\n      - 43\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 45\n      - 47\n    note: default backend value fn\n  - promptLines:\n      - 44\n      - 45\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 39\n      - 40\n    note: prompt_aliases camelCase key, omitted when absent\n  - promptLines:\n      - 46\n      - 46\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: optional agent omitted when absent\n  - promptLines:\n      - 50\n      - 50\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: DEFAULT_MODEL constant\n  - promptLines:\n      - 51\n      - 51\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: DEFAULT_BACKEND constant\n  - promptLines:\n      - 52\n      - 52\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 9\n      - 9\n    note: DEFAULT_AGENT_PRESET constant\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 49\n      - 54\n    note: \"default_agent_config: claude, no command\"\n  - promptLines:\n      - 57\n      - 60\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 113\n      - 114\n    note: parse_lock deserialize with error mapping\n  - promptLines:\n      - 62\n      - 62\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 116\n      - 118\n    note: empty model validation error\n  - promptLines:\n      - 63\n      - 63\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 120\n      - 126\n    note: validate each prompt alias\n  - promptLines:\n      - 64\n      - 64\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 128\n      - 130\n    note: validate agent if present\n  - promptLines:\n      - 68\n      - 75\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 83\n      - 95\n    note: is_valid_prompt_alias\n  - promptLines:\n      - 70\n      - 70\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 84\n      - 86\n    note: must start with dot\n  - promptLines:\n      - 71\n      - 72\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 87\n      - 90\n    note: 1 or 2 code points after dot\n  - promptLines:\n      - 73\n      - 75\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: reject ZWJ anywhere\n  - promptLines:\n      - 73\n      - 73\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 5\n      - 5\n    note: ZWJ constant U+200D\n  - promptLines:\n      - 82\n      - 87\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 97\n      - 111\n    note: validate_agent_config by preset\n  - promptLines:\n      - 84\n      - 85\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 99\n      - 102\n    note: custom requires non-empty command\n  - promptLines:\n      - 86\n      - 87\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 103\n      - 109\n    note: claude/codex must not carry command\n  - promptLines:\n      - 93\n      - 95\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 135\n      - 139\n    note: resolve_prompt_aliases override or curated default\n  - promptLines:\n      - 96\n      - 97\n    file: schemas_lock/src/lib.rs\n    lines:\n      - 141\n      - 143\n    note: resolve_agent_config override or default\n",
   "mapl": [
     {
       "promptLines": [
-        64,
-        67
+        25,
+        25
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "NO CHANGES — existing schemas_lock code already satisfies whole prompt per agent.",
-      "reasoning": "Prompt diff empty. Agent reports every type, constant, validator, and resolver already present and 20/20 tests pass from workspace root, so no edits produced. Cannot independently confirm the pre-existing source matches the contract, but nothing in the prompt was actionable as a change."
+      "message": "New sentence restates existing constraint; nothing to change.",
+      "reasoning": "Line 25 tells the agent to call the sibling extensions crate's default_prompt_aliases() for the curated default, not reimplement the alias list, and not depend on any hand-written crate. The section directly above (lines 17-23) already established this dependency, and the existing resolve_prompt_aliases delegates to extensions::default_prompt_aliases() while Cargo.toml depends only on serde, serde_json, and the generated extensions sibling. The new line names a constraint the code already satisfies, so a minimal compile has nothing to edit. All 20 tests pass."
     },
     {
       "promptLines": [
-        64,
-        64
+        25,
+        25
       ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "parse_lock error type written as `Result<HlLock, _>` — concrete error type left unspecified.",
-      "reasoning": "The signature uses a placeholder `_` for the error type. Prompt never names an error type (custom enum, String, serde_json::Error, Box<dyn Error>, etc.). Whatever the existing code uses was accepted, but the contract does not pin it, so callers cannot rely on a stable error type.",
-      "suggestion": "State the concrete error type, e.g. `parse_lock(raw: &str) -> Result<HlLock, LockError>` and define LockError, or explicitly say the error type is unconstrained."
-    },
-    {
-      "promptLines": [
-        42,
-        43
-      ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "AgentPreset derive set underspecified — only serialize/deserialize + case named; Clone/PartialEq/Copy unstated.",
-      "reasoning": "Backend (line 41) is explicitly 'comparable and copyable', but AgentPreset only gets serde + lowercase casing. AgentConfig embeds AgentPreset and default_agent_config returns one, so extra derives (Clone/PartialEq) are likely needed. Prompt leaves which traits AgentPreset derives open.",
-      "suggestion": "For AgentPreset, list the required derives explicitly (e.g. also comparable and copyable) as done for Backend."
-    },
-    {
-      "promptLines": [
-        44,
-        48
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "AgentConfig derives not spelled out; assumed matching serde + clone semantics needed by resolvers/defaults.",
-      "reasoning": "Line 36 says 'deriving the serde traits noted' but AgentConfig's clause only calls out serde behavior (skip when None, deny_unknown_fields) without naming Clone/PartialEq. resolve_agent_config returns AgentConfig by value and default_agent_config constructs one, implying Clone is expected. The exact derive set was left to the implementer.",
-      "suggestion": "Enumerate AgentConfig's required derives (Serialize, Deserialize, Clone, and any comparison traits) explicitly."
+      "kind": "note",
+      "severity": "info",
+      "message": "Line 25 duplicates the requirement already stated in lines 17-25's section.",
+      "reasoning": "The \"do not reimplement / do not depend on hand-written crate\" guidance overlaps heavily with the \"Builds on the extensions module\" section (lines 17-23), which already mandates calling the generated sibling's default_prompt_aliases(). The added sentence is reinforcement, not a new behavior — worth surfacing that it introduces no compilable requirement beyond what was already specified.",
+      "suggestion": "Fold into line 23: \"...returning the curated default list of prompt-alias strings — call it directly for the default; do not reimplement the list or depend on any hand-written alias crate.\""
     }
   ],
-  "maplContent": "module: schemas_lock\ntarget: rust\nentries:\n  - promptLines:\n      - 64\n      - 67\n    kind: no-op\n    message: NO CHANGES — existing schemas_lock code already satisfies whole prompt per agent.\n    reasoning: Prompt diff empty. Agent reports every type, constant, validator, and resolver already present and 20/20 tests pass from workspace root, so no edits produced. Cannot independently confirm the pre-existing source matches the contract, but nothing in the prompt was actionable as a change.\n  - promptLines:\n      - 64\n      - 64\n    kind: ambiguity\n    message: parse_lock error type written as `Result<HlLock, _>` — concrete error type left unspecified.\n    reasoning: The signature uses a placeholder `_` for the error type. Prompt never names an error type (custom enum, String, serde_json::Error, Box<dyn Error>, etc.). Whatever the existing code uses was accepted, but the contract does not pin it, so callers cannot rely on a stable error type.\n    suggestion: \"State the concrete error type, e.g. `parse_lock(raw: &str) -> Result<HlLock, LockError>` and define LockError, or explicitly say the error type is unconstrained.\"\n  - promptLines:\n      - 42\n      - 43\n    kind: ambiguity\n    message: AgentPreset derive set underspecified — only serialize/deserialize + case named; Clone/PartialEq/Copy unstated.\n    reasoning: Backend (line 41) is explicitly 'comparable and copyable', but AgentPreset only gets serde + lowercase casing. AgentConfig embeds AgentPreset and default_agent_config returns one, so extra derives (Clone/PartialEq) are likely needed. Prompt leaves which traits AgentPreset derives open.\n    suggestion: For AgentPreset, list the required derives explicitly (e.g. also comparable and copyable) as done for Backend.\n  - promptLines:\n      - 44\n      - 48\n    kind: assumption\n    message: AgentConfig derives not spelled out; assumed matching serde + clone semantics needed by resolvers/defaults.\n    reasoning: Line 36 says 'deriving the serde traits noted' but AgentConfig's clause only calls out serde behavior (skip when None, deny_unknown_fields) without naming Clone/PartialEq. resolve_agent_config returns AgentConfig by value and default_agent_config constructs one, implying Clone is expected. The exact derive set was left to the implementer.\n    suggestion: Enumerate AgentConfig's required derives (Serialize, Deserialize, Clone, and any comparison traits) explicitly.\n",
+  "maplContent": "module: schemas_lock\ntarget: rust\nentries:\n  - promptLines:\n      - 25\n      - 25\n    kind: no-op\n    message: New sentence restates existing constraint; nothing to change.\n    reasoning: Line 25 tells the agent to call the sibling extensions crate's default_prompt_aliases() for the curated default, not reimplement the alias list, and not depend on any hand-written crate. The section directly above (lines 17-23) already established this dependency, and the existing resolve_prompt_aliases delegates to extensions::default_prompt_aliases() while Cargo.toml depends only on serde, serde_json, and the generated extensions sibling. The new line names a constraint the code already satisfies, so a minimal compile has nothing to edit. All 20 tests pass.\n  - promptLines:\n      - 25\n      - 25\n    kind: note\n    message: Line 25 duplicates the requirement already stated in lines 17-25's section.\n    reasoning: The \"do not reimplement / do not depend on hand-written crate\" guidance overlaps heavily with the \"Builds on the extensions module\" section (lines 17-23), which already mandates calling the generated sibling's default_prompt_aliases(). The added sentence is reinforcement, not a new behavior — worth surfacing that it introduces no compilable requirement beyond what was already specified.\n    suggestion: 'Fold into line 23: \"...returning the curated default list of prompt-alias strings — call it directly for the default; do not reimplement the list or depend on any hand-written alias crate.\"'\n",
   "maplFile": "schemas_lock.mapl",
   "journal": [
     {
@@ -449,6 +487,20 @@
       "mode": "incremental",
       "promptHash": "f36751c42e649c8872eaebc138cd4291c0172cc696f7b55b41d44e634424305e",
       "files": []
+    },
+    {
+      "gen": 88,
+      "timestamp": "2026-07-24T14:19:40.481Z",
+      "mode": "incremental",
+      "promptHash": "b111915791d45f5d77395ab3d78e9951a7ba792b08f31f40e551601990d70be5",
+      "files": []
+    },
+    {
+      "gen": 94,
+      "timestamp": "2026-07-24T14:58:07.291Z",
+      "mode": "incremental",
+      "promptHash": "1c9144ba1a9f81497a00f97a2305d7768c87eab42a8477f6f9e09010e0dca47b",
+      "files": []
     }
   ],
   "lock": [
@@ -464,7 +516,7 @@
   "session": {
     "task": "napl gen rust → schemas_lock",
     "files": {
-      "schemas_lock.napl": "---\nmodule: schemas_lock\ndeps: [extensions]\ntargets: [rust]\ntests:\n  - name: backend defaults to claude-cli when absent\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\"}\" }\n    expect: { backend: claude-cli }\n  - name: an explicit anthropic-api backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\",\\\"backend\\\":\\\"anthropic-api\\\"}\" }\n    expect: { backend: anthropic-api }\n  - name: an explicit claude-cli backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-opus-5\\\",\\\"backend\\\":\\\"claude-cli\\\"}\" }\n    expect: { backend: claude-cli, model: claude-opus-5 }\n  - name: an unknown backend is rejected\n    given: { json: \"{\\\"model\\\":\\\"x\\\",\\\"backend\\\":\\\"openai\\\"}\" }\n    expect: { accepts: false }\n  - name: corrupt json is rejected\n    given: { json: \"{not json\" }\n    expect: { accepts: false }\n  - name: an empty model is rejected\n    given: { json: \"{\\\"model\\\":\\\"\\\"}\" }\n    expect: { accepts: false }\n  - name: prompt aliases default to the curated list when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { promptAliases: curated-default }\n  - name: a valid prompt-alias override is kept verbatim\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".🧑\\\",\\\".🤠\\\"]}\" }\n    expect: { promptAliases: [\".🧑\", \".🤠\"] }\n  - name: an alias without a leading dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\"🧑\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias with more than two code points after the dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".abc\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias containing a ZWJ sequence is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".👨‍💻\\\"]}\" }\n    expect: { accepts: false }\n  - name: the agent config defaults to the claude preset when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { agentPreset: claude }\n  - name: the codex preset is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"codex\\\"}}\" }\n    expect: { agentPreset: codex }\n  - name: the custom preset with a command is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[\\\"mycli\\\",\\\"--task-file\\\",\\\"{task}\\\"]}}\" }\n    expect: { agentPreset: custom, command: [\"mycli\", \"--task-file\", \"{task}\"] }\n  - name: an unknown preset is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"gpt\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset without a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset with an empty command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[]}}\" }\n    expect: { accepts: false }\n  - name: the claude preset with a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"command\\\":[\\\"x\\\"]}}\" }\n    expect: { accepts: false }\n  - name: an unknown field inside the agent config is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"extra\\\":1}}\" }\n    expect: { accepts: false }\n---\n# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml`\n(depend on the `extensions` crate by path — it lives one directory up and over,\nat `../extensions`) and call its `default_prompt_aliases()` for the curated\ndefault below. Do **not** reimplement the curated alias list here, and do not\ndepend on any hand-written crate — depend only on the generated sibling\n`extensions` member crate. This sibling path dependency is part of the same\nworkspace, not an external crates.io dependency, so add it even though the\ngeneral guidance is to avoid outside dependencies.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n"
+      "schemas_lock.napl": "---\nmodule: schemas_lock\ndeps: [extensions]\ntargets: [rust]\ntests:\n  - name: backend defaults to claude-cli when absent\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\"}\" }\n    expect: { backend: claude-cli }\n  - name: an explicit anthropic-api backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-sonnet-5\\\",\\\"backend\\\":\\\"anthropic-api\\\"}\" }\n    expect: { backend: anthropic-api }\n  - name: an explicit claude-cli backend is kept\n    given: { json: \"{\\\"model\\\":\\\"claude-opus-5\\\",\\\"backend\\\":\\\"claude-cli\\\"}\" }\n    expect: { backend: claude-cli, model: claude-opus-5 }\n  - name: an unknown backend is rejected\n    given: { json: \"{\\\"model\\\":\\\"x\\\",\\\"backend\\\":\\\"openai\\\"}\" }\n    expect: { accepts: false }\n  - name: corrupt json is rejected\n    given: { json: \"{not json\" }\n    expect: { accepts: false }\n  - name: an empty model is rejected\n    given: { json: \"{\\\"model\\\":\\\"\\\"}\" }\n    expect: { accepts: false }\n  - name: prompt aliases default to the curated list when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { promptAliases: curated-default }\n  - name: a valid prompt-alias override is kept verbatim\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".🧑\\\",\\\".🤠\\\"]}\" }\n    expect: { promptAliases: [\".🧑\", \".🤠\"] }\n  - name: an alias without a leading dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\"🧑\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias with more than two code points after the dot is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".abc\\\"]}\" }\n    expect: { accepts: false }\n  - name: an alias containing a ZWJ sequence is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"promptAliases\\\":[\\\".👨‍💻\\\"]}\" }\n    expect: { accepts: false }\n  - name: the agent config defaults to the claude preset when absent\n    given: { json: \"{\\\"model\\\":\\\"m\\\"}\" }\n    expect: { agentPreset: claude }\n  - name: the codex preset is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"codex\\\"}}\" }\n    expect: { agentPreset: codex }\n  - name: the custom preset with a command is accepted\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[\\\"mycli\\\",\\\"--task-file\\\",\\\"{task}\\\"]}}\" }\n    expect: { agentPreset: custom, command: [\"mycli\", \"--task-file\", \"{task}\"] }\n  - name: an unknown preset is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"gpt\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset without a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\"}}\" }\n    expect: { accepts: false }\n  - name: the custom preset with an empty command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"custom\\\",\\\"command\\\":[]}}\" }\n    expect: { accepts: false }\n  - name: the claude preset with a command is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"command\\\":[\\\"x\\\"]}}\" }\n    expect: { accepts: false }\n  - name: an unknown field inside the agent config is rejected\n    given: { json: \"{\\\"model\\\":\\\"m\\\",\\\"agent\\\":{\\\"preset\\\":\\\"claude\\\",\\\"extra\\\":1}}\" }\n    expect: { accepts: false }\n---\n# The lock document: model / backend / agent / prompt-alias configuration\n\nThis module defines the serde types and validators for the NAPL lock document —\nthe small JSON configuration that pins which model, code-generation backend,\ncoding-agent engine, and prompt aliases the toolchain compiles through. It is\npure: no I/O. Bring in `serde` and `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`\n(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing\noutside `schemas_lock/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `extensions` module of this workspace\n\nThis module builds on the **`extensions`** module of this same workspace. The\n`extensions` module is generated as a sibling member crate in the `extensions/`\ndirectory (so `../extensions` relative to this crate). It exposes a public\nfunction `default_prompt_aliases() -> Vec<String>` returning the curated default\nlist of prompt-alias strings.\n\nCall that generated sibling crate's `default_prompt_aliases()` for the curated default below — do not reimplement the alias list here, and do not depend on any hand-written crate.\n\n## The value types\n\nExpose these public types, deriving the serde traits noted:\n\n- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,\n  serialized/deserialized in **kebab-case** (so the JSON spellings are\n  `\"claude-cli\"` and `\"anthropic-api\"`). It derives serialize and deserialize,\n  and is comparable and copyable.\n- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,\n  serialized/deserialized in **lowercase** (`\"claude\"`, `\"codex\"`, `\"custom\"`).\n- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional\n  public `command: Option<Vec<String>>` (a command template; omitted from\n  serialized output and defaulting to `None` when absent). It **denies unknown\n  fields** — any JSON key other than `preset` and `command` is a deserialization\n  error.\n- `HlLock`: the lock document itself, with a public `model: String`; a\n  `backend: Backend` that defaults to claude-cli when the key is absent; an\n  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is\n  **`promptAliases`** (camelCase), omitted when absent; and an optional\n  `agent: Option<AgentConfig>` omitted when absent.\n\nExpose these public constants and defaults:\n\n- `DEFAULT_MODEL: &str` equal to `\"claude-sonnet-5\"`.\n- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.\n- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.\n- `default_agent_config() -> AgentConfig`: the claude preset with no command.\n\n## Parsing and validating a lock\n\nExpose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON\nstring into an `HlLock` and then validates it. Deserialization failures (corrupt\nJSON, unknown backend spelling, unknown preset, unknown agent field, wrong\ntypes) are errors, not panics. After a structural parse, enforce:\n\n- `model` must not be empty — an empty model string is a validation error.\n- If `promptAliases` is present, every alias must be valid (see below).\n- If `agent` is present, it must be valid (see below).\n\n### Prompt-alias validation\n\nA prompt alias is a short string. Validate each one:\n\n- It must start with a `.` (dot). An alias not beginning with `.` is rejected.\n- After the leading dot it must have **1 or 2 Unicode code points** — no more,\n  no fewer. So `\".abc\"` (three code points after the dot) is rejected.\n- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined\n  emoji sequence such as `\".👨‍💻\"` (man + ZWJ + laptop) is rejected even though it\n  is visually one glyph.\n\nThe exact error wording does not matter — only which aliases are accepted versus\nrejected. A valid override list is kept verbatim.\n\n### Agent-config validation\n\nValidate the agent configuration by preset:\n\n- The `custom` preset **requires** a non-empty `command` array. A custom preset\n  with no `command`, or with an empty `command`, is a validation error.\n- The `claude` and `codex` presets **must not** carry a `command`. Either of\n  those presets with a `command` present is a validation error.\n\n## Resolving effective configuration\n\nExpose two resolvers:\n\n- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's\n  `promptAliases` override if present, otherwise the curated default obtained by\n  calling the `extensions` module's `default_prompt_aliases()`.\n- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`\n  override if present, otherwise `default_agent_config()` (the claude preset).\n"
     },
     "events": [
       {
@@ -506,72 +558,108 @@
               3,
               3
             ],
-            "note": "brings in serde derive traits"
+            "note": "imports serde traits"
           },
           {
             "promptLines": [
-              25,
-              27
-            ],
-            "file": "schemas_lock/src/lib.rs",
-            "lines": [
-              138,
-              138
-            ],
-            "note": "calls extensions crate default_prompt_aliases"
-          },
-          {
-            "promptLines": [
-              38,
-              41
+              31,
+              34
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               11,
               16
             ],
-            "note": "Backend enum, kebab-case, copy/eq derives"
+            "note": "Backend enum with two variants"
           },
           {
             "promptLines": [
-              42,
-              43
+              32,
+              33
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              12,
+              12
+            ],
+            "note": "kebab-case serde rename"
+          },
+          {
+            "promptLines": [
+              34,
+              34
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              11,
+              11
+            ],
+            "note": "derives Eq and Copy"
+          },
+          {
+            "promptLines": [
+              35,
+              36
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               18,
               24
             ],
-            "note": "AgentPreset enum, lowercase serde"
+            "note": "AgentPreset enum three variants"
           },
           {
             "promptLines": [
-              44,
-              48
+              36,
+              36
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              19,
+              19
+            ],
+            "note": "lowercase serde rename"
+          },
+          {
+            "promptLines": [
+              37,
+              41
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               26,
               32
             ],
-            "note": "AgentConfig struct, deny_unknown_fields, optional command"
+            "note": "AgentConfig struct"
           },
           {
             "promptLines": [
-              45,
-              46
+              37,
+              37
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              29,
+              29
+            ],
+            "note": "public preset field"
+          },
+          {
+            "promptLines": [
+              38,
+              39
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               30,
               31
             ],
-            "note": "command skipped when None, defaults None"
+            "note": "optional command, skipped/default None"
           },
           {
             "promptLines": [
-              46,
-              48
+              39,
+              41
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -582,44 +670,68 @@
           },
           {
             "promptLines": [
-              49,
-              50
+              42,
+              46
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               34,
-              36
+              43
             ],
-            "note": "HlLock struct with model String"
+            "note": "HlLock struct"
           },
           {
             "promptLines": [
-              50,
-              50
+              42,
+              42
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              36,
+              36
+            ],
+            "note": "public model string"
+          },
+          {
+            "promptLines": [
+              43,
+              43
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               37,
               38
             ],
-            "note": "backend defaults to claude-cli when absent"
+            "note": "backend defaults to claude-cli"
           },
           {
             "promptLines": [
-              51,
-              52
+              43,
+              43
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              45,
+              47
+            ],
+            "note": "default backend value fn"
+          },
+          {
+            "promptLines": [
+              44,
+              45
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               39,
               40
             ],
-            "note": "promptAliases camelCase key, omitted when absent"
+            "note": "prompt_aliases camelCase key, omitted when absent"
           },
           {
             "promptLines": [
-              53,
-              53
+              46,
+              46
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -635,18 +747,6 @@
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
-              45,
-              47
-            ],
-            "note": "default_backend_value helper"
-          },
-          {
-            "promptLines": [
-              57,
-              57
-            ],
-            "file": "schemas_lock/src/lib.rs",
-            "lines": [
               7,
               7
             ],
@@ -654,8 +754,8 @@
           },
           {
             "promptLines": [
-              58,
-              58
+              51,
+              51
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -666,8 +766,8 @@
           },
           {
             "promptLines": [
-              59,
-              59
+              52,
+              52
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -678,56 +778,56 @@
           },
           {
             "promptLines": [
-              60,
-              60
+              53,
+              53
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               49,
               54
             ],
-            "note": "default_agent_config: claude preset, no command"
+            "note": "default_agent_config: claude, no command"
           },
           {
             "promptLines": [
-              64,
-              67
+              57,
+              60
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               113,
               114
             ],
-            "note": "parse_lock deserializes JSON, error not panic"
+            "note": "parse_lock deserialize with error mapping"
           },
           {
             "promptLines": [
-              69,
-              69
+              62,
+              62
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               116,
               118
             ],
-            "note": "empty model is validation error"
+            "note": "empty model validation error"
           },
           {
             "promptLines": [
-              70,
-              70
+              63,
+              63
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               120,
               126
             ],
-            "note": "validate each prompt alias if present"
+            "note": "validate each prompt alias"
           },
           {
             "promptLines": [
-              71,
-              71
+              64,
+              64
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -738,32 +838,32 @@
           },
           {
             "promptLines": [
-              64,
-              64
+              68,
+              75
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
-              132,
-              132
+              83,
+              95
             ],
-            "note": "returns validated lock"
+            "note": "is_valid_prompt_alias"
           },
           {
             "promptLines": [
-              77,
-              77
+              70,
+              70
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               84,
               86
             ],
-            "note": "alias must start with dot"
+            "note": "must start with dot"
           },
           {
             "promptLines": [
-              78,
-              79
+              71,
+              72
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -774,8 +874,20 @@
           },
           {
             "promptLines": [
-              80,
-              82
+              73,
+              75
+            ],
+            "file": "schemas_lock/src/lib.rs",
+            "lines": [
+              91,
+              93
+            ],
+            "note": "reject ZWJ anywhere"
+          },
+          {
+            "promptLines": [
+              73,
+              73
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -786,32 +898,32 @@
           },
           {
             "promptLines": [
-              80,
-              82
+              82,
+              87
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
-              91,
-              93
+              97,
+              111
             ],
-            "note": "reject aliases containing ZWJ"
+            "note": "validate_agent_config by preset"
           },
           {
             "promptLines": [
-              91,
-              92
+              84,
+              85
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
               99,
               102
             ],
-            "note": "custom preset requires non-empty command"
+            "note": "custom requires non-empty command"
           },
           {
             "promptLines": [
-              93,
-              94
+              86,
+              87
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -822,8 +934,8 @@
           },
           {
             "promptLines": [
-              100,
-              102
+              93,
+              95
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -834,8 +946,8 @@
           },
           {
             "promptLines": [
-              103,
-              104
+              96,
+              97
             ],
             "file": "schemas_lock/src/lib.rs",
             "lines": [
@@ -851,13 +963,13 @@
         "path": "schemas_lock.mapl",
         "entry": {
           "promptLines": [
-            64,
-            67
+            25,
+            25
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "NO CHANGES — existing schemas_lock code already satisfies whole prompt per agent.",
-          "reasoning": "Prompt diff empty. Agent reports every type, constant, validator, and resolver already present and 20/20 tests pass from workspace root, so no edits produced. Cannot independently confirm the pre-existing source matches the contract, but nothing in the prompt was actionable as a change."
+          "message": "New sentence restates existing constraint; nothing to change.",
+          "reasoning": "Line 25 tells the agent to call the sibling extensions crate's default_prompt_aliases() for the curated default, not reimplement the alias list, and not depend on any hand-written crate. The section directly above (lines 17-23) already established this dependency, and the existing resolve_prompt_aliases delegates to extensions::default_prompt_aliases() while Cargo.toml depends only on serde, serde_json, and the generated extensions sibling. The new line names a constraint the code already satisfies, so a minimal compile has nothing to edit. All 20 tests pass."
         }
       },
       {
@@ -865,44 +977,14 @@
         "path": "schemas_lock.mapl",
         "entry": {
           "promptLines": [
-            64,
-            64
+            25,
+            25
           ],
-          "kind": "ambiguity",
-          "severity": "error",
-          "message": "parse_lock error type written as `Result<HlLock, _>` — concrete error type left unspecified.",
-          "reasoning": "The signature uses a placeholder `_` for the error type. Prompt never names an error type (custom enum, String, serde_json::Error, Box<dyn Error>, etc.). Whatever the existing code uses was accepted, but the contract does not pin it, so callers cannot rely on a stable error type.",
-          "suggestion": "State the concrete error type, e.g. `parse_lock(raw: &str) -> Result<HlLock, LockError>` and define LockError, or explicitly say the error type is unconstrained."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "schemas_lock.mapl",
-        "entry": {
-          "promptLines": [
-            42,
-            43
-          ],
-          "kind": "ambiguity",
-          "severity": "error",
-          "message": "AgentPreset derive set underspecified — only serialize/deserialize + case named; Clone/PartialEq/Copy unstated.",
-          "reasoning": "Backend (line 41) is explicitly 'comparable and copyable', but AgentPreset only gets serde + lowercase casing. AgentConfig embeds AgentPreset and default_agent_config returns one, so extra derives (Clone/PartialEq) are likely needed. Prompt leaves which traits AgentPreset derives open.",
-          "suggestion": "For AgentPreset, list the required derives explicitly (e.g. also comparable and copyable) as done for Backend."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "schemas_lock.mapl",
-        "entry": {
-          "promptLines": [
-            44,
-            48
-          ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "AgentConfig derives not spelled out; assumed matching serde + clone semantics needed by resolvers/defaults.",
-          "reasoning": "Line 36 says 'deriving the serde traits noted' but AgentConfig's clause only calls out serde behavior (skip when None, deny_unknown_fields) without naming Clone/PartialEq. resolve_agent_config returns AgentConfig by value and default_agent_config constructs one, implying Clone is expected. The exact derive set was left to the implementer.",
-          "suggestion": "Enumerate AgentConfig's required derives (Serialize, Deserialize, Clone, and any comparison traits) explicitly."
+          "kind": "note",
+          "severity": "info",
+          "message": "Line 25 duplicates the requirement already stated in lines 17-25's section.",
+          "reasoning": "The \"do not reimplement / do not depend on hand-written crate\" guidance overlaps heavily with the \"Builds on the extensions module\" section (lines 17-23), which already mandates calling the generated sibling's default_prompt_aliases(). The added sentence is reinforcement, not a new behavior — worth surfacing that it introduces no compilable requirement beyond what was already specified.",
+          "suggestion": "Fold into line 23: \"...returning the curated default list of prompt-alias strings — call it directly for the default; do not reimplement the list or depend on any hand-written alias crate.\""
         }
       },
       {

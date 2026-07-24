@@ -8,9 +8,9 @@
   "prompt": {
     "file": "schemas_journal.napl",
     "path": "schemas/schemas_journal.napl",
-    "content": "---\nmodule: schemas_journal\ndeps: [blame, text_diff]\ntargets: [rust]\ntests:\n  - name: a created file's patch is a whole-file insertion\n    given: { file_patch: \"None -> 'a\\\\nb\\\\n'\" }\n    expect: { contains: [\"@@ -0,0 +1,2 @@\", \"+a\", \"+b\"] }\n  - name: a modified file's patch shows the changed line\n    given: { file_patch: \"'a\\\\nb\\\\nc\\\\n' -> 'a\\\\nB\\\\nc\\\\n'\" }\n    expect: { contains: [\"-b\", \"+B\"] }\n  - name: two appended entries round-trip through the JSONL reader\n    given: { lines: [\"entry gen 1\", \"entry gen 2\"] }\n    expect: { gens: [1, 2], warnings: 0 }\n  - name: an empty journal reads as no entries\n    given: { raw: \"\" }\n    expect: { entries: 0 }\n  - name: corrupt and schema-invalid lines are skipped with one warning each\n    given: { lines: [\"valid gen 1\", \"not json at all\", \"{gen:'nope',module:x}\"] }\n    expect: { gens: [1], warnings: 2 }\n  - name: a syntactically invalid JSON line yields the byte-exact pinned warning\n    given: { lines: [\"valid gen 1\", \"this line is not valid json and must be skipped\"] }\n    expect: { warning_texts: [\"journal: skipping corrupt line 2 (invalid JSON)\"] }\n  - name: next-gen-number is one past the max, or 1 for an empty journal\n    given: { cases: [\"[]\", \"[3, 7, 5]\"] }\n    expect: { next: [1, 8] }\n  - name: file-history filters to entries touching a path and carries the patch\n    given: { entries: [\"a.ts\", \"b.ts\", \"a.ts\"], path: \"a.ts\" }\n    expect: { gens: [1, 3], patch_contains: \"+x\" }\n  - name: file-history is empty for a file no entry touched\n    given: { entries: [\"a.ts\"], path: \"missing.ts\" }\n    expect: { history: 0 }\n  - name: the move mode serializes to the lowercase string \"move\"\n    given: { mode: Move }\n    expect: { serialized: \"move\" }\n---\n# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (they are workspace siblings, not\nexternal crates.io dependencies, so add them even though the general guidance is\nto avoid outside dependencies), use their public API, and do **not** reimplement\ntheir logic or depend on any hand-written crate — depend only on the generated\nsiblings.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n"
+    "content": "---\nmodule: schemas_journal\ndeps: [blame, text_diff]\ntargets: [rust]\ntests:\n  - name: a created file's patch is a whole-file insertion\n    given: { file_patch: \"None -> 'a\\\\nb\\\\n'\" }\n    expect: { contains: [\"@@ -0,0 +1,2 @@\", \"+a\", \"+b\"] }\n  - name: a modified file's patch shows the changed line\n    given: { file_patch: \"'a\\\\nb\\\\nc\\\\n' -> 'a\\\\nB\\\\nc\\\\n'\" }\n    expect: { contains: [\"-b\", \"+B\"] }\n  - name: two appended entries round-trip through the JSONL reader\n    given: { lines: [\"entry gen 1\", \"entry gen 2\"] }\n    expect: { gens: [1, 2], warnings: 0 }\n  - name: an empty journal reads as no entries\n    given: { raw: \"\" }\n    expect: { entries: 0 }\n  - name: corrupt and schema-invalid lines are skipped with one warning each\n    given: { lines: [\"valid gen 1\", \"not json at all\", \"{gen:'nope',module:x}\"] }\n    expect: { gens: [1], warnings: 2 }\n  - name: a syntactically invalid JSON line yields the byte-exact pinned warning\n    given: { lines: [\"valid gen 1\", \"this line is not valid json and must be skipped\"] }\n    expect: { warning_texts: [\"journal: skipping corrupt line 2 (invalid JSON)\"] }\n  - name: next-gen-number is one past the max, or 1 for an empty journal\n    given: { cases: [\"[]\", \"[3, 7, 5]\"] }\n    expect: { next: [1, 8] }\n  - name: file-history filters to entries touching a path and carries the patch\n    given: { entries: [\"a.ts\", \"b.ts\", \"a.ts\"], path: \"a.ts\" }\n    expect: { gens: [1, 3], patch_contains: \"+x\" }\n  - name: file-history is empty for a file no entry touched\n    given: { entries: [\"a.ts\"], path: \"missing.ts\" }\n    expect: { history: 0 }\n  - name: the move mode serializes to the lowercase string \"move\"\n    given: { mode: Move }\n    expect: { serialized: \"move\" }\n---\n# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n"
   },
-  "promptAtGen": "# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (they are workspace siblings, not\nexternal crates.io dependencies, so add them even though the general guidance is\nto avoid outside dependencies), use their public API, and do **not** reimplement\ntheir logic or depend on any hand-written crate — depend only on the generated\nsiblings.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n",
+  "promptAtGen": "# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n",
   "summary": "The generation journal: an append-only JSONL history",
   "files": [
     {
@@ -29,68 +29,56 @@
   "attribution": [
     {
       "promptLines": [
-        7,
-        7
+        22,
+        24
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
-        9,
-        9
+        49,
+        51
       ],
-      "note": "brings in serde Serialize/Deserialize"
+      "note": "file_patch delegates to text_diff::unified_diff"
     },
     {
       "promptLines": [
-        30,
-        33
+        25,
+        28
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         8,
         8
       ],
-      "note": "imports BlameSourceEntry from blame sibling crate"
+      "note": "imports BlameSourceEntry from blame crate"
     },
     {
       "promptLines": [
-        37,
-        38
+        32,
+        33
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         12,
         12
       ],
-      "note": "derives Debug/Clone/PartialEq/Eq/Serialize/Deserialize on JournalFile"
+      "note": "derive traits on JournalFile"
     },
     {
       "promptLines": [
-        40,
-        40
+        35,
+        36
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         13,
-        13
-      ],
-      "note": "JournalFile struct"
-    },
-    {
-      "promptLines": [
-        41,
-        41
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        14,
         14
       ],
-      "note": "path field"
+      "note": "JournalFile struct with path field"
     },
     {
       "promptLines": [
-        42,
-        42
+        37,
+        37
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
@@ -101,39 +89,87 @@
     },
     {
       "promptLines": [
-        43,
-        43
+        38,
+        38
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         16,
         17
       ],
-      "note": "hash_before with serde rename hashBefore"
+      "note": "hash_before renamed hashBefore"
     },
     {
       "promptLines": [
-        44,
-        44
+        39,
+        39
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         18,
         19
       ],
-      "note": "hash_after with serde rename hashAfter"
+      "note": "hash_after renamed hashAfter"
     },
     {
       "promptLines": [
-        45,
-        47
+        32,
+        33
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         23,
+        23
+      ],
+      "note": "derive traits + Copy on JournalMode"
+    },
+    {
+      "promptLines": [
+        40,
+        42
+      ],
+      "file": "schemas_journal/src/lib.rs",
+      "lines": [
+        24,
         30
       ],
-      "note": "JournalMode Copy enum, lowercase rename, four variants"
+      "note": "JournalMode enum lowercase variants"
+    },
+    {
+      "promptLines": [
+        32,
+        33
+      ],
+      "file": "schemas_journal/src/lib.rs",
+      "lines": [
+        33,
+        33
+      ],
+      "note": "derive traits on JournalEntry"
+    },
+    {
+      "promptLines": [
+        46,
+        47
+      ],
+      "file": "schemas_journal/src/lib.rs",
+      "lines": [
+        34,
+        35
+      ],
+      "note": "JournalEntry struct with gen field"
+    },
+    {
+      "promptLines": [
+        48,
+        50
+      ],
+      "file": "schemas_journal/src/lib.rs",
+      "lines": [
+        36,
+        38
+      ],
+      "note": "timestamp, module, target fields"
     },
     {
       "promptLines": [
@@ -142,10 +178,10 @@
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
-        33,
-        34
+        39,
+        40
       ],
-      "note": "JournalEntry struct with derives"
+      "note": "prompt_hash renamed promptHash"
     },
     {
       "promptLines": [
@@ -154,75 +190,15 @@
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
-        35,
-        35
+        41,
+        42
       ],
-      "note": "gen field"
+      "note": "prompt_diff renamed promptDiff"
     },
     {
       "promptLines": [
         53,
         53
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        36,
-        36
-      ],
-      "note": "timestamp field"
-    },
-    {
-      "promptLines": [
-        54,
-        54
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        37,
-        37
-      ],
-      "note": "module field"
-    },
-    {
-      "promptLines": [
-        55,
-        55
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        38,
-        38
-      ],
-      "note": "target field"
-    },
-    {
-      "promptLines": [
-        56,
-        56
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        39,
-        40
-      ],
-      "note": "prompt_hash rename promptHash"
-    },
-    {
-      "promptLines": [
-        57,
-        57
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        41,
-        42
-      ],
-      "note": "prompt_diff rename promptDiff"
-    },
-    {
-      "promptLines": [
-        58,
-        58
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
@@ -233,128 +209,128 @@
     },
     {
       "promptLines": [
-        59,
-        59
+        54,
+        54
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         44,
         45
       ],
-      "note": "files defaults to empty via serde default"
+      "note": "files defaults to empty"
     },
     {
       "promptLines": [
-        63,
-        65
+        58,
+        60
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         49,
         51
       ],
-      "note": "file_patch delegates to unified_diff, None as empty"
+      "note": "file_patch treats None as empty string"
     },
     {
       "promptLines": [
-        101,
-        102
+        96,
+        97
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         53,
         58
       ],
-      "note": "entry validation: gen>=1, module/target non-empty, file paths non-empty"
+      "note": "entry_is_valid validation rules"
     },
     {
       "promptLines": [
-        69,
-        70
+        64,
+        67
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         62,
-        64
-      ],
-      "note": "read_journal_str returns entries and warnings"
-    },
-    {
-      "promptLines": [
-        71,
-        72
-      ],
-      "file": "schemas_journal/src/lib.rs",
-      "lines": [
-        66,
         68
       ],
-      "note": "split on newline, 1-based number, strip trailing CR"
+      "note": "split lines, strip trailing CR, 1-based number"
     },
     {
       "promptLines": [
-        74,
-        74
+        69,
+        69
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         70,
         72
       ],
-      "note": "skip blank line silently"
+      "note": "skip empty line silently"
     },
     {
       "promptLines": [
-        75,
-        84
+        70,
+        79
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         74,
         79
       ],
-      "note": "parse as generic JSON; invalid JSON warning byte-exact"
+      "note": "invalid JSON warning branch"
     },
     {
       "promptLines": [
-        85,
-        94
+        80,
+        89
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         81,
         89
       ],
-      "note": "deserialize as JournalEntry, validate, push entry or reason warning"
+      "note": "deserialize/validate, reason warning, push entry"
     },
     {
       "promptLines": [
-        101,
-        104
+        89,
+        89
+      ],
+      "file": "schemas_journal/src/lib.rs",
+      "lines": [
+        82,
+        82
+      ],
+      "note": "push valid entry"
+    },
+    {
+      "promptLines": [
+        96,
+        99
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         83,
         85
       ],
-      "note": "validation-failure warning branch"
+      "note": "failed validation warning"
     },
     {
       "promptLines": [
-        92,
-        93
+        64,
+        65
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
-        86,
-        88
+        92,
+        92
       ],
-      "note": "deserialize error reason warning"
+      "note": "returns entries and warnings"
     },
     {
       "promptLines": [
-        108,
-        109
+        103,
+        104
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
@@ -365,51 +341,42 @@
     },
     {
       "promptLines": [
-        111,
-        116
+        106,
+        111
       ],
       "file": "schemas_journal/src/lib.rs",
       "lines": [
         101,
         118
       ],
-      "note": "file_history collects matching file entries in order"
+      "note": "file_history collects matching BlameSourceEntry in order"
     }
   ],
-  "attributionYaml": "module: schemas_journal\ntarget: rust\nentries:\n  - promptLines:\n      - 7\n      - 7\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 9\n      - 9\n    note: brings in serde Serialize/Deserialize\n  - promptLines:\n      - 30\n      - 33\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: imports BlameSourceEntry from blame sibling crate\n  - promptLines:\n      - 37\n      - 38\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: derives Debug/Clone/PartialEq/Eq/Serialize/Deserialize on JournalFile\n  - promptLines:\n      - 40\n      - 40\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: JournalFile struct\n  - promptLines:\n      - 41\n      - 41\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: path field\n  - promptLines:\n      - 42\n      - 42\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: patch field\n  - promptLines:\n      - 43\n      - 43\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 16\n      - 17\n    note: hash_before with serde rename hashBefore\n  - promptLines:\n      - 44\n      - 44\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 18\n      - 19\n    note: hash_after with serde rename hashAfter\n  - promptLines:\n      - 45\n      - 47\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 23\n      - 30\n    note: JournalMode Copy enum, lowercase rename, four variants\n  - promptLines:\n      - 51\n      - 51\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 33\n      - 34\n    note: JournalEntry struct with derives\n  - promptLines:\n      - 52\n      - 52\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 35\n      - 35\n    note: gen field\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 36\n      - 36\n    note: timestamp field\n  - promptLines:\n      - 54\n      - 54\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 37\n      - 37\n    note: module field\n  - promptLines:\n      - 55\n      - 55\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 38\n      - 38\n    note: target field\n  - promptLines:\n      - 56\n      - 56\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 39\n      - 40\n    note: prompt_hash rename promptHash\n  - promptLines:\n      - 57\n      - 57\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: prompt_diff rename promptDiff\n  - promptLines:\n      - 58\n      - 58\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: mode field\n  - promptLines:\n      - 59\n      - 59\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 44\n      - 45\n    note: files defaults to empty via serde default\n  - promptLines:\n      - 63\n      - 65\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 49\n      - 51\n    note: file_patch delegates to unified_diff, None as empty\n  - promptLines:\n      - 101\n      - 102\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 53\n      - 58\n    note: \"entry validation: gen>=1, module/target non-empty, file paths non-empty\"\n  - promptLines:\n      - 69\n      - 70\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 62\n      - 64\n    note: read_journal_str returns entries and warnings\n  - promptLines:\n      - 71\n      - 72\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 66\n      - 68\n    note: split on newline, 1-based number, strip trailing CR\n  - promptLines:\n      - 74\n      - 74\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 70\n      - 72\n    note: skip blank line silently\n  - promptLines:\n      - 75\n      - 84\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 74\n      - 79\n    note: parse as generic JSON; invalid JSON warning byte-exact\n  - promptLines:\n      - 85\n      - 94\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 81\n      - 89\n    note: deserialize as JournalEntry, validate, push entry or reason warning\n  - promptLines:\n      - 101\n      - 104\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 83\n      - 85\n    note: validation-failure warning branch\n  - promptLines:\n      - 92\n      - 93\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 86\n      - 88\n    note: deserialize error reason warning\n  - promptLines:\n      - 108\n      - 109\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 96\n      - 98\n    note: next_gen_number one past max or 1\n  - promptLines:\n      - 111\n      - 116\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 101\n      - 118\n    note: file_history collects matching file entries in order\n",
+  "attributionYaml": "module: schemas_journal\ntarget: rust\nentries:\n  - promptLines:\n      - 22\n      - 24\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 49\n      - 51\n    note: file_patch delegates to text_diff::unified_diff\n  - promptLines:\n      - 25\n      - 28\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: imports BlameSourceEntry from blame crate\n  - promptLines:\n      - 32\n      - 33\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: derive traits on JournalFile\n  - promptLines:\n      - 35\n      - 36\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 13\n      - 14\n    note: JournalFile struct with path field\n  - promptLines:\n      - 37\n      - 37\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: patch field\n  - promptLines:\n      - 38\n      - 38\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 16\n      - 17\n    note: hash_before renamed hashBefore\n  - promptLines:\n      - 39\n      - 39\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 18\n      - 19\n    note: hash_after renamed hashAfter\n  - promptLines:\n      - 32\n      - 33\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 23\n      - 23\n    note: derive traits + Copy on JournalMode\n  - promptLines:\n      - 40\n      - 42\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 24\n      - 30\n    note: JournalMode enum lowercase variants\n  - promptLines:\n      - 32\n      - 33\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 33\n      - 33\n    note: derive traits on JournalEntry\n  - promptLines:\n      - 46\n      - 47\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 34\n      - 35\n    note: JournalEntry struct with gen field\n  - promptLines:\n      - 48\n      - 50\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 36\n      - 38\n    note: timestamp, module, target fields\n  - promptLines:\n      - 51\n      - 51\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 39\n      - 40\n    note: prompt_hash renamed promptHash\n  - promptLines:\n      - 52\n      - 52\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: prompt_diff renamed promptDiff\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: mode field\n  - promptLines:\n      - 54\n      - 54\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 44\n      - 45\n    note: files defaults to empty\n  - promptLines:\n      - 58\n      - 60\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 49\n      - 51\n    note: file_patch treats None as empty string\n  - promptLines:\n      - 96\n      - 97\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 53\n      - 58\n    note: entry_is_valid validation rules\n  - promptLines:\n      - 64\n      - 67\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 62\n      - 68\n    note: split lines, strip trailing CR, 1-based number\n  - promptLines:\n      - 69\n      - 69\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 70\n      - 72\n    note: skip empty line silently\n  - promptLines:\n      - 70\n      - 79\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 74\n      - 79\n    note: invalid JSON warning branch\n  - promptLines:\n      - 80\n      - 89\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 81\n      - 89\n    note: deserialize/validate, reason warning, push entry\n  - promptLines:\n      - 89\n      - 89\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 82\n      - 82\n    note: push valid entry\n  - promptLines:\n      - 96\n      - 99\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 83\n      - 85\n    note: failed validation warning\n  - promptLines:\n      - 64\n      - 65\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 92\n      - 92\n    note: returns entries and warnings\n  - promptLines:\n      - 103\n      - 104\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 96\n      - 98\n    note: next_gen_number one past max or 1\n  - promptLines:\n      - 106\n      - 111\n    file: schemas_journal/src/lib.rs\n    lines:\n      - 101\n      - 118\n    note: file_history collects matching BlameSourceEntry in order\n",
   "mapl": [
     {
       "promptLines": [
-        15,
-        16
+        18,
+        28
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "NO CHANGES — existing code already realizes every prompt clause.",
-      "reasoning": "Agent produced an empty diff. It reports the pre-existing schemas_journal crate already satisfies all requirements — serde types with renamed fields (hashBefore/hashAfter/promptHash/promptDiff), #[serde(default)] on files, JournalMode incl. Move with lowercase serialization, two-phase parse with byte-exact \"(invalid JSON)\" branch and \"({reason})\" branch, validation, next_gen_number, file_history, file_patch, and path deps on text_diff + blame siblings. Agent states `cargo test -p schemas_journal` passed 14/14. Nothing to compile because the contract was already met."
+      "message": "Reworded \"Builds on two modules\" section is prose-only; existing code already satisfies it.",
+      "reasoning": "Changes were \"NO CHANGES\". The prompt diff condensed the sibling-crate instruction from \"Add a path dependency on each in your Cargo.toml … use their public API, do not reimplement, no hand-written crate\" to \"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\" Both demand the same behavior: consume text_diff and blame via public API, no reimplementation, no hand-written-crate dep. Existing Cargo.toml already carries path deps on ../text_diff and ../blame plus serde/serde_json, and lib.rs uses text_diff::unified_diff and blame::BlameSourceEntry. Requirement already met, nothing to edit. Tests pass 14/14.\n"
     },
     {
       "promptLines": [
-        45,
-        50
+        20,
+        20
       ],
       "kind": "note",
       "severity": "info",
-      "message": "JournalMode `Move` variant carries an unusually specific semantic that is easy to misimplement.",
-      "reasoning": "The Move variant is described as a \"location-heal\" — a relocated generated file whose content was unchanged or drifted under a different filename, with the file entry's patch describing the move. This is richer domain semantics than the other three modes and is not exercised by any serde/validation logic in the module (Move behaves identically to other modes at the parse layer). Worth confirming the existing code's Move variant matches this intent, since serialization (\"move\") is the only observable behavior and the prose semantics can't be verified by the type alone."
-    },
-    {
-      "promptLines": [
-        85,
-        93
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "The \"({reason})\" branch reason text is unpinned; exact serde/validation message is implementation-defined.",
-      "reasoning": "The prompt fixes only the shared prefix and surrounding parentheses for the deserialize/validation failure branch, leaving {reason} as \"the deserialize/validation message\". The existing code's exact wording for validation rejections (gen<1, empty module/target/path) is therefore an unspecified choice. Assumed the current messages are acceptable since only the prefix and parentheses are load-bearing."
+      "message": "New wording drops the explicit \"add a path dependency\" instruction, leaving the dependency mechanism implicit.",
+      "reasoning": "Old prompt named the path dependency directly; new prompt only says \"use the public API.\" Reaching a generated sibling crate's public API still requires a path dependency, so behavior is unchanged — but the mechanism is now inferred rather than stated. Fine here since the code already had the path deps, but a fresh compile could theoretically pick a different linkage.\n",
+      "suggestion": "Use each generated sibling crate's public API via a path dependency in this crate's Cargo.toml — do not reimplement its types or logic, and do not depend on any hand-written crate."
     }
   ],
-  "maplContent": "module: schemas_journal\ntarget: rust\nentries:\n  - promptLines:\n      - 15\n      - 16\n    kind: no-op\n    message: NO CHANGES — existing code already realizes every prompt clause.\n    reasoning: 'Agent produced an empty diff. It reports the pre-existing schemas_journal crate already satisfies all requirements — serde types with renamed fields (hashBefore/hashAfter/promptHash/promptDiff), #[serde(default)] on files, JournalMode incl. Move with lowercase serialization, two-phase parse with byte-exact \"(invalid JSON)\" branch and \"({reason})\" branch, validation, next_gen_number, file_history, file_patch, and path deps on text_diff + blame siblings. Agent states `cargo test -p schemas_journal` passed 14/14. Nothing to compile because the contract was already met.'\n  - promptLines:\n      - 45\n      - 50\n    kind: note\n    message: JournalMode `Move` variant carries an unusually specific semantic that is easy to misimplement.\n    reasoning: The Move variant is described as a \"location-heal\" — a relocated generated file whose content was unchanged or drifted under a different filename, with the file entry's patch describing the move. This is richer domain semantics than the other three modes and is not exercised by any serde/validation logic in the module (Move behaves identically to other modes at the parse layer). Worth confirming the existing code's Move variant matches this intent, since serialization (\"move\") is the only observable behavior and the prose semantics can't be verified by the type alone.\n  - promptLines:\n      - 85\n      - 93\n    kind: assumption\n    message: The \"({reason})\" branch reason text is unpinned; exact serde/validation message is implementation-defined.\n    reasoning: The prompt fixes only the shared prefix and surrounding parentheses for the deserialize/validation failure branch, leaving {reason} as \"the deserialize/validation message\". The existing code's exact wording for validation rejections (gen<1, empty module/target/path) is therefore an unspecified choice. Assumed the current messages are acceptable since only the prefix and parentheses are load-bearing.\n",
+  "maplContent": "module: schemas_journal\ntarget: rust\nentries:\n  - promptLines:\n      - 18\n      - 28\n    kind: no-op\n    message: Reworded \"Builds on two modules\" section is prose-only; existing code already satisfies it.\n    reasoning: \"Changes were \\\"NO CHANGES\\\". The prompt diff condensed the sibling-crate instruction from \\\"Add a path dependency on each in your Cargo.toml … use their public API, do not reimplement, no hand-written crate\\\" to \\\"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\\\" Both demand the same behavior: consume text_diff and blame via public API, no reimplementation, no hand-written-crate dep. Existing Cargo.toml already carries path deps on ../text_diff and ../blame plus serde/serde_json, and lib.rs uses text_diff::unified_diff and blame::BlameSourceEntry. Requirement already met, nothing to edit. Tests pass 14/14.\\n\"\n  - promptLines:\n      - 20\n      - 20\n    kind: note\n    message: New wording drops the explicit \"add a path dependency\" instruction, leaving the dependency mechanism implicit.\n    reasoning: \"Old prompt named the path dependency directly; new prompt only says \\\"use the public API.\\\" Reaching a generated sibling crate's public API still requires a path dependency, so behavior is unchanged — but the mechanism is now inferred rather than stated. Fine here since the code already had the path deps, but a fresh compile could theoretically pick a different linkage.\\n\"\n    suggestion: Use each generated sibling crate's public API via a path dependency in this crate's Cargo.toml — do not reimplement its types or logic, and do not depend on any hand-written crate.\n",
   "maplFile": "schemas_journal.mapl",
   "journal": [
     {
@@ -467,6 +434,13 @@
       "mode": "incremental",
       "promptHash": "5b7a3ad888dd30a0c713c567c8bdd3e40591674987c8de067575c8f3f8ae3468",
       "files": []
+    },
+    {
+      "gen": 97,
+      "timestamp": "2026-07-24T15:05:22.481Z",
+      "mode": "incremental",
+      "promptHash": "6cdbcf4433b14f8dd6276e9548111d95b2c475adeb69d13b6f84c1146919cfeb",
+      "files": []
     }
   ],
   "lock": [
@@ -482,7 +456,7 @@
   "session": {
     "task": "napl gen rust → schemas_journal",
     "files": {
-      "schemas_journal.napl": "---\nmodule: schemas_journal\ndeps: [blame, text_diff]\ntargets: [rust]\ntests:\n  - name: a created file's patch is a whole-file insertion\n    given: { file_patch: \"None -> 'a\\\\nb\\\\n'\" }\n    expect: { contains: [\"@@ -0,0 +1,2 @@\", \"+a\", \"+b\"] }\n  - name: a modified file's patch shows the changed line\n    given: { file_patch: \"'a\\\\nb\\\\nc\\\\n' -> 'a\\\\nB\\\\nc\\\\n'\" }\n    expect: { contains: [\"-b\", \"+B\"] }\n  - name: two appended entries round-trip through the JSONL reader\n    given: { lines: [\"entry gen 1\", \"entry gen 2\"] }\n    expect: { gens: [1, 2], warnings: 0 }\n  - name: an empty journal reads as no entries\n    given: { raw: \"\" }\n    expect: { entries: 0 }\n  - name: corrupt and schema-invalid lines are skipped with one warning each\n    given: { lines: [\"valid gen 1\", \"not json at all\", \"{gen:'nope',module:x}\"] }\n    expect: { gens: [1], warnings: 2 }\n  - name: a syntactically invalid JSON line yields the byte-exact pinned warning\n    given: { lines: [\"valid gen 1\", \"this line is not valid json and must be skipped\"] }\n    expect: { warning_texts: [\"journal: skipping corrupt line 2 (invalid JSON)\"] }\n  - name: next-gen-number is one past the max, or 1 for an empty journal\n    given: { cases: [\"[]\", \"[3, 7, 5]\"] }\n    expect: { next: [1, 8] }\n  - name: file-history filters to entries touching a path and carries the patch\n    given: { entries: [\"a.ts\", \"b.ts\", \"a.ts\"], path: \"a.ts\" }\n    expect: { gens: [1, 3], patch_contains: \"+x\" }\n  - name: file-history is empty for a file no entry touched\n    given: { entries: [\"a.ts\"], path: \"missing.ts\" }\n    expect: { history: 0 }\n  - name: the move mode serializes to the lowercase string \"move\"\n    given: { mode: Move }\n    expect: { serialized: \"move\" }\n---\n# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (they are workspace siblings, not\nexternal crates.io dependencies, so add them even though the general guidance is\nto avoid outside dependencies), use their public API, and do **not** reimplement\ntheir logic or depend on any hand-written crate — depend only on the generated\nsiblings.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n"
+      "schemas_journal.napl": "---\nmodule: schemas_journal\ndeps: [blame, text_diff]\ntargets: [rust]\ntests:\n  - name: a created file's patch is a whole-file insertion\n    given: { file_patch: \"None -> 'a\\\\nb\\\\n'\" }\n    expect: { contains: [\"@@ -0,0 +1,2 @@\", \"+a\", \"+b\"] }\n  - name: a modified file's patch shows the changed line\n    given: { file_patch: \"'a\\\\nb\\\\nc\\\\n' -> 'a\\\\nB\\\\nc\\\\n'\" }\n    expect: { contains: [\"-b\", \"+B\"] }\n  - name: two appended entries round-trip through the JSONL reader\n    given: { lines: [\"entry gen 1\", \"entry gen 2\"] }\n    expect: { gens: [1, 2], warnings: 0 }\n  - name: an empty journal reads as no entries\n    given: { raw: \"\" }\n    expect: { entries: 0 }\n  - name: corrupt and schema-invalid lines are skipped with one warning each\n    given: { lines: [\"valid gen 1\", \"not json at all\", \"{gen:'nope',module:x}\"] }\n    expect: { gens: [1], warnings: 2 }\n  - name: a syntactically invalid JSON line yields the byte-exact pinned warning\n    given: { lines: [\"valid gen 1\", \"this line is not valid json and must be skipped\"] }\n    expect: { warning_texts: [\"journal: skipping corrupt line 2 (invalid JSON)\"] }\n  - name: next-gen-number is one past the max, or 1 for an empty journal\n    given: { cases: [\"[]\", \"[3, 7, 5]\"] }\n    expect: { next: [1, 8] }\n  - name: file-history filters to entries touching a path and carries the patch\n    given: { entries: [\"a.ts\", \"b.ts\", \"a.ts\"], path: \"a.ts\" }\n    expect: { gens: [1, 3], patch_contains: \"+x\" }\n  - name: file-history is empty for a file no entry touched\n    given: { entries: [\"a.ts\"], path: \"missing.ts\" }\n    expect: { history: 0 }\n  - name: the move mode serializes to the lowercase string \"move\"\n    given: { mode: Move }\n    expect: { serialized: \"move\" }\n---\n# The generation journal: an append-only JSONL history\n\nThis module defines the serde types and reader for the NAPL **generation\njournal** — the append-only JSONL log that records one entry per generation of a\nmodule against a target, and the small helpers that read and query it. It is\npure: no I/O (the caller reads the file; this module parses the text). Bring in\n`serde`, `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_journal/`: `schemas_journal/Cargo.toml`\n(package name `schemas_journal`) and `schemas_journal/src/lib.rs`. Touch nothing\noutside `schemas_journal/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`text_diff`** (`../text_diff`): exposes\n  `unified_diff(before: &str, after: &str) -> String`, the unified diff between\n  two texts. This module's `file_patch` is exactly this diff.\n- **`blame`** (`../blame`): exposes a public struct `BlameSourceEntry` with\n  public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `patch: String`, and `prompt_diff: String`. This module's `file_history`\n  returns a `Vec<BlameSourceEntry>`.\n\n## The types\n\nExpose these public serde types (each `Debug`, `Clone`, `PartialEq`, `Eq`, and\nboth `Serialize` and `Deserialize`):\n\n- `JournalFile`: one file touched by a generation. Public fields:\n  - `path: String`\n  - `patch: String`\n  - `hash_before: Option<String>` — serde field name `hashBefore`.\n  - `hash_after: String` — serde field name `hashAfter`.\n- `JournalMode`: an enum (`Copy` as well) with variants `Full`, `Incremental`,\n  `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`,\n  `reconcile`, `move`). The `Move` mode records a location-heal: a generated file\n  the toolchain relocated to a new path when its content was found unchanged (or\n  drifted) under a different filename, with the file entry's patch describing the\n  move.\n- `JournalEntry`: one generation. Public fields:\n  - `gen: i64`\n  - `timestamp: String`\n  - `module: String`\n  - `target: String`\n  - `prompt_hash: String` — serde field name `promptHash`.\n  - `prompt_diff: String` — serde field name `promptDiff`.\n  - `mode: JournalMode`\n  - `files: Vec<JournalFile>` — defaulting to empty when the JSON omits it.\n\n## Building a file patch\n\n`file_patch(before: Option<&str>, after: &str) -> String`: the unified diff for a\ncreated file (`before` is `None`, treated as the empty string) or a modified\nfile. Delegate to `text_diff::unified_diff`, passing `\"\"` when `before` is `None`.\n\n## Reading the journal, skipping corrupt lines\n\n`read_journal_str(raw: &str) -> (Vec<JournalEntry>, Vec<String>)` parses the raw\nJSONL text and returns the valid entries plus one warning string per skipped\nline. Walk the lines by splitting on `\\n`, stripping a trailing `\\r` from each,\ntracking a 1-based line number. For each line:\n\n- If the line is empty after trimming, skip it silently (no entry, no warning).\n- First try to parse the line as **arbitrary JSON** (a generic JSON value). If it\n  is **not syntactically valid JSON**, push a warning and move on (no entry). This\n  warning text is **byte-exact and load-bearing** — a downstream command prints it\n  verbatim to the user, so it must match to the byte:\n\n      journal: skipping corrupt line {n} (invalid JSON)\n\n  where `{n}` is the 1-based line number. For example, a non-JSON second line\n  yields exactly `journal: skipping corrupt line 2 (invalid JSON)` — the literal\n  prefix `journal: skipping corrupt line `, the number, then ` (invalid JSON)`.\n- Otherwise the line **is** syntactically valid JSON: deserialize it as a\n  `JournalEntry` and run validation (below). If either the deserialize or the\n  validation fails, push a warning of the form\n  `journal: skipping corrupt line {n} ({reason})` — the **same**\n  `journal: skipping corrupt line {n} ` prefix as above, followed by the failure\n  reason in parentheses — and move on (no entry). (Only the syntactically-invalid\n  case pins its exact bytes; here just the shared prefix and the surrounding\n  parentheses are fixed, the `{reason}` inside is the deserialize/validation\n  message.)\n- On success, push the entry.\n\nThe two phases matter: a line that is not valid JSON at all must take the\n`(invalid JSON)` branch, and only a line that parses as JSON but is not a valid\nentry takes the `({reason})` branch. Do not collapse them into one deserialize\nattempt — a raw non-JSON line must never surface a serde parse message.\n\nValidation of an entry rejects it when: `gen` is less than 1; `module` is empty;\n`target` is empty; or any file's `path` is empty. A rejected entry is skipped\nwith a warning exactly like a deserialize failure — it never appears in the\nreturned entries.\n\n## Querying the journal\n\n`next_gen_number(entries: &[JournalEntry]) -> i64`: one past the highest `gen`\namong the entries, or `1` for an empty slice.\n\n`file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`:\nin entry order, for each entry that has a file whose `path` equals `file_path`,\nemit a `BlameSourceEntry` carrying that entry's `gen`, `timestamp`, `module`, the\nmatching file's `patch`, and the entry's `prompt_diff` (as `prompt_diff`).\nEntries that do not touch the file are omitted, so the result is empty when no\nentry touches `file_path`.\n"
     },
     "events": [
       {
@@ -546,68 +520,56 @@
         "entries": [
           {
             "promptLines": [
-              7,
-              7
+              22,
+              24
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
-              9,
-              9
+              49,
+              51
             ],
-            "note": "brings in serde Serialize/Deserialize"
+            "note": "file_patch delegates to text_diff::unified_diff"
           },
           {
             "promptLines": [
-              30,
-              33
+              25,
+              28
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               8,
               8
             ],
-            "note": "imports BlameSourceEntry from blame sibling crate"
+            "note": "imports BlameSourceEntry from blame crate"
           },
           {
             "promptLines": [
-              37,
-              38
+              32,
+              33
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               12,
               12
             ],
-            "note": "derives Debug/Clone/PartialEq/Eq/Serialize/Deserialize on JournalFile"
+            "note": "derive traits on JournalFile"
           },
           {
             "promptLines": [
-              40,
-              40
+              35,
+              36
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               13,
-              13
-            ],
-            "note": "JournalFile struct"
-          },
-          {
-            "promptLines": [
-              41,
-              41
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              14,
               14
             ],
-            "note": "path field"
+            "note": "JournalFile struct with path field"
           },
           {
             "promptLines": [
-              42,
-              42
+              37,
+              37
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
@@ -618,39 +580,87 @@
           },
           {
             "promptLines": [
-              43,
-              43
+              38,
+              38
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               16,
               17
             ],
-            "note": "hash_before with serde rename hashBefore"
+            "note": "hash_before renamed hashBefore"
           },
           {
             "promptLines": [
-              44,
-              44
+              39,
+              39
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               18,
               19
             ],
-            "note": "hash_after with serde rename hashAfter"
+            "note": "hash_after renamed hashAfter"
           },
           {
             "promptLines": [
-              45,
-              47
+              32,
+              33
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               23,
+              23
+            ],
+            "note": "derive traits + Copy on JournalMode"
+          },
+          {
+            "promptLines": [
+              40,
+              42
+            ],
+            "file": "schemas_journal/src/lib.rs",
+            "lines": [
+              24,
               30
             ],
-            "note": "JournalMode Copy enum, lowercase rename, four variants"
+            "note": "JournalMode enum lowercase variants"
+          },
+          {
+            "promptLines": [
+              32,
+              33
+            ],
+            "file": "schemas_journal/src/lib.rs",
+            "lines": [
+              33,
+              33
+            ],
+            "note": "derive traits on JournalEntry"
+          },
+          {
+            "promptLines": [
+              46,
+              47
+            ],
+            "file": "schemas_journal/src/lib.rs",
+            "lines": [
+              34,
+              35
+            ],
+            "note": "JournalEntry struct with gen field"
+          },
+          {
+            "promptLines": [
+              48,
+              50
+            ],
+            "file": "schemas_journal/src/lib.rs",
+            "lines": [
+              36,
+              38
+            ],
+            "note": "timestamp, module, target fields"
           },
           {
             "promptLines": [
@@ -659,10 +669,10 @@
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
-              33,
-              34
+              39,
+              40
             ],
-            "note": "JournalEntry struct with derives"
+            "note": "prompt_hash renamed promptHash"
           },
           {
             "promptLines": [
@@ -671,75 +681,15 @@
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
-              35,
-              35
+              41,
+              42
             ],
-            "note": "gen field"
+            "note": "prompt_diff renamed promptDiff"
           },
           {
             "promptLines": [
               53,
               53
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              36,
-              36
-            ],
-            "note": "timestamp field"
-          },
-          {
-            "promptLines": [
-              54,
-              54
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              37,
-              37
-            ],
-            "note": "module field"
-          },
-          {
-            "promptLines": [
-              55,
-              55
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              38,
-              38
-            ],
-            "note": "target field"
-          },
-          {
-            "promptLines": [
-              56,
-              56
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              39,
-              40
-            ],
-            "note": "prompt_hash rename promptHash"
-          },
-          {
-            "promptLines": [
-              57,
-              57
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              41,
-              42
-            ],
-            "note": "prompt_diff rename promptDiff"
-          },
-          {
-            "promptLines": [
-              58,
-              58
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
@@ -750,128 +700,128 @@
           },
           {
             "promptLines": [
-              59,
-              59
+              54,
+              54
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               44,
               45
             ],
-            "note": "files defaults to empty via serde default"
+            "note": "files defaults to empty"
           },
           {
             "promptLines": [
-              63,
-              65
+              58,
+              60
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               49,
               51
             ],
-            "note": "file_patch delegates to unified_diff, None as empty"
+            "note": "file_patch treats None as empty string"
           },
           {
             "promptLines": [
-              101,
-              102
+              96,
+              97
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               53,
               58
             ],
-            "note": "entry validation: gen>=1, module/target non-empty, file paths non-empty"
+            "note": "entry_is_valid validation rules"
           },
           {
             "promptLines": [
-              69,
-              70
+              64,
+              67
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               62,
-              64
-            ],
-            "note": "read_journal_str returns entries and warnings"
-          },
-          {
-            "promptLines": [
-              71,
-              72
-            ],
-            "file": "schemas_journal/src/lib.rs",
-            "lines": [
-              66,
               68
             ],
-            "note": "split on newline, 1-based number, strip trailing CR"
+            "note": "split lines, strip trailing CR, 1-based number"
           },
           {
             "promptLines": [
-              74,
-              74
+              69,
+              69
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               70,
               72
             ],
-            "note": "skip blank line silently"
+            "note": "skip empty line silently"
           },
           {
             "promptLines": [
-              75,
-              84
+              70,
+              79
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               74,
               79
             ],
-            "note": "parse as generic JSON; invalid JSON warning byte-exact"
+            "note": "invalid JSON warning branch"
           },
           {
             "promptLines": [
-              85,
-              94
+              80,
+              89
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               81,
               89
             ],
-            "note": "deserialize as JournalEntry, validate, push entry or reason warning"
+            "note": "deserialize/validate, reason warning, push entry"
           },
           {
             "promptLines": [
-              101,
-              104
+              89,
+              89
+            ],
+            "file": "schemas_journal/src/lib.rs",
+            "lines": [
+              82,
+              82
+            ],
+            "note": "push valid entry"
+          },
+          {
+            "promptLines": [
+              96,
+              99
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               83,
               85
             ],
-            "note": "validation-failure warning branch"
+            "note": "failed validation warning"
           },
           {
             "promptLines": [
-              92,
-              93
+              64,
+              65
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
-              86,
-              88
+              92,
+              92
             ],
-            "note": "deserialize error reason warning"
+            "note": "returns entries and warnings"
           },
           {
             "promptLines": [
-              108,
-              109
+              103,
+              104
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
@@ -882,15 +832,15 @@
           },
           {
             "promptLines": [
-              111,
-              116
+              106,
+              111
             ],
             "file": "schemas_journal/src/lib.rs",
             "lines": [
               101,
               118
             ],
-            "note": "file_history collects matching file entries in order"
+            "note": "file_history collects matching BlameSourceEntry in order"
           }
         ]
       },
@@ -899,13 +849,13 @@
         "path": "schemas_journal.mapl",
         "entry": {
           "promptLines": [
-            15,
-            16
+            18,
+            28
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "NO CHANGES — existing code already realizes every prompt clause.",
-          "reasoning": "Agent produced an empty diff. It reports the pre-existing schemas_journal crate already satisfies all requirements — serde types with renamed fields (hashBefore/hashAfter/promptHash/promptDiff), #[serde(default)] on files, JournalMode incl. Move with lowercase serialization, two-phase parse with byte-exact \"(invalid JSON)\" branch and \"({reason})\" branch, validation, next_gen_number, file_history, file_patch, and path deps on text_diff + blame siblings. Agent states `cargo test -p schemas_journal` passed 14/14. Nothing to compile because the contract was already met."
+          "message": "Reworded \"Builds on two modules\" section is prose-only; existing code already satisfies it.",
+          "reasoning": "Changes were \"NO CHANGES\". The prompt diff condensed the sibling-crate instruction from \"Add a path dependency on each in your Cargo.toml … use their public API, do not reimplement, no hand-written crate\" to \"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\" Both demand the same behavior: consume text_diff and blame via public API, no reimplementation, no hand-written-crate dep. Existing Cargo.toml already carries path deps on ../text_diff and ../blame plus serde/serde_json, and lib.rs uses text_diff::unified_diff and blame::BlameSourceEntry. Requirement already met, nothing to edit. Tests pass 14/14.\n"
         }
       },
       {
@@ -913,27 +863,14 @@
         "path": "schemas_journal.mapl",
         "entry": {
           "promptLines": [
-            45,
-            50
+            20,
+            20
           ],
           "kind": "note",
           "severity": "info",
-          "message": "JournalMode `Move` variant carries an unusually specific semantic that is easy to misimplement.",
-          "reasoning": "The Move variant is described as a \"location-heal\" — a relocated generated file whose content was unchanged or drifted under a different filename, with the file entry's patch describing the move. This is richer domain semantics than the other three modes and is not exercised by any serde/validation logic in the module (Move behaves identically to other modes at the parse layer). Worth confirming the existing code's Move variant matches this intent, since serialization (\"move\") is the only observable behavior and the prose semantics can't be verified by the type alone."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "schemas_journal.mapl",
-        "entry": {
-          "promptLines": [
-            85,
-            93
-          ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "The \"({reason})\" branch reason text is unpinned; exact serde/validation message is implementation-defined.",
-          "reasoning": "The prompt fixes only the shared prefix and surrounding parentheses for the deserialize/validation failure branch, leaving {reason} as \"the deserialize/validation message\". The existing code's exact wording for validation rejections (gen<1, empty module/target/path) is therefore an unspecified choice. Assumed the current messages are acceptable since only the prefix and parentheses are load-bearing."
+          "message": "New wording drops the explicit \"add a path dependency\" instruction, leaving the dependency mechanism implicit.",
+          "reasoning": "Old prompt named the path dependency directly; new prompt only says \"use the public API.\" Reaching a generated sibling crate's public API still requires a path dependency, so behavior is unchanged — but the mechanism is now inferred rather than stated. Fine here since the code already had the path deps, but a fresh compile could theoretically pick a different linkage.\n",
+          "suggestion": "Use each generated sibling crate's public API via a path dependency in this crate's Cargo.toml — do not reimplement its types or logic, and do not depend on any hand-written crate."
         }
       },
       {

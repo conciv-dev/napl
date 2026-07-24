@@ -11,6 +11,16 @@ export const docs = defineDocs({
   },
 })
 
+export const tutorial = defineDocs({
+  dir: 'content/tutorial',
+  docs: {
+    files: ['**/lesson.mdx'],
+  },
+  meta: {
+    files: ['**/meta.json'],
+  },
+})
+
 const naplLang = {...naplLanguage, name: 'napl'}
 const maplLang = {...maplLanguage, name: 'mapl'}
 

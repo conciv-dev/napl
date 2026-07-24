@@ -1,75 +1,43 @@
-import { readFile } from 'node:fs/promises';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createHighlighter, type HighlighterGeneric } from 'shiki';
-import { describe, expect, it } from 'vitest';
-import {
-  loadNaplLanguages,
-  maplLanguage,
-  naplLanguage,
-} from '../src/index.ts';
+import {readFile} from 'node:fs/promises'
+import {fileURLToPath} from 'node:url'
+import {createHighlighter, type HighlighterGeneric} from 'shiki'
+import {describe, expect, it} from 'vitest'
+import {loadNaplLanguages, maplLanguage, naplLanguage} from '../src/index.ts'
+import {findPromptFile} from '../../../tools/test-support/find-prompt.ts'
 
-const repoFile = (path: string): string =>
-  fileURLToPath(new URL(`../../../${path}`, import.meta.url));
-
-const findPrompt = (dir: string, moduleName: string): string | null => {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'target' || entry.name === '.napl') {
-      continue;
-    }
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      const nested = findPrompt(full, moduleName);
-      if (nested) {
-        return nested;
-      }
-      continue;
-    }
-    if (entry.name.endsWith('.napl') || entry.name.endsWith('.🧑')) {
-      if (new RegExp(`^module:\\s*${moduleName}\\s*$`, 'm').test(readFileSync(full, 'utf8'))) {
-        return full;
-      }
-    }
-  }
-  return null;
-};
+const repoFile = (path: string): string => fileURLToPath(new URL(`../../../${path}`, import.meta.url))
 
 const promptFile = (moduleName: string): string => {
-  const found = findPrompt(repoFile('selfhost'), moduleName);
+  const found = findPromptFile(repoFile('selfhost'), moduleName)
   if (!found) {
-    throw new Error(`could not locate the ${moduleName} prompt under selfhost/`);
+    throw new Error(`could not locate the ${moduleName} prompt under selfhost/`)
   }
-  return found;
-};
+  return found
+}
 
 describe('NAPL TextMate grammars', () => {
   it('tokenizes real NAPL frontmatter and Markdown with semantic scopes', async () => {
-    const source = await readFile(promptFile('body_lines'), 'utf8');
+    const source = await readFile(promptFile('body_lines'), 'utf8')
     const highlighter = (await createHighlighter({
       themes: ['github-dark'],
       langs: ['yaml', 'markdown'],
-    })) as unknown as HighlighterGeneric<string, string>;
+    })) as unknown as HighlighterGeneric<string, string>
 
-    await loadNaplLanguages(highlighter);
+    await loadNaplLanguages(highlighter)
 
     const tokens = highlighter.codeToTokensBase(source, {
       lang: '🧑',
       theme: 'github-dark',
       includeExplanation: true,
-    });
+    })
     const selected = tokens
       .flat()
-      .filter((token) =>
-        ['module', 'given', 'expect', '# Body lines'].includes(token.content),
-      )
+      .filter((token) => ['module', 'given', 'expect', '# Body lines'].includes(token.content))
       .map((token) => ({
         content: token.content,
         color: token.color,
-        scopes: token.explanation?.flatMap((item) =>
-          item.scopes.map((scope) => scope.scopeName),
-        ),
-      }));
+        scopes: token.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName)),
+      }))
 
     expect(selected).toMatchInlineSnapshot(`
       [
@@ -208,10 +176,10 @@ describe('NAPL TextMate grammars', () => {
           ],
         },
       ]
-    `);
-    expect(highlighter.getLoadedLanguages()).toContain('🧑');
-    highlighter.dispose();
-  });
+    `)
+    expect(highlighter.getLoadedLanguages()).toContain('🧑')
+    highlighter.dispose()
+  })
 
   it('tokenizes every MAPL severity kind with distinct scopes and colors', async () => {
     const source = [
@@ -232,38 +200,34 @@ describe('NAPL TextMate grammars', () => {
       '      - 11',
       '      - 14',
       '    kind: no-op',
-      '    message: No edits made — existing code already satisfies the prompt.',
+      '    message: No edits made, existing code already satisfies the prompt.',
       '  - promptLines:',
       '      - 16',
       '      - 19',
       '    kind: note',
       '    message: A subtle but load-bearing detail worth confirming.',
       '',
-    ].join('\n');
+    ].join('\n')
     const highlighter = (await createHighlighter({
       themes: ['github-dark'],
       langs: ['yaml'],
-    })) as unknown as HighlighterGeneric<string, string>;
+    })) as unknown as HighlighterGeneric<string, string>
 
-    await highlighter.loadLanguage(maplLanguage, naplLanguage);
+    await highlighter.loadLanguage(maplLanguage, naplLanguage)
 
     const tokens = highlighter.codeToTokensBase(source, {
       lang: '🤖',
       theme: 'github-dark',
       includeExplanation: true,
-    });
+    })
     const selected = tokens
       .flat()
-      .filter((token) =>
-        ['ambiguity', 'assumption', 'no-op', 'note'].includes(token.content),
-      )
+      .filter((token) => ['ambiguity', 'assumption', 'no-op', 'note'].includes(token.content))
       .map((token) => ({
         content: token.content,
         color: token.color,
-        scopes: token.explanation?.flatMap((item) =>
-          item.scopes.map((scope) => scope.scopeName),
-        ),
-      }));
+        scopes: token.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName)),
+      }))
 
     expect(selected).toMatchInlineSnapshot(`
       [
@@ -300,9 +264,9 @@ describe('NAPL TextMate grammars', () => {
           ],
         },
       ]
-    `);
-    expect(new Set(selected.map((token) => token.color)).size).toBe(3);
-    expect(highlighter.getLoadedLanguages()).toContain('🤖');
-    highlighter.dispose();
-  });
-});
+    `)
+    expect(new Set(selected.map((token) => token.color)).size).toBe(3)
+    expect(highlighter.getLoadedLanguages()).toContain('🤖')
+    highlighter.dispose()
+  })
+})

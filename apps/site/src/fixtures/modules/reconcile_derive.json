@@ -8,9 +8,9 @@
   "prompt": {
     "file": "reconcile_derive.napl",
     "path": "cli/reconcile_derive.napl",
-    "content": "---\nmodule: reconcile_derive\ndeps: [drift, prompts, text_diff]\ntargets: [rust]\ntests:\n  - name: only hand-edited files that still have on-disk content are editable, in order\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"a\" }\n        - { file: \"b.ts\", reason: missing, current: null }\n        - { file: \"c.ts\", reason: edited, current: null }\n        - { file: \"d.ts\", reason: edited, current: \"d\" }\n    expect: { editable: [\"a.ts\", \"d.ts\"] }\n  - name: a reconcile file uses the recorded diff when one is present\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"hand edit\", diff: \"PRERECORDED DIFF\" }\n    expect: { reconcile_files: [{ file: \"a.ts\", diff: \"PRERECORDED DIFF\" }] }\n  - name: a reconcile file with no recorded diff falls back to an added-from-empty diff of current content\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"new content\", diff: null }\n    expect: { reconcile_diff: \"unified_diff(\\\"\\\", \\\"new content\\\")\" }\n  - name: deleted and content-less files produce no reconcile files\n    given:\n      files:\n        - { file: \"gone.ts\", reason: missing, current: null }\n        - { file: \"empty.ts\", reason: edited, current: null }\n    expect: { reconcile_files: [] }\n---\n# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\nThis module composes on three **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\nDepending on a sibling by path only reads it; leave all three sibling crates\nuntouched.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n"
+    "content": "---\nmodule: reconcile_derive\ndeps: [drift, prompts, text_diff]\ntargets: [rust]\ntests:\n  - name: only hand-edited files that still have on-disk content are editable, in order\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"a\" }\n        - { file: \"b.ts\", reason: missing, current: null }\n        - { file: \"c.ts\", reason: edited, current: null }\n        - { file: \"d.ts\", reason: edited, current: \"d\" }\n    expect: { editable: [\"a.ts\", \"d.ts\"] }\n  - name: a reconcile file uses the recorded diff when one is present\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"hand edit\", diff: \"PRERECORDED DIFF\" }\n    expect: { reconcile_files: [{ file: \"a.ts\", diff: \"PRERECORDED DIFF\" }] }\n  - name: a reconcile file with no recorded diff falls back to an added-from-empty diff of current content\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"new content\", diff: null }\n    expect: { reconcile_diff: \"unified_diff(\\\"\\\", \\\"new content\\\")\" }\n  - name: deleted and content-less files produce no reconcile files\n    given:\n      files:\n        - { file: \"gone.ts\", reason: missing, current: null }\n        - { file: \"empty.ts\", reason: edited, current: null }\n    expect: { reconcile_files: [] }\n---\n# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n"
   },
-  "promptAtGen": "# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\nThis module composes on three **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\nDepending on a sibling by path only reads it; leave all three sibling crates\nuntouched.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n",
+  "promptAtGen": "# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n",
   "summary": "Deriving reconcile inputs from drifted files",
   "files": [
     {
@@ -37,12 +37,12 @@
         1,
         3
       ],
-      "note": "module doc describing pure reconcile derivation core"
+      "note": "module doc: pure derivation core for reconcile"
     },
     {
       "promptLines": [
-        25,
-        30
+        21,
+        26
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
@@ -53,8 +53,8 @@
     },
     {
       "promptLines": [
-        31,
-        32
+        27,
+        28
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
@@ -65,8 +65,8 @@
     },
     {
       "promptLines": [
-        33,
-        34
+        29,
+        30
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
@@ -77,8 +77,8 @@
     },
     {
       "promptLines": [
-        42,
-        45
+        35,
+        38
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
@@ -89,44 +89,44 @@
     },
     {
       "promptLines": [
-        39,
-        43
+        32,
+        40
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
         15,
         17
       ],
-      "note": "editable_drifted filters editable files preserving order"
+      "note": "editable_drifted filters and preserves order"
     },
     {
       "promptLines": [
-        49,
-        52
+        42,
+        45
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
         20,
         22
       ],
-      "note": "build_reconcile_files maps over editable drifted files"
+      "note": "build_reconcile_files iterates editable files in order"
     },
     {
       "promptLines": [
-        54,
-        54
+        47,
+        47
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
         24,
         24
       ],
-      "note": "file field is drifted file's file"
+      "note": "file field from drifted file's file"
     },
     {
       "promptLines": [
-        55,
-        58
+        48,
+        51
       ],
       "file": "reconcile_derive/src/lib.rs",
       "lines": [
@@ -134,45 +134,42 @@
         28
       ],
       "note": "diff uses recorded diff or computes unified_diff from current"
-    },
-    {
-      "promptLines": [
-        59,
-        65
-      ],
-      "file": "reconcile_derive/src/lib.rs",
-      "lines": [
-        29,
-        31
-      ],
-      "note": "collect resulting ReconcileFile vector"
     }
   ],
-  "attributionYaml": "module: reconcile_derive\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 8\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 1\n      - 3\n    note: module doc describing pure reconcile derivation core\n  - promptLines:\n      - 25\n      - 30\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 5\n      - 5\n    note: import DriftReason and DriftedFile from drift crate\n  - promptLines:\n      - 31\n      - 32\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: import ReconcileFile from prompts crate\n  - promptLines:\n      - 33\n      - 34\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: import unified_diff from text_diff crate\n  - promptLines:\n      - 42\n      - 45\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 9\n      - 11\n    note: \"editability rule: Edited reason and current is Some\"\n  - promptLines:\n      - 39\n      - 43\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 15\n      - 17\n    note: editable_drifted filters editable files preserving order\n  - promptLines:\n      - 49\n      - 52\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 20\n      - 22\n    note: build_reconcile_files maps over editable drifted files\n  - promptLines:\n      - 54\n      - 54\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 24\n      - 24\n    note: file field is drifted file's file\n  - promptLines:\n      - 55\n      - 58\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 25\n      - 28\n    note: diff uses recorded diff or computes unified_diff from current\n  - promptLines:\n      - 59\n      - 65\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 29\n      - 31\n    note: collect resulting ReconcileFile vector\n",
+  "attributionYaml": "module: reconcile_derive\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 8\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 1\n      - 3\n    note: \"module doc: pure derivation core for reconcile\"\n  - promptLines:\n      - 21\n      - 26\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 5\n      - 5\n    note: import DriftReason and DriftedFile from drift crate\n  - promptLines:\n      - 27\n      - 28\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: import ReconcileFile from prompts crate\n  - promptLines:\n      - 29\n      - 30\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: import unified_diff from text_diff crate\n  - promptLines:\n      - 35\n      - 38\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 9\n      - 11\n    note: \"editability rule: Edited reason and current is Some\"\n  - promptLines:\n      - 32\n      - 40\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 15\n      - 17\n    note: editable_drifted filters and preserves order\n  - promptLines:\n      - 42\n      - 45\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 20\n      - 22\n    note: build_reconcile_files iterates editable files in order\n  - promptLines:\n      - 47\n      - 47\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 24\n      - 24\n    note: file field from drifted file's file\n  - promptLines:\n      - 48\n      - 51\n    file: reconcile_derive/src/lib.rs\n    lines:\n      - 25\n      - 28\n    note: diff uses recorded diff or computes unified_diff from current\n",
   "mapl": [
     {
       "promptLines": [
         1,
-        66
+        59
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "No changes made — existing reconcile_derive crate already matches the spec exactly.",
-      "reasoning": "The coding agent reported NO CHANGES. Per its final message the crate already exists as a workspace member (reconcile_derive/Cargo.toml + src/lib.rs) with path dependencies on drift, prompts, and text_diff, and both editable_drifted and build_reconcile_files already implement the specified editability rule, ordering, and diff-selection behavior. All 6 existing tests pass, so no source edits were needed to satisfy the contract."
+      "message": "No source change — code already satisfies the identical target behavior.",
+      "reasoning": "Changes were \"NO CHANGES\". Per the agent, the prompt diff removed only prose scaffolding (dependency-setup guidance and a \"leave siblings untouched\" note), not behavioral requirements. The bullet list of dependency types, the `editable_drifted` spec, and the `build_reconcile_files` spec were all unchanged, and the existing `reconcile_derive` crate already realizes that behavior. `cargo test -p reconcile_derive` reports 6 passed, 0 failed, so no edit was warranted."
     },
     {
       "promptLines": [
-        56,
-        58
+        27,
+        30
       ],
       "kind": "note",
       "severity": "info",
-      "message": "The `None`-current fallback to `unified_diff(\"\", \"\")` is unreachable by construction.",
-      "reasoning": "The spec both restricts build_reconcile_files to editable files (which always have `current: Some`) and then describes fallback behavior for a `None` current, noting parenthetically that this never happens. This defensive branch is dead code given the editability rule; it is harmless but cannot be exercised by any valid input, so no test can meaningfully cover it.",
-      "suggestion": "Clarify whether the `None`-current handling is intended purely as a defensive default (document it as unreachable) or drop it, since editable files are guaranteed to have `Some` current."
+      "message": "Removed \"add path deps\" instruction still implies Cargo.toml path deps must stay.",
+      "reasoning": "The surviving spec still requires using `DriftedFile`, `ReconcileFile`, and `unified_diff` from sibling crates. Code using them cannot compile without the path dependencies in `reconcile_derive/Cargo.toml`. Deleting the prose instruction to add those deps does not delete the requirement; the agent correctly left the manifest untouched. Worth surfacing that the requirement now lives only implicitly in the \"use these types\" bullets."
+    },
+    {
+      "promptLines": [
+        48,
+        51
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Fallback branch unified_diff(\"\", current) is unreachable for editable files.",
+      "reasoning": "An editable file always has `current == Some` (line 51 states this), yet the diff-building rule specifies a `None`-current fallback treated as empty string. The dead branch is harmless and matches the spec, but the prompt itself flags the redundancy (\"though an editable file always has Some current\"). No action needed; recorded so the author knows the parenthetical describes an unreachable path."
     }
   ],
-  "maplContent": "module: reconcile_derive\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 66\n    kind: no-op\n    message: No changes made — existing reconcile_derive crate already matches the spec exactly.\n    reasoning: The coding agent reported NO CHANGES. Per its final message the crate already exists as a workspace member (reconcile_derive/Cargo.toml + src/lib.rs) with path dependencies on drift, prompts, and text_diff, and both editable_drifted and build_reconcile_files already implement the specified editability rule, ordering, and diff-selection behavior. All 6 existing tests pass, so no source edits were needed to satisfy the contract.\n  - promptLines:\n      - 56\n      - 58\n    kind: note\n    message: The `None`-current fallback to `unified_diff(\"\", \"\")` is unreachable by construction.\n    reasoning: \"The spec both restricts build_reconcile_files to editable files (which always have `current: Some`) and then describes fallback behavior for a `None` current, noting parenthetically that this never happens. This defensive branch is dead code given the editability rule; it is harmless but cannot be exercised by any valid input, so no test can meaningfully cover it.\"\n    suggestion: Clarify whether the `None`-current handling is intended purely as a defensive default (document it as unreachable) or drop it, since editable files are guaranteed to have `Some` current.\n",
+  "maplContent": "module: reconcile_derive\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 59\n    kind: no-op\n    message: No source change — code already satisfies the identical target behavior.\n    reasoning: Changes were \"NO CHANGES\". Per the agent, the prompt diff removed only prose scaffolding (dependency-setup guidance and a \"leave siblings untouched\" note), not behavioral requirements. The bullet list of dependency types, the `editable_drifted` spec, and the `build_reconcile_files` spec were all unchanged, and the existing `reconcile_derive` crate already realizes that behavior. `cargo test -p reconcile_derive` reports 6 passed, 0 failed, so no edit was warranted.\n  - promptLines:\n      - 27\n      - 30\n    kind: note\n    message: Removed \"add path deps\" instruction still implies Cargo.toml path deps must stay.\n    reasoning: The surviving spec still requires using `DriftedFile`, `ReconcileFile`, and `unified_diff` from sibling crates. Code using them cannot compile without the path dependencies in `reconcile_derive/Cargo.toml`. Deleting the prose instruction to add those deps does not delete the requirement; the agent correctly left the manifest untouched. Worth surfacing that the requirement now lives only implicitly in the \"use these types\" bullets.\n  - promptLines:\n      - 48\n      - 51\n    kind: note\n    message: Fallback branch unified_diff(\"\", current) is unreachable for editable files.\n    reasoning: An editable file always has `current == Some` (line 51 states this), yet the diff-building rule specifies a `None`-current fallback treated as empty string. The dead branch is harmless and matches the spec, but the prompt itself flags the redundancy (\"though an editable file always has Some current\"). No action needed; recorded so the author knows the parenthetical describes an unreachable path.\n",
   "maplFile": "reconcile_derive.mapl",
   "journal": [
     {
@@ -199,6 +196,13 @@
       "mode": "incremental",
       "promptHash": "704b6537cd1d5c203cd89337f18a28682ece8b7bc8d21c3a70afb4bf04415d43",
       "files": []
+    },
+    {
+      "gen": 106,
+      "timestamp": "2026-07-24T15:28:17.747Z",
+      "mode": "incremental",
+      "promptHash": "dcd7c0984ac96216e2b6fe891e426c07d5a7e3ef45cda8a53c1521d07ee0468f",
+      "files": []
     }
   ],
   "lock": [
@@ -214,7 +218,7 @@
   "session": {
     "task": "napl gen rust → reconcile_derive",
     "files": {
-      "reconcile_derive.napl": "---\nmodule: reconcile_derive\ndeps: [drift, prompts, text_diff]\ntargets: [rust]\ntests:\n  - name: only hand-edited files that still have on-disk content are editable, in order\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"a\" }\n        - { file: \"b.ts\", reason: missing, current: null }\n        - { file: \"c.ts\", reason: edited, current: null }\n        - { file: \"d.ts\", reason: edited, current: \"d\" }\n    expect: { editable: [\"a.ts\", \"d.ts\"] }\n  - name: a reconcile file uses the recorded diff when one is present\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"hand edit\", diff: \"PRERECORDED DIFF\" }\n    expect: { reconcile_files: [{ file: \"a.ts\", diff: \"PRERECORDED DIFF\" }] }\n  - name: a reconcile file with no recorded diff falls back to an added-from-empty diff of current content\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"new content\", diff: null }\n    expect: { reconcile_diff: \"unified_diff(\\\"\\\", \\\"new content\\\")\" }\n  - name: deleted and content-less files produce no reconcile files\n    given:\n      files:\n        - { file: \"gone.ts\", reason: missing, current: null }\n        - { file: \"empty.ts\", reason: edited, current: null }\n    expect: { reconcile_files: [] }\n---\n# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\nThis module composes on three **generated sibling member crates** in the same\nworkspace — not on crates.io dependencies and not on any hand-written crate. Add\npath dependencies on them in your `Cargo.toml`:\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\nDepending on a sibling by path only reads it; leave all three sibling crates\nuntouched.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n"
+      "reconcile_derive.napl": "---\nmodule: reconcile_derive\ndeps: [drift, prompts, text_diff]\ntargets: [rust]\ntests:\n  - name: only hand-edited files that still have on-disk content are editable, in order\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"a\" }\n        - { file: \"b.ts\", reason: missing, current: null }\n        - { file: \"c.ts\", reason: edited, current: null }\n        - { file: \"d.ts\", reason: edited, current: \"d\" }\n    expect: { editable: [\"a.ts\", \"d.ts\"] }\n  - name: a reconcile file uses the recorded diff when one is present\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"hand edit\", diff: \"PRERECORDED DIFF\" }\n    expect: { reconcile_files: [{ file: \"a.ts\", diff: \"PRERECORDED DIFF\" }] }\n  - name: a reconcile file with no recorded diff falls back to an added-from-empty diff of current content\n    given:\n      files:\n        - { file: \"a.ts\", reason: edited, current: \"new content\", diff: null }\n    expect: { reconcile_diff: \"unified_diff(\\\"\\\", \\\"new content\\\")\" }\n  - name: deleted and content-less files produce no reconcile files\n    given:\n      files:\n        - { file: \"gone.ts\", reason: missing, current: null }\n        - { file: \"empty.ts\", reason: edited, current: null }\n    expect: { reconcile_files: [] }\n---\n# Deriving reconcile inputs from drifted files\n\nThis module is the **pure** derivation core of the CLI's reconcile command: given\nthe drifted files a module's drift detection already produced, it decides which\nfiles can be folded back into the prompt and builds the per-file inputs the\nreconcile task needs. It is pure — no filesystem access, no process spawning. The\nI/O shell detects drift, calls these functions over the already-read drift data,\nthen runs the coding agent and journals the result.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reconcile_derive/`: `reconcile_derive/Cargo.toml`\n(package name `reconcile_derive`) and `reconcile_derive/src/lib.rs`. Touch nothing\noutside `reconcile_derive/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on the `drift`, `prompts`, and `text_diff` modules of this workspace\n\n- `drift` lives at `../drift`. Use its public `DriftedFile` struct and its public\n  `DriftReason` enum. `DriftReason` has variants `Edited` (a file changed by hand)\n  and `Missing` (a locked file deleted). `DriftedFile` has fields including `file:\n  String` (path relative to the project root), `reason: DriftReason`, `current:\n  Option<String>` (the current on-disk content if present), and `diff:\n  Option<String>` (the baseline-to-current unified diff if one was computed).\n- `prompts` lives at `../prompts`. Use its public `ReconcileFile` struct, which\n  has public fields `file: String` and `diff: String`. Do not reimplement it.\n- `text_diff` lives at `../text_diff`. Use its public `unified_diff(before: &str,\n  after: &str) -> String` function to build a diff. Do not reimplement it.\n\n## `editable_drifted(files: &[DriftedFile]) -> Vec<&DriftedFile>`\n\nReturn references to the drifted files that a reconcile can fold back into the\nprompt: keep exactly those whose `reason` is `Edited` **and** whose `current`\ncontent is `Some`, preserving the original order of `files`. Drop every `Missing`\nfile (it was deleted, so there is nothing to accept as a new baseline) and every\n`Edited` file whose `current` is `None` (its content is not available). For a\nlist `[a.ts (edited, current), b.ts (missing), c.ts (edited, no current), d.ts\n(edited, current)]`, the editable files are `[a.ts, d.ts]` in that order.\n\n## `build_reconcile_files(files: &[DriftedFile]) -> Vec<ReconcileFile>`\n\nBuild one `ReconcileFile` for each editable file (using the same editability rule\nas `editable_drifted`, in the same order). For each editable file:\n\n- `file` is the drifted file's `file`.\n- `diff` is the drifted file's recorded `diff` when it is `Some` (used verbatim);\n  otherwise it is `unified_diff(\"\", current)` where `current` is the file's\n  current content (treat a `None` current as the empty string — though an editable\n  file always has `Some` current).\n\nSo an editable file carrying a recorded diff `\"PRERECORDED DIFF\"` yields a\n`ReconcileFile { file, diff: \"PRERECORDED DIFF\" }`, and an editable file with no\nrecorded diff and current content `\"new content\"` yields a `ReconcileFile` whose\n`diff` equals `unified_diff(\"\", \"new content\")`. Deleted or content-less files\ncontribute no `ReconcileFile`, so a list containing only a `Missing` file and an\n`Edited` file with no current content yields an empty vector.\n"
     },
     "events": [
       {
@@ -256,12 +260,12 @@
               1,
               3
             ],
-            "note": "module doc describing pure reconcile derivation core"
+            "note": "module doc: pure derivation core for reconcile"
           },
           {
             "promptLines": [
-              25,
-              30
+              21,
+              26
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
@@ -272,8 +276,8 @@
           },
           {
             "promptLines": [
-              31,
-              32
+              27,
+              28
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
@@ -284,8 +288,8 @@
           },
           {
             "promptLines": [
-              33,
-              34
+              29,
+              30
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
@@ -296,8 +300,8 @@
           },
           {
             "promptLines": [
-              42,
-              45
+              35,
+              38
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
@@ -308,44 +312,44 @@
           },
           {
             "promptLines": [
-              39,
-              43
+              32,
+              40
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
               15,
               17
             ],
-            "note": "editable_drifted filters editable files preserving order"
+            "note": "editable_drifted filters and preserves order"
           },
           {
             "promptLines": [
-              49,
-              52
+              42,
+              45
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
               20,
               22
             ],
-            "note": "build_reconcile_files maps over editable drifted files"
+            "note": "build_reconcile_files iterates editable files in order"
           },
           {
             "promptLines": [
-              54,
-              54
+              47,
+              47
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
               24,
               24
             ],
-            "note": "file field is drifted file's file"
+            "note": "file field from drifted file's file"
           },
           {
             "promptLines": [
-              55,
-              58
+              48,
+              51
             ],
             "file": "reconcile_derive/src/lib.rs",
             "lines": [
@@ -353,18 +357,6 @@
               28
             ],
             "note": "diff uses recorded diff or computes unified_diff from current"
-          },
-          {
-            "promptLines": [
-              59,
-              65
-            ],
-            "file": "reconcile_derive/src/lib.rs",
-            "lines": [
-              29,
-              31
-            ],
-            "note": "collect resulting ReconcileFile vector"
           }
         ]
       },
@@ -374,12 +366,12 @@
         "entry": {
           "promptLines": [
             1,
-            66
+            59
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No changes made — existing reconcile_derive crate already matches the spec exactly.",
-          "reasoning": "The coding agent reported NO CHANGES. Per its final message the crate already exists as a workspace member (reconcile_derive/Cargo.toml + src/lib.rs) with path dependencies on drift, prompts, and text_diff, and both editable_drifted and build_reconcile_files already implement the specified editability rule, ordering, and diff-selection behavior. All 6 existing tests pass, so no source edits were needed to satisfy the contract."
+          "message": "No source change — code already satisfies the identical target behavior.",
+          "reasoning": "Changes were \"NO CHANGES\". Per the agent, the prompt diff removed only prose scaffolding (dependency-setup guidance and a \"leave siblings untouched\" note), not behavioral requirements. The bullet list of dependency types, the `editable_drifted` spec, and the `build_reconcile_files` spec were all unchanged, and the existing `reconcile_derive` crate already realizes that behavior. `cargo test -p reconcile_derive` reports 6 passed, 0 failed, so no edit was warranted."
         }
       },
       {
@@ -387,14 +379,27 @@
         "path": "reconcile_derive.mapl",
         "entry": {
           "promptLines": [
-            56,
-            58
+            27,
+            30
           ],
           "kind": "note",
           "severity": "info",
-          "message": "The `None`-current fallback to `unified_diff(\"\", \"\")` is unreachable by construction.",
-          "reasoning": "The spec both restricts build_reconcile_files to editable files (which always have `current: Some`) and then describes fallback behavior for a `None` current, noting parenthetically that this never happens. This defensive branch is dead code given the editability rule; it is harmless but cannot be exercised by any valid input, so no test can meaningfully cover it.",
-          "suggestion": "Clarify whether the `None`-current handling is intended purely as a defensive default (document it as unreachable) or drop it, since editable files are guaranteed to have `Some` current."
+          "message": "Removed \"add path deps\" instruction still implies Cargo.toml path deps must stay.",
+          "reasoning": "The surviving spec still requires using `DriftedFile`, `ReconcileFile`, and `unified_diff` from sibling crates. Code using them cannot compile without the path dependencies in `reconcile_derive/Cargo.toml`. Deleting the prose instruction to add those deps does not delete the requirement; the agent correctly left the manifest untouched. Worth surfacing that the requirement now lives only implicitly in the \"use these types\" bullets."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "reconcile_derive.mapl",
+        "entry": {
+          "promptLines": [
+            48,
+            51
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Fallback branch unified_diff(\"\", current) is unreachable for editable files.",
+          "reasoning": "An editable file always has `current == Some` (line 51 states this), yet the diff-building rule specifies a `None`-current fallback treated as empty string. The dead branch is harmless and matches the spec, but the prompt itself flags the redundancy (\"though an editable file always has Some current\"). No action needed; recorded so the author knows the parenthetical describes an unreachable path."
         }
       },
       {

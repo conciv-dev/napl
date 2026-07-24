@@ -1,0 +1,1391 @@
+{
+  "module": "process_run",
+  "collection": "selfhost",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "process_run.napl",
+    "path": "cli/process_run.napl",
+    "content": "---\nmodule: process_run\ndeps: []\ntargets: [rust]\ntests: []\n---\n# Subprocess orchestration and the gen lock\n\nThis module is the CLI's subprocess seam: it spawns the coding agent and the LLM\nclient, runs the target's test command, probes that a program exists on `PATH`,\nand holds the single-writer gen lock file. Every function shells out to a real\nbinary or touches the real filesystem, so it is an **I/O shell**, not a pure\nmodule — it declares no given/expect corpus. Its behavior is pinned end-to-end by\nthe conformance suite (which puts deterministic stub binaries on `PATH`) and by\nits own lock-file round-trip tests. It depends on nothing but the Rust standard\nlibrary.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact human-facing message; the CLI shell that wraps this module maps that string\ninto its own error type unchanged, so the message bytes below are load-bearing and\nmust be reproduced verbatim.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `process_run/`: `process_run/Cargo.toml` (package\nname `process_run`) and `process_run/src/lib.rs`. Touch nothing outside\n`process_run/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies — the standard library is sufficient.\n\n## `RunOutput`\n\nA public struct with two public fields: `output: String` (the captured process\ntext) and `code: i32` (the process exit code). It is the uniform result of\nrunning the coding agent or a command.\n\n## `run_command(command, args, cwd)`\n\n`run_command(command: &str, args: &[String], cwd: &std::path::Path) -> RunOutput`:\nrun `command` with `args` in directory `cwd`, with stdin connected to null and\nstdout+stderr captured. On success, the `output` is stdout **immediately followed\nby** stderr (the two lossy-UTF-8 streams concatenated with no separator between\nthem), and `code` is the process exit code, or `1` if the process reported no\ncode. If the process could not be spawned at all, return `RunOutput { output:\nformat!(\"\\n{error}\"), code: 1 }` (a leading newline then the spawn error's\ndisplay).\n\n## `program_available(program)`\n\n`program_available(program: &str) -> bool`: run `program --version` with stdout\nand stderr discarded and return whether it launched and exited successfully. Any\nspawn failure or non-success exit is `false`. This is the probe the shell uses to\ncheck that a required CLI is installed.\n\n## `run_agent(task, cwd, model, allowed_tools)`\n\n`run_agent(task: &str, cwd: &std::path::Path, model: &str, allowed_tools:\n&[String]) -> Result<RunOutput, String>`: run the `claude` CLI as a coding agent.\nSpawn `claude` in `cwd` with stdin, stdout and stderr piped, write `task` to its\nstdin, and wait for it to finish. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`,\n`--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of\n`allowed_tools` appended in order. Capture stdout and stderr as lossy UTF-8. The\n`output` is stdout when the trimmed stderr is empty, otherwise `{stdout}\\n{stderr}`\n(stdout, a newline, then stderr). The `code` is the exit code or `1` if none. If\nthe process cannot be spawned, return the error string `failed to spawn the\n\"claude\" agent: {e}` where `{e}` is the spawn error's display.\n\n## `run_codex(task, cwd, model)`\n\n`run_codex(task: &str, cwd: &std::path::Path, model: &str) -> Result<RunOutput,\nString>`: run the `codex` CLI in headless mode. Spawn `codex` in `cwd` with the\nthree streams piped, write `task` to stdin, wait, and capture as above. The\narguments are, in order: `exec`, `--full-auto`, `--model`, `{model}`. The\n`output`/`code` are combined exactly as in `run_agent` (stdout alone when trimmed\nstderr is empty, else `{stdout}\\n{stderr}`; code or `1`). On spawn failure return\n`failed to spawn the \"codex\" agent: {e}`.\n\n## `run_custom(task, cwd, command)`\n\n`run_custom(task: &str, cwd: &std::path::Path, command: &[String]) ->\nResult<RunOutput, String>`: run a user-supplied agent command template. If\n`command` is empty, return the error string `the custom agent command is empty`.\nOtherwise write `task` to a fresh temporary file named\n`napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is\nthe current process id and `{nanos}` is the current time in nanoseconds since the\nUnix epoch (0 if the clock is before the epoch). If that write fails, return\n`could not write the custom agent task file: {e}`. Then substitute placeholders in\nevery argument of `command`: replace `{task}` with the temp file's path and\n`{dir}` with `cwd`'s path (both as lossy-UTF-8 strings). Spawn the first\nsubstituted argument as the program with the remaining substituted arguments, in\n`cwd`, with stdin null and stdout+stderr piped, and collect its output. Always\nremove the temporary task file afterward (ignore any removal error). On success,\nthe `output` is the merged streams (stdout alone when trimmed stderr is empty,\nelse `{stdout}\\n{stderr}`) and `code` is the exit code or `1`. On spawn failure\nreturn `failed to spawn the custom agent \"{program}\": {error}` where `{program}`\nis the first substituted argument.\n\n## `llm_complete(model, system, user)`\n\n`llm_complete(model: &str, system: &str, user: &str) -> Result<String, String>`:\nrun the `claude` CLI as a one-shot completion. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`; and\nthen, **only if** the trimmed `system` prompt is non-empty, `--system-prompt`\nfollowed by `{system}`. Spawn `claude` with no working-directory override, stdin,\nstdout and stderr piped, write `user` to stdin, and wait. Capture stdout and\nstderr as lossy UTF-8. If the process cannot be spawned, return `failed to spawn\nthe \"claude\" CLI: {e}`. If the exit code is non-zero, return `the \"claude\" CLI\nexited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the\nliteral `the claude CLI produced no stderr output` when the trimmed stderr is\nempty. If the exit code is zero but the trimmed stdout is empty, return `the\n\"claude\" CLI returned an empty response`. Otherwise return the raw (untrimmed)\nstdout.\n\n## The gen lock\n\nThe gen lock is a single file whose contents are the holder's process id followed\nby a newline (`{pid}\\n`). It is the CLI's single-writer guard: only one `napl\ngen` may run at a time against a working directory.\n\n### `GenLock`\n\nA public struct representing a held lock. It carries the lock file's path\ninternally. Its one public method, `release(&self)`, removes the lock file if it\nstill exists (ignoring any error).\n\n### `is_alive(pid)`\n\n`is_alive(pid: i32) -> bool`: return whether a process with the given id is\nalive, by running `kill -0 {pid}` with output discarded and reporting whether that\ncommand launched and exited successfully. This is the liveness probe used to\ndecide whether a lock held by another pid is stale. (There is no observable\nscenario that spawns `kill` against a chosen live/dead pid directly — its contract\nis pinned only transitively through lock contention — so reproduce this exact\n`kill -0` probe rather than inventing a different liveness mechanism.)\n\n### `acquire_gen_lock_with(lock_path, pid, is_alive)`\n\n`acquire_gen_lock_with(lock_path: &std::path::Path, pid: i32, is_alive: &dyn\nFn(i32) -> bool) -> Result<GenLock, String>`: acquire the lock atomically, with\nthe process id and the liveness check injected (so tests are deterministic).\nFirst ensure the parent directory of `lock_path` exists (recursively create it and\nall ancestors when the parent component is non-empty). Then try to create the\nlock file **exclusively** (create-new, failing if it already exists):\n\n- If the create succeeds, write `{pid}\\n` to it and return the held `GenLock`.\n- If the create fails because the file already exists, read the currently held pid\n  from the file (its trimmed contents parsed as an `i32`; treat an unreadable or\n  unparseable file as no held pid). If a held pid was read, it differs from `pid`,\n  **and** `is_alive(held)` is true, the lock is held by a live other process —\n  return the error string:\n\n      another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.\n\n  where `{path}` is `lock_path`'s lossy-UTF-8 string. Otherwise the lock is stale\n  (no live holder, or held by this same pid): overwrite it with `{pid}\\n` and\n  return the held `GenLock` (the lock is stolen).\n- If the create fails for any other reason, return `could not acquire gen lock at\n  {path}: {error}` where `{path}` is `lock_path`'s lossy string and `{error}` is\n  the I/O error's display.\n\n### `acquire_gen_lock(lock_path)`\n\n`acquire_gen_lock(lock_path: &std::path::Path) -> Result<GenLock, String>`:\nacquire the lock with the real process id and the real `is_alive` probe. The pid\nis the current process id converted to `i32`, or `0` if it does not fit. Delegate\nto `acquire_gen_lock_with`.\n\n## Lock round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory,\nusing an injected liveness closure:\n\n- Acquiring at a fresh path with a dead-holder closure creates the file with\n  contents `4242\\n`, and after `release()` the file no longer exists.\n- When the file already holds a **live** other pid (`9999\\n`, liveness closure\n  returns true), acquiring with pid `4242` returns an `Err` whose message contains\n  `another napl gen is already running (pid 9999)`, and the lock file is left\n  untouched (`9999\\n`).\n- When the file holds a pid whose holder is **dead** (`9999\\n`, liveness closure\n  returns false), acquiring with pid `4242` succeeds and overwrites the file with\n  `4242\\n`.\n- When the file already holds this same pid (`4242\\n`, liveness closure returns\n  true), acquiring with pid `4242` succeeds and the file stays `4242\\n`.\n"
+  },
+  "promptAtGen": "# Subprocess orchestration and the gen lock\n\nThis module is the CLI's subprocess seam: it spawns the coding agent and the LLM\nclient, runs the target's test command, probes that a program exists on `PATH`,\nand holds the single-writer gen lock file. Every function shells out to a real\nbinary or touches the real filesystem, so it is an **I/O shell**, not a pure\nmodule — it declares no given/expect corpus. Its behavior is pinned end-to-end by\nthe conformance suite (which puts deterministic stub binaries on `PATH`) and by\nits own lock-file round-trip tests. It depends on nothing but the Rust standard\nlibrary.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact human-facing message; the CLI shell that wraps this module maps that string\ninto its own error type unchanged, so the message bytes below are load-bearing and\nmust be reproduced verbatim.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `process_run/`: `process_run/Cargo.toml` (package\nname `process_run`) and `process_run/src/lib.rs`. Touch nothing outside\n`process_run/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies — the standard library is sufficient.\n\n## `RunOutput`\n\nA public struct with two public fields: `output: String` (the captured process\ntext) and `code: i32` (the process exit code). It is the uniform result of\nrunning the coding agent or a command.\n\n## `run_command(command, args, cwd)`\n\n`run_command(command: &str, args: &[String], cwd: &std::path::Path) -> RunOutput`:\nrun `command` with `args` in directory `cwd`, with stdin connected to null and\nstdout+stderr captured. On success, the `output` is stdout **immediately followed\nby** stderr (the two lossy-UTF-8 streams concatenated with no separator between\nthem), and `code` is the process exit code, or `1` if the process reported no\ncode. If the process could not be spawned at all, return `RunOutput { output:\nformat!(\"\\n{error}\"), code: 1 }` (a leading newline then the spawn error's\ndisplay).\n\n## `program_available(program)`\n\n`program_available(program: &str) -> bool`: run `program --version` with stdout\nand stderr discarded and return whether it launched and exited successfully. Any\nspawn failure or non-success exit is `false`. This is the probe the shell uses to\ncheck that a required CLI is installed.\n\n## `run_agent(task, cwd, model, allowed_tools)`\n\n`run_agent(task: &str, cwd: &std::path::Path, model: &str, allowed_tools:\n&[String]) -> Result<RunOutput, String>`: run the `claude` CLI as a coding agent.\nSpawn `claude` in `cwd` with stdin, stdout and stderr piped, write `task` to its\nstdin, and wait for it to finish. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`,\n`--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of\n`allowed_tools` appended in order. Capture stdout and stderr as lossy UTF-8. The\n`output` is stdout when the trimmed stderr is empty, otherwise `{stdout}\\n{stderr}`\n(stdout, a newline, then stderr). The `code` is the exit code or `1` if none. If\nthe process cannot be spawned, return the error string `failed to spawn the\n\"claude\" agent: {e}` where `{e}` is the spawn error's display.\n\n## `run_codex(task, cwd, model)`\n\n`run_codex(task: &str, cwd: &std::path::Path, model: &str) -> Result<RunOutput,\nString>`: run the `codex` CLI in headless mode. Spawn `codex` in `cwd` with the\nthree streams piped, write `task` to stdin, wait, and capture as above. The\narguments are, in order: `exec`, `--full-auto`, `--model`, `{model}`. The\n`output`/`code` are combined exactly as in `run_agent` (stdout alone when trimmed\nstderr is empty, else `{stdout}\\n{stderr}`; code or `1`). On spawn failure return\n`failed to spawn the \"codex\" agent: {e}`.\n\n## `run_custom(task, cwd, command)`\n\n`run_custom(task: &str, cwd: &std::path::Path, command: &[String]) ->\nResult<RunOutput, String>`: run a user-supplied agent command template. If\n`command` is empty, return the error string `the custom agent command is empty`.\nOtherwise write `task` to a fresh temporary file named\n`napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is\nthe current process id and `{nanos}` is the current time in nanoseconds since the\nUnix epoch (0 if the clock is before the epoch). If that write fails, return\n`could not write the custom agent task file: {e}`. Then substitute placeholders in\nevery argument of `command`: replace `{task}` with the temp file's path and\n`{dir}` with `cwd`'s path (both as lossy-UTF-8 strings). Spawn the first\nsubstituted argument as the program with the remaining substituted arguments, in\n`cwd`, with stdin null and stdout+stderr piped, and collect its output. Always\nremove the temporary task file afterward (ignore any removal error). On success,\nthe `output` is the merged streams (stdout alone when trimmed stderr is empty,\nelse `{stdout}\\n{stderr}`) and `code` is the exit code or `1`. On spawn failure\nreturn `failed to spawn the custom agent \"{program}\": {error}` where `{program}`\nis the first substituted argument.\n\n## `llm_complete(model, system, user)`\n\n`llm_complete(model: &str, system: &str, user: &str) -> Result<String, String>`:\nrun the `claude` CLI as a one-shot completion. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`; and\nthen, **only if** the trimmed `system` prompt is non-empty, `--system-prompt`\nfollowed by `{system}`. Spawn `claude` with no working-directory override, stdin,\nstdout and stderr piped, write `user` to stdin, and wait. Capture stdout and\nstderr as lossy UTF-8. If the process cannot be spawned, return `failed to spawn\nthe \"claude\" CLI: {e}`. If the exit code is non-zero, return `the \"claude\" CLI\nexited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the\nliteral `the claude CLI produced no stderr output` when the trimmed stderr is\nempty. If the exit code is zero but the trimmed stdout is empty, return `the\n\"claude\" CLI returned an empty response`. Otherwise return the raw (untrimmed)\nstdout.\n\n## The gen lock\n\nThe gen lock is a single file whose contents are the holder's process id followed\nby a newline (`{pid}\\n`). It is the CLI's single-writer guard: only one `napl\ngen` may run at a time against a working directory.\n\n### `GenLock`\n\nA public struct representing a held lock. It carries the lock file's path\ninternally. Its one public method, `release(&self)`, removes the lock file if it\nstill exists (ignoring any error).\n\n### `is_alive(pid)`\n\n`is_alive(pid: i32) -> bool`: return whether a process with the given id is\nalive, by running `kill -0 {pid}` with output discarded and reporting whether that\ncommand launched and exited successfully. This is the liveness probe used to\ndecide whether a lock held by another pid is stale. (There is no observable\nscenario that spawns `kill` against a chosen live/dead pid directly — its contract\nis pinned only transitively through lock contention — so reproduce this exact\n`kill -0` probe rather than inventing a different liveness mechanism.)\n\n### `acquire_gen_lock_with(lock_path, pid, is_alive)`\n\n`acquire_gen_lock_with(lock_path: &std::path::Path, pid: i32, is_alive: &dyn\nFn(i32) -> bool) -> Result<GenLock, String>`: acquire the lock atomically, with\nthe process id and the liveness check injected (so tests are deterministic).\nFirst ensure the parent directory of `lock_path` exists (recursively create it and\nall ancestors when the parent component is non-empty). Then try to create the\nlock file **exclusively** (create-new, failing if it already exists):\n\n- If the create succeeds, write `{pid}\\n` to it and return the held `GenLock`.\n- If the create fails because the file already exists, read the currently held pid\n  from the file (its trimmed contents parsed as an `i32`; treat an unreadable or\n  unparseable file as no held pid). If a held pid was read, it differs from `pid`,\n  **and** `is_alive(held)` is true, the lock is held by a live other process —\n  return the error string:\n\n      another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.\n\n  where `{path}` is `lock_path`'s lossy-UTF-8 string. Otherwise the lock is stale\n  (no live holder, or held by this same pid): overwrite it with `{pid}\\n` and\n  return the held `GenLock` (the lock is stolen).\n- If the create fails for any other reason, return `could not acquire gen lock at\n  {path}: {error}` where `{path}` is `lock_path`'s lossy string and `{error}` is\n  the I/O error's display.\n\n### `acquire_gen_lock(lock_path)`\n\n`acquire_gen_lock(lock_path: &std::path::Path) -> Result<GenLock, String>`:\nacquire the lock with the real process id and the real `is_alive` probe. The pid\nis the current process id converted to `i32`, or `0` if it does not fit. Delegate\nto `acquire_gen_lock_with`.\n\n## Lock round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory,\nusing an injected liveness closure:\n\n- Acquiring at a fresh path with a dead-holder closure creates the file with\n  contents `4242\\n`, and after `release()` the file no longer exists.\n- When the file already holds a **live** other pid (`9999\\n`, liveness closure\n  returns true), acquiring with pid `4242` returns an `Err` whose message contains\n  `another napl gen is already running (pid 9999)`, and the lock file is left\n  untouched (`9999\\n`).\n- When the file holds a pid whose holder is **dead** (`9999\\n`, liveness closure\n  returns false), acquiring with pid `4242` succeeds and overwrites the file with\n  `4242\\n`.\n- When the file already holds this same pid (`4242\\n`, liveness closure returns\n  true), acquiring with pid `4242` succeeds and the file stays `4242\\n`.\n",
+  "summary": "Subprocess orchestration and the gen lock",
+  "files": [
+    {
+      "path": "process_run/Cargo.toml",
+      "journalPath": ".napl/src/rust/process_run/Cargo.toml",
+      "content": "# GENERATED BY NAPL from process_run.napl — edit the prompt, not this file\n[package]\nname = \"process_run\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+      "language": "toml"
+    },
+    {
+      "path": "process_run/src/lib.rs",
+      "journalPath": ".napl/src/rust/process_run/src/lib.rs",
+      "content": "//! Subprocess orchestration and the gen lock.\n//!\n//! This module is the CLI's subprocess seam: it spawns the coding agent and the\n//! LLM client, runs the target's test command, probes that a program exists on\n//! `PATH`, and holds the single-writer gen lock file. Every function shells out\n//! to a real binary or touches the real filesystem, so it is an I/O shell, not a\n//! pure module. It depends on nothing but the Rust standard library.\n\nuse std::fs;\nuse std::io::Write;\nuse std::path::{Path, PathBuf};\nuse std::process::{Command, Stdio};\nuse std::time::{SystemTime, UNIX_EPOCH};\n\n/// The uniform result of running the coding agent or a command.\npub struct RunOutput {\n    /// The captured process text.\n    pub output: String,\n    /// The process exit code.\n    pub code: i32,\n}\n\n/// Merge the two captured streams the way the agent runners do: stdout alone\n/// when the trimmed stderr is empty, otherwise stdout, a newline, then stderr.\nfn merge_streams(stdout: &str, stderr: &str) -> String {\n    if stderr.trim().is_empty() {\n        stdout.to_string()\n    } else {\n        format!(\"{stdout}\\n{stderr}\")\n    }\n}\n\n/// Run `command` with `args` in directory `cwd`, with stdin connected to null\n/// and stdout+stderr captured. The output is stdout immediately followed by\n/// stderr, with no separator between them.\npub fn run_command(command: &str, args: &[String], cwd: &Path) -> RunOutput {\n    let spawned = Command::new(command)\n        .args(args)\n        .current_dir(cwd)\n        .stdin(Stdio::null())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .output();\n    match spawned {\n        Ok(out) => RunOutput {\n            output: format!(\n                \"{}{}\",\n                String::from_utf8_lossy(&out.stdout),\n                String::from_utf8_lossy(&out.stderr)\n            ),\n            code: out.status.code().unwrap_or(1),\n        },\n        Err(error) => RunOutput {\n            output: format!(\"\\n{error}\"),\n            code: 1,\n        },\n    }\n}\n\n/// Run `program --version` with its output discarded and report whether it\n/// launched and exited successfully.\npub fn program_available(program: &str) -> bool {\n    Command::new(program)\n        .arg(\"--version\")\n        .stdout(Stdio::null())\n        .stderr(Stdio::null())\n        .status()\n        .map(|status| status.success())\n        .unwrap_or(false)\n}\n\n/// Spawn `command` with the three streams piped, write `task` to its stdin, wait\n/// for it to finish, and merge the captured streams.\nfn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {\n    let mut child = command\n        .stdin(Stdio::piped())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .spawn()?;\n    if let Some(mut stdin) = child.stdin.take() {\n        let _ = stdin.write_all(task.as_bytes());\n    }\n    let out = child.wait_with_output()?;\n    Ok(RunOutput {\n        output: merge_streams(\n            &String::from_utf8_lossy(&out.stdout),\n            &String::from_utf8_lossy(&out.stderr),\n        ),\n        code: out.status.code().unwrap_or(1),\n    })\n}\n\n/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin.\npub fn run_agent(\n    task: &str,\n    cwd: &Path,\n    model: &str,\n    allowed_tools: &[String],\n) -> Result<RunOutput, String> {\n    let mut command = Command::new(\"claude\");\n    command\n        .args([\n            \"-p\",\n            \"--output-format\",\n            \"text\",\n            \"--model\",\n            model,\n            \"--no-session-persistence\",\n            \"--permission-mode\",\n            \"acceptEdits\",\n            \"--allowedTools\",\n        ])\n        .args(allowed_tools)\n        .current_dir(cwd);\n    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"claude\\\" agent: {e}\"))\n}\n\n/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin.\npub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<RunOutput, String> {\n    let mut command = Command::new(\"codex\");\n    command\n        .args([\"exec\", \"--full-auto\", \"--model\", model])\n        .current_dir(cwd);\n    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"codex\\\" agent: {e}\"))\n}\n\n/// Run a user-supplied agent command template. `{task}` is replaced with the\n/// path of a temporary file holding `task`, and `{dir}` with `cwd`.\npub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutput, String> {\n    let Some((program_template, arg_templates)) = command.split_first() else {\n        return Err(\"the custom agent command is empty\".to_string());\n    };\n\n    let nanos = SystemTime::now()\n        .duration_since(UNIX_EPOCH)\n        .map(|elapsed| elapsed.as_nanos())\n        .unwrap_or(0);\n    let task_file = std::env::temp_dir().join(format!(\n        \"napl-agent-task-{}-{}.txt\",\n        std::process::id(),\n        nanos\n    ));\n    fs::write(&task_file, task)\n        .map_err(|e| format!(\"could not write the custom agent task file: {e}\"))?;\n\n    let task_path = task_file.to_string_lossy().to_string();\n    let dir_path = cwd.to_string_lossy().to_string();\n    let substitute = |arg: &String| arg.replace(\"{task}\", &task_path).replace(\"{dir}\", &dir_path);\n    let program = substitute(program_template);\n    let args: Vec<String> = arg_templates.iter().map(substitute).collect();\n\n    let spawned = Command::new(&program)\n        .args(&args)\n        .current_dir(cwd)\n        .stdin(Stdio::null())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .output();\n    let _ = fs::remove_file(&task_file);\n\n    match spawned {\n        Ok(out) => Ok(RunOutput {\n            output: merge_streams(\n                &String::from_utf8_lossy(&out.stdout),\n                &String::from_utf8_lossy(&out.stderr),\n            ),\n            code: out.status.code().unwrap_or(1),\n        }),\n        Err(error) => Err(format!(\n            \"failed to spawn the custom agent \\\"{program}\\\": {error}\"\n        )),\n    }\n}\n\n/// Run the `claude` CLI as a one-shot completion and return its raw stdout.\npub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, String> {\n    let mut command = Command::new(\"claude\");\n    command.args([\n        \"-p\",\n        \"--output-format\",\n        \"text\",\n        \"--model\",\n        model,\n        \"--no-session-persistence\",\n    ]);\n    if !system.trim().is_empty() {\n        command.args([\"--system-prompt\", system]);\n    }\n    let mut child = command\n        .stdin(Stdio::piped())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .spawn()\n        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n    if let Some(mut stdin) = child.stdin.take() {\n        let _ = stdin.write_all(user.as_bytes());\n    }\n    let out = child\n        .wait_with_output()\n        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n\n    let stdout = String::from_utf8_lossy(&out.stdout).to_string();\n    let stderr = String::from_utf8_lossy(&out.stderr).to_string();\n    let code = out.status.code().unwrap_or(1);\n    if code != 0 {\n        let detail = stderr.trim();\n        let detail = if detail.is_empty() {\n            \"the claude CLI produced no stderr output\"\n        } else {\n            detail\n        };\n        return Err(format!(\n            \"the \\\"claude\\\" CLI exited with code {code}: {detail}\"\n        ));\n    }\n    if stdout.trim().is_empty() {\n        return Err(\"the \\\"claude\\\" CLI returned an empty response\".to_string());\n    }\n    Ok(stdout)\n}\n\n/// A held gen lock: the CLI's single-writer guard.\npub struct GenLock {\n    path: PathBuf,\n}\n\nimpl GenLock {\n    /// Remove the lock file if it still exists, ignoring any error.\n    pub fn release(&self) {\n        if self.path.exists() {\n            let _ = fs::remove_file(&self.path);\n        }\n    }\n}\n\n/// Report whether a process with the given id is alive, via `kill -0 {pid}`.\npub fn is_alive(pid: i32) -> bool {\n    Command::new(\"kill\")\n        .args([\"-0\", &pid.to_string()])\n        .stdout(Stdio::null())\n        .stderr(Stdio::null())\n        .status()\n        .map(|status| status.success())\n        .unwrap_or(false)\n}\n\n/// Acquire the gen lock atomically, with the process id and the liveness check\n/// injected so tests are deterministic.\npub fn acquire_gen_lock_with(\n    lock_path: &Path,\n    pid: i32,\n    is_alive: &dyn Fn(i32) -> bool,\n) -> Result<GenLock, String> {\n    if let Some(parent) = lock_path.parent() {\n        if !parent.as_os_str().is_empty() {\n            let _ = fs::create_dir_all(parent);\n        }\n    }\n\n    let held = |lock: GenLock| -> Result<GenLock, String> {\n        fs::write(&lock.path, format!(\"{pid}\\n\")).map_err(|e| {\n            format!(\n                \"could not acquire gen lock at {}: {e}\",\n                lock.path.to_string_lossy()\n            )\n        })?;\n        Ok(lock)\n    };\n\n    let lock = GenLock {\n        path: lock_path.to_path_buf(),\n    };\n    match fs::OpenOptions::new()\n        .write(true)\n        .create_new(true)\n        .open(lock_path)\n    {\n        Ok(_) => held(lock),\n        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {\n            let holder = fs::read_to_string(lock_path)\n                .ok()\n                .and_then(|text| text.trim().parse::<i32>().ok());\n            match holder {\n                Some(other) if other != pid && is_alive(other) => Err(format!(\n                    \"another napl gen is already running (pid {other}); the lock {} is held. Wait for it to finish or remove the lock if the process is gone.\",\n                    lock_path.to_string_lossy()\n                )),\n                _ => held(lock),\n            }\n        }\n        Err(error) => Err(format!(\n            \"could not acquire gen lock at {}: {error}\",\n            lock_path.to_string_lossy()\n        )),\n    }\n}\n\n/// Acquire the gen lock with the real process id and the real liveness probe.\npub fn acquire_gen_lock(lock_path: &Path) -> Result<GenLock, String> {\n    let pid = i32::try_from(std::process::id()).unwrap_or(0);\n    acquire_gen_lock_with(lock_path, pid, &is_alive)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::sync::atomic::{AtomicU32, Ordering};\n\n    fn temp_dir(label: &str) -> PathBuf {\n        static COUNTER: AtomicU32 = AtomicU32::new(0);\n        let nanos = SystemTime::now()\n            .duration_since(UNIX_EPOCH)\n            .map(|elapsed| elapsed.as_nanos())\n            .unwrap_or(0);\n        let dir = std::env::temp_dir().join(format!(\n            \"process-run-test-{label}-{}-{nanos}-{}\",\n            std::process::id(),\n            COUNTER.fetch_add(1, Ordering::SeqCst)\n        ));\n        fs::create_dir_all(&dir).expect(\"temp dir\");\n        dir\n    }\n\n    #[test]\n    fn acquires_a_fresh_lock_and_releases_it() {\n        let dir = temp_dir(\"fresh\");\n        let path = dir.join(\"nested\").join(\"gen.lock\");\n\n        let lock = acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"acquired\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n\n        lock.release();\n        assert!(!path.exists());\n    }\n\n    #[test]\n    fn refuses_a_lock_held_by_a_live_other_process() {\n        let dir = temp_dir(\"live\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"9999\\n\").unwrap();\n\n        let error = match acquire_gen_lock_with(&path, 4242, &|_| true) {\n            Ok(_) => panic!(\"expected the contended lock to be refused\"),\n            Err(error) => error,\n        };\n        assert!(\n            error.contains(\"another napl gen is already running (pid 9999)\"),\n            \"unexpected message: {error}\"\n        );\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"9999\\n\");\n    }\n\n    #[test]\n    fn steals_a_lock_whose_holder_is_dead() {\n        let dir = temp_dir(\"stale\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"9999\\n\").unwrap();\n\n        acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"stolen\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n    }\n\n    #[test]\n    fn reacquires_a_lock_held_by_this_same_pid() {\n        let dir = temp_dir(\"same-pid\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"4242\\n\").unwrap();\n\n        acquire_gen_lock_with(&path, 4242, &|_| true).expect(\"reacquired\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        28,
+        30
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        15,
+        21
+      ],
+      "note": "RunOutput struct with public output/code fields"
+    },
+    {
+      "promptLines": [
+        34,
+        35
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        36,
+        39
+      ],
+      "note": "run_command signature, command+args in cwd"
+    },
+    {
+      "promptLines": [
+        35,
+        36
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        40,
+        43
+      ],
+      "note": "stdin null, stdout+stderr captured"
+    },
+    {
+      "promptLines": [
+        36,
+        38
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        45,
+        50
+      ],
+      "note": "stdout concatenated directly with stderr, lossy UTF-8"
+    },
+    {
+      "promptLines": [
+        38,
+        39
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        51,
+        51
+      ],
+      "note": "exit code or 1 when none"
+    },
+    {
+      "promptLines": [
+        39,
+        41
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        53,
+        56
+      ],
+      "note": "spawn failure: leading newline + error display, code 1"
+    },
+    {
+      "promptLines": [
+        45,
+        46
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        62,
+        66
+      ],
+      "note": "program --version with output discarded"
+    },
+    {
+      "promptLines": [
+        46,
+        47
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        67,
+        69
+      ],
+      "note": "true only if launched and exited successfully"
+    },
+    {
+      "promptLines": [
+        52,
+        53
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        94,
+        100
+      ],
+      "note": "run_agent signature, spawns claude"
+    },
+    {
+      "promptLines": [
+        54,
+        55
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        74,
+        83
+      ],
+      "note": "shared helper: three streams piped, write task to stdin, wait"
+    },
+    {
+      "promptLines": [
+        55,
+        58
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        101,
+        114
+      ],
+      "note": "fixed claude agent args then allowed_tools, cwd"
+    },
+    {
+      "promptLines": [
+        58,
+        60
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        84,
+        90
+      ],
+      "note": "lossy capture, merged output, code or 1"
+    },
+    {
+      "promptLines": [
+        59,
+        60
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        25,
+        31
+      ],
+      "note": "merge rule: stdout alone if trimmed stderr empty else stdout\\\\nstderr"
+    },
+    {
+      "promptLines": [
+        61,
+        62
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        115,
+        115
+      ],
+      "note": "spawn failure message for claude agent"
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        119,
+        120
+      ],
+      "note": "run_codex signature, spawns codex"
+    },
+    {
+      "promptLines": [
+        69,
+        71
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        121,
+        123
+      ],
+      "note": "codex exec --full-auto --model args in cwd"
+    },
+    {
+      "promptLines": [
+        70,
+        71
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        124,
+        124
+      ],
+      "note": "reuses piped runner for merge/code, maps spawn error"
+    },
+    {
+      "promptLines": [
+        71,
+        72
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        124,
+        124
+      ],
+      "note": "codex spawn failure message"
+    },
+    {
+      "promptLines": [
+        76,
+        78
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        129,
+        132
+      ],
+      "note": "run_custom signature; empty command error"
+    },
+    {
+      "promptLines": [
+        79,
+        82
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        134,
+        142
+      ],
+      "note": "temp task file named with pid and epoch nanos (0 fallback)"
+    },
+    {
+      "promptLines": [
+        82,
+        83
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        143,
+        144
+      ],
+      "note": "write task file, error message on failure"
+    },
+    {
+      "promptLines": [
+        83,
+        85
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        146,
+        150
+      ],
+      "note": "{task}/{dir} placeholder substitution with lossy paths"
+    },
+    {
+      "promptLines": [
+        85,
+        87
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        152,
+        158
+      ],
+      "note": "spawn first arg as program with rest, cwd, stdin null, streams piped"
+    },
+    {
+      "promptLines": [
+        88,
+        88
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        159,
+        159
+      ],
+      "note": "always remove temp file, ignoring error"
+    },
+    {
+      "promptLines": [
+        89,
+        90
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        162,
+        168
+      ],
+      "note": "merged output and code or 1 on success"
+    },
+    {
+      "promptLines": [
+        90,
+        92
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        169,
+        171
+      ],
+      "note": "custom agent spawn failure message with program"
+    },
+    {
+      "promptLines": [
+        96,
+        97
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        176,
+        177
+      ],
+      "note": "llm_complete signature, claude one-shot"
+    },
+    {
+      "promptLines": [
+        97,
+        98
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        178,
+        185
+      ],
+      "note": "fixed completion args"
+    },
+    {
+      "promptLines": [
+        99,
+        100
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        186,
+        188
+      ],
+      "note": "--system-prompt only when trimmed system non-empty"
+    },
+    {
+      "promptLines": [
+        100,
+        101
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        189,
+        199
+      ],
+      "note": "no cwd override, streams piped, write user to stdin, wait"
+    },
+    {
+      "promptLines": [
+        102,
+        103
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        193,
+        200
+      ],
+      "note": "spawn failure message for claude CLI"
+    },
+    {
+      "promptLines": [
+        101,
+        102
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        202,
+        204
+      ],
+      "note": "lossy stdout/stderr capture and code"
+    },
+    {
+      "promptLines": [
+        103,
+        106
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        205,
+        215
+      ],
+      "note": "non-zero exit error with trimmed stderr or no-stderr literal"
+    },
+    {
+      "promptLines": [
+        106,
+        107
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        216,
+        218
+      ],
+      "note": "empty-response error when trimmed stdout empty"
+    },
+    {
+      "promptLines": [
+        107,
+        108
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        219,
+        219
+      ],
+      "note": "returns raw untrimmed stdout"
+    },
+    {
+      "promptLines": [
+        118,
+        118
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        223,
+        225
+      ],
+      "note": "GenLock struct holding path internally"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        229,
+        233
+      ],
+      "note": "release removes lock file if present, ignoring error"
+    },
+    {
+      "promptLines": [
+        124,
+        126
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        237,
+        244
+      ],
+      "note": "is_alive via kill -0 with discarded output, success flag"
+    },
+    {
+      "promptLines": [
+        134,
+        136
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        249,
+        253
+      ],
+      "note": "acquire_gen_lock_with signature with injected pid and liveness"
+    },
+    {
+      "promptLines": [
+        137,
+        138
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        254,
+        258
+      ],
+      "note": "create parent dirs recursively when parent non-empty"
+    },
+    {
+      "promptLines": [
+        138,
+        139
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        273,
+        277
+      ],
+      "note": "exclusive create-new open of lock file"
+    },
+    {
+      "promptLines": [
+        141,
+        141
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        260,
+        268
+      ],
+      "note": "write {pid}\\n and return held GenLock"
+    },
+    {
+      "promptLines": [
+        141,
+        141
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        278,
+        278
+      ],
+      "note": "create succeeded -> hold"
+    },
+    {
+      "promptLines": [
+        142,
+        144
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        279,
+        282
+      ],
+      "note": "AlreadyExists branch: read trimmed pid, unreadable/unparseable -> none"
+    },
+    {
+      "promptLines": [
+        144,
+        148
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        283,
+        287
+      ],
+      "note": "live other holder -> contention error message with path"
+    },
+    {
+      "promptLines": [
+        150,
+        152
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        288,
+        288
+      ],
+      "note": "stale or same pid -> overwrite and steal"
+    },
+    {
+      "promptLines": [
+        153,
+        155
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        291,
+        294
+      ],
+      "note": "other I/O error -> could not acquire gen lock message"
+    },
+    {
+      "promptLines": [
+        159,
+        162
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        299,
+        302
+      ],
+      "note": "acquire_gen_lock: real pid (0 fallback), real is_alive, delegates"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        309,
+        322
+      ],
+      "note": "unique temp dir helper for tests"
+    },
+    {
+      "promptLines": [
+        169,
+        170
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        324,
+        334
+      ],
+      "note": "fresh acquire writes 4242\\n; release deletes file"
+    },
+    {
+      "promptLines": [
+        171,
+        174
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        336,
+        351
+      ],
+      "note": "live other holder refused; file left as 9999\\n"
+    },
+    {
+      "promptLines": [
+        175,
+        177
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        353,
+        361
+      ],
+      "note": "dead holder stolen; file overwritten with 4242\\n"
+    },
+    {
+      "promptLines": [
+        178,
+        179
+      ],
+      "file": "process_run/src/lib.rs",
+      "lines": [
+        363,
+        371
+      ],
+      "note": "same-pid reacquire keeps 4242\\n"
+    }
+  ],
+  "attributionYaml": "module: process_run\ntarget: rust\nentries:\n  - promptLines:\n      - 28\n      - 30\n    file: process_run/src/lib.rs\n    lines:\n      - 15\n      - 21\n    note: RunOutput struct with public output/code fields\n  - promptLines:\n      - 34\n      - 35\n    file: process_run/src/lib.rs\n    lines:\n      - 36\n      - 39\n    note: run_command signature, command+args in cwd\n  - promptLines:\n      - 35\n      - 36\n    file: process_run/src/lib.rs\n    lines:\n      - 40\n      - 43\n    note: stdin null, stdout+stderr captured\n  - promptLines:\n      - 36\n      - 38\n    file: process_run/src/lib.rs\n    lines:\n      - 45\n      - 50\n    note: stdout concatenated directly with stderr, lossy UTF-8\n  - promptLines:\n      - 38\n      - 39\n    file: process_run/src/lib.rs\n    lines:\n      - 51\n      - 51\n    note: exit code or 1 when none\n  - promptLines:\n      - 39\n      - 41\n    file: process_run/src/lib.rs\n    lines:\n      - 53\n      - 56\n    note: \"spawn failure: leading newline + error display, code 1\"\n  - promptLines:\n      - 45\n      - 46\n    file: process_run/src/lib.rs\n    lines:\n      - 62\n      - 66\n    note: program --version with output discarded\n  - promptLines:\n      - 46\n      - 47\n    file: process_run/src/lib.rs\n    lines:\n      - 67\n      - 69\n    note: true only if launched and exited successfully\n  - promptLines:\n      - 52\n      - 53\n    file: process_run/src/lib.rs\n    lines:\n      - 94\n      - 100\n    note: run_agent signature, spawns claude\n  - promptLines:\n      - 54\n      - 55\n    file: process_run/src/lib.rs\n    lines:\n      - 74\n      - 83\n    note: \"shared helper: three streams piped, write task to stdin, wait\"\n  - promptLines:\n      - 55\n      - 58\n    file: process_run/src/lib.rs\n    lines:\n      - 101\n      - 114\n    note: fixed claude agent args then allowed_tools, cwd\n  - promptLines:\n      - 58\n      - 60\n    file: process_run/src/lib.rs\n    lines:\n      - 84\n      - 90\n    note: lossy capture, merged output, code or 1\n  - promptLines:\n      - 59\n      - 60\n    file: process_run/src/lib.rs\n    lines:\n      - 25\n      - 31\n    note: \"merge rule: stdout alone if trimmed stderr empty else stdout\\\\nstderr\"\n  - promptLines:\n      - 61\n      - 62\n    file: process_run/src/lib.rs\n    lines:\n      - 115\n      - 115\n    note: spawn failure message for claude agent\n  - promptLines:\n      - 66\n      - 68\n    file: process_run/src/lib.rs\n    lines:\n      - 119\n      - 120\n    note: run_codex signature, spawns codex\n  - promptLines:\n      - 69\n      - 71\n    file: process_run/src/lib.rs\n    lines:\n      - 121\n      - 123\n    note: codex exec --full-auto --model args in cwd\n  - promptLines:\n      - 70\n      - 71\n    file: process_run/src/lib.rs\n    lines:\n      - 124\n      - 124\n    note: reuses piped runner for merge/code, maps spawn error\n  - promptLines:\n      - 71\n      - 72\n    file: process_run/src/lib.rs\n    lines:\n      - 124\n      - 124\n    note: codex spawn failure message\n  - promptLines:\n      - 76\n      - 78\n    file: process_run/src/lib.rs\n    lines:\n      - 129\n      - 132\n    note: run_custom signature; empty command error\n  - promptLines:\n      - 79\n      - 82\n    file: process_run/src/lib.rs\n    lines:\n      - 134\n      - 142\n    note: temp task file named with pid and epoch nanos (0 fallback)\n  - promptLines:\n      - 82\n      - 83\n    file: process_run/src/lib.rs\n    lines:\n      - 143\n      - 144\n    note: write task file, error message on failure\n  - promptLines:\n      - 83\n      - 85\n    file: process_run/src/lib.rs\n    lines:\n      - 146\n      - 150\n    note: \"{task}/{dir} placeholder substitution with lossy paths\"\n  - promptLines:\n      - 85\n      - 87\n    file: process_run/src/lib.rs\n    lines:\n      - 152\n      - 158\n    note: spawn first arg as program with rest, cwd, stdin null, streams piped\n  - promptLines:\n      - 88\n      - 88\n    file: process_run/src/lib.rs\n    lines:\n      - 159\n      - 159\n    note: always remove temp file, ignoring error\n  - promptLines:\n      - 89\n      - 90\n    file: process_run/src/lib.rs\n    lines:\n      - 162\n      - 168\n    note: merged output and code or 1 on success\n  - promptLines:\n      - 90\n      - 92\n    file: process_run/src/lib.rs\n    lines:\n      - 169\n      - 171\n    note: custom agent spawn failure message with program\n  - promptLines:\n      - 96\n      - 97\n    file: process_run/src/lib.rs\n    lines:\n      - 176\n      - 177\n    note: llm_complete signature, claude one-shot\n  - promptLines:\n      - 97\n      - 98\n    file: process_run/src/lib.rs\n    lines:\n      - 178\n      - 185\n    note: fixed completion args\n  - promptLines:\n      - 99\n      - 100\n    file: process_run/src/lib.rs\n    lines:\n      - 186\n      - 188\n    note: --system-prompt only when trimmed system non-empty\n  - promptLines:\n      - 100\n      - 101\n    file: process_run/src/lib.rs\n    lines:\n      - 189\n      - 199\n    note: no cwd override, streams piped, write user to stdin, wait\n  - promptLines:\n      - 102\n      - 103\n    file: process_run/src/lib.rs\n    lines:\n      - 193\n      - 200\n    note: spawn failure message for claude CLI\n  - promptLines:\n      - 101\n      - 102\n    file: process_run/src/lib.rs\n    lines:\n      - 202\n      - 204\n    note: lossy stdout/stderr capture and code\n  - promptLines:\n      - 103\n      - 106\n    file: process_run/src/lib.rs\n    lines:\n      - 205\n      - 215\n    note: non-zero exit error with trimmed stderr or no-stderr literal\n  - promptLines:\n      - 106\n      - 107\n    file: process_run/src/lib.rs\n    lines:\n      - 216\n      - 218\n    note: empty-response error when trimmed stdout empty\n  - promptLines:\n      - 107\n      - 108\n    file: process_run/src/lib.rs\n    lines:\n      - 219\n      - 219\n    note: returns raw untrimmed stdout\n  - promptLines:\n      - 118\n      - 118\n    file: process_run/src/lib.rs\n    lines:\n      - 223\n      - 225\n    note: GenLock struct holding path internally\n  - promptLines:\n      - 119\n      - 120\n    file: process_run/src/lib.rs\n    lines:\n      - 229\n      - 233\n    note: release removes lock file if present, ignoring error\n  - promptLines:\n      - 124\n      - 126\n    file: process_run/src/lib.rs\n    lines:\n      - 237\n      - 244\n    note: is_alive via kill -0 with discarded output, success flag\n  - promptLines:\n      - 134\n      - 136\n    file: process_run/src/lib.rs\n    lines:\n      - 249\n      - 253\n    note: acquire_gen_lock_with signature with injected pid and liveness\n  - promptLines:\n      - 137\n      - 138\n    file: process_run/src/lib.rs\n    lines:\n      - 254\n      - 258\n    note: create parent dirs recursively when parent non-empty\n  - promptLines:\n      - 138\n      - 139\n    file: process_run/src/lib.rs\n    lines:\n      - 273\n      - 277\n    note: exclusive create-new open of lock file\n  - promptLines:\n      - 141\n      - 141\n    file: process_run/src/lib.rs\n    lines:\n      - 260\n      - 268\n    note: write {pid}\\n and return held GenLock\n  - promptLines:\n      - 141\n      - 141\n    file: process_run/src/lib.rs\n    lines:\n      - 278\n      - 278\n    note: create succeeded -> hold\n  - promptLines:\n      - 142\n      - 144\n    file: process_run/src/lib.rs\n    lines:\n      - 279\n      - 282\n    note: \"AlreadyExists branch: read trimmed pid, unreadable/unparseable -> none\"\n  - promptLines:\n      - 144\n      - 148\n    file: process_run/src/lib.rs\n    lines:\n      - 283\n      - 287\n    note: live other holder -> contention error message with path\n  - promptLines:\n      - 150\n      - 152\n    file: process_run/src/lib.rs\n    lines:\n      - 288\n      - 288\n    note: stale or same pid -> overwrite and steal\n  - promptLines:\n      - 153\n      - 155\n    file: process_run/src/lib.rs\n    lines:\n      - 291\n      - 294\n    note: other I/O error -> could not acquire gen lock message\n  - promptLines:\n      - 159\n      - 162\n    file: process_run/src/lib.rs\n    lines:\n      - 299\n      - 302\n    note: \"acquire_gen_lock: real pid (0 fallback), real is_alive, delegates\"\n  - promptLines:\n      - 166\n      - 167\n    file: process_run/src/lib.rs\n    lines:\n      - 309\n      - 322\n    note: unique temp dir helper for tests\n  - promptLines:\n      - 169\n      - 170\n    file: process_run/src/lib.rs\n    lines:\n      - 324\n      - 334\n    note: fresh acquire writes 4242\\n; release deletes file\n  - promptLines:\n      - 171\n      - 174\n    file: process_run/src/lib.rs\n    lines:\n      - 336\n      - 351\n    note: live other holder refused; file left as 9999\\n\n  - promptLines:\n      - 175\n      - 177\n    file: process_run/src/lib.rs\n    lines:\n      - 353\n      - 361\n    note: dead holder stolen; file overwritten with 4242\\n\n  - promptLines:\n      - 178\n      - 179\n    file: process_run/src/lib.rs\n    lines:\n      - 363\n      - 371\n    note: same-pid reacquire keeps 4242\\n\n",
+  "mapl": [],
+  "maplContent": "module: process_run\ntarget: rust\nentries: []\n",
+  "maplFile": "process_run.mapl",
+  "journal": [
+    {
+      "gen": 110,
+      "timestamp": "2026-07-24T19:01:37.849Z",
+      "mode": "full",
+      "promptHash": "1e0a16690dc787abeadc7712ddd12fb423faecb58aead1abf4d27357207bdadd",
+      "files": [
+        {
+          "path": "process_run/Cargo.toml",
+          "journalPath": ".napl/src/rust/process_run/Cargo.toml",
+          "patch": "@@ -0,0 +1,7 @@\n+# GENERATED BY NAPL from process_run.napl — edit the prompt, not this file\n+[package]\n+name = \"process_run\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]"
+        },
+        {
+          "path": "process_run/src/lib.rs",
+          "journalPath": ".napl/src/rust/process_run/src/lib.rs",
+          "patch": "@@ -0,0 +1,372 @@\n+//! Subprocess orchestration and the gen lock.\n+//!\n+//! This module is the CLI's subprocess seam: it spawns the coding agent and the\n+//! LLM client, runs the target's test command, probes that a program exists on\n+//! `PATH`, and holds the single-writer gen lock file. Every function shells out\n+//! to a real binary or touches the real filesystem, so it is an I/O shell, not a\n+//! pure module. It depends on nothing but the Rust standard library.\n+\n+use std::fs;\n+use std::io::Write;\n+use std::path::{Path, PathBuf};\n+use std::process::{Command, Stdio};\n+use std::time::{SystemTime, UNIX_EPOCH};\n+\n+/// The uniform result of running the coding agent or a command.\n+pub struct RunOutput {\n+    /// The captured process text.\n+    pub output: String,\n+    /// The process exit code.\n+    pub code: i32,\n+}\n+\n+/// Merge the two captured streams the way the agent runners do: stdout alone\n+/// when the trimmed stderr is empty, otherwise stdout, a newline, then stderr.\n+fn merge_streams(stdout: &str, stderr: &str) -> String {\n+    if stderr.trim().is_empty() {\n+        stdout.to_string()\n+    } else {\n+        format!(\"{stdout}\\n{stderr}\")\n+    }\n+}\n+\n+/// Run `command` with `args` in directory `cwd`, with stdin connected to null\n+/// and stdout+stderr captured. The output is stdout immediately followed by\n+/// stderr, with no separator between them.\n+pub fn run_command(command: &str, args: &[String], cwd: &Path) -> RunOutput {\n+    let spawned = Command::new(command)\n+        .args(args)\n+        .current_dir(cwd)\n+        .stdin(Stdio::null())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .output();\n+    match spawned {\n+        Ok(out) => RunOutput {\n+            output: format!(\n+                \"{}{}\",\n+                String::from_utf8_lossy(&out.stdout),\n+                String::from_utf8_lossy(&out.stderr)\n+            ),\n+            code: out.status.code().unwrap_or(1),\n+        },\n+        Err(error) => RunOutput {\n+            output: format!(\"\\n{error}\"),\n+            code: 1,\n+        },\n+    }\n+}\n+\n+/// Run `program --version` with its output discarded and report whether it\n+/// launched and exited successfully.\n+pub fn program_available(program: &str) -> bool {\n+    Command::new(program)\n+        .arg(\"--version\")\n+        .stdout(Stdio::null())\n+        .stderr(Stdio::null())\n+        .status()\n+        .map(|status| status.success())\n+        .unwrap_or(false)\n+}\n+\n+/// Spawn `command` with the three streams piped, write `task` to its stdin, wait\n+/// for it to finish, and merge the captured streams.\n+fn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {\n+    let mut child = command\n+        .stdin(Stdio::piped())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .spawn()?;\n+    if let Some(mut stdin) = child.stdin.take() {\n+        let _ = stdin.write_all(task.as_bytes());\n+    }\n+    let out = child.wait_with_output()?;\n+    Ok(RunOutput {\n+        output: merge_streams(\n+            &String::from_utf8_lossy(&out.stdout),\n+            &String::from_utf8_lossy(&out.stderr),\n+        ),\n+        code: out.status.code().unwrap_or(1),\n+    })\n+}\n+\n+/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin.\n+pub fn run_agent(\n+    task: &str,\n+    cwd: &Path,\n+    model: &str,\n+    allowed_tools: &[String],\n+) -> Result<RunOutput, String> {\n+    let mut command = Command::new(\"claude\");\n+    command\n+        .args([\n+            \"-p\",\n+            \"--output-format\",\n+            \"text\",\n+            \"--model\",\n+            model,\n+            \"--no-session-persistence\",\n+            \"--permission-mode\",\n+            \"acceptEdits\",\n+            \"--allowedTools\",\n+        ])\n+        .args(allowed_tools)\n+        .current_dir(cwd);\n+    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"claude\\\" agent: {e}\"))\n+}\n+\n+/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin.\n+pub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<RunOutput, String> {\n+    let mut command = Command::new(\"codex\");\n+    command\n+        .args([\"exec\", \"--full-auto\", \"--model\", model])\n+        .current_dir(cwd);\n+    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"codex\\\" agent: {e}\"))\n+}\n+\n+/// Run a user-supplied agent command template. `{task}` is replaced with the\n+/// path of a temporary file holding `task`, and `{dir}` with `cwd`.\n+pub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutput, String> {\n+    let Some((program_template, arg_templates)) = command.split_first() else {\n+        return Err(\"the custom agent command is empty\".to_string());\n+    };\n+\n+    let nanos = SystemTime::now()\n+        .duration_since(UNIX_EPOCH)\n+        .map(|elapsed| elapsed.as_nanos())\n+        .unwrap_or(0);\n+    let task_file = std::env::temp_dir().join(format!(\n+        \"napl-agent-task-{}-{}.txt\",\n+        std::process::id(),\n+        nanos\n+    ));\n+    fs::write(&task_file, task)\n+        .map_err(|e| format!(\"could not write the custom agent task file: {e}\"))?;\n+\n+    let task_path = task_file.to_string_lossy().to_string();\n+    let dir_path = cwd.to_string_lossy().to_string();\n+    let substitute = |arg: &String| arg.replace(\"{task}\", &task_path).replace(\"{dir}\", &dir_path);\n+    let program = substitute(program_template);\n+    let args: Vec<String> = arg_templates.iter().map(substitute).collect();\n+\n+    let spawned = Command::new(&program)\n+        .args(&args)\n+        .current_dir(cwd)\n+        .stdin(Stdio::null())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .output();\n+    let _ = fs::remove_file(&task_file);\n+\n+    match spawned {\n+        Ok(out) => Ok(RunOutput {\n+            output: merge_streams(\n+                &String::from_utf8_lossy(&out.stdout),\n+                &String::from_utf8_lossy(&out.stderr),\n+            ),\n+            code: out.status.code().unwrap_or(1),\n+        }),\n+        Err(error) => Err(format!(\n+            \"failed to spawn the custom agent \\\"{program}\\\": {error}\"\n+        )),\n+    }\n+}\n+\n+/// Run the `claude` CLI as a one-shot completion and return its raw stdout.\n+pub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, String> {\n+    let mut command = Command::new(\"claude\");\n+    command.args([\n+        \"-p\",\n+        \"--output-format\",\n+        \"text\",\n+        \"--model\",\n+        model,\n+        \"--no-session-persistence\",\n+    ]);\n+    if !system.trim().is_empty() {\n+        command.args([\"--system-prompt\", system]);\n+    }\n+    let mut child = command\n+        .stdin(Stdio::piped())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .spawn()\n+        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n+    if let Some(mut stdin) = child.stdin.take() {\n+        let _ = stdin.write_all(user.as_bytes());\n+    }\n+    let out = child\n+        .wait_with_output()\n+        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n+\n+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();\n+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();\n+    let code = out.status.code().unwrap_or(1);\n+    if code != 0 {\n+        let detail = stderr.trim();\n+        let detail = if detail.is_empty() {\n+            \"the claude CLI produced no stderr output\"\n+        } else {\n+            detail\n+        };\n+        return Err(format!(\n+            \"the \\\"claude\\\" CLI exited with code {code}: {detail}\"\n+        ));\n+    }\n+    if stdout.trim().is_empty() {\n+        return Err(\"the \\\"claude\\\" CLI returned an empty response\".to_string());\n+    }\n+    Ok(stdout)\n+}\n+\n+/// A held gen lock: the CLI's single-writer guard.\n+pub struct GenLock {\n+    path: PathBuf,\n+}\n+\n+impl GenLock {\n+    /// Remove the lock file if it still exists, ignoring any error.\n+    pub fn release(&self) {\n+        if self.path.exists() {\n+            let _ = fs::remove_file(&self.path);\n+        }\n+    }\n+}\n+\n+/// Report whether a process with the given id is alive, via `kill -0 {pid}`.\n+pub fn is_alive(pid: i32) -> bool {\n+    Command::new(\"kill\")\n+        .args([\"-0\", &pid.to_string()])\n+        .stdout(Stdio::null())\n+        .stderr(Stdio::null())\n+        .status()\n+        .map(|status| status.success())\n+        .unwrap_or(false)\n+}\n+\n+/// Acquire the gen lock atomically, with the process id and the liveness check\n+/// injected so tests are deterministic.\n+pub fn acquire_gen_lock_with(\n+    lock_path: &Path,\n+    pid: i32,\n+    is_alive: &dyn Fn(i32) -> bool,\n+) -> Result<GenLock, String> {\n+    if let Some(parent) = lock_path.parent() {\n+        if !parent.as_os_str().is_empty() {\n+            let _ = fs::create_dir_all(parent);\n+        }\n+    }\n+\n+    let held = |lock: GenLock| -> Result<GenLock, String> {\n+        fs::write(&lock.path, format!(\"{pid}\\n\")).map_err(|e| {\n+            format!(\n+                \"could not acquire gen lock at {}: {e}\",\n+                lock.path.to_string_lossy()\n+            )\n+        })?;\n+        Ok(lock)\n+    };\n+\n+    let lock = GenLock {\n+        path: lock_path.to_path_buf(),\n+    };\n+    match fs::OpenOptions::new()\n+        .write(true)\n+        .create_new(true)\n+        .open(lock_path)\n+    {\n+        Ok(_) => held(lock),\n+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {\n+            let holder = fs::read_to_string(lock_path)\n+                .ok()\n+                .and_then(|text| text.trim().parse::<i32>().ok());\n+            match holder {\n+                Some(other) if other != pid && is_alive(other) => Err(format!(\n+                    \"another napl gen is already running (pid {other}); the lock {} is held. Wait for it to finish or remove the lock if the process is gone.\",\n+                    lock_path.to_string_lossy()\n+                )),\n+                _ => held(lock),\n+            }\n+        }\n+        Err(error) => Err(format!(\n+            \"could not acquire gen lock at {}: {error}\",\n+            lock_path.to_string_lossy()\n+        )),\n+    }\n+}\n+\n+/// Acquire the gen lock with the real process id and the real liveness probe.\n+pub fn acquire_gen_lock(lock_path: &Path) -> Result<GenLock, String> {\n+    let pid = i32::try_from(std::process::id()).unwrap_or(0);\n+    acquire_gen_lock_with(lock_path, pid, &is_alive)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::sync::atomic::{AtomicU32, Ordering};\n+\n+    fn temp_dir(label: &str) -> PathBuf {\n+        static COUNTER: AtomicU32 = AtomicU32::new(0);\n+        let nanos = SystemTime::now()\n+            .duration_since(UNIX_EPOCH)\n+            .map(|elapsed| elapsed.as_nanos())\n+            .unwrap_or(0);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"process-run-test-{label}-{}-{nanos}-{}\",\n+            std::process::id(),\n+            COUNTER.fetch_add(1, Ordering::SeqCst)\n+        ));\n+        fs::create_dir_all(&dir).expect(\"temp dir\");\n+        dir\n+    }\n+\n+    #[test]\n+    fn acquires_a_fresh_lock_and_releases_it() {\n+        let dir = temp_dir(\"fresh\");\n+        let path = dir.join(\"nested\").join(\"gen.lock\");\n+\n+        let lock = acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"acquired\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+\n+        lock.release();\n+        assert!(!path.exists());\n+    }\n+\n+    #[test]\n+    fn refuses_a_lock_held_by_a_live_other_process() {\n+        let dir = temp_dir(\"live\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"9999\\n\").unwrap();\n+\n+        let error = match acquire_gen_lock_with(&path, 4242, &|_| true) {\n+            Ok(_) => panic!(\"expected the contended lock to be refused\"),\n+            Err(error) => error,\n+        };\n+        assert!(\n+            error.contains(\"another napl gen is already running (pid 9999)\"),\n+            \"unexpected message: {error}\"\n+        );\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"9999\\n\");\n+    }\n+\n+    #[test]\n+    fn steals_a_lock_whose_holder_is_dead() {\n+        let dir = temp_dir(\"stale\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"9999\\n\").unwrap();\n+\n+        acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"stolen\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+    }\n+\n+    #[test]\n+    fn reacquires_a_lock_held_by_this_same_pid() {\n+        let dir = temp_dir(\"same-pid\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"4242\\n\").unwrap();\n+\n+        acquire_gen_lock_with(&path, 4242, &|_| true).expect(\"reacquired\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+    }\n+}"
+        }
+      ]
+    }
+  ],
+  "lock": [
+    {
+      "path": "process_run/Cargo.toml",
+      "hash": "b4d4918161e495327edae7430fdad78c0f00176c4c35a75a9fb0d6cd6aaeed80"
+    },
+    {
+      "path": "process_run/src/lib.rs",
+      "hash": "91130ae3ef81289d9f2a7f060b051084a186e314195ff924f1a23eab34a28733"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → process_run",
+    "files": {
+      "process_run.napl": "---\nmodule: process_run\ndeps: []\ntargets: [rust]\ntests: []\n---\n# Subprocess orchestration and the gen lock\n\nThis module is the CLI's subprocess seam: it spawns the coding agent and the LLM\nclient, runs the target's test command, probes that a program exists on `PATH`,\nand holds the single-writer gen lock file. Every function shells out to a real\nbinary or touches the real filesystem, so it is an **I/O shell**, not a pure\nmodule — it declares no given/expect corpus. Its behavior is pinned end-to-end by\nthe conformance suite (which puts deterministic stub binaries on `PATH`) and by\nits own lock-file round-trip tests. It depends on nothing but the Rust standard\nlibrary.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact human-facing message; the CLI shell that wraps this module maps that string\ninto its own error type unchanged, so the message bytes below are load-bearing and\nmust be reproduced verbatim.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `process_run/`: `process_run/Cargo.toml` (package\nname `process_run`) and `process_run/src/lib.rs`. Touch nothing outside\n`process_run/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies — the standard library is sufficient.\n\n## `RunOutput`\n\nA public struct with two public fields: `output: String` (the captured process\ntext) and `code: i32` (the process exit code). It is the uniform result of\nrunning the coding agent or a command.\n\n## `run_command(command, args, cwd)`\n\n`run_command(command: &str, args: &[String], cwd: &std::path::Path) -> RunOutput`:\nrun `command` with `args` in directory `cwd`, with stdin connected to null and\nstdout+stderr captured. On success, the `output` is stdout **immediately followed\nby** stderr (the two lossy-UTF-8 streams concatenated with no separator between\nthem), and `code` is the process exit code, or `1` if the process reported no\ncode. If the process could not be spawned at all, return `RunOutput { output:\nformat!(\"\\n{error}\"), code: 1 }` (a leading newline then the spawn error's\ndisplay).\n\n## `program_available(program)`\n\n`program_available(program: &str) -> bool`: run `program --version` with stdout\nand stderr discarded and return whether it launched and exited successfully. Any\nspawn failure or non-success exit is `false`. This is the probe the shell uses to\ncheck that a required CLI is installed.\n\n## `run_agent(task, cwd, model, allowed_tools)`\n\n`run_agent(task: &str, cwd: &std::path::Path, model: &str, allowed_tools:\n&[String]) -> Result<RunOutput, String>`: run the `claude` CLI as a coding agent.\nSpawn `claude` in `cwd` with stdin, stdout and stderr piped, write `task` to its\nstdin, and wait for it to finish. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`,\n`--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of\n`allowed_tools` appended in order. Capture stdout and stderr as lossy UTF-8. The\n`output` is stdout when the trimmed stderr is empty, otherwise `{stdout}\\n{stderr}`\n(stdout, a newline, then stderr). The `code` is the exit code or `1` if none. If\nthe process cannot be spawned, return the error string `failed to spawn the\n\"claude\" agent: {e}` where `{e}` is the spawn error's display.\n\n## `run_codex(task, cwd, model)`\n\n`run_codex(task: &str, cwd: &std::path::Path, model: &str) -> Result<RunOutput,\nString>`: run the `codex` CLI in headless mode. Spawn `codex` in `cwd` with the\nthree streams piped, write `task` to stdin, wait, and capture as above. The\narguments are, in order: `exec`, `--full-auto`, `--model`, `{model}`. The\n`output`/`code` are combined exactly as in `run_agent` (stdout alone when trimmed\nstderr is empty, else `{stdout}\\n{stderr}`; code or `1`). On spawn failure return\n`failed to spawn the \"codex\" agent: {e}`.\n\n## `run_custom(task, cwd, command)`\n\n`run_custom(task: &str, cwd: &std::path::Path, command: &[String]) ->\nResult<RunOutput, String>`: run a user-supplied agent command template. If\n`command` is empty, return the error string `the custom agent command is empty`.\nOtherwise write `task` to a fresh temporary file named\n`napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is\nthe current process id and `{nanos}` is the current time in nanoseconds since the\nUnix epoch (0 if the clock is before the epoch). If that write fails, return\n`could not write the custom agent task file: {e}`. Then substitute placeholders in\nevery argument of `command`: replace `{task}` with the temp file's path and\n`{dir}` with `cwd`'s path (both as lossy-UTF-8 strings). Spawn the first\nsubstituted argument as the program with the remaining substituted arguments, in\n`cwd`, with stdin null and stdout+stderr piped, and collect its output. Always\nremove the temporary task file afterward (ignore any removal error). On success,\nthe `output` is the merged streams (stdout alone when trimmed stderr is empty,\nelse `{stdout}\\n{stderr}`) and `code` is the exit code or `1`. On spawn failure\nreturn `failed to spawn the custom agent \"{program}\": {error}` where `{program}`\nis the first substituted argument.\n\n## `llm_complete(model, system, user)`\n\n`llm_complete(model: &str, system: &str, user: &str) -> Result<String, String>`:\nrun the `claude` CLI as a one-shot completion. The arguments are, in order: `-p`,\n`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`; and\nthen, **only if** the trimmed `system` prompt is non-empty, `--system-prompt`\nfollowed by `{system}`. Spawn `claude` with no working-directory override, stdin,\nstdout and stderr piped, write `user` to stdin, and wait. Capture stdout and\nstderr as lossy UTF-8. If the process cannot be spawned, return `failed to spawn\nthe \"claude\" CLI: {e}`. If the exit code is non-zero, return `the \"claude\" CLI\nexited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the\nliteral `the claude CLI produced no stderr output` when the trimmed stderr is\nempty. If the exit code is zero but the trimmed stdout is empty, return `the\n\"claude\" CLI returned an empty response`. Otherwise return the raw (untrimmed)\nstdout.\n\n## The gen lock\n\nThe gen lock is a single file whose contents are the holder's process id followed\nby a newline (`{pid}\\n`). It is the CLI's single-writer guard: only one `napl\ngen` may run at a time against a working directory.\n\n### `GenLock`\n\nA public struct representing a held lock. It carries the lock file's path\ninternally. Its one public method, `release(&self)`, removes the lock file if it\nstill exists (ignoring any error).\n\n### `is_alive(pid)`\n\n`is_alive(pid: i32) -> bool`: return whether a process with the given id is\nalive, by running `kill -0 {pid}` with output discarded and reporting whether that\ncommand launched and exited successfully. This is the liveness probe used to\ndecide whether a lock held by another pid is stale. (There is no observable\nscenario that spawns `kill` against a chosen live/dead pid directly — its contract\nis pinned only transitively through lock contention — so reproduce this exact\n`kill -0` probe rather than inventing a different liveness mechanism.)\n\n### `acquire_gen_lock_with(lock_path, pid, is_alive)`\n\n`acquire_gen_lock_with(lock_path: &std::path::Path, pid: i32, is_alive: &dyn\nFn(i32) -> bool) -> Result<GenLock, String>`: acquire the lock atomically, with\nthe process id and the liveness check injected (so tests are deterministic).\nFirst ensure the parent directory of `lock_path` exists (recursively create it and\nall ancestors when the parent component is non-empty). Then try to create the\nlock file **exclusively** (create-new, failing if it already exists):\n\n- If the create succeeds, write `{pid}\\n` to it and return the held `GenLock`.\n- If the create fails because the file already exists, read the currently held pid\n  from the file (its trimmed contents parsed as an `i32`; treat an unreadable or\n  unparseable file as no held pid). If a held pid was read, it differs from `pid`,\n  **and** `is_alive(held)` is true, the lock is held by a live other process —\n  return the error string:\n\n      another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.\n\n  where `{path}` is `lock_path`'s lossy-UTF-8 string. Otherwise the lock is stale\n  (no live holder, or held by this same pid): overwrite it with `{pid}\\n` and\n  return the held `GenLock` (the lock is stolen).\n- If the create fails for any other reason, return `could not acquire gen lock at\n  {path}: {error}` where `{path}` is `lock_path`'s lossy string and `{error}` is\n  the I/O error's display.\n\n### `acquire_gen_lock(lock_path)`\n\n`acquire_gen_lock(lock_path: &std::path::Path) -> Result<GenLock, String>`:\nacquire the lock with the real process id and the real `is_alive` probe. The pid\nis the current process id converted to `i32`, or `0` if it does not fit. Delegate\nto `acquire_gen_lock_with`.\n\n## Lock round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory,\nusing an injected liveness closure:\n\n- Acquiring at a fresh path with a dead-holder closure creates the file with\n  contents `4242\\n`, and after `release()` the file no longer exists.\n- When the file already holds a **live** other pid (`9999\\n`, liveness closure\n  returns true), acquiring with pid `4242` returns an `Err` whose message contains\n  `another napl gen is already running (pid 9999)`, and the lock file is left\n  untouched (`9999\\n`).\n- When the file holds a pid whose holder is **dead** (`9999\\n`, liveness closure\n  returns false), acquiring with pid `4242` succeeds and overwrites the file with\n  `4242\\n`.\n- When the file already holds this same pid (`4242\\n`, liveness closure returns\n  true), acquiring with pid `4242` succeeds and the file stays `4242\\n`.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → process_run"
+      },
+      {
+        "type": "diff",
+        "path": "process_run/Cargo.toml",
+        "patch": "@@ -0,0 +1,7 @@\n+# GENERATED BY NAPL from process_run.napl — edit the prompt, not this file\n+[package]\n+name = \"process_run\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]"
+      },
+      {
+        "type": "file-edit",
+        "path": "process_run/Cargo.toml",
+        "content": "# GENERATED BY NAPL from process_run.napl — edit the prompt, not this file\n[package]\nname = \"process_run\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+      },
+      {
+        "type": "diff",
+        "path": "process_run/src/lib.rs",
+        "patch": "@@ -0,0 +1,372 @@\n+//! Subprocess orchestration and the gen lock.\n+//!\n+//! This module is the CLI's subprocess seam: it spawns the coding agent and the\n+//! LLM client, runs the target's test command, probes that a program exists on\n+//! `PATH`, and holds the single-writer gen lock file. Every function shells out\n+//! to a real binary or touches the real filesystem, so it is an I/O shell, not a\n+//! pure module. It depends on nothing but the Rust standard library.\n+\n+use std::fs;\n+use std::io::Write;\n+use std::path::{Path, PathBuf};\n+use std::process::{Command, Stdio};\n+use std::time::{SystemTime, UNIX_EPOCH};\n+\n+/// The uniform result of running the coding agent or a command.\n+pub struct RunOutput {\n+    /// The captured process text.\n+    pub output: String,\n+    /// The process exit code.\n+    pub code: i32,\n+}\n+\n+/// Merge the two captured streams the way the agent runners do: stdout alone\n+/// when the trimmed stderr is empty, otherwise stdout, a newline, then stderr.\n+fn merge_streams(stdout: &str, stderr: &str) -> String {\n+    if stderr.trim().is_empty() {\n+        stdout.to_string()\n+    } else {\n+        format!(\"{stdout}\\n{stderr}\")\n+    }\n+}\n+\n+/// Run `command` with `args` in directory `cwd`, with stdin connected to null\n+/// and stdout+stderr captured. The output is stdout immediately followed by\n+/// stderr, with no separator between them.\n+pub fn run_command(command: &str, args: &[String], cwd: &Path) -> RunOutput {\n+    let spawned = Command::new(command)\n+        .args(args)\n+        .current_dir(cwd)\n+        .stdin(Stdio::null())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .output();\n+    match spawned {\n+        Ok(out) => RunOutput {\n+            output: format!(\n+                \"{}{}\",\n+                String::from_utf8_lossy(&out.stdout),\n+                String::from_utf8_lossy(&out.stderr)\n+            ),\n+            code: out.status.code().unwrap_or(1),\n+        },\n+        Err(error) => RunOutput {\n+            output: format!(\"\\n{error}\"),\n+            code: 1,\n+        },\n+    }\n+}\n+\n+/// Run `program --version` with its output discarded and report whether it\n+/// launched and exited successfully.\n+pub fn program_available(program: &str) -> bool {\n+    Command::new(program)\n+        .arg(\"--version\")\n+        .stdout(Stdio::null())\n+        .stderr(Stdio::null())\n+        .status()\n+        .map(|status| status.success())\n+        .unwrap_or(false)\n+}\n+\n+/// Spawn `command` with the three streams piped, write `task` to its stdin, wait\n+/// for it to finish, and merge the captured streams.\n+fn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {\n+    let mut child = command\n+        .stdin(Stdio::piped())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .spawn()?;\n+    if let Some(mut stdin) = child.stdin.take() {\n+        let _ = stdin.write_all(task.as_bytes());\n+    }\n+    let out = child.wait_with_output()?;\n+    Ok(RunOutput {\n+        output: merge_streams(\n+            &String::from_utf8_lossy(&out.stdout),\n+            &String::from_utf8_lossy(&out.stderr),\n+        ),\n+        code: out.status.code().unwrap_or(1),\n+    })\n+}\n+\n+/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin.\n+pub fn run_agent(\n+    task: &str,\n+    cwd: &Path,\n+    model: &str,\n+    allowed_tools: &[String],\n+) -> Result<RunOutput, String> {\n+    let mut command = Command::new(\"claude\");\n+    command\n+        .args([\n+            \"-p\",\n+            \"--output-format\",\n+            \"text\",\n+            \"--model\",\n+            model,\n+            \"--no-session-persistence\",\n+            \"--permission-mode\",\n+            \"acceptEdits\",\n+            \"--allowedTools\",\n+        ])\n+        .args(allowed_tools)\n+        .current_dir(cwd);\n+    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"claude\\\" agent: {e}\"))\n+}\n+\n+/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin.\n+pub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<RunOutput, String> {\n+    let mut command = Command::new(\"codex\");\n+    command\n+        .args([\"exec\", \"--full-auto\", \"--model\", model])\n+        .current_dir(cwd);\n+    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"codex\\\" agent: {e}\"))\n+}\n+\n+/// Run a user-supplied agent command template. `{task}` is replaced with the\n+/// path of a temporary file holding `task`, and `{dir}` with `cwd`.\n+pub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutput, String> {\n+    let Some((program_template, arg_templates)) = command.split_first() else {\n+        return Err(\"the custom agent command is empty\".to_string());\n+    };\n+\n+    let nanos = SystemTime::now()\n+        .duration_since(UNIX_EPOCH)\n+        .map(|elapsed| elapsed.as_nanos())\n+        .unwrap_or(0);\n+    let task_file = std::env::temp_dir().join(format!(\n+        \"napl-agent-task-{}-{}.txt\",\n+        std::process::id(),\n+        nanos\n+    ));\n+    fs::write(&task_file, task)\n+        .map_err(|e| format!(\"could not write the custom agent task file: {e}\"))?;\n+\n+    let task_path = task_file.to_string_lossy().to_string();\n+    let dir_path = cwd.to_string_lossy().to_string();\n+    let substitute = |arg: &String| arg.replace(\"{task}\", &task_path).replace(\"{dir}\", &dir_path);\n+    let program = substitute(program_template);\n+    let args: Vec<String> = arg_templates.iter().map(substitute).collect();\n+\n+    let spawned = Command::new(&program)\n+        .args(&args)\n+        .current_dir(cwd)\n+        .stdin(Stdio::null())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .output();\n+    let _ = fs::remove_file(&task_file);\n+\n+    match spawned {\n+        Ok(out) => Ok(RunOutput {\n+            output: merge_streams(\n+                &String::from_utf8_lossy(&out.stdout),\n+                &String::from_utf8_lossy(&out.stderr),\n+            ),\n+            code: out.status.code().unwrap_or(1),\n+        }),\n+        Err(error) => Err(format!(\n+            \"failed to spawn the custom agent \\\"{program}\\\": {error}\"\n+        )),\n+    }\n+}\n+\n+/// Run the `claude` CLI as a one-shot completion and return its raw stdout.\n+pub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, String> {\n+    let mut command = Command::new(\"claude\");\n+    command.args([\n+        \"-p\",\n+        \"--output-format\",\n+        \"text\",\n+        \"--model\",\n+        model,\n+        \"--no-session-persistence\",\n+    ]);\n+    if !system.trim().is_empty() {\n+        command.args([\"--system-prompt\", system]);\n+    }\n+    let mut child = command\n+        .stdin(Stdio::piped())\n+        .stdout(Stdio::piped())\n+        .stderr(Stdio::piped())\n+        .spawn()\n+        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n+    if let Some(mut stdin) = child.stdin.take() {\n+        let _ = stdin.write_all(user.as_bytes());\n+    }\n+    let out = child\n+        .wait_with_output()\n+        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n+\n+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();\n+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();\n+    let code = out.status.code().unwrap_or(1);\n+    if code != 0 {\n+        let detail = stderr.trim();\n+        let detail = if detail.is_empty() {\n+            \"the claude CLI produced no stderr output\"\n+        } else {\n+            detail\n+        };\n+        return Err(format!(\n+            \"the \\\"claude\\\" CLI exited with code {code}: {detail}\"\n+        ));\n+    }\n+    if stdout.trim().is_empty() {\n+        return Err(\"the \\\"claude\\\" CLI returned an empty response\".to_string());\n+    }\n+    Ok(stdout)\n+}\n+\n+/// A held gen lock: the CLI's single-writer guard.\n+pub struct GenLock {\n+    path: PathBuf,\n+}\n+\n+impl GenLock {\n+    /// Remove the lock file if it still exists, ignoring any error.\n+    pub fn release(&self) {\n+        if self.path.exists() {\n+            let _ = fs::remove_file(&self.path);\n+        }\n+    }\n+}\n+\n+/// Report whether a process with the given id is alive, via `kill -0 {pid}`.\n+pub fn is_alive(pid: i32) -> bool {\n+    Command::new(\"kill\")\n+        .args([\"-0\", &pid.to_string()])\n+        .stdout(Stdio::null())\n+        .stderr(Stdio::null())\n+        .status()\n+        .map(|status| status.success())\n+        .unwrap_or(false)\n+}\n+\n+/// Acquire the gen lock atomically, with the process id and the liveness check\n+/// injected so tests are deterministic.\n+pub fn acquire_gen_lock_with(\n+    lock_path: &Path,\n+    pid: i32,\n+    is_alive: &dyn Fn(i32) -> bool,\n+) -> Result<GenLock, String> {\n+    if let Some(parent) = lock_path.parent() {\n+        if !parent.as_os_str().is_empty() {\n+            let _ = fs::create_dir_all(parent);\n+        }\n+    }\n+\n+    let held = |lock: GenLock| -> Result<GenLock, String> {\n+        fs::write(&lock.path, format!(\"{pid}\\n\")).map_err(|e| {\n+            format!(\n+                \"could not acquire gen lock at {}: {e}\",\n+                lock.path.to_string_lossy()\n+            )\n+        })?;\n+        Ok(lock)\n+    };\n+\n+    let lock = GenLock {\n+        path: lock_path.to_path_buf(),\n+    };\n+    match fs::OpenOptions::new()\n+        .write(true)\n+        .create_new(true)\n+        .open(lock_path)\n+    {\n+        Ok(_) => held(lock),\n+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {\n+            let holder = fs::read_to_string(lock_path)\n+                .ok()\n+                .and_then(|text| text.trim().parse::<i32>().ok());\n+            match holder {\n+                Some(other) if other != pid && is_alive(other) => Err(format!(\n+                    \"another napl gen is already running (pid {other}); the lock {} is held. Wait for it to finish or remove the lock if the process is gone.\",\n+                    lock_path.to_string_lossy()\n+                )),\n+                _ => held(lock),\n+            }\n+        }\n+        Err(error) => Err(format!(\n+            \"could not acquire gen lock at {}: {error}\",\n+            lock_path.to_string_lossy()\n+        )),\n+    }\n+}\n+\n+/// Acquire the gen lock with the real process id and the real liveness probe.\n+pub fn acquire_gen_lock(lock_path: &Path) -> Result<GenLock, String> {\n+    let pid = i32::try_from(std::process::id()).unwrap_or(0);\n+    acquire_gen_lock_with(lock_path, pid, &is_alive)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::sync::atomic::{AtomicU32, Ordering};\n+\n+    fn temp_dir(label: &str) -> PathBuf {\n+        static COUNTER: AtomicU32 = AtomicU32::new(0);\n+        let nanos = SystemTime::now()\n+            .duration_since(UNIX_EPOCH)\n+            .map(|elapsed| elapsed.as_nanos())\n+            .unwrap_or(0);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"process-run-test-{label}-{}-{nanos}-{}\",\n+            std::process::id(),\n+            COUNTER.fetch_add(1, Ordering::SeqCst)\n+        ));\n+        fs::create_dir_all(&dir).expect(\"temp dir\");\n+        dir\n+    }\n+\n+    #[test]\n+    fn acquires_a_fresh_lock_and_releases_it() {\n+        let dir = temp_dir(\"fresh\");\n+        let path = dir.join(\"nested\").join(\"gen.lock\");\n+\n+        let lock = acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"acquired\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+\n+        lock.release();\n+        assert!(!path.exists());\n+    }\n+\n+    #[test]\n+    fn refuses_a_lock_held_by_a_live_other_process() {\n+        let dir = temp_dir(\"live\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"9999\\n\").unwrap();\n+\n+        let error = match acquire_gen_lock_with(&path, 4242, &|_| true) {\n+            Ok(_) => panic!(\"expected the contended lock to be refused\"),\n+            Err(error) => error,\n+        };\n+        assert!(\n+            error.contains(\"another napl gen is already running (pid 9999)\"),\n+            \"unexpected message: {error}\"\n+        );\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"9999\\n\");\n+    }\n+\n+    #[test]\n+    fn steals_a_lock_whose_holder_is_dead() {\n+        let dir = temp_dir(\"stale\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"9999\\n\").unwrap();\n+\n+        acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"stolen\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+    }\n+\n+    #[test]\n+    fn reacquires_a_lock_held_by_this_same_pid() {\n+        let dir = temp_dir(\"same-pid\");\n+        let path = dir.join(\"gen.lock\");\n+        fs::write(&path, \"4242\\n\").unwrap();\n+\n+        acquire_gen_lock_with(&path, 4242, &|_| true).expect(\"reacquired\");\n+        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "process_run/src/lib.rs",
+        "content": "//! Subprocess orchestration and the gen lock.\n//!\n//! This module is the CLI's subprocess seam: it spawns the coding agent and the\n//! LLM client, runs the target's test command, probes that a program exists on\n//! `PATH`, and holds the single-writer gen lock file. Every function shells out\n//! to a real binary or touches the real filesystem, so it is an I/O shell, not a\n//! pure module. It depends on nothing but the Rust standard library.\n\nuse std::fs;\nuse std::io::Write;\nuse std::path::{Path, PathBuf};\nuse std::process::{Command, Stdio};\nuse std::time::{SystemTime, UNIX_EPOCH};\n\n/// The uniform result of running the coding agent or a command.\npub struct RunOutput {\n    /// The captured process text.\n    pub output: String,\n    /// The process exit code.\n    pub code: i32,\n}\n\n/// Merge the two captured streams the way the agent runners do: stdout alone\n/// when the trimmed stderr is empty, otherwise stdout, a newline, then stderr.\nfn merge_streams(stdout: &str, stderr: &str) -> String {\n    if stderr.trim().is_empty() {\n        stdout.to_string()\n    } else {\n        format!(\"{stdout}\\n{stderr}\")\n    }\n}\n\n/// Run `command` with `args` in directory `cwd`, with stdin connected to null\n/// and stdout+stderr captured. The output is stdout immediately followed by\n/// stderr, with no separator between them.\npub fn run_command(command: &str, args: &[String], cwd: &Path) -> RunOutput {\n    let spawned = Command::new(command)\n        .args(args)\n        .current_dir(cwd)\n        .stdin(Stdio::null())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .output();\n    match spawned {\n        Ok(out) => RunOutput {\n            output: format!(\n                \"{}{}\",\n                String::from_utf8_lossy(&out.stdout),\n                String::from_utf8_lossy(&out.stderr)\n            ),\n            code: out.status.code().unwrap_or(1),\n        },\n        Err(error) => RunOutput {\n            output: format!(\"\\n{error}\"),\n            code: 1,\n        },\n    }\n}\n\n/// Run `program --version` with its output discarded and report whether it\n/// launched and exited successfully.\npub fn program_available(program: &str) -> bool {\n    Command::new(program)\n        .arg(\"--version\")\n        .stdout(Stdio::null())\n        .stderr(Stdio::null())\n        .status()\n        .map(|status| status.success())\n        .unwrap_or(false)\n}\n\n/// Spawn `command` with the three streams piped, write `task` to its stdin, wait\n/// for it to finish, and merge the captured streams.\nfn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {\n    let mut child = command\n        .stdin(Stdio::piped())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .spawn()?;\n    if let Some(mut stdin) = child.stdin.take() {\n        let _ = stdin.write_all(task.as_bytes());\n    }\n    let out = child.wait_with_output()?;\n    Ok(RunOutput {\n        output: merge_streams(\n            &String::from_utf8_lossy(&out.stdout),\n            &String::from_utf8_lossy(&out.stderr),\n        ),\n        code: out.status.code().unwrap_or(1),\n    })\n}\n\n/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin.\npub fn run_agent(\n    task: &str,\n    cwd: &Path,\n    model: &str,\n    allowed_tools: &[String],\n) -> Result<RunOutput, String> {\n    let mut command = Command::new(\"claude\");\n    command\n        .args([\n            \"-p\",\n            \"--output-format\",\n            \"text\",\n            \"--model\",\n            model,\n            \"--no-session-persistence\",\n            \"--permission-mode\",\n            \"acceptEdits\",\n            \"--allowedTools\",\n        ])\n        .args(allowed_tools)\n        .current_dir(cwd);\n    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"claude\\\" agent: {e}\"))\n}\n\n/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin.\npub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<RunOutput, String> {\n    let mut command = Command::new(\"codex\");\n    command\n        .args([\"exec\", \"--full-auto\", \"--model\", model])\n        .current_dir(cwd);\n    run_piped(command, task).map_err(|e| format!(\"failed to spawn the \\\"codex\\\" agent: {e}\"))\n}\n\n/// Run a user-supplied agent command template. `{task}` is replaced with the\n/// path of a temporary file holding `task`, and `{dir}` with `cwd`.\npub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutput, String> {\n    let Some((program_template, arg_templates)) = command.split_first() else {\n        return Err(\"the custom agent command is empty\".to_string());\n    };\n\n    let nanos = SystemTime::now()\n        .duration_since(UNIX_EPOCH)\n        .map(|elapsed| elapsed.as_nanos())\n        .unwrap_or(0);\n    let task_file = std::env::temp_dir().join(format!(\n        \"napl-agent-task-{}-{}.txt\",\n        std::process::id(),\n        nanos\n    ));\n    fs::write(&task_file, task)\n        .map_err(|e| format!(\"could not write the custom agent task file: {e}\"))?;\n\n    let task_path = task_file.to_string_lossy().to_string();\n    let dir_path = cwd.to_string_lossy().to_string();\n    let substitute = |arg: &String| arg.replace(\"{task}\", &task_path).replace(\"{dir}\", &dir_path);\n    let program = substitute(program_template);\n    let args: Vec<String> = arg_templates.iter().map(substitute).collect();\n\n    let spawned = Command::new(&program)\n        .args(&args)\n        .current_dir(cwd)\n        .stdin(Stdio::null())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .output();\n    let _ = fs::remove_file(&task_file);\n\n    match spawned {\n        Ok(out) => Ok(RunOutput {\n            output: merge_streams(\n                &String::from_utf8_lossy(&out.stdout),\n                &String::from_utf8_lossy(&out.stderr),\n            ),\n            code: out.status.code().unwrap_or(1),\n        }),\n        Err(error) => Err(format!(\n            \"failed to spawn the custom agent \\\"{program}\\\": {error}\"\n        )),\n    }\n}\n\n/// Run the `claude` CLI as a one-shot completion and return its raw stdout.\npub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, String> {\n    let mut command = Command::new(\"claude\");\n    command.args([\n        \"-p\",\n        \"--output-format\",\n        \"text\",\n        \"--model\",\n        model,\n        \"--no-session-persistence\",\n    ]);\n    if !system.trim().is_empty() {\n        command.args([\"--system-prompt\", system]);\n    }\n    let mut child = command\n        .stdin(Stdio::piped())\n        .stdout(Stdio::piped())\n        .stderr(Stdio::piped())\n        .spawn()\n        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n    if let Some(mut stdin) = child.stdin.take() {\n        let _ = stdin.write_all(user.as_bytes());\n    }\n    let out = child\n        .wait_with_output()\n        .map_err(|e| format!(\"failed to spawn the \\\"claude\\\" CLI: {e}\"))?;\n\n    let stdout = String::from_utf8_lossy(&out.stdout).to_string();\n    let stderr = String::from_utf8_lossy(&out.stderr).to_string();\n    let code = out.status.code().unwrap_or(1);\n    if code != 0 {\n        let detail = stderr.trim();\n        let detail = if detail.is_empty() {\n            \"the claude CLI produced no stderr output\"\n        } else {\n            detail\n        };\n        return Err(format!(\n            \"the \\\"claude\\\" CLI exited with code {code}: {detail}\"\n        ));\n    }\n    if stdout.trim().is_empty() {\n        return Err(\"the \\\"claude\\\" CLI returned an empty response\".to_string());\n    }\n    Ok(stdout)\n}\n\n/// A held gen lock: the CLI's single-writer guard.\npub struct GenLock {\n    path: PathBuf,\n}\n\nimpl GenLock {\n    /// Remove the lock file if it still exists, ignoring any error.\n    pub fn release(&self) {\n        if self.path.exists() {\n            let _ = fs::remove_file(&self.path);\n        }\n    }\n}\n\n/// Report whether a process with the given id is alive, via `kill -0 {pid}`.\npub fn is_alive(pid: i32) -> bool {\n    Command::new(\"kill\")\n        .args([\"-0\", &pid.to_string()])\n        .stdout(Stdio::null())\n        .stderr(Stdio::null())\n        .status()\n        .map(|status| status.success())\n        .unwrap_or(false)\n}\n\n/// Acquire the gen lock atomically, with the process id and the liveness check\n/// injected so tests are deterministic.\npub fn acquire_gen_lock_with(\n    lock_path: &Path,\n    pid: i32,\n    is_alive: &dyn Fn(i32) -> bool,\n) -> Result<GenLock, String> {\n    if let Some(parent) = lock_path.parent() {\n        if !parent.as_os_str().is_empty() {\n            let _ = fs::create_dir_all(parent);\n        }\n    }\n\n    let held = |lock: GenLock| -> Result<GenLock, String> {\n        fs::write(&lock.path, format!(\"{pid}\\n\")).map_err(|e| {\n            format!(\n                \"could not acquire gen lock at {}: {e}\",\n                lock.path.to_string_lossy()\n            )\n        })?;\n        Ok(lock)\n    };\n\n    let lock = GenLock {\n        path: lock_path.to_path_buf(),\n    };\n    match fs::OpenOptions::new()\n        .write(true)\n        .create_new(true)\n        .open(lock_path)\n    {\n        Ok(_) => held(lock),\n        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {\n            let holder = fs::read_to_string(lock_path)\n                .ok()\n                .and_then(|text| text.trim().parse::<i32>().ok());\n            match holder {\n                Some(other) if other != pid && is_alive(other) => Err(format!(\n                    \"another napl gen is already running (pid {other}); the lock {} is held. Wait for it to finish or remove the lock if the process is gone.\",\n                    lock_path.to_string_lossy()\n                )),\n                _ => held(lock),\n            }\n        }\n        Err(error) => Err(format!(\n            \"could not acquire gen lock at {}: {error}\",\n            lock_path.to_string_lossy()\n        )),\n    }\n}\n\n/// Acquire the gen lock with the real process id and the real liveness probe.\npub fn acquire_gen_lock(lock_path: &Path) -> Result<GenLock, String> {\n    let pid = i32::try_from(std::process::id()).unwrap_or(0);\n    acquire_gen_lock_with(lock_path, pid, &is_alive)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::sync::atomic::{AtomicU32, Ordering};\n\n    fn temp_dir(label: &str) -> PathBuf {\n        static COUNTER: AtomicU32 = AtomicU32::new(0);\n        let nanos = SystemTime::now()\n            .duration_since(UNIX_EPOCH)\n            .map(|elapsed| elapsed.as_nanos())\n            .unwrap_or(0);\n        let dir = std::env::temp_dir().join(format!(\n            \"process-run-test-{label}-{}-{nanos}-{}\",\n            std::process::id(),\n            COUNTER.fetch_add(1, Ordering::SeqCst)\n        ));\n        fs::create_dir_all(&dir).expect(\"temp dir\");\n        dir\n    }\n\n    #[test]\n    fn acquires_a_fresh_lock_and_releases_it() {\n        let dir = temp_dir(\"fresh\");\n        let path = dir.join(\"nested\").join(\"gen.lock\");\n\n        let lock = acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"acquired\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n\n        lock.release();\n        assert!(!path.exists());\n    }\n\n    #[test]\n    fn refuses_a_lock_held_by_a_live_other_process() {\n        let dir = temp_dir(\"live\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"9999\\n\").unwrap();\n\n        let error = match acquire_gen_lock_with(&path, 4242, &|_| true) {\n            Ok(_) => panic!(\"expected the contended lock to be refused\"),\n            Err(error) => error,\n        };\n        assert!(\n            error.contains(\"another napl gen is already running (pid 9999)\"),\n            \"unexpected message: {error}\"\n        );\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"9999\\n\");\n    }\n\n    #[test]\n    fn steals_a_lock_whose_holder_is_dead() {\n        let dir = temp_dir(\"stale\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"9999\\n\").unwrap();\n\n        acquire_gen_lock_with(&path, 4242, &|_| false).expect(\"stolen\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n    }\n\n    #[test]\n    fn reacquires_a_lock_held_by_this_same_pid() {\n        let dir = temp_dir(\"same-pid\");\n        let path = dir.join(\"gen.lock\");\n        fs::write(&path, \"4242\\n\").unwrap();\n\n        acquire_gen_lock_with(&path, 4242, &|_| true).expect(\"reacquired\");\n        assert_eq!(fs::read_to_string(&path).unwrap(), \"4242\\n\");\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "process_run",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              28,
+              30
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              15,
+              21
+            ],
+            "note": "RunOutput struct with public output/code fields"
+          },
+          {
+            "promptLines": [
+              34,
+              35
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              36,
+              39
+            ],
+            "note": "run_command signature, command+args in cwd"
+          },
+          {
+            "promptLines": [
+              35,
+              36
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              40,
+              43
+            ],
+            "note": "stdin null, stdout+stderr captured"
+          },
+          {
+            "promptLines": [
+              36,
+              38
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              45,
+              50
+            ],
+            "note": "stdout concatenated directly with stderr, lossy UTF-8"
+          },
+          {
+            "promptLines": [
+              38,
+              39
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              51,
+              51
+            ],
+            "note": "exit code or 1 when none"
+          },
+          {
+            "promptLines": [
+              39,
+              41
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              53,
+              56
+            ],
+            "note": "spawn failure: leading newline + error display, code 1"
+          },
+          {
+            "promptLines": [
+              45,
+              46
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              62,
+              66
+            ],
+            "note": "program --version with output discarded"
+          },
+          {
+            "promptLines": [
+              46,
+              47
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              67,
+              69
+            ],
+            "note": "true only if launched and exited successfully"
+          },
+          {
+            "promptLines": [
+              52,
+              53
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              94,
+              100
+            ],
+            "note": "run_agent signature, spawns claude"
+          },
+          {
+            "promptLines": [
+              54,
+              55
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              74,
+              83
+            ],
+            "note": "shared helper: three streams piped, write task to stdin, wait"
+          },
+          {
+            "promptLines": [
+              55,
+              58
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              101,
+              114
+            ],
+            "note": "fixed claude agent args then allowed_tools, cwd"
+          },
+          {
+            "promptLines": [
+              58,
+              60
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              84,
+              90
+            ],
+            "note": "lossy capture, merged output, code or 1"
+          },
+          {
+            "promptLines": [
+              59,
+              60
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              25,
+              31
+            ],
+            "note": "merge rule: stdout alone if trimmed stderr empty else stdout\\\\nstderr"
+          },
+          {
+            "promptLines": [
+              61,
+              62
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              115,
+              115
+            ],
+            "note": "spawn failure message for claude agent"
+          },
+          {
+            "promptLines": [
+              66,
+              68
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              119,
+              120
+            ],
+            "note": "run_codex signature, spawns codex"
+          },
+          {
+            "promptLines": [
+              69,
+              71
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              121,
+              123
+            ],
+            "note": "codex exec --full-auto --model args in cwd"
+          },
+          {
+            "promptLines": [
+              70,
+              71
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              124,
+              124
+            ],
+            "note": "reuses piped runner for merge/code, maps spawn error"
+          },
+          {
+            "promptLines": [
+              71,
+              72
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              124,
+              124
+            ],
+            "note": "codex spawn failure message"
+          },
+          {
+            "promptLines": [
+              76,
+              78
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              129,
+              132
+            ],
+            "note": "run_custom signature; empty command error"
+          },
+          {
+            "promptLines": [
+              79,
+              82
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              134,
+              142
+            ],
+            "note": "temp task file named with pid and epoch nanos (0 fallback)"
+          },
+          {
+            "promptLines": [
+              82,
+              83
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              143,
+              144
+            ],
+            "note": "write task file, error message on failure"
+          },
+          {
+            "promptLines": [
+              83,
+              85
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              146,
+              150
+            ],
+            "note": "{task}/{dir} placeholder substitution with lossy paths"
+          },
+          {
+            "promptLines": [
+              85,
+              87
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              152,
+              158
+            ],
+            "note": "spawn first arg as program with rest, cwd, stdin null, streams piped"
+          },
+          {
+            "promptLines": [
+              88,
+              88
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              159,
+              159
+            ],
+            "note": "always remove temp file, ignoring error"
+          },
+          {
+            "promptLines": [
+              89,
+              90
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              162,
+              168
+            ],
+            "note": "merged output and code or 1 on success"
+          },
+          {
+            "promptLines": [
+              90,
+              92
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              169,
+              171
+            ],
+            "note": "custom agent spawn failure message with program"
+          },
+          {
+            "promptLines": [
+              96,
+              97
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              176,
+              177
+            ],
+            "note": "llm_complete signature, claude one-shot"
+          },
+          {
+            "promptLines": [
+              97,
+              98
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              178,
+              185
+            ],
+            "note": "fixed completion args"
+          },
+          {
+            "promptLines": [
+              99,
+              100
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              186,
+              188
+            ],
+            "note": "--system-prompt only when trimmed system non-empty"
+          },
+          {
+            "promptLines": [
+              100,
+              101
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              189,
+              199
+            ],
+            "note": "no cwd override, streams piped, write user to stdin, wait"
+          },
+          {
+            "promptLines": [
+              102,
+              103
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              193,
+              200
+            ],
+            "note": "spawn failure message for claude CLI"
+          },
+          {
+            "promptLines": [
+              101,
+              102
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              202,
+              204
+            ],
+            "note": "lossy stdout/stderr capture and code"
+          },
+          {
+            "promptLines": [
+              103,
+              106
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              205,
+              215
+            ],
+            "note": "non-zero exit error with trimmed stderr or no-stderr literal"
+          },
+          {
+            "promptLines": [
+              106,
+              107
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              216,
+              218
+            ],
+            "note": "empty-response error when trimmed stdout empty"
+          },
+          {
+            "promptLines": [
+              107,
+              108
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              219,
+              219
+            ],
+            "note": "returns raw untrimmed stdout"
+          },
+          {
+            "promptLines": [
+              118,
+              118
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              223,
+              225
+            ],
+            "note": "GenLock struct holding path internally"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              229,
+              233
+            ],
+            "note": "release removes lock file if present, ignoring error"
+          },
+          {
+            "promptLines": [
+              124,
+              126
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              237,
+              244
+            ],
+            "note": "is_alive via kill -0 with discarded output, success flag"
+          },
+          {
+            "promptLines": [
+              134,
+              136
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              249,
+              253
+            ],
+            "note": "acquire_gen_lock_with signature with injected pid and liveness"
+          },
+          {
+            "promptLines": [
+              137,
+              138
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              254,
+              258
+            ],
+            "note": "create parent dirs recursively when parent non-empty"
+          },
+          {
+            "promptLines": [
+              138,
+              139
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              273,
+              277
+            ],
+            "note": "exclusive create-new open of lock file"
+          },
+          {
+            "promptLines": [
+              141,
+              141
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              260,
+              268
+            ],
+            "note": "write {pid}\\n and return held GenLock"
+          },
+          {
+            "promptLines": [
+              141,
+              141
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              278,
+              278
+            ],
+            "note": "create succeeded -> hold"
+          },
+          {
+            "promptLines": [
+              142,
+              144
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              279,
+              282
+            ],
+            "note": "AlreadyExists branch: read trimmed pid, unreadable/unparseable -> none"
+          },
+          {
+            "promptLines": [
+              144,
+              148
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              283,
+              287
+            ],
+            "note": "live other holder -> contention error message with path"
+          },
+          {
+            "promptLines": [
+              150,
+              152
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              288,
+              288
+            ],
+            "note": "stale or same pid -> overwrite and steal"
+          },
+          {
+            "promptLines": [
+              153,
+              155
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              291,
+              294
+            ],
+            "note": "other I/O error -> could not acquire gen lock message"
+          },
+          {
+            "promptLines": [
+              159,
+              162
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              299,
+              302
+            ],
+            "note": "acquire_gen_lock: real pid (0 fallback), real is_alive, delegates"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              309,
+              322
+            ],
+            "note": "unique temp dir helper for tests"
+          },
+          {
+            "promptLines": [
+              169,
+              170
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              324,
+              334
+            ],
+            "note": "fresh acquire writes 4242\\n; release deletes file"
+          },
+          {
+            "promptLines": [
+              171,
+              174
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              336,
+              351
+            ],
+            "note": "live other holder refused; file left as 9999\\n"
+          },
+          {
+            "promptLines": [
+              175,
+              177
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              353,
+              361
+            ],
+            "note": "dead holder stolen; file overwritten with 4242\\n"
+          },
+          {
+            "promptLines": [
+              178,
+              179
+            ],
+            "file": "process_run/src/lib.rs",
+            "lines": [
+              363,
+              371
+            ],
+            "note": "same-pid reacquire keeps 4242\\n"
+          }
+        ]
+      },
+      {
+        "type": "lock",
+        "module": "process_run",
+        "target": "rust",
+        "files": [
+          {
+            "path": "process_run/Cargo.toml",
+            "hash": "b4d4918161e495327edae7430fdad78c0f00176c4c35a75a9fb0d6cd6aaeed80"
+          },
+          {
+            "path": "process_run/src/lib.rs",
+            "hash": "91130ae3ef81289d9f2a7f060b051084a186e314195ff924f1a23eab34a28733"
+          }
+        ]
+      }
+    ]
+  }
+}

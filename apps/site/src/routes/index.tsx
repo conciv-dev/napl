@@ -1,18 +1,26 @@
 import {createFileRoute} from '@tanstack/react-router'
 import {createServerFn} from '@tanstack/react-start'
-import {LandingPage, PROMPT_EXAMPLE} from '@/components/landing/landing-page'
+import {LandingPage} from '@/components/landing/landing-page'
+import type {HeroFallbackData} from '@/components/playground/playground-static'
 
-const highlightSample = createServerFn({method: 'GET'}).handler(async () => {
-  const {highlightNapl} = await import('@/lib/highlight')
-  return highlightNapl(PROMPT_EXAMPLE)
+const loadHero = createServerFn({method: 'GET'}).handler(async (): Promise<HeroFallbackData> => {
+  const {loadShowcaseModule} = await import('@/lib/fixtures')
+  const module = await loadShowcaseModule('greeting')
+  return {
+    module: module.module,
+    promptFile: module.prompt.file,
+    promptContent: module.prompt.content,
+    generated: module.files.map((file) => ({name: file.path, content: file.content})),
+    maplFile: module.maplContent.trim().length > 0 ? module.maplFile : null,
+  }
 })
 
 export const Route = createFileRoute('/')({
-  loader: () => highlightSample(),
+  loader: () => loadHero(),
   component: Home,
 })
 
 function Home() {
-  const sampleHtml = Route.useLoaderData()
-  return <LandingPage sampleHtml={sampleHtml} />
+  const hero = Route.useLoaderData()
+  return <LandingPage hero={hero} />
 }

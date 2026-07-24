@@ -8,9 +8,9 @@
   "prompt": {
     "file": "yaml.napl",
     "path": "core/yaml.napl",
-    "content": "---\nmodule: yaml\ndeps: [schemas_attribution, schemas_ir, schemas_ml, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: plain scalars stay plain and unquoted\n    given: { scalars: [\"Returns the string Hello, name!\", \"nothing to add\", \"it's fine\", \"state the exact emphasis, e.g. all caps\", \"yes\", \"colon:nospace\", \"on\", \"Off\", \"no\"] }\n    expect: { plain: true }\n  - name: strings needing quoting are double-quoted\n    given: { scalars: [\"greet(name: string): string\", \"#leadinghash\", \" leadingspace\", \"trailingspace \", \"true\", \"123\", \"null\", \"a: b\", \"has # hash\", \"- dashlead\", \"end colon:\", \"1.5\", \"0x10\", \".inf\", \"~\", \"only ' apostrophe: with colon\"] }\n    expect: { double_quoted: true }\n  - name: a plain-rejected string with a double quote and no apostrophe is single-quoted\n    given: { scalar: \"\\\"loudly\\\" is vague\" }\n    expect: { emitted: \"'\\\"loudly\\\" is vague'\" }\n  - name: the empty string is double-quoted\n    given: { scalar: \"\" }\n    expect: { emitted: \"\\\"\\\"\" }\n  - name: attribution serializes to its pinned block bytes\n    given: { doc: attribution }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    file: greet.ts\\n    lines:\\n      - 1\\n      - 1\\n    note: builds the greeting string\\n\" }\n  - name: IR serializes to its pinned block bytes with empty collections inline\n    given: { doc: ir }\n    expect: { bytes: \"module: greeting\\ndeps: []\\ntypes: []\\nfunctions:\\n  - name: greet\\n    signature: \\\"greet(name: string): string\\\"\\n    behavior: Returns the string Hello, name!\\ntests: []\\n\" }\n  - name: an empty machine layer serializes with inline empty entries\n    given: { doc: ml_empty }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries: []\\n\" }\n  - name: a machine layer with entries serializes to its pinned block bytes\n    given: { doc: ml_entries }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: ambiguity\\n    message: '\\\"loudly\\\" is vague'\\n    reasoning: unclear whether to uppercase, add punctuation, or both\\n    suggestion: state the exact emphasis, e.g. all caps\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: no-op\\n    message: requirement already satisfied by existing code\\n    reasoning: the greeting is already emphatic enough; no edit was needed\\n\" }\n---\n# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), read their public fields to drive serialization, and do\n**not** reimplement them or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n"
+    "content": "---\nmodule: yaml\ndeps: [schemas_attribution, schemas_ir, schemas_ml, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: plain scalars stay plain and unquoted\n    given: { scalars: [\"Returns the string Hello, name!\", \"nothing to add\", \"it's fine\", \"state the exact emphasis, e.g. all caps\", \"yes\", \"colon:nospace\", \"on\", \"Off\", \"no\"] }\n    expect: { plain: true }\n  - name: strings needing quoting are double-quoted\n    given: { scalars: [\"greet(name: string): string\", \"#leadinghash\", \" leadingspace\", \"trailingspace \", \"true\", \"123\", \"null\", \"a: b\", \"has # hash\", \"- dashlead\", \"end colon:\", \"1.5\", \"0x10\", \".inf\", \"~\", \"only ' apostrophe: with colon\"] }\n    expect: { double_quoted: true }\n  - name: a plain-rejected string with a double quote and no apostrophe is single-quoted\n    given: { scalar: \"\\\"loudly\\\" is vague\" }\n    expect: { emitted: \"'\\\"loudly\\\" is vague'\" }\n  - name: the empty string is double-quoted\n    given: { scalar: \"\" }\n    expect: { emitted: \"\\\"\\\"\" }\n  - name: attribution serializes to its pinned block bytes\n    given: { doc: attribution }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    file: greet.ts\\n    lines:\\n      - 1\\n      - 1\\n    note: builds the greeting string\\n\" }\n  - name: IR serializes to its pinned block bytes with empty collections inline\n    given: { doc: ir }\n    expect: { bytes: \"module: greeting\\ndeps: []\\ntypes: []\\nfunctions:\\n  - name: greet\\n    signature: \\\"greet(name: string): string\\\"\\n    behavior: Returns the string Hello, name!\\ntests: []\\n\" }\n  - name: an empty machine layer serializes with inline empty entries\n    given: { doc: ml_empty }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries: []\\n\" }\n  - name: a machine layer with entries serializes to its pinned block bytes\n    given: { doc: ml_entries }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: ambiguity\\n    message: '\\\"loudly\\\" is vague'\\n    reasoning: unclear whether to uppercase, add punctuation, or both\\n    suggestion: state the exact emphasis, e.g. all caps\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: no-op\\n    message: requirement already satisfied by existing code\\n    reasoning: the greeting is already emphatic enough; no edit was needed\\n\" }\n---\n# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nRead each generated sibling crate's public types and fields to drive serialization — do not reimplement any of them here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n"
   },
-  "promptAtGen": "# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), read their public fields to drive serialization, and do\n**not** reimplement them or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n",
+  "promptAtGen": "# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nRead each generated sibling crate's public types and fields to drive serialization — do not reimplement any of them here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n",
   "summary": "A focused YAML emitter matching `eemeli/yaml` block style",
   "files": [
     {
@@ -29,32 +29,32 @@
   "attribution": [
     {
       "promptLines": [
-        43,
-        45
+        40,
+        42
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         9,
         18
       ],
-      "note": "public Yaml enum with all variants"
+      "note": "public Yaml enum with variants"
     },
     {
       "promptLines": [
-        51,
-        51
+        48,
+        48
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         114,
         116
       ],
-      "note": "empty string renders as two double quotes"
+      "note": "empty string renders as two quotes"
     },
     {
       "promptLines": [
-        52,
-        53
+        49,
+        50
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
@@ -65,176 +65,140 @@
     },
     {
       "promptLines": [
-        54,
-        56
+        51,
+        53
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         120,
         122
       ],
-      "note": "single-quote branch doubling apostrophes"
+      "note": "single-quote branch when has quote, no apostrophe"
     },
     {
       "promptLines": [
-        57,
-        58
+        54,
+        55
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         123,
-        136
+        135
       ],
-      "note": "double-quote branch escaping specials"
+      "note": "double-quoted with escapes"
     },
     {
       "promptLines": [
-        60,
-        60
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        85,
-        111
-      ],
-      "note": "is_plain_representable predicate"
-    },
-    {
-      "promptLines": [
-        62,
-        62
+        59,
+        59
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         86,
         90
       ],
-      "note": "reject leading/trailing whitespace"
+      "note": "first/last char not whitespace"
     },
     {
       "promptLines": [
-        63,
-        64
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        91,
-        93
-      ],
-      "note": "reject newline or control char"
-    },
-    {
-      "promptLines": [
-        63,
-        64
+        60,
+        61
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         23,
         25
       ],
-      "note": "control-char definition"
+      "note": "control char definition"
     },
     {
       "promptLines": [
-        65,
-        66
+        60,
+        61
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
-        94,
-        96
+        91,
+        93
       ],
-      "note": "reject leading indicator characters"
+      "note": "reject newline and control chars"
     },
     {
       "promptLines": [
-        65,
-        66
+        62,
+        63
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         20,
         21
       ],
-      "note": "leading indicator character set"
+      "note": "leading indicator char set"
     },
     {
       "promptLines": [
-        67,
-        69
+        62,
+        63
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        94,
+        96
+      ],
+      "note": "reject leading indicator"
+    },
+    {
+      "promptLines": [
+        64,
+        66
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         97,
         103
       ],
-      "note": "handle -,?,: with space second char"
+      "note": "dash/question/colon needs non-space second char"
     },
     {
       "promptLines": [
-        70,
-        71
+        67,
+        68
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         104,
         106
       ],
-      "note": "reject ': ', trailing ':', ' #'"
+      "note": "reject colon-space, trailing colon, space-hash"
     },
     {
       "promptLines": [
-        72,
-        72
+        69,
+        69
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         107,
         109
       ],
-      "note": "reject non-string resolving values"
+      "note": "reject if resolves as non-string"
     },
     {
       "promptLines": [
-        74,
-        76
+        71,
+        73
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         77,
         83
       ],
-      "note": "resolves_as_non_string literals plus int/float"
+      "note": "resolves_as_non_string literals check"
     },
     {
       "promptLines": [
-        78,
-        80
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        31,
-        40
-      ],
-      "note": "core integer parsing hex/oct/dec"
-    },
-    {
-      "promptLines": [
-        81,
-        87
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        42,
+        75,
         75
-      ],
-      "note": "core float parsing inf/nan/mantissa/exponent"
-    },
-    {
-      "promptLines": [
-        78,
-        82
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
@@ -245,8 +209,56 @@
     },
     {
       "promptLines": [
-        95,
-        96
+        75,
+        77
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        31,
+        40
+      ],
+      "note": "core integer: hex/octal/decimal"
+    },
+    {
+      "promptLines": [
+        78,
+        79
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        42,
+        49
+      ],
+      "note": "core float inf/nan bodies"
+    },
+    {
+      "promptLines": [
+        80,
+        82
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        50,
+        65
+      ],
+      "note": "split on e/E, mantissa with dot and digits"
+    },
+    {
+      "promptLines": [
+        83,
+        84
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        67,
+        72
+      ],
+      "note": "exponent must be digits with optional sign"
+    },
+    {
+      "promptLines": [
+        92,
+        93
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
@@ -257,188 +269,176 @@
     },
     {
       "promptLines": [
-        100,
-        102
+        97,
+        99
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         204,
         215
       ],
-      "note": "to_yaml_document joins lines with trailing newline"
+      "note": "to_yaml_document joins lines, trailing newline"
     },
     {
       "promptLines": [
-        104,
-        107
+        101,
+        104
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         205,
         211
       ],
-      "note": "root map/seq empty vs block vs scalar"
+      "note": "empty/non-empty map/seq/scalar dispatch"
     },
     {
       "promptLines": [
-        109,
-        111
+        106,
+        107
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         157,
         161
       ],
-      "note": "emit_map iterating entries with key scalar"
+      "note": "emit_map over entries, key rendered"
     },
     {
       "promptLines": [
-        112,
-        113
+        109,
+        110
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         163,
         166
       ],
-      "note": "map value non-empty sequence block"
+      "note": "non-empty seq value: key then block indent+2"
     },
     {
       "promptLines": [
-        114,
-        115
+        111,
+        112
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         167,
         170
       ],
-      "note": "map value non-empty map block"
+      "note": "non-empty map value: key then block indent+2"
     },
     {
       "promptLines": [
-        116,
-        118
+        113,
+        115
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         171,
         173
       ],
-      "note": "map value inline scalar line"
+      "note": "scalar/inline value on one line"
     },
     {
       "promptLines": [
-        116,
-        118
+        113,
+        115
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         149,
         155
       ],
-      "note": "inline_scalar empty seq/map else scalar"
+      "note": "inline_scalar for empty seq/map else scalar"
     },
     {
       "promptLines": [
-        120,
-        121
+        117,
+        117
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         179,
-        183
+        182
       ],
-      "note": "emit_seq iterating items"
+      "note": "emit_seq over items"
     },
     {
       "promptLines": [
-        122,
-        125
+        119,
+        122
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         184,
         191
       ],
-      "note": "seq item non-empty map turned into '- ' first line"
+      "note": "non-empty map item: strip first line indent into dash"
     },
     {
       "promptLines": [
-        126,
-        127
+        123,
+        124
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         192,
         195
       ],
-      "note": "seq item non-empty sequence block"
+      "note": "non-empty seq item: dash then inner block"
     },
     {
       "promptLines": [
-        128,
-        129
+        125,
+        126
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         196,
         198
       ],
-      "note": "seq item inline scalar dash line"
+      "note": "scalar item as dash line"
     },
     {
       "promptLines": [
-        131,
-        131
+        128,
+        128
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         158,
         158
       ],
-      "note": "indent spaces for map"
+      "note": "indent as spaces"
     },
     {
       "promptLines": [
-        131,
-        131
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        180,
-        180
-      ],
-      "note": "indent spaces for seq"
-    },
-    {
-      "promptLines": [
-        135,
-        136
+        132,
+        133
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         217,
         219
       ],
-      "note": "line_range builds Seq of two Ints"
+      "note": "line_range builds Seq of Ints"
     },
     {
       "promptLines": [
-        138,
-        143
+        135,
+        140
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         230,
         249
       ],
-      "note": "attribution_to_yaml document map"
+      "note": "attribution_to_yaml map with ordered keys"
     },
     {
       "promptLines": [
-        159,
-        164
+        156,
+        161
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
@@ -449,77 +449,78 @@
     },
     {
       "promptLines": [
-        161,
-        162
+        158,
+        159
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         221,
         228
       ],
-      "note": "ml kind string mapping"
+      "note": "MlKind to kind string mapping"
     },
     {
       "promptLines": [
         163,
-        163
-      ],
-      "file": "yaml/src/lib.rs",
-      "lines": [
-        262,
-        264
-      ],
-      "note": "push suggestion only when Some"
-    },
-    {
-      "promptLines": [
-        166,
-        171
+        168
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         290,
         332
       ],
-      "note": "ir_to_yaml document map"
+      "note": "ir_to_yaml map with ordered keys"
     },
     {
       "promptLines": [
-        173,
-        176
+        170,
+        173
       ],
       "file": "yaml/src/lib.rs",
       "lines": [
         276,
         288
       ],
-      "note": "json_to_yaml converts serde_json Value"
-    }
-  ],
-  "attributionYaml": "module: yaml\ntarget: rust\nentries:\n  - promptLines:\n      - 43\n      - 45\n    file: yaml/src/lib.rs\n    lines:\n      - 9\n      - 18\n    note: public Yaml enum with all variants\n  - promptLines:\n      - 51\n      - 51\n    file: yaml/src/lib.rs\n    lines:\n      - 114\n      - 116\n    note: empty string renders as two double quotes\n  - promptLines:\n      - 52\n      - 53\n    file: yaml/src/lib.rs\n    lines:\n      - 117\n      - 119\n    note: plain-representable renders verbatim\n  - promptLines:\n      - 54\n      - 56\n    file: yaml/src/lib.rs\n    lines:\n      - 120\n      - 122\n    note: single-quote branch doubling apostrophes\n  - promptLines:\n      - 57\n      - 58\n    file: yaml/src/lib.rs\n    lines:\n      - 123\n      - 136\n    note: double-quote branch escaping specials\n  - promptLines:\n      - 60\n      - 60\n    file: yaml/src/lib.rs\n    lines:\n      - 85\n      - 111\n    note: is_plain_representable predicate\n  - promptLines:\n      - 62\n      - 62\n    file: yaml/src/lib.rs\n    lines:\n      - 86\n      - 90\n    note: reject leading/trailing whitespace\n  - promptLines:\n      - 63\n      - 64\n    file: yaml/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: reject newline or control char\n  - promptLines:\n      - 63\n      - 64\n    file: yaml/src/lib.rs\n    lines:\n      - 23\n      - 25\n    note: control-char definition\n  - promptLines:\n      - 65\n      - 66\n    file: yaml/src/lib.rs\n    lines:\n      - 94\n      - 96\n    note: reject leading indicator characters\n  - promptLines:\n      - 65\n      - 66\n    file: yaml/src/lib.rs\n    lines:\n      - 20\n      - 21\n    note: leading indicator character set\n  - promptLines:\n      - 67\n      - 69\n    file: yaml/src/lib.rs\n    lines:\n      - 97\n      - 103\n    note: \"handle -,?,: with space second char\"\n  - promptLines:\n      - 70\n      - 71\n    file: yaml/src/lib.rs\n    lines:\n      - 104\n      - 106\n    note: \"reject ': ', trailing ':', ' #'\"\n  - promptLines:\n      - 72\n      - 72\n    file: yaml/src/lib.rs\n    lines:\n      - 107\n      - 109\n    note: reject non-string resolving values\n  - promptLines:\n      - 74\n      - 76\n    file: yaml/src/lib.rs\n    lines:\n      - 77\n      - 83\n    note: resolves_as_non_string literals plus int/float\n  - promptLines:\n      - 78\n      - 80\n    file: yaml/src/lib.rs\n    lines:\n      - 31\n      - 40\n    note: core integer parsing hex/oct/dec\n  - promptLines:\n      - 81\n      - 87\n    file: yaml/src/lib.rs\n    lines:\n      - 42\n      - 75\n    note: core float parsing inf/nan/mantissa/exponent\n  - promptLines:\n      - 78\n      - 82\n    file: yaml/src/lib.rs\n    lines:\n      - 27\n      - 29\n    note: strip single leading sign\n  - promptLines:\n      - 95\n      - 96\n    file: yaml/src/lib.rs\n    lines:\n      - 138\n      - 147\n    note: non-string scalar rendering\n  - promptLines:\n      - 100\n      - 102\n    file: yaml/src/lib.rs\n    lines:\n      - 204\n      - 215\n    note: to_yaml_document joins lines with trailing newline\n  - promptLines:\n      - 104\n      - 107\n    file: yaml/src/lib.rs\n    lines:\n      - 205\n      - 211\n    note: root map/seq empty vs block vs scalar\n  - promptLines:\n      - 109\n      - 111\n    file: yaml/src/lib.rs\n    lines:\n      - 157\n      - 161\n    note: emit_map iterating entries with key scalar\n  - promptLines:\n      - 112\n      - 113\n    file: yaml/src/lib.rs\n    lines:\n      - 163\n      - 166\n    note: map value non-empty sequence block\n  - promptLines:\n      - 114\n      - 115\n    file: yaml/src/lib.rs\n    lines:\n      - 167\n      - 170\n    note: map value non-empty map block\n  - promptLines:\n      - 116\n      - 118\n    file: yaml/src/lib.rs\n    lines:\n      - 171\n      - 173\n    note: map value inline scalar line\n  - promptLines:\n      - 116\n      - 118\n    file: yaml/src/lib.rs\n    lines:\n      - 149\n      - 155\n    note: inline_scalar empty seq/map else scalar\n  - promptLines:\n      - 120\n      - 121\n    file: yaml/src/lib.rs\n    lines:\n      - 179\n      - 183\n    note: emit_seq iterating items\n  - promptLines:\n      - 122\n      - 125\n    file: yaml/src/lib.rs\n    lines:\n      - 184\n      - 191\n    note: seq item non-empty map turned into '- ' first line\n  - promptLines:\n      - 126\n      - 127\n    file: yaml/src/lib.rs\n    lines:\n      - 192\n      - 195\n    note: seq item non-empty sequence block\n  - promptLines:\n      - 128\n      - 129\n    file: yaml/src/lib.rs\n    lines:\n      - 196\n      - 198\n    note: seq item inline scalar dash line\n  - promptLines:\n      - 131\n      - 131\n    file: yaml/src/lib.rs\n    lines:\n      - 158\n      - 158\n    note: indent spaces for map\n  - promptLines:\n      - 131\n      - 131\n    file: yaml/src/lib.rs\n    lines:\n      - 180\n      - 180\n    note: indent spaces for seq\n  - promptLines:\n      - 135\n      - 136\n    file: yaml/src/lib.rs\n    lines:\n      - 217\n      - 219\n    note: line_range builds Seq of two Ints\n  - promptLines:\n      - 138\n      - 143\n    file: yaml/src/lib.rs\n    lines:\n      - 230\n      - 249\n    note: attribution_to_yaml document map\n  - promptLines:\n      - 159\n      - 164\n    file: yaml/src/lib.rs\n    lines:\n      - 251\n      - 274\n    note: ml_to_yaml with optional suggestion\n  - promptLines:\n      - 161\n      - 162\n    file: yaml/src/lib.rs\n    lines:\n      - 221\n      - 228\n    note: ml kind string mapping\n  - promptLines:\n      - 163\n      - 163\n    file: yaml/src/lib.rs\n    lines:\n      - 262\n      - 264\n    note: push suggestion only when Some\n  - promptLines:\n      - 166\n      - 171\n    file: yaml/src/lib.rs\n    lines:\n      - 290\n      - 332\n    note: ir_to_yaml document map\n  - promptLines:\n      - 173\n      - 176\n    file: yaml/src/lib.rs\n    lines:\n      - 276\n      - 288\n    note: json_to_yaml converts serde_json Value\n",
-  "mapl": [
-    {
-      "promptLines": [
-        9,
-        15
-      ],
-      "kind": "no-op",
-      "severity": "warning",
-      "message": "No source produced — module already exists and its 18 tests pass.",
-      "reasoning": "The prompt directs creating a new member crate (yaml/Cargo.toml, yaml/src/lib.rs) and ensuring `cargo test` passes. The coding agent reported an empty diff, claiming the code already matches the prompt and all 18 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source in the workspace.\n"
+      "note": "json_to_yaml conversion"
     },
     {
       "promptLines": [
-        1,
-        7
+        171,
+        172
+      ],
+      "file": "yaml/src/lib.rs",
+      "lines": [
+        280,
+        283
+      ],
+      "note": "number exact i64 else float"
+    }
+  ],
+  "attributionYaml": "module: yaml\ntarget: rust\nentries:\n  - promptLines:\n      - 40\n      - 42\n    file: yaml/src/lib.rs\n    lines:\n      - 9\n      - 18\n    note: public Yaml enum with variants\n  - promptLines:\n      - 48\n      - 48\n    file: yaml/src/lib.rs\n    lines:\n      - 114\n      - 116\n    note: empty string renders as two quotes\n  - promptLines:\n      - 49\n      - 50\n    file: yaml/src/lib.rs\n    lines:\n      - 117\n      - 119\n    note: plain-representable renders verbatim\n  - promptLines:\n      - 51\n      - 53\n    file: yaml/src/lib.rs\n    lines:\n      - 120\n      - 122\n    note: single-quote branch when has quote, no apostrophe\n  - promptLines:\n      - 54\n      - 55\n    file: yaml/src/lib.rs\n    lines:\n      - 123\n      - 135\n    note: double-quoted with escapes\n  - promptLines:\n      - 59\n      - 59\n    file: yaml/src/lib.rs\n    lines:\n      - 86\n      - 90\n    note: first/last char not whitespace\n  - promptLines:\n      - 60\n      - 61\n    file: yaml/src/lib.rs\n    lines:\n      - 23\n      - 25\n    note: control char definition\n  - promptLines:\n      - 60\n      - 61\n    file: yaml/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: reject newline and control chars\n  - promptLines:\n      - 62\n      - 63\n    file: yaml/src/lib.rs\n    lines:\n      - 20\n      - 21\n    note: leading indicator char set\n  - promptLines:\n      - 62\n      - 63\n    file: yaml/src/lib.rs\n    lines:\n      - 94\n      - 96\n    note: reject leading indicator\n  - promptLines:\n      - 64\n      - 66\n    file: yaml/src/lib.rs\n    lines:\n      - 97\n      - 103\n    note: dash/question/colon needs non-space second char\n  - promptLines:\n      - 67\n      - 68\n    file: yaml/src/lib.rs\n    lines:\n      - 104\n      - 106\n    note: reject colon-space, trailing colon, space-hash\n  - promptLines:\n      - 69\n      - 69\n    file: yaml/src/lib.rs\n    lines:\n      - 107\n      - 109\n    note: reject if resolves as non-string\n  - promptLines:\n      - 71\n      - 73\n    file: yaml/src/lib.rs\n    lines:\n      - 77\n      - 83\n    note: resolves_as_non_string literals check\n  - promptLines:\n      - 75\n      - 75\n    file: yaml/src/lib.rs\n    lines:\n      - 27\n      - 29\n    note: strip single leading sign\n  - promptLines:\n      - 75\n      - 77\n    file: yaml/src/lib.rs\n    lines:\n      - 31\n      - 40\n    note: \"core integer: hex/octal/decimal\"\n  - promptLines:\n      - 78\n      - 79\n    file: yaml/src/lib.rs\n    lines:\n      - 42\n      - 49\n    note: core float inf/nan bodies\n  - promptLines:\n      - 80\n      - 82\n    file: yaml/src/lib.rs\n    lines:\n      - 50\n      - 65\n    note: split on e/E, mantissa with dot and digits\n  - promptLines:\n      - 83\n      - 84\n    file: yaml/src/lib.rs\n    lines:\n      - 67\n      - 72\n    note: exponent must be digits with optional sign\n  - promptLines:\n      - 92\n      - 93\n    file: yaml/src/lib.rs\n    lines:\n      - 138\n      - 147\n    note: non-string scalar rendering\n  - promptLines:\n      - 97\n      - 99\n    file: yaml/src/lib.rs\n    lines:\n      - 204\n      - 215\n    note: to_yaml_document joins lines, trailing newline\n  - promptLines:\n      - 101\n      - 104\n    file: yaml/src/lib.rs\n    lines:\n      - 205\n      - 211\n    note: empty/non-empty map/seq/scalar dispatch\n  - promptLines:\n      - 106\n      - 107\n    file: yaml/src/lib.rs\n    lines:\n      - 157\n      - 161\n    note: emit_map over entries, key rendered\n  - promptLines:\n      - 109\n      - 110\n    file: yaml/src/lib.rs\n    lines:\n      - 163\n      - 166\n    note: \"non-empty seq value: key then block indent+2\"\n  - promptLines:\n      - 111\n      - 112\n    file: yaml/src/lib.rs\n    lines:\n      - 167\n      - 170\n    note: \"non-empty map value: key then block indent+2\"\n  - promptLines:\n      - 113\n      - 115\n    file: yaml/src/lib.rs\n    lines:\n      - 171\n      - 173\n    note: scalar/inline value on one line\n  - promptLines:\n      - 113\n      - 115\n    file: yaml/src/lib.rs\n    lines:\n      - 149\n      - 155\n    note: inline_scalar for empty seq/map else scalar\n  - promptLines:\n      - 117\n      - 117\n    file: yaml/src/lib.rs\n    lines:\n      - 179\n      - 182\n    note: emit_seq over items\n  - promptLines:\n      - 119\n      - 122\n    file: yaml/src/lib.rs\n    lines:\n      - 184\n      - 191\n    note: \"non-empty map item: strip first line indent into dash\"\n  - promptLines:\n      - 123\n      - 124\n    file: yaml/src/lib.rs\n    lines:\n      - 192\n      - 195\n    note: \"non-empty seq item: dash then inner block\"\n  - promptLines:\n      - 125\n      - 126\n    file: yaml/src/lib.rs\n    lines:\n      - 196\n      - 198\n    note: scalar item as dash line\n  - promptLines:\n      - 128\n      - 128\n    file: yaml/src/lib.rs\n    lines:\n      - 158\n      - 158\n    note: indent as spaces\n  - promptLines:\n      - 132\n      - 133\n    file: yaml/src/lib.rs\n    lines:\n      - 217\n      - 219\n    note: line_range builds Seq of Ints\n  - promptLines:\n      - 135\n      - 140\n    file: yaml/src/lib.rs\n    lines:\n      - 230\n      - 249\n    note: attribution_to_yaml map with ordered keys\n  - promptLines:\n      - 156\n      - 161\n    file: yaml/src/lib.rs\n    lines:\n      - 251\n      - 274\n    note: ml_to_yaml with optional suggestion\n  - promptLines:\n      - 158\n      - 159\n    file: yaml/src/lib.rs\n    lines:\n      - 221\n      - 228\n    note: MlKind to kind string mapping\n  - promptLines:\n      - 163\n      - 168\n    file: yaml/src/lib.rs\n    lines:\n      - 290\n      - 332\n    note: ir_to_yaml map with ordered keys\n  - promptLines:\n      - 170\n      - 173\n    file: yaml/src/lib.rs\n    lines:\n      - 276\n      - 288\n    note: json_to_yaml conversion\n  - promptLines:\n      - 171\n      - 172\n    file: yaml/src/lib.rs\n    lines:\n      - 280\n      - 283\n    note: number exact i64 else float\n",
+  "mapl": [
+    {
+      "promptLines": [
+        19,
+        20
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "Reworded dependency paragraph is semantically identical to prior text; existing code already satisfies it.",
+      "reasoning": "Prompt change was prose-only: the old wording told the author to \"Add a path dependency on each in your Cargo.toml … read their public fields … do not reimplement them or depend on any hand-written crate.\" The new line drops the explicit how-to (\"Add a path dependency…\") but keeps the three operative constraints — read sibling public types/fields, do not reimplement, do not depend on hand-written crates. All three are already met: lib.rs imports and reads the public fields of Attribution/Ir/Ml/MlKind/LineRange, reimplements none, and Cargo.toml carries path deps only on the four generated sibling crates plus serde_json. Correct realization is byte-identical, so no edit warranted."
+    },
+    {
+      "promptLines": [
+        19,
+        19
       ],
       "kind": "note",
       "severity": "info",
-      "message": "Whole spec landed as NO CHANGES — verify the existing crate truly matches this contract.",
-      "reasoning": "The prompt reads as a from-scratch build (value model, scalar heuristics, block-style document rendering, four serializers), yet the compile produced zero edits. If a prior build already implemented this exactly, NO CHANGES is correct; but a NO-CHANGES result for an entire module spec is worth confirming — the passing 18 tests should be checked to actually cover the byte-for-byte block-style and scalar-heuristic requirements (empty map `{}`, single-quote branch, core float/int resolution, `no-op` kind mapping) rather than a subset."
+      "message": "New wording keeps \"read sibling public types\" but drops the explicit \"add path dependency\" step it depends on.",
+      "reasoning": "Reading each sibling crate's public types is impossible without a path dependency in yaml/Cargo.toml, yet the reworded line no longer states that prerequisite outright. Compilation still forces the deps to exist, so behavior is unchanged — but a reader following only the new line could miss that the path deps are mandatory rather than optional.",
+      "suggestion": "Read each generated sibling crate's public types and fields to drive serialization (add a path dependency on each in yaml/Cargo.toml) — do not reimplement any of them here, and do not depend on any hand-written crate."
     }
   ],
-  "maplContent": "module: yaml\ntarget: rust\nentries:\n  - promptLines:\n      - 9\n      - 15\n    kind: no-op\n    message: No source produced — module already exists and its 18 tests pass.\n    reasoning: \"The prompt directs creating a new member crate (yaml/Cargo.toml, yaml/src/lib.rs) and ensuring `cargo test` passes. The coding agent reported an empty diff, claiming the code already matches the prompt and all 18 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source in the workspace.\\n\"\n  - promptLines:\n      - 1\n      - 7\n    kind: note\n    message: Whole spec landed as NO CHANGES — verify the existing crate truly matches this contract.\n    reasoning: The prompt reads as a from-scratch build (value model, scalar heuristics, block-style document rendering, four serializers), yet the compile produced zero edits. If a prior build already implemented this exactly, NO CHANGES is correct; but a NO-CHANGES result for an entire module spec is worth confirming — the passing 18 tests should be checked to actually cover the byte-for-byte block-style and scalar-heuristic requirements (empty map `{}`, single-quote branch, core float/int resolution, `no-op` kind mapping) rather than a subset.\n",
+  "maplContent": "module: yaml\ntarget: rust\nentries:\n  - promptLines:\n      - 19\n      - 20\n    kind: no-op\n    message: Reworded dependency paragraph is semantically identical to prior text; existing code already satisfies it.\n    reasoning: 'Prompt change was prose-only: the old wording told the author to \"Add a path dependency on each in your Cargo.toml … read their public fields … do not reimplement them or depend on any hand-written crate.\" The new line drops the explicit how-to (\"Add a path dependency…\") but keeps the three operative constraints — read sibling public types/fields, do not reimplement, do not depend on hand-written crates. All three are already met: lib.rs imports and reads the public fields of Attribution/Ir/Ml/MlKind/LineRange, reimplements none, and Cargo.toml carries path deps only on the four generated sibling crates plus serde_json. Correct realization is byte-identical, so no edit warranted.'\n  - promptLines:\n      - 19\n      - 19\n    kind: note\n    message: New wording keeps \"read sibling public types\" but drops the explicit \"add path dependency\" step it depends on.\n    reasoning: Reading each sibling crate's public types is impossible without a path dependency in yaml/Cargo.toml, yet the reworded line no longer states that prerequisite outright. Compilation still forces the deps to exist, so behavior is unchanged — but a reader following only the new line could miss that the path deps are mandatory rather than optional.\n    suggestion: Read each generated sibling crate's public types and fields to drive serialization (add a path dependency on each in yaml/Cargo.toml) — do not reimplement any of them here, and do not depend on any hand-written crate.\n",
   "maplFile": "yaml.mapl",
   "journal": [
     {
@@ -546,6 +547,13 @@
       "mode": "incremental",
       "promptHash": "fa89048b5a8f28ac704bfe83b7e4b466425569da27067fbf7f4d2d2339ca577c",
       "files": []
+    },
+    {
+      "gen": 100,
+      "timestamp": "2026-07-24T15:13:29.383Z",
+      "mode": "incremental",
+      "promptHash": "2d193392258f12df9c384120b3018ccb3e03e3848ec53f2cdab9c8c98639e436",
+      "files": []
     }
   ],
   "lock": [
@@ -561,7 +569,7 @@
   "session": {
     "task": "napl gen rust → yaml",
     "files": {
-      "yaml.napl": "---\nmodule: yaml\ndeps: [schemas_attribution, schemas_ir, schemas_ml, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: plain scalars stay plain and unquoted\n    given: { scalars: [\"Returns the string Hello, name!\", \"nothing to add\", \"it's fine\", \"state the exact emphasis, e.g. all caps\", \"yes\", \"colon:nospace\", \"on\", \"Off\", \"no\"] }\n    expect: { plain: true }\n  - name: strings needing quoting are double-quoted\n    given: { scalars: [\"greet(name: string): string\", \"#leadinghash\", \" leadingspace\", \"trailingspace \", \"true\", \"123\", \"null\", \"a: b\", \"has # hash\", \"- dashlead\", \"end colon:\", \"1.5\", \"0x10\", \".inf\", \"~\", \"only ' apostrophe: with colon\"] }\n    expect: { double_quoted: true }\n  - name: a plain-rejected string with a double quote and no apostrophe is single-quoted\n    given: { scalar: \"\\\"loudly\\\" is vague\" }\n    expect: { emitted: \"'\\\"loudly\\\" is vague'\" }\n  - name: the empty string is double-quoted\n    given: { scalar: \"\" }\n    expect: { emitted: \"\\\"\\\"\" }\n  - name: attribution serializes to its pinned block bytes\n    given: { doc: attribution }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    file: greet.ts\\n    lines:\\n      - 1\\n      - 1\\n    note: builds the greeting string\\n\" }\n  - name: IR serializes to its pinned block bytes with empty collections inline\n    given: { doc: ir }\n    expect: { bytes: \"module: greeting\\ndeps: []\\ntypes: []\\nfunctions:\\n  - name: greet\\n    signature: \\\"greet(name: string): string\\\"\\n    behavior: Returns the string Hello, name!\\ntests: []\\n\" }\n  - name: an empty machine layer serializes with inline empty entries\n    given: { doc: ml_empty }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries: []\\n\" }\n  - name: a machine layer with entries serializes to its pinned block bytes\n    given: { doc: ml_entries }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: ambiguity\\n    message: '\\\"loudly\\\" is vague'\\n    reasoning: unclear whether to uppercase, add punctuation, or both\\n    suggestion: state the exact emphasis, e.g. all caps\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: no-op\\n    message: requirement already satisfied by existing code\\n    reasoning: the greeting is already emphatic enough; no edit was needed\\n\" }\n---\n# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nEach is a sibling member crate generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), read their public fields to drive serialization, and do\n**not** reimplement them or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n"
+      "yaml.napl": "---\nmodule: yaml\ndeps: [schemas_attribution, schemas_ir, schemas_ml, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: plain scalars stay plain and unquoted\n    given: { scalars: [\"Returns the string Hello, name!\", \"nothing to add\", \"it's fine\", \"state the exact emphasis, e.g. all caps\", \"yes\", \"colon:nospace\", \"on\", \"Off\", \"no\"] }\n    expect: { plain: true }\n  - name: strings needing quoting are double-quoted\n    given: { scalars: [\"greet(name: string): string\", \"#leadinghash\", \" leadingspace\", \"trailingspace \", \"true\", \"123\", \"null\", \"a: b\", \"has # hash\", \"- dashlead\", \"end colon:\", \"1.5\", \"0x10\", \".inf\", \"~\", \"only ' apostrophe: with colon\"] }\n    expect: { double_quoted: true }\n  - name: a plain-rejected string with a double quote and no apostrophe is single-quoted\n    given: { scalar: \"\\\"loudly\\\" is vague\" }\n    expect: { emitted: \"'\\\"loudly\\\" is vague'\" }\n  - name: the empty string is double-quoted\n    given: { scalar: \"\" }\n    expect: { emitted: \"\\\"\\\"\" }\n  - name: attribution serializes to its pinned block bytes\n    given: { doc: attribution }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    file: greet.ts\\n    lines:\\n      - 1\\n      - 1\\n    note: builds the greeting string\\n\" }\n  - name: IR serializes to its pinned block bytes with empty collections inline\n    given: { doc: ir }\n    expect: { bytes: \"module: greeting\\ndeps: []\\ntypes: []\\nfunctions:\\n  - name: greet\\n    signature: \\\"greet(name: string): string\\\"\\n    behavior: Returns the string Hello, name!\\ntests: []\\n\" }\n  - name: an empty machine layer serializes with inline empty entries\n    given: { doc: ml_empty }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries: []\\n\" }\n  - name: a machine layer with entries serializes to its pinned block bytes\n    given: { doc: ml_entries }\n    expect: { bytes: \"module: greeting\\ntarget: typescript\\nentries:\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: ambiguity\\n    message: '\\\"loudly\\\" is vague'\\n    reasoning: unclear whether to uppercase, add punctuation, or both\\n    suggestion: state the exact emphasis, e.g. all caps\\n  - promptLines:\\n      - 1\\n      - 1\\n    kind: no-op\\n    message: requirement already satisfied by existing code\\n    reasoning: the greeting is already emphatic enough; no edit was needed\\n\" }\n---\n# A focused YAML emitter matching `eemeli/yaml` block style\n\nThis module renders NAPL's on-disk documents (attribution, IR, machine-layer) as\nYAML **byte-for-byte identical** to what the JavaScript `yaml` package\n(`eemeli/yaml`) `stringify` produces for these document shapes. The exact bytes\nare load-bearing — the corpus pins them — so reproduce the block style and scalar\nheuristics precisely. It is pure: no I/O. Bring in `serde_json`.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `yaml/`: `yaml/Cargo.toml` (package name `yaml`)\nand `yaml/src/lib.rs`. Touch nothing outside `yaml/`. Ensure `cargo test` passes\nfrom the workspace root before finishing.\n\n## Builds on four modules of this workspace\n\nRead each generated sibling crate's public types and fields to drive serialization — do not reimplement any of them here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): `LineRange`, an inclusive\n  1-based range with public `start`/`end` fields (`u32`).\n- **`schemas_attribution`** (`../schemas_attribution`): `Attribution` with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`;\n  and `AttributionEntry` with public `prompt_lines: LineRange`, `file: String`,\n  `lines: LineRange`, `note: String`.\n- **`schemas_ir`** (`../schemas_ir`): `Ir` with public `module: String`,\n  `deps: Vec<String>`, `types: Vec<IrType>`, `functions: Vec<IrFunction>`,\n  `tests: Vec<IrTest>`; `IrType` with public `name`/`description`; `IrFunction`\n  with public `name`/`signature`/`behavior`; `IrTest` with public `name` and\n  `given`/`expect` (each a `serde_json::Value`).\n- **`schemas_ml`** (`../schemas_ml`): `Ml` with public `module: String`,\n  `target: String`, `entries: Vec<MlEntry>`; `MlEntry` with public\n  `prompt_lines: LineRange`, `kind: MlKind`, `message: String`,\n  `reasoning: String`, `suggestion: Option<String>`; and `MlKind` with variants\n  `Ambiguity`, `Assumption`, `Note`, `NoOp`.\n\n## The value model\n\nExpose a public enum `Yaml` (`Debug`, `Clone`, `PartialEq`) with variants:\n`Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `Str(String)`, `Seq(Vec<Yaml>)`,\nand `Map(Vec<(String, Yaml)>)` (a mapping whose key insertion order is preserved).\n\n## Scalar rendering\n\nA **string scalar** renders as follows:\n\n- The empty string renders as `\"\"` (two double quotes).\n- If the string is *plain-representable* (rules below), it renders verbatim, with\n  no quoting.\n- Otherwise, if it contains a double-quote character and no apostrophe, it renders\n  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this\n  branch). So `\"loudly\" is vague` → `'\"loudly\" is vague'`.\n- Otherwise it renders double-quoted: wrap in `\"…\"`, escaping `\"`→`\\\"`, `\\`→`\\\\`,\n  newline→`\\n`, tab→`\\t`, carriage-return→`\\r`; other characters pass through.\n\nA non-empty string is **plain-representable** only when ALL of these hold:\n\n- Its first and last characters are not whitespace.\n- It contains no newline and no control character (a control character is any\n  codepoint below `0x20` other than newline, or the codepoint `0x7f`).\n- Its first character is none of these indicators:\n  `,` `[` `]` `{` `}` `#` `&` `*` `!` `|` `>` `'` `\"` `%` `@` `` ` ``.\n- If its first character is `-`, `?`, or `:`, it has a second character and that\n  second character is not a space. (So `-`, `- x`, `: `, etc. are not plain, but\n  `colon:nospace` is — the leading char is a letter.)\n- It does not contain `\": \"` (colon followed by space), does not end with `:`, and\n  does not contain `\" #\"` (space followed by hash).\n- It does not resolve as a non-string core-schema value (rule below).\n\nA string **resolves as a non-string** when it is exactly one of the null/boolean\nliterals `null`, `Null`, `NULL`, `~`, `true`, `True`, `TRUE`, `false`, `False`,\n`FALSE`; OR it parses as a **core integer**; OR it parses as a **core float**:\n\n- **Core integer**: after stripping a single leading `+` or `-`: a `0x` prefix\n  followed by one or more ASCII hex digits; or a `0o` prefix followed by one or\n  more octal digits (`0`–`7`); or one or more ASCII decimal digits.\n- **Core float**: after stripping a single leading `+` or `-`, the body is\n  `.inf`/`.Inf`/`.INF`, or the whole string is `.nan`/`.NaN`/`.NAN`; otherwise\n  split the body on `e`/`E` into a mantissa and optional exponent — the mantissa\n  must contain a `.` with all-digit (possibly empty) integer and fraction parts\n  and at least one digit overall (a body with no `.` is an integer, not a float),\n  and if an exponent is present it must be one or more digits after an optional\n  sign.\n\nSo `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and\n`Returns the string Hello, name!` stay plain; while `true`, `123`, `null`, `~`,\n`1.5`, `0x10`, `.inf`, `greet(name: string): string`, `a: b`, `has # hash`,\n`- dashlead`, `end colon:`, `#leadinghash`, `\" leadingspace\"`,\n`\"trailingspace \"`, and `only ' apostrophe: with colon` are double-quoted.\n\nA **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;\n`Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.\n\n## Document rendering\n\n`to_yaml_document(node: &Yaml) -> String` renders a whole document in block style\nwith a trailing newline (`\\n`). Build the body as a list of lines joined by `\\n`,\nthen append one `\\n`.\n\n- A **non-empty map** renders as block entries at indent 0. An **empty map**\n  renders inline as `{}`. A **non-empty sequence** renders as block items at\n  indent 0. An **empty sequence** renders inline as `[]`. Any other node (a\n  scalar) renders as its single scalar line.\n\nBlock **map** emission at a given indent, for each `(key, value)` in order (the\nkey rendered as a string scalar by the rules above):\n\n- If the value is a non-empty sequence: emit `{indent}{key}:` then the sequence as\n  a block indented by `indent + 2`.\n- If the value is a non-empty map: emit `{indent}{key}:` then the map as a block\n  indented by `indent + 2`.\n- Otherwise emit `{indent}{key}: {scalar}` on one line, where an empty sequence\n  value is `[]`, an empty map value is `{}`, and any other value is its scalar\n  rendering.\n\nBlock **sequence** emission at a given indent, for each item in order:\n\n- If the item is a non-empty map: emit the map as a block at `indent + 2`, then\n  turn its first line into a `- ` item — the first emitted line is\n  `{indent}- {firstLineWithoutItsLeadingIndentOfIndent+2}` and the remaining\n  lines follow unchanged.\n- If the item is a non-empty sequence: emit `{indent}-` then the inner sequence as\n  a block at `indent + 2`.\n- Otherwise emit `{indent}- {scalar}` (empty sequence → `[]`, empty map → `{}`,\n  else the scalar rendering).\n\nIndentation is spaces; each nesting level adds 2.\n\n## Document serializers\n\n`line_range(range: LineRange) -> Yaml` builds `Seq[Int(start), Int(end)]` (each\nendpoint as an `Int`).\n\n`attribution_to_yaml(attribution: &Attribution) -> String` renders the document\n`Map` with keys in this order: `module` (string), `target` (string), `entries`\n(a sequence; each entry is a `Map` with keys `promptLines` = `line_range(prompt_lines)`,\n`file` = string, `lines` = `line_range(lines)`, `note` = string). It produces\nexactly, for module `greeting`, target `typescript`, and one entry (promptLines\n`[1,1]`, file `greet.ts`, lines `[1,1]`, note `builds the greeting string`):\n\n```\nmodule: greeting\ntarget: typescript\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: greet.ts\n    lines:\n      - 1\n      - 1\n    note: builds the greeting string\n```\n\n`ml_to_yaml(ml: &Ml) -> String` renders a `Map` with keys `module`, `target`,\n`entries`. Each entry is a `Map` with keys, in order: `promptLines` =\n`line_range(prompt_lines)`, `kind` = the kind string (`Ambiguity`→`ambiguity`,\n`Assumption`→`assumption`, `Note`→`note`, `NoOp`→`no-op`), `message`,\n`reasoning`, and — only when `suggestion` is `Some` — `suggestion`. An empty\nentries list renders as `entries: []`.\n\n`ir_to_yaml(ir: &Ir) -> String` renders a `Map` with keys, in order: `module`\n(string), `deps` (a sequence of strings), `types` (a sequence of `Map`s with\n`name`, `description`), `functions` (a sequence of `Map`s with `name`,\n`signature`, `behavior`), and `tests` (a sequence of `Map`s with `name`, `given`,\n`expect`, where `given`/`expect` are each a `serde_json::Value` converted to\n`Yaml` by the rule below). Empty sequences render inline as `[]`.\n\n`json_to_yaml(value: &serde_json::Value) -> Yaml` converts a JSON value: JSON\nnull → `Null`; bool → `Bool`; a number that is an exact `i64` → `Int`, else\n`Float` (of its `f64`); string → `Str`; array → `Seq` of converted items; object\n→ `Map` of converted entries preserving key order.\n"
     },
     "events": [
       {
@@ -595,32 +603,32 @@
         "entries": [
           {
             "promptLines": [
-              43,
-              45
+              40,
+              42
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               9,
               18
             ],
-            "note": "public Yaml enum with all variants"
+            "note": "public Yaml enum with variants"
           },
           {
             "promptLines": [
-              51,
-              51
+              48,
+              48
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               114,
               116
             ],
-            "note": "empty string renders as two double quotes"
+            "note": "empty string renders as two quotes"
           },
           {
             "promptLines": [
-              52,
-              53
+              49,
+              50
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
@@ -631,176 +639,140 @@
           },
           {
             "promptLines": [
-              54,
-              56
+              51,
+              53
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               120,
               122
             ],
-            "note": "single-quote branch doubling apostrophes"
+            "note": "single-quote branch when has quote, no apostrophe"
           },
           {
             "promptLines": [
-              57,
-              58
+              54,
+              55
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               123,
-              136
+              135
             ],
-            "note": "double-quote branch escaping specials"
+            "note": "double-quoted with escapes"
           },
           {
             "promptLines": [
-              60,
-              60
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              85,
-              111
-            ],
-            "note": "is_plain_representable predicate"
-          },
-          {
-            "promptLines": [
-              62,
-              62
+              59,
+              59
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               86,
               90
             ],
-            "note": "reject leading/trailing whitespace"
+            "note": "first/last char not whitespace"
           },
           {
             "promptLines": [
-              63,
-              64
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              91,
-              93
-            ],
-            "note": "reject newline or control char"
-          },
-          {
-            "promptLines": [
-              63,
-              64
+              60,
+              61
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               23,
               25
             ],
-            "note": "control-char definition"
+            "note": "control char definition"
           },
           {
             "promptLines": [
-              65,
-              66
+              60,
+              61
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
-              94,
-              96
+              91,
+              93
             ],
-            "note": "reject leading indicator characters"
+            "note": "reject newline and control chars"
           },
           {
             "promptLines": [
-              65,
-              66
+              62,
+              63
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               20,
               21
             ],
-            "note": "leading indicator character set"
+            "note": "leading indicator char set"
           },
           {
             "promptLines": [
-              67,
-              69
+              62,
+              63
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              94,
+              96
+            ],
+            "note": "reject leading indicator"
+          },
+          {
+            "promptLines": [
+              64,
+              66
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               97,
               103
             ],
-            "note": "handle -,?,: with space second char"
+            "note": "dash/question/colon needs non-space second char"
           },
           {
             "promptLines": [
-              70,
-              71
+              67,
+              68
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               104,
               106
             ],
-            "note": "reject ': ', trailing ':', ' #'"
+            "note": "reject colon-space, trailing colon, space-hash"
           },
           {
             "promptLines": [
-              72,
-              72
+              69,
+              69
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               107,
               109
             ],
-            "note": "reject non-string resolving values"
+            "note": "reject if resolves as non-string"
           },
           {
             "promptLines": [
-              74,
-              76
+              71,
+              73
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               77,
               83
             ],
-            "note": "resolves_as_non_string literals plus int/float"
+            "note": "resolves_as_non_string literals check"
           },
           {
             "promptLines": [
-              78,
-              80
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              31,
-              40
-            ],
-            "note": "core integer parsing hex/oct/dec"
-          },
-          {
-            "promptLines": [
-              81,
-              87
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              42,
+              75,
               75
-            ],
-            "note": "core float parsing inf/nan/mantissa/exponent"
-          },
-          {
-            "promptLines": [
-              78,
-              82
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
@@ -811,8 +783,56 @@
           },
           {
             "promptLines": [
-              95,
-              96
+              75,
+              77
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              31,
+              40
+            ],
+            "note": "core integer: hex/octal/decimal"
+          },
+          {
+            "promptLines": [
+              78,
+              79
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              42,
+              49
+            ],
+            "note": "core float inf/nan bodies"
+          },
+          {
+            "promptLines": [
+              80,
+              82
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              50,
+              65
+            ],
+            "note": "split on e/E, mantissa with dot and digits"
+          },
+          {
+            "promptLines": [
+              83,
+              84
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              67,
+              72
+            ],
+            "note": "exponent must be digits with optional sign"
+          },
+          {
+            "promptLines": [
+              92,
+              93
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
@@ -823,188 +843,176 @@
           },
           {
             "promptLines": [
-              100,
-              102
+              97,
+              99
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               204,
               215
             ],
-            "note": "to_yaml_document joins lines with trailing newline"
+            "note": "to_yaml_document joins lines, trailing newline"
           },
           {
             "promptLines": [
-              104,
-              107
+              101,
+              104
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               205,
               211
             ],
-            "note": "root map/seq empty vs block vs scalar"
+            "note": "empty/non-empty map/seq/scalar dispatch"
           },
           {
             "promptLines": [
-              109,
-              111
+              106,
+              107
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               157,
               161
             ],
-            "note": "emit_map iterating entries with key scalar"
+            "note": "emit_map over entries, key rendered"
           },
           {
             "promptLines": [
-              112,
-              113
+              109,
+              110
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               163,
               166
             ],
-            "note": "map value non-empty sequence block"
+            "note": "non-empty seq value: key then block indent+2"
           },
           {
             "promptLines": [
-              114,
-              115
+              111,
+              112
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               167,
               170
             ],
-            "note": "map value non-empty map block"
+            "note": "non-empty map value: key then block indent+2"
           },
           {
             "promptLines": [
-              116,
-              118
+              113,
+              115
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               171,
               173
             ],
-            "note": "map value inline scalar line"
+            "note": "scalar/inline value on one line"
           },
           {
             "promptLines": [
-              116,
-              118
+              113,
+              115
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               149,
               155
             ],
-            "note": "inline_scalar empty seq/map else scalar"
+            "note": "inline_scalar for empty seq/map else scalar"
           },
           {
             "promptLines": [
-              120,
-              121
+              117,
+              117
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               179,
-              183
+              182
             ],
-            "note": "emit_seq iterating items"
+            "note": "emit_seq over items"
           },
           {
             "promptLines": [
-              122,
-              125
+              119,
+              122
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               184,
               191
             ],
-            "note": "seq item non-empty map turned into '- ' first line"
+            "note": "non-empty map item: strip first line indent into dash"
           },
           {
             "promptLines": [
-              126,
-              127
+              123,
+              124
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               192,
               195
             ],
-            "note": "seq item non-empty sequence block"
+            "note": "non-empty seq item: dash then inner block"
           },
           {
             "promptLines": [
-              128,
-              129
+              125,
+              126
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               196,
               198
             ],
-            "note": "seq item inline scalar dash line"
+            "note": "scalar item as dash line"
           },
           {
             "promptLines": [
-              131,
-              131
+              128,
+              128
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               158,
               158
             ],
-            "note": "indent spaces for map"
+            "note": "indent as spaces"
           },
           {
             "promptLines": [
-              131,
-              131
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              180,
-              180
-            ],
-            "note": "indent spaces for seq"
-          },
-          {
-            "promptLines": [
-              135,
-              136
+              132,
+              133
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               217,
               219
             ],
-            "note": "line_range builds Seq of two Ints"
+            "note": "line_range builds Seq of Ints"
           },
           {
             "promptLines": [
-              138,
-              143
+              135,
+              140
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               230,
               249
             ],
-            "note": "attribution_to_yaml document map"
+            "note": "attribution_to_yaml map with ordered keys"
           },
           {
             "promptLines": [
-              159,
-              164
+              156,
+              161
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
@@ -1015,51 +1023,51 @@
           },
           {
             "promptLines": [
-              161,
-              162
+              158,
+              159
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               221,
               228
             ],
-            "note": "ml kind string mapping"
+            "note": "MlKind to kind string mapping"
           },
           {
             "promptLines": [
               163,
-              163
-            ],
-            "file": "yaml/src/lib.rs",
-            "lines": [
-              262,
-              264
-            ],
-            "note": "push suggestion only when Some"
-          },
-          {
-            "promptLines": [
-              166,
-              171
+              168
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               290,
               332
             ],
-            "note": "ir_to_yaml document map"
+            "note": "ir_to_yaml map with ordered keys"
           },
           {
             "promptLines": [
-              173,
-              176
+              170,
+              173
             ],
             "file": "yaml/src/lib.rs",
             "lines": [
               276,
               288
             ],
-            "note": "json_to_yaml converts serde_json Value"
+            "note": "json_to_yaml conversion"
+          },
+          {
+            "promptLines": [
+              171,
+              172
+            ],
+            "file": "yaml/src/lib.rs",
+            "lines": [
+              280,
+              283
+            ],
+            "note": "number exact i64 else float"
           }
         ]
       },
@@ -1068,13 +1076,13 @@
         "path": "yaml.mapl",
         "entry": {
           "promptLines": [
-            9,
-            15
+            19,
+            20
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No source produced — module already exists and its 18 tests pass.",
-          "reasoning": "The prompt directs creating a new member crate (yaml/Cargo.toml, yaml/src/lib.rs) and ensuring `cargo test` passes. The coding agent reported an empty diff, claiming the code already matches the prompt and all 18 tests pass. Nothing was written because the requirement was already satisfied by pre-existing source in the workspace.\n"
+          "message": "Reworded dependency paragraph is semantically identical to prior text; existing code already satisfies it.",
+          "reasoning": "Prompt change was prose-only: the old wording told the author to \"Add a path dependency on each in your Cargo.toml … read their public fields … do not reimplement them or depend on any hand-written crate.\" The new line drops the explicit how-to (\"Add a path dependency…\") but keeps the three operative constraints — read sibling public types/fields, do not reimplement, do not depend on hand-written crates. All three are already met: lib.rs imports and reads the public fields of Attribution/Ir/Ml/MlKind/LineRange, reimplements none, and Cargo.toml carries path deps only on the four generated sibling crates plus serde_json. Correct realization is byte-identical, so no edit warranted."
         }
       },
       {
@@ -1082,13 +1090,14 @@
         "path": "yaml.mapl",
         "entry": {
           "promptLines": [
-            1,
-            7
+            19,
+            19
           ],
           "kind": "note",
           "severity": "info",
-          "message": "Whole spec landed as NO CHANGES — verify the existing crate truly matches this contract.",
-          "reasoning": "The prompt reads as a from-scratch build (value model, scalar heuristics, block-style document rendering, four serializers), yet the compile produced zero edits. If a prior build already implemented this exactly, NO CHANGES is correct; but a NO-CHANGES result for an entire module spec is worth confirming — the passing 18 tests should be checked to actually cover the byte-for-byte block-style and scalar-heuristic requirements (empty map `{}`, single-quote branch, core float/int resolution, `no-op` kind mapping) rather than a subset."
+          "message": "New wording keeps \"read sibling public types\" but drops the explicit \"add path dependency\" step it depends on.",
+          "reasoning": "Reading each sibling crate's public types is impossible without a path dependency in yaml/Cargo.toml, yet the reworded line no longer states that prerequisite outright. Compilation still forces the deps to exist, so behavior is unchanged — but a reader following only the new line could miss that the path deps are mandatory rather than optional.",
+          "suggestion": "Read each generated sibling crate's public types and fields to drive serialization (add a path dependency on each in yaml/Cargo.toml) — do not reimplement any of them here, and do not depend on any hand-written crate."
         }
       },
       {

@@ -78,9 +78,7 @@ export interface ShowcaseIndexEntry {
 
 export const showcaseIndex = indexData as ShowcaseIndexEntry[]
 
-const moduleFiles = import.meta.glob<{default: ShowcaseModule}>(
-  '../fixtures/modules/*.json',
-)
+const moduleFiles = import.meta.glob<{default: ShowcaseModule}>('../fixtures/modules/*.json')
 
 export async function loadShowcaseModule(name: string): Promise<ShowcaseModule> {
   const loader = moduleFiles[`../fixtures/modules/${name}.json`]

@@ -1,0 +1,1247 @@
+{
+  "module": "state_io",
+  "collection": "selfhost",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "state_io.napl",
+    "path": "cli/state_io.napl",
+    "content": "---\nmodule: state_io\ndeps: [fsutil_io, schemas_map, schemas_lock, schemas_journal, extensions]\ntargets: [rust]\ntests: []\n---\n# On-disk state: the map, the journal, and the lock\n\nThis module is the CLI's persistent-state seam: it reads and writes the module\nmap, appends to and reads the generation journal, and reads and writes the lock\ndocument. The pure parsing, serialization, and validation live in the generated\nschema crates; this module adds the filesystem I/O around them. Every function\ntouches the real filesystem, so it is an **I/O shell**, not a pure module — it\ndeclares no given/expect corpus. Its behavior is pinned end-to-end by the\nconformance suite and by its own filesystem round-trip tests.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact message text; the CLI shell that wraps this module maps that string into its\nown error type **unchanged**, and that string must be byte-identical to what the\nCLI already surfaces. The rule for every parse/serialize/io failure is therefore\nprecise: **the error string is the bare underlying message** — a parse failure is\nthe schema parser's error rendered as a string, an I/O failure is the I/O error's\ndisplay (`to_string`), a serialization failure is the serializer's error display.\nNo prefixes, no wrapping. The one hard-coded message is the missing-lock message\nbelow.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `state_io/`: `state_io/Cargo.toml` (package name\n`state_io`) and `state_io/src/lib.rs`. Touch nothing outside `state_io/`. Ensure\n`cargo test` passes from the workspace root before finishing. For compact and\npretty JSON of journal entries and the lock document, add the `serde_json` crate\n(a standard serialization dependency).\n\n## Builds on five modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`fsutil_io`** (`../fsutil_io`): the filesystem primitives. `read_opt(path:\n  &Path) -> std::io::Result<Option<String>>` reads a file, returning `Ok(None)`\n  only when it is absent; `write(path: &Path, content: &str) ->\n  std::io::Result<()>` writes a file creating parent directories; `mkdir_parent(\n  path: &Path) -> std::io::Result<()>` creates a path's parent directory tree.\n- **`schemas_map`** (`../schemas_map`): the module map. `NaplMap` is the map type;\n  `empty_map() -> NaplMap` builds the empty default map; `parse_map(raw: &str) ->\n  Result<NaplMap, String>` parses one (its `Err` is already the bare message);\n  `map_to_json(map: &NaplMap) -> String` serializes it (with its trailing\n  newline).\n- **`schemas_lock`** (`../schemas_lock`): the lock. `HlLock` is the lock type;\n  `parse_lock(raw: &str) -> Result<HlLock, LockError>` parses and validates one\n  (`LockError` implements `Display`); `resolve_prompt_aliases(lock: &HlLock) ->\n  Vec<String>` resolves the effective prompt-file aliases; `default_agent_config()\n  -> AgentConfig` builds the default agent config; the constant `DEFAULT_MODEL` is\n  the default model string and `Backend` is the backend enum (its `ClaudeCli`\n  variant is the default backend). Read `HlLock`'s public fields to construct one.\n- **`schemas_journal`** (`../schemas_journal`): the journal. `JournalEntry` is one\n  entry (serde-serializable); `read_journal_str(raw: &str) -> (Vec<JournalEntry>,\n  Vec<String>)` parses a whole journal into its valid entries and its\n  skip-warnings.\n- **`extensions`** (`../extensions`): `default_prompt_aliases() -> Vec<String>` is\n  the fallback set of prompt-file aliases.\n\n## `read_map(map_path)`\n\n`read_map(map_path: &Path) -> Result<NaplMap, String>`: read the file at\n`map_path`. If it is present, parse it with `parse_map` and return the result\n(propagating the parser's error string on failure). If it is absent, return\n`empty_map()`. An I/O error other than absence is returned as its display string.\n\n## `write_map(map_path, map)`\n\n`write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>`: write `map`\nserialized by `map_to_json` to `map_path`, creating parent directories. An I/O\nerror is returned as its display string.\n\n## `read_journal(journal_path)`\n\n`read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>),\nString>`: read the file at `journal_path`. If it is present, return\n`read_journal_str` applied to its contents (the valid entries and the\nskip-warnings, which the caller decides how to surface). If it is absent, return\ntwo empty vectors. An I/O error other than absence is returned as its display\nstring.\n\n## `append_journal_entry(journal_path, entry)`\n\n`append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(),\nString>`: append one journal line. First ensure the journal's parent directory\nexists. Serialize `entry` to a **compact** single-line JSON string (a\nserialization failure is returned as its display string). Read the existing\njournal contents (treating an absent file as empty), append the serialized line\nfollowed by a single `\\n`, and write the whole thing back to `journal_path`. An\nI/O error is returned as its display string.\n\n## `read_lock(lock_path)`\n\n`read_lock(lock_path: &Path) -> Result<HlLock, String>`: read the file at\n`lock_path`. If it is present, parse and validate it with `parse_lock` and return\nthe lock, returning the `LockError` rendered as a string on failure. If it is\nabsent, return the error string:\n\n    missing .napl/lock.json — run 'napl init' first\n\nAn I/O error other than absence is returned as its display string.\n\n## `write_lock(lock_path, lock)`\n\n`write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>`: serialize\n`lock` to **pretty** JSON, append a single trailing `\\n`, and write it to\n`lock_path`, creating parent directories. A serialization failure is returned as\nits display string; an I/O error is returned as its display string.\n\n## `default_lock()`\n\n`default_lock() -> HlLock`: build the default lock document written by `init`. Its\nmodel is `DEFAULT_MODEL`, its backend is the `ClaudeCli` backend, it carries no\nprompt aliases, and its agent is `default_agent_config()`.\n\n## `load_prompt_aliases(lock_path)`\n\n`load_prompt_aliases(lock_path: &Path) -> Vec<String>`: resolve the prompt-file\naliases, never failing. Read the file at `lock_path`; if it is present and parses\nas a lock, return `resolve_prompt_aliases` of it; in every other case — the file\nabsent, unreadable, or failing to parse — return `default_prompt_aliases()`.\n\n## Filesystem round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory:\n\n- `read_map` on a path that does not exist returns `Ok`, and serializing that map\n  with `map_to_json` equals `map_to_json(&empty_map())`.\n- `read_lock` on a path that does not exist returns an `Err` whose message is\n  exactly `missing .napl/lock.json — run 'napl init' first`.\n- After `write_lock(path, &default_lock())`, the file exists and ends with a\n  newline, and `read_lock(path)` returns `Ok`.\n- After `write_map(path, &empty_map())`, `read_map(path)` returns `Ok`.\n"
+  },
+  "promptAtGen": "# On-disk state: the map, the journal, and the lock\n\nThis module is the CLI's persistent-state seam: it reads and writes the module\nmap, appends to and reads the generation journal, and reads and writes the lock\ndocument. The pure parsing, serialization, and validation live in the generated\nschema crates; this module adds the filesystem I/O around them. Every function\ntouches the real filesystem, so it is an **I/O shell**, not a pure module — it\ndeclares no given/expect corpus. Its behavior is pinned end-to-end by the\nconformance suite and by its own filesystem round-trip tests.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact message text; the CLI shell that wraps this module maps that string into its\nown error type **unchanged**, and that string must be byte-identical to what the\nCLI already surfaces. The rule for every parse/serialize/io failure is therefore\nprecise: **the error string is the bare underlying message** — a parse failure is\nthe schema parser's error rendered as a string, an I/O failure is the I/O error's\ndisplay (`to_string`), a serialization failure is the serializer's error display.\nNo prefixes, no wrapping. The one hard-coded message is the missing-lock message\nbelow.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `state_io/`: `state_io/Cargo.toml` (package name\n`state_io`) and `state_io/src/lib.rs`. Touch nothing outside `state_io/`. Ensure\n`cargo test` passes from the workspace root before finishing. For compact and\npretty JSON of journal entries and the lock document, add the `serde_json` crate\n(a standard serialization dependency).\n\n## Builds on five modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`fsutil_io`** (`../fsutil_io`): the filesystem primitives. `read_opt(path:\n  &Path) -> std::io::Result<Option<String>>` reads a file, returning `Ok(None)`\n  only when it is absent; `write(path: &Path, content: &str) ->\n  std::io::Result<()>` writes a file creating parent directories; `mkdir_parent(\n  path: &Path) -> std::io::Result<()>` creates a path's parent directory tree.\n- **`schemas_map`** (`../schemas_map`): the module map. `NaplMap` is the map type;\n  `empty_map() -> NaplMap` builds the empty default map; `parse_map(raw: &str) ->\n  Result<NaplMap, String>` parses one (its `Err` is already the bare message);\n  `map_to_json(map: &NaplMap) -> String` serializes it (with its trailing\n  newline).\n- **`schemas_lock`** (`../schemas_lock`): the lock. `HlLock` is the lock type;\n  `parse_lock(raw: &str) -> Result<HlLock, LockError>` parses and validates one\n  (`LockError` implements `Display`); `resolve_prompt_aliases(lock: &HlLock) ->\n  Vec<String>` resolves the effective prompt-file aliases; `default_agent_config()\n  -> AgentConfig` builds the default agent config; the constant `DEFAULT_MODEL` is\n  the default model string and `Backend` is the backend enum (its `ClaudeCli`\n  variant is the default backend). Read `HlLock`'s public fields to construct one.\n- **`schemas_journal`** (`../schemas_journal`): the journal. `JournalEntry` is one\n  entry (serde-serializable); `read_journal_str(raw: &str) -> (Vec<JournalEntry>,\n  Vec<String>)` parses a whole journal into its valid entries and its\n  skip-warnings.\n- **`extensions`** (`../extensions`): `default_prompt_aliases() -> Vec<String>` is\n  the fallback set of prompt-file aliases.\n\n## `read_map(map_path)`\n\n`read_map(map_path: &Path) -> Result<NaplMap, String>`: read the file at\n`map_path`. If it is present, parse it with `parse_map` and return the result\n(propagating the parser's error string on failure). If it is absent, return\n`empty_map()`. An I/O error other than absence is returned as its display string.\n\n## `write_map(map_path, map)`\n\n`write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>`: write `map`\nserialized by `map_to_json` to `map_path`, creating parent directories. An I/O\nerror is returned as its display string.\n\n## `read_journal(journal_path)`\n\n`read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>),\nString>`: read the file at `journal_path`. If it is present, return\n`read_journal_str` applied to its contents (the valid entries and the\nskip-warnings, which the caller decides how to surface). If it is absent, return\ntwo empty vectors. An I/O error other than absence is returned as its display\nstring.\n\n## `append_journal_entry(journal_path, entry)`\n\n`append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(),\nString>`: append one journal line. First ensure the journal's parent directory\nexists. Serialize `entry` to a **compact** single-line JSON string (a\nserialization failure is returned as its display string). Read the existing\njournal contents (treating an absent file as empty), append the serialized line\nfollowed by a single `\\n`, and write the whole thing back to `journal_path`. An\nI/O error is returned as its display string.\n\n## `read_lock(lock_path)`\n\n`read_lock(lock_path: &Path) -> Result<HlLock, String>`: read the file at\n`lock_path`. If it is present, parse and validate it with `parse_lock` and return\nthe lock, returning the `LockError` rendered as a string on failure. If it is\nabsent, return the error string:\n\n    missing .napl/lock.json — run 'napl init' first\n\nAn I/O error other than absence is returned as its display string.\n\n## `write_lock(lock_path, lock)`\n\n`write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>`: serialize\n`lock` to **pretty** JSON, append a single trailing `\\n`, and write it to\n`lock_path`, creating parent directories. A serialization failure is returned as\nits display string; an I/O error is returned as its display string.\n\n## `default_lock()`\n\n`default_lock() -> HlLock`: build the default lock document written by `init`. Its\nmodel is `DEFAULT_MODEL`, its backend is the `ClaudeCli` backend, it carries no\nprompt aliases, and its agent is `default_agent_config()`.\n\n## `load_prompt_aliases(lock_path)`\n\n`load_prompt_aliases(lock_path: &Path) -> Vec<String>`: resolve the prompt-file\naliases, never failing. Read the file at `lock_path`; if it is present and parses\nas a lock, return `resolve_prompt_aliases` of it; in every other case — the file\nabsent, unreadable, or failing to parse — return `default_prompt_aliases()`.\n\n## Filesystem round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory:\n\n- `read_map` on a path that does not exist returns `Ok`, and serializing that map\n  with `map_to_json` equals `map_to_json(&empty_map())`.\n- `read_lock` on a path that does not exist returns an `Err` whose message is\n  exactly `missing .napl/lock.json — run 'napl init' first`.\n- After `write_lock(path, &default_lock())`, the file exists and ends with a\n  newline, and `read_lock(path)` returns `Ok`.\n- After `write_map(path, &empty_map())`, `read_map(path)` returns `Ok`.\n",
+  "summary": "On-disk state: the map, the journal, and the lock",
+  "files": [
+    {
+      "path": "state_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/state_io/Cargo.toml",
+      "content": "# GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n[package]\nname = \"state_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nextensions = { path = \"../extensions\" }\nfsutil_io = { path = \"../fsutil_io\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_lock = { path = \"../schemas_lock\" }\nschemas_map = { path = \"../schemas_map\" }\nserde_json = \"1\"\n",
+      "language": "toml"
+    },
+    {
+      "path": "state_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/state_io/src/lib.rs",
+      "content": "// GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n//! On-disk state: the map, the journal, and the lock.\n//!\n//! The CLI's persistent-state seam. The pure parsing, serialization, and\n//! validation live in the generated schema crates; this module adds the\n//! filesystem I/O around them. Every function touches the real filesystem, so\n//! this is an I/O shell — it declares no given/expect corpus and is pinned by\n//! filesystem round-trip tests.\n//!\n//! Every error string is the bare underlying message: a parse failure is the\n//! schema parser's error rendered as a string, an I/O failure is the I/O\n//! error's display, a serialization failure is the serializer's error display.\n//! The only hard-coded message is the missing-lock message.\n\nuse std::path::Path;\n\nuse extensions::default_prompt_aliases;\nuse schemas_journal::JournalEntry;\nuse schemas_lock::{default_agent_config, parse_lock, resolve_prompt_aliases, Backend, HlLock, DEFAULT_MODEL};\nuse schemas_map::{empty_map, map_to_json, parse_map, NaplMap};\n\n/// The message returned when the lock file is absent.\nconst MISSING_LOCK: &str = \"missing .napl/lock.json — run 'napl init' first\";\n\n/// Read and parse the module map at `map_path`, defaulting to the empty map\n/// when the file is absent.\npub fn read_map(map_path: &Path) -> Result<NaplMap, String> {\n    match fsutil_io::read_opt(map_path).map_err(|e| e.to_string())? {\n        Some(raw) => parse_map(&raw),\n        None => Ok(empty_map()),\n    }\n}\n\n/// Serialize `map` and write it to `map_path`, creating parent directories.\npub fn write_map(map_path: &Path, map: &NaplMap) -> Result<(), String> {\n    fsutil_io::write(map_path, &map_to_json(map)).map_err(|e| e.to_string())\n}\n\n/// Read the journal at `journal_path`, returning its valid entries and the\n/// warnings for skipped lines. An absent journal reads as empty.\npub fn read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>), String> {\n    match fsutil_io::read_opt(journal_path).map_err(|e| e.to_string())? {\n        Some(raw) => Ok(schemas_journal::read_journal_str(&raw)),\n        None => Ok((Vec::new(), Vec::new())),\n    }\n}\n\n/// Append one compact JSON line for `entry` to the journal at `journal_path`.\npub fn append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(), String> {\n    fsutil_io::mkdir_parent(journal_path).map_err(|e| e.to_string())?;\n    let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;\n    let existing = fsutil_io::read_opt(journal_path)\n        .map_err(|e| e.to_string())?\n        .unwrap_or_default();\n    let content = format!(\"{existing}{line}\\n\");\n    fsutil_io::write(journal_path, &content).map_err(|e| e.to_string())\n}\n\n/// Read, parse, and validate the lock at `lock_path`.\npub fn read_lock(lock_path: &Path) -> Result<HlLock, String> {\n    match fsutil_io::read_opt(lock_path).map_err(|e| e.to_string())? {\n        Some(raw) => parse_lock(&raw).map_err(|e| e.to_string()),\n        None => Err(MISSING_LOCK.to_string()),\n    }\n}\n\n/// Write `lock` as pretty JSON with a trailing newline to `lock_path`.\npub fn write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String> {\n    let mut json = serde_json::to_string_pretty(lock).map_err(|e| e.to_string())?;\n    json.push('\\n');\n    fsutil_io::write(lock_path, &json).map_err(|e| e.to_string())\n}\n\n/// The default lock document written by `napl init`.\npub fn default_lock() -> HlLock {\n    HlLock {\n        model: DEFAULT_MODEL.to_string(),\n        backend: Backend::ClaudeCli,\n        prompt_aliases: None,\n        agent: Some(default_agent_config()),\n    }\n}\n\n/// Resolve the effective prompt-file aliases, falling back to the defaults for\n/// an absent, unreadable, or invalid lock.\npub fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {\n    match fsutil_io::read_opt(lock_path) {\n        Ok(Some(raw)) => match parse_lock(&raw) {\n            Ok(lock) => resolve_prompt_aliases(&lock),\n            Err(_) => default_prompt_aliases(),\n        },\n        _ => default_prompt_aliases(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::fs;\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            // pid + a per-tag suffix keeps concurrent tests from colliding.\n            path.push(format!(\"state_io-{}-{}\", process::id(), tag));\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn join(&self, name: &str) -> PathBuf {\n            self.path.join(name)\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    #[test]\n    fn read_map_defaults_to_the_empty_map() {\n        let dir = TmpDir::new(\"read-map-absent\");\n        let map = read_map(&dir.join(\"missing/map.json\")).unwrap();\n        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n    }\n\n    #[test]\n    fn read_lock_reports_the_missing_lock_message() {\n        let dir = TmpDir::new(\"read-lock-absent\");\n        let err = read_lock(&dir.join(\"lock.json\")).unwrap_err();\n        assert_eq!(err, \"missing .napl/lock.json — run 'napl init' first\");\n    }\n\n    #[test]\n    fn write_lock_round_trips_the_default_lock() {\n        let dir = TmpDir::new(\"write-lock\");\n        let path = dir.join(\"nested/lock.json\");\n        write_lock(&path, &default_lock()).unwrap();\n        let raw = fs::read_to_string(&path).unwrap();\n        assert!(raw.ends_with('\\n'));\n        assert_eq!(read_lock(&path).unwrap(), default_lock());\n    }\n\n    #[test]\n    fn write_map_round_trips_the_empty_map() {\n        let dir = TmpDir::new(\"write-map\");\n        let path = dir.join(\"nested/map.json\");\n        write_map(&path, &empty_map()).unwrap();\n        let map = read_map(&path).unwrap();\n        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n    }\n\n    #[test]\n    fn read_map_propagates_a_parse_error() {\n        let dir = TmpDir::new(\"read-map-bad\");\n        let path = dir.join(\"map.json\");\n        fs::write(&path, \"{ not json\").unwrap();\n        assert!(read_map(&path).is_err());\n    }\n\n    #[test]\n    fn read_journal_defaults_to_empty() {\n        let dir = TmpDir::new(\"read-journal-absent\");\n        let (entries, warnings) = read_journal(&dir.join(\"journal.jsonl\")).unwrap();\n        assert!(entries.is_empty());\n        assert!(warnings.is_empty());\n    }\n\n    #[test]\n    fn append_journal_entry_appends_one_line_each_time() {\n        let dir = TmpDir::new(\"append-journal\");\n        let path = dir.join(\"nested/journal.jsonl\");\n        let entry = JournalEntry {\n            gen: 1,\n            timestamp: \"1970-01-01T00:00:00Z\".to_string(),\n            module: \"state_io\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"abc\".to_string(),\n            prompt_diff: String::new(),\n            mode: schemas_journal::JournalMode::Full,\n            files: Vec::new(),\n        };\n        append_journal_entry(&path, &entry).unwrap();\n        let mut second = entry.clone();\n        second.gen = 2;\n        append_journal_entry(&path, &second).unwrap();\n\n        let raw = fs::read_to_string(&path).unwrap();\n        assert_eq!(raw.lines().count(), 2);\n        assert!(!raw.lines().next().unwrap().contains('\\n'));\n\n        let (entries, warnings) = read_journal(&path).unwrap();\n        assert_eq!(entries, vec![entry, second]);\n        assert!(warnings.is_empty());\n    }\n\n    #[test]\n    fn load_prompt_aliases_falls_back_and_resolves() {\n        let dir = TmpDir::new(\"aliases\");\n        let missing = dir.join(\"lock.json\");\n        assert_eq!(load_prompt_aliases(&missing), default_prompt_aliases());\n\n        let broken = dir.join(\"broken.json\");\n        fs::write(&broken, \"{ not json\").unwrap();\n        assert_eq!(load_prompt_aliases(&broken), default_prompt_aliases());\n\n        let custom = dir.join(\"custom.json\");\n        let mut lock = default_lock();\n        lock.prompt_aliases = Some(vec![\".🧑\".to_string()]);\n        write_lock(&custom, &lock).unwrap();\n        assert_eq!(load_prompt_aliases(&custom), resolve_prompt_aliases(&lock));\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        3,
+        9
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        2,
+        8
+      ],
+      "note": "module doc: persistent-state seam, I/O shell"
+    },
+    {
+      "promptLines": [
+        11,
+        19
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        10,
+        13
+      ],
+      "note": "doc: bare underlying error messages"
+    },
+    {
+      "promptLines": [
+        18,
+        19
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        22,
+        23
+      ],
+      "note": "hard-coded missing-lock constant"
+    },
+    {
+      "promptLines": [
+        28,
+        29
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        51,
+        51
+      ],
+      "note": "serde_json compact serialization"
+    },
+    {
+      "promptLines": [
+        36,
+        40
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "fsutil_io read_opt absence-tolerant read"
+    },
+    {
+      "promptLines": [
+        41,
+        45
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        20,
+        20
+      ],
+      "note": "imports schemas_map API"
+    },
+    {
+      "promptLines": [
+        46,
+        52
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        19,
+        19
+      ],
+      "note": "imports schemas_lock API"
+    },
+    {
+      "promptLines": [
+        53,
+        56
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "imports JournalEntry"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports default_prompt_aliases"
+    },
+    {
+      "promptLines": [
+        62,
+        65
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        25,
+        32
+      ],
+      "note": "read_map full body"
+    },
+    {
+      "promptLines": [
+        63,
+        64
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        29,
+        29
+      ],
+      "note": "parse_map propagates parser error string"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        30,
+        30
+      ],
+      "note": "absent file yields empty_map()"
+    },
+    {
+      "promptLines": [
+        65,
+        65
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "io error mapped to display string"
+    },
+    {
+      "promptLines": [
+        69,
+        71
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        34,
+        37
+      ],
+      "note": "write_map serializes and writes creating parents"
+    },
+    {
+      "promptLines": [
+        75,
+        80
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        39,
+        46
+      ],
+      "note": "read_journal full body"
+    },
+    {
+      "promptLines": [
+        76,
+        78
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        43,
+        43
+      ],
+      "note": "read_journal_str on contents"
+    },
+    {
+      "promptLines": [
+        78,
+        79
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        44,
+        44
+      ],
+      "note": "absent journal yields two empty vectors"
+    },
+    {
+      "promptLines": [
+        79,
+        80
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        42,
+        42
+      ],
+      "note": "io error as display string"
+    },
+    {
+      "promptLines": [
+        84,
+        90
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        48,
+        57
+      ],
+      "note": "append_journal_entry full body"
+    },
+    {
+      "promptLines": [
+        85,
+        86
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        50,
+        50
+      ],
+      "note": "ensure parent directory exists"
+    },
+    {
+      "promptLines": [
+        86,
+        87
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        51,
+        51
+      ],
+      "note": "compact single-line JSON, ser error as string"
+    },
+    {
+      "promptLines": [
+        88,
+        88
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        52,
+        54
+      ],
+      "note": "read existing, absent treated as empty"
+    },
+    {
+      "promptLines": [
+        88,
+        89
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        55,
+        55
+      ],
+      "note": "append line plus single newline"
+    },
+    {
+      "promptLines": [
+        89,
+        90
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        56,
+        56
+      ],
+      "note": "write content back, io error as string"
+    },
+    {
+      "promptLines": [
+        94,
+        101
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        59,
+        65
+      ],
+      "note": "read_lock full body"
+    },
+    {
+      "promptLines": [
+        95,
+        96
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        62,
+        62
+      ],
+      "note": "parse_lock with LockError rendered as string"
+    },
+    {
+      "promptLines": [
+        97,
+        99
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        63,
+        63
+      ],
+      "note": "absent lock returns missing-lock message"
+    },
+    {
+      "promptLines": [
+        101,
+        101
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        61,
+        61
+      ],
+      "note": "io error as display string"
+    },
+    {
+      "promptLines": [
+        105,
+        108
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        67,
+        72
+      ],
+      "note": "write_lock full body"
+    },
+    {
+      "promptLines": [
+        105,
+        106
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        69,
+        69
+      ],
+      "note": "pretty JSON, ser error as string"
+    },
+    {
+      "promptLines": [
+        106,
+        106
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        70,
+        70
+      ],
+      "note": "append trailing newline"
+    },
+    {
+      "promptLines": [
+        106,
+        108
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        71,
+        71
+      ],
+      "note": "write creating parents, io error as string"
+    },
+    {
+      "promptLines": [
+        112,
+        114
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        74,
+        82
+      ],
+      "note": "default_lock construction"
+    },
+    {
+      "promptLines": [
+        113,
+        113
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        77,
+        78
+      ],
+      "note": "DEFAULT_MODEL and ClaudeCli backend"
+    },
+    {
+      "promptLines": [
+        114,
+        114
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        79,
+        80
+      ],
+      "note": "no prompt aliases, default agent config"
+    },
+    {
+      "promptLines": [
+        118,
+        121
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        84,
+        94
+      ],
+      "note": "load_prompt_aliases never fails"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        88,
+        89
+      ],
+      "note": "present and parses: resolve_prompt_aliases"
+    },
+    {
+      "promptLines": [
+        120,
+        121
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        90,
+        92
+      ],
+      "note": "parse failure or unreadable/absent: defaults"
+    },
+    {
+      "promptLines": [
+        125,
+        125
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        103,
+        125
+      ],
+      "note": "unique temp dir helper with cleanup"
+    },
+    {
+      "promptLines": [
+        127,
+        128
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        127,
+        132
+      ],
+      "note": "test: read_map absent equals empty_map json"
+    },
+    {
+      "promptLines": [
+        129,
+        130
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        134,
+        139
+      ],
+      "note": "test: read_lock absent exact message"
+    },
+    {
+      "promptLines": [
+        131,
+        132
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        141,
+        149
+      ],
+      "note": "test: write_lock file ends newline, read_lock Ok"
+    },
+    {
+      "promptLines": [
+        133,
+        133
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        151,
+        158
+      ],
+      "note": "test: write_map then read_map Ok"
+    },
+    {
+      "promptLines": [
+        62,
+        65
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        160,
+        166
+      ],
+      "note": "test: read_map propagates parse error"
+    },
+    {
+      "promptLines": [
+        75,
+        80
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        168,
+        174
+      ],
+      "note": "test: read_journal absent empty"
+    },
+    {
+      "promptLines": [
+        84,
+        90
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        176,
+        202
+      ],
+      "note": "test: append one compact line per call, round-trip"
+    },
+    {
+      "promptLines": [
+        118,
+        121
+      ],
+      "file": "state_io/src/lib.rs",
+      "lines": [
+        204,
+        219
+      ],
+      "note": "test: aliases fallback and resolution"
+    }
+  ],
+  "attributionYaml": "module: state_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 9\n    file: state_io/src/lib.rs\n    lines:\n      - 2\n      - 8\n    note: \"module doc: persistent-state seam, I/O shell\"\n  - promptLines:\n      - 11\n      - 19\n    file: state_io/src/lib.rs\n    lines:\n      - 10\n      - 13\n    note: \"doc: bare underlying error messages\"\n  - promptLines:\n      - 18\n      - 19\n    file: state_io/src/lib.rs\n    lines:\n      - 22\n      - 23\n    note: hard-coded missing-lock constant\n  - promptLines:\n      - 28\n      - 29\n    file: state_io/src/lib.rs\n    lines:\n      - 51\n      - 51\n    note: serde_json compact serialization\n  - promptLines:\n      - 36\n      - 40\n    file: state_io/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: fsutil_io read_opt absence-tolerant read\n  - promptLines:\n      - 41\n      - 45\n    file: state_io/src/lib.rs\n    lines:\n      - 20\n      - 20\n    note: imports schemas_map API\n  - promptLines:\n      - 46\n      - 52\n    file: state_io/src/lib.rs\n    lines:\n      - 19\n      - 19\n    note: imports schemas_lock API\n  - promptLines:\n      - 53\n      - 56\n    file: state_io/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: imports JournalEntry\n  - promptLines:\n      - 57\n      - 58\n    file: state_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports default_prompt_aliases\n  - promptLines:\n      - 62\n      - 65\n    file: state_io/src/lib.rs\n    lines:\n      - 25\n      - 32\n    note: read_map full body\n  - promptLines:\n      - 63\n      - 64\n    file: state_io/src/lib.rs\n    lines:\n      - 29\n      - 29\n    note: parse_map propagates parser error string\n  - promptLines:\n      - 64\n      - 65\n    file: state_io/src/lib.rs\n    lines:\n      - 30\n      - 30\n    note: absent file yields empty_map()\n  - promptLines:\n      - 65\n      - 65\n    file: state_io/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: io error mapped to display string\n  - promptLines:\n      - 69\n      - 71\n    file: state_io/src/lib.rs\n    lines:\n      - 34\n      - 37\n    note: write_map serializes and writes creating parents\n  - promptLines:\n      - 75\n      - 80\n    file: state_io/src/lib.rs\n    lines:\n      - 39\n      - 46\n    note: read_journal full body\n  - promptLines:\n      - 76\n      - 78\n    file: state_io/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: read_journal_str on contents\n  - promptLines:\n      - 78\n      - 79\n    file: state_io/src/lib.rs\n    lines:\n      - 44\n      - 44\n    note: absent journal yields two empty vectors\n  - promptLines:\n      - 79\n      - 80\n    file: state_io/src/lib.rs\n    lines:\n      - 42\n      - 42\n    note: io error as display string\n  - promptLines:\n      - 84\n      - 90\n    file: state_io/src/lib.rs\n    lines:\n      - 48\n      - 57\n    note: append_journal_entry full body\n  - promptLines:\n      - 85\n      - 86\n    file: state_io/src/lib.rs\n    lines:\n      - 50\n      - 50\n    note: ensure parent directory exists\n  - promptLines:\n      - 86\n      - 87\n    file: state_io/src/lib.rs\n    lines:\n      - 51\n      - 51\n    note: compact single-line JSON, ser error as string\n  - promptLines:\n      - 88\n      - 88\n    file: state_io/src/lib.rs\n    lines:\n      - 52\n      - 54\n    note: read existing, absent treated as empty\n  - promptLines:\n      - 88\n      - 89\n    file: state_io/src/lib.rs\n    lines:\n      - 55\n      - 55\n    note: append line plus single newline\n  - promptLines:\n      - 89\n      - 90\n    file: state_io/src/lib.rs\n    lines:\n      - 56\n      - 56\n    note: write content back, io error as string\n  - promptLines:\n      - 94\n      - 101\n    file: state_io/src/lib.rs\n    lines:\n      - 59\n      - 65\n    note: read_lock full body\n  - promptLines:\n      - 95\n      - 96\n    file: state_io/src/lib.rs\n    lines:\n      - 62\n      - 62\n    note: parse_lock with LockError rendered as string\n  - promptLines:\n      - 97\n      - 99\n    file: state_io/src/lib.rs\n    lines:\n      - 63\n      - 63\n    note: absent lock returns missing-lock message\n  - promptLines:\n      - 101\n      - 101\n    file: state_io/src/lib.rs\n    lines:\n      - 61\n      - 61\n    note: io error as display string\n  - promptLines:\n      - 105\n      - 108\n    file: state_io/src/lib.rs\n    lines:\n      - 67\n      - 72\n    note: write_lock full body\n  - promptLines:\n      - 105\n      - 106\n    file: state_io/src/lib.rs\n    lines:\n      - 69\n      - 69\n    note: pretty JSON, ser error as string\n  - promptLines:\n      - 106\n      - 106\n    file: state_io/src/lib.rs\n    lines:\n      - 70\n      - 70\n    note: append trailing newline\n  - promptLines:\n      - 106\n      - 108\n    file: state_io/src/lib.rs\n    lines:\n      - 71\n      - 71\n    note: write creating parents, io error as string\n  - promptLines:\n      - 112\n      - 114\n    file: state_io/src/lib.rs\n    lines:\n      - 74\n      - 82\n    note: default_lock construction\n  - promptLines:\n      - 113\n      - 113\n    file: state_io/src/lib.rs\n    lines:\n      - 77\n      - 78\n    note: DEFAULT_MODEL and ClaudeCli backend\n  - promptLines:\n      - 114\n      - 114\n    file: state_io/src/lib.rs\n    lines:\n      - 79\n      - 80\n    note: no prompt aliases, default agent config\n  - promptLines:\n      - 118\n      - 121\n    file: state_io/src/lib.rs\n    lines:\n      - 84\n      - 94\n    note: load_prompt_aliases never fails\n  - promptLines:\n      - 119\n      - 120\n    file: state_io/src/lib.rs\n    lines:\n      - 88\n      - 89\n    note: \"present and parses: resolve_prompt_aliases\"\n  - promptLines:\n      - 120\n      - 121\n    file: state_io/src/lib.rs\n    lines:\n      - 90\n      - 92\n    note: \"parse failure or unreadable/absent: defaults\"\n  - promptLines:\n      - 125\n      - 125\n    file: state_io/src/lib.rs\n    lines:\n      - 103\n      - 125\n    note: unique temp dir helper with cleanup\n  - promptLines:\n      - 127\n      - 128\n    file: state_io/src/lib.rs\n    lines:\n      - 127\n      - 132\n    note: \"test: read_map absent equals empty_map json\"\n  - promptLines:\n      - 129\n      - 130\n    file: state_io/src/lib.rs\n    lines:\n      - 134\n      - 139\n    note: \"test: read_lock absent exact message\"\n  - promptLines:\n      - 131\n      - 132\n    file: state_io/src/lib.rs\n    lines:\n      - 141\n      - 149\n    note: \"test: write_lock file ends newline, read_lock Ok\"\n  - promptLines:\n      - 133\n      - 133\n    file: state_io/src/lib.rs\n    lines:\n      - 151\n      - 158\n    note: \"test: write_map then read_map Ok\"\n  - promptLines:\n      - 62\n      - 65\n    file: state_io/src/lib.rs\n    lines:\n      - 160\n      - 166\n    note: \"test: read_map propagates parse error\"\n  - promptLines:\n      - 75\n      - 80\n    file: state_io/src/lib.rs\n    lines:\n      - 168\n      - 174\n    note: \"test: read_journal absent empty\"\n  - promptLines:\n      - 84\n      - 90\n    file: state_io/src/lib.rs\n    lines:\n      - 176\n      - 202\n    note: \"test: append one compact line per call, round-trip\"\n  - promptLines:\n      - 118\n      - 121\n    file: state_io/src/lib.rs\n    lines:\n      - 204\n      - 219\n    note: \"test: aliases fallback and resolution\"\n",
+  "mapl": [],
+  "maplContent": "module: state_io\ntarget: rust\nentries: []\n",
+  "maplFile": "state_io.mapl",
+  "journal": [
+    {
+      "gen": 111,
+      "timestamp": "2026-07-24T19:10:35.663Z",
+      "mode": "full",
+      "promptHash": "b949c3b22a47bdf3e91d6fd5ea00f01327624b56334e91b2811cae92b74d2df7",
+      "files": [
+        {
+          "path": "state_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/state_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,13 @@\n+# GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n+[package]\n+name = \"state_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+extensions = { path = \"../extensions\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_lock = { path = \"../schemas_lock\" }\n+schemas_map = { path = \"../schemas_map\" }\n+serde_json = \"1\""
+        },
+        {
+          "path": "state_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/state_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,220 @@\n+// GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n+//! On-disk state: the map, the journal, and the lock.\n+//!\n+//! The CLI's persistent-state seam. The pure parsing, serialization, and\n+//! validation live in the generated schema crates; this module adds the\n+//! filesystem I/O around them. Every function touches the real filesystem, so\n+//! this is an I/O shell — it declares no given/expect corpus and is pinned by\n+//! filesystem round-trip tests.\n+//!\n+//! Every error string is the bare underlying message: a parse failure is the\n+//! schema parser's error rendered as a string, an I/O failure is the I/O\n+//! error's display, a serialization failure is the serializer's error display.\n+//! The only hard-coded message is the missing-lock message.\n+\n+use std::path::Path;\n+\n+use extensions::default_prompt_aliases;\n+use schemas_journal::JournalEntry;\n+use schemas_lock::{default_agent_config, parse_lock, resolve_prompt_aliases, Backend, HlLock, DEFAULT_MODEL};\n+use schemas_map::{empty_map, map_to_json, parse_map, NaplMap};\n+\n+/// The message returned when the lock file is absent.\n+const MISSING_LOCK: &str = \"missing .napl/lock.json — run 'napl init' first\";\n+\n+/// Read and parse the module map at `map_path`, defaulting to the empty map\n+/// when the file is absent.\n+pub fn read_map(map_path: &Path) -> Result<NaplMap, String> {\n+    match fsutil_io::read_opt(map_path).map_err(|e| e.to_string())? {\n+        Some(raw) => parse_map(&raw),\n+        None => Ok(empty_map()),\n+    }\n+}\n+\n+/// Serialize `map` and write it to `map_path`, creating parent directories.\n+pub fn write_map(map_path: &Path, map: &NaplMap) -> Result<(), String> {\n+    fsutil_io::write(map_path, &map_to_json(map)).map_err(|e| e.to_string())\n+}\n+\n+/// Read the journal at `journal_path`, returning its valid entries and the\n+/// warnings for skipped lines. An absent journal reads as empty.\n+pub fn read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>), String> {\n+    match fsutil_io::read_opt(journal_path).map_err(|e| e.to_string())? {\n+        Some(raw) => Ok(schemas_journal::read_journal_str(&raw)),\n+        None => Ok((Vec::new(), Vec::new())),\n+    }\n+}\n+\n+/// Append one compact JSON line for `entry` to the journal at `journal_path`.\n+pub fn append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(), String> {\n+    fsutil_io::mkdir_parent(journal_path).map_err(|e| e.to_string())?;\n+    let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;\n+    let existing = fsutil_io::read_opt(journal_path)\n+        .map_err(|e| e.to_string())?\n+        .unwrap_or_default();\n+    let content = format!(\"{existing}{line}\\n\");\n+    fsutil_io::write(journal_path, &content).map_err(|e| e.to_string())\n+}\n+\n+/// Read, parse, and validate the lock at `lock_path`.\n+pub fn read_lock(lock_path: &Path) -> Result<HlLock, String> {\n+    match fsutil_io::read_opt(lock_path).map_err(|e| e.to_string())? {\n+        Some(raw) => parse_lock(&raw).map_err(|e| e.to_string()),\n+        None => Err(MISSING_LOCK.to_string()),\n+    }\n+}\n+\n+/// Write `lock` as pretty JSON with a trailing newline to `lock_path`.\n+pub fn write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String> {\n+    let mut json = serde_json::to_string_pretty(lock).map_err(|e| e.to_string())?;\n+    json.push('\\n');\n+    fsutil_io::write(lock_path, &json).map_err(|e| e.to_string())\n+}\n+\n+/// The default lock document written by `napl init`.\n+pub fn default_lock() -> HlLock {\n+    HlLock {\n+        model: DEFAULT_MODEL.to_string(),\n+        backend: Backend::ClaudeCli,\n+        prompt_aliases: None,\n+        agent: Some(default_agent_config()),\n+    }\n+}\n+\n+/// Resolve the effective prompt-file aliases, falling back to the defaults for\n+/// an absent, unreadable, or invalid lock.\n+pub fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {\n+    match fsutil_io::read_opt(lock_path) {\n+        Ok(Some(raw)) => match parse_lock(&raw) {\n+            Ok(lock) => resolve_prompt_aliases(&lock),\n+            Err(_) => default_prompt_aliases(),\n+        },\n+        _ => default_prompt_aliases(),\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::process;\n+\n+    struct TmpDir {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpDir {\n+        fn new(tag: &str) -> TmpDir {\n+            let mut path = std::env::temp_dir();\n+            // pid + a per-tag suffix keeps concurrent tests from colliding.\n+            path.push(format!(\"state_io-{}-{}\", process::id(), tag));\n+            fs::create_dir_all(&path).unwrap();\n+            TmpDir { path }\n+        }\n+\n+        fn join(&self, name: &str) -> PathBuf {\n+            self.path.join(name)\n+        }\n+    }\n+\n+    impl Drop for TmpDir {\n+        fn drop(&mut self) {\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    #[test]\n+    fn read_map_defaults_to_the_empty_map() {\n+        let dir = TmpDir::new(\"read-map-absent\");\n+        let map = read_map(&dir.join(\"missing/map.json\")).unwrap();\n+        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n+    }\n+\n+    #[test]\n+    fn read_lock_reports_the_missing_lock_message() {\n+        let dir = TmpDir::new(\"read-lock-absent\");\n+        let err = read_lock(&dir.join(\"lock.json\")).unwrap_err();\n+        assert_eq!(err, \"missing .napl/lock.json — run 'napl init' first\");\n+    }\n+\n+    #[test]\n+    fn write_lock_round_trips_the_default_lock() {\n+        let dir = TmpDir::new(\"write-lock\");\n+        let path = dir.join(\"nested/lock.json\");\n+        write_lock(&path, &default_lock()).unwrap();\n+        let raw = fs::read_to_string(&path).unwrap();\n+        assert!(raw.ends_with('\\n'));\n+        assert_eq!(read_lock(&path).unwrap(), default_lock());\n+    }\n+\n+    #[test]\n+    fn write_map_round_trips_the_empty_map() {\n+        let dir = TmpDir::new(\"write-map\");\n+        let path = dir.join(\"nested/map.json\");\n+        write_map(&path, &empty_map()).unwrap();\n+        let map = read_map(&path).unwrap();\n+        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n+    }\n+\n+    #[test]\n+    fn read_map_propagates_a_parse_error() {\n+        let dir = TmpDir::new(\"read-map-bad\");\n+        let path = dir.join(\"map.json\");\n+        fs::write(&path, \"{ not json\").unwrap();\n+        assert!(read_map(&path).is_err());\n+    }\n+\n+    #[test]\n+    fn read_journal_defaults_to_empty() {\n+        let dir = TmpDir::new(\"read-journal-absent\");\n+        let (entries, warnings) = read_journal(&dir.join(\"journal.jsonl\")).unwrap();\n+        assert!(entries.is_empty());\n+        assert!(warnings.is_empty());\n+    }\n+\n+    #[test]\n+    fn append_journal_entry_appends_one_line_each_time() {\n+        let dir = TmpDir::new(\"append-journal\");\n+        let path = dir.join(\"nested/journal.jsonl\");\n+        let entry = JournalEntry {\n+            gen: 1,\n+            timestamp: \"1970-01-01T00:00:00Z\".to_string(),\n+            module: \"state_io\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"abc\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: schemas_journal::JournalMode::Full,\n+            files: Vec::new(),\n+        };\n+        append_journal_entry(&path, &entry).unwrap();\n+        let mut second = entry.clone();\n+        second.gen = 2;\n+        append_journal_entry(&path, &second).unwrap();\n+\n+        let raw = fs::read_to_string(&path).unwrap();\n+        assert_eq!(raw.lines().count(), 2);\n+        assert!(!raw.lines().next().unwrap().contains('\\n'));\n+\n+        let (entries, warnings) = read_journal(&path).unwrap();\n+        assert_eq!(entries, vec![entry, second]);\n+        assert!(warnings.is_empty());\n+    }\n+\n+    #[test]\n+    fn load_prompt_aliases_falls_back_and_resolves() {\n+        let dir = TmpDir::new(\"aliases\");\n+        let missing = dir.join(\"lock.json\");\n+        assert_eq!(load_prompt_aliases(&missing), default_prompt_aliases());\n+\n+        let broken = dir.join(\"broken.json\");\n+        fs::write(&broken, \"{ not json\").unwrap();\n+        assert_eq!(load_prompt_aliases(&broken), default_prompt_aliases());\n+\n+        let custom = dir.join(\"custom.json\");\n+        let mut lock = default_lock();\n+        lock.prompt_aliases = Some(vec![\".🧑\".to_string()]);\n+        write_lock(&custom, &lock).unwrap();\n+        assert_eq!(load_prompt_aliases(&custom), resolve_prompt_aliases(&lock));\n+    }\n+}"
+        }
+      ]
+    }
+  ],
+  "lock": [
+    {
+      "path": "state_io/Cargo.toml",
+      "hash": "180e72787a34126ae9df6aa89b6da0c92cf3f8c64d60f456c387c84b70bacf31"
+    },
+    {
+      "path": "state_io/src/lib.rs",
+      "hash": "0ed3c75e47af9a5575b66fcedfefb80e48e228c8a14a9110701b2dd7697e383d"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → state_io",
+    "files": {
+      "state_io.napl": "---\nmodule: state_io\ndeps: [fsutil_io, schemas_map, schemas_lock, schemas_journal, extensions]\ntargets: [rust]\ntests: []\n---\n# On-disk state: the map, the journal, and the lock\n\nThis module is the CLI's persistent-state seam: it reads and writes the module\nmap, appends to and reads the generation journal, and reads and writes the lock\ndocument. The pure parsing, serialization, and validation live in the generated\nschema crates; this module adds the filesystem I/O around them. Every function\ntouches the real filesystem, so it is an **I/O shell**, not a pure module — it\ndeclares no given/expect corpus. Its behavior is pinned end-to-end by the\nconformance suite and by its own filesystem round-trip tests.\n\nThe error-carrying functions return `Result<T, String>` where the `String` is the\nexact message text; the CLI shell that wraps this module maps that string into its\nown error type **unchanged**, and that string must be byte-identical to what the\nCLI already surfaces. The rule for every parse/serialize/io failure is therefore\nprecise: **the error string is the bare underlying message** — a parse failure is\nthe schema parser's error rendered as a string, an I/O failure is the I/O error's\ndisplay (`to_string`), a serialization failure is the serializer's error display.\nNo prefixes, no wrapping. The one hard-coded message is the missing-lock message\nbelow.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `state_io/`: `state_io/Cargo.toml` (package name\n`state_io`) and `state_io/src/lib.rs`. Touch nothing outside `state_io/`. Ensure\n`cargo test` passes from the workspace root before finishing. For compact and\npretty JSON of journal entries and the lock document, add the `serde_json` crate\n(a standard serialization dependency).\n\n## Builds on five modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`fsutil_io`** (`../fsutil_io`): the filesystem primitives. `read_opt(path:\n  &Path) -> std::io::Result<Option<String>>` reads a file, returning `Ok(None)`\n  only when it is absent; `write(path: &Path, content: &str) ->\n  std::io::Result<()>` writes a file creating parent directories; `mkdir_parent(\n  path: &Path) -> std::io::Result<()>` creates a path's parent directory tree.\n- **`schemas_map`** (`../schemas_map`): the module map. `NaplMap` is the map type;\n  `empty_map() -> NaplMap` builds the empty default map; `parse_map(raw: &str) ->\n  Result<NaplMap, String>` parses one (its `Err` is already the bare message);\n  `map_to_json(map: &NaplMap) -> String` serializes it (with its trailing\n  newline).\n- **`schemas_lock`** (`../schemas_lock`): the lock. `HlLock` is the lock type;\n  `parse_lock(raw: &str) -> Result<HlLock, LockError>` parses and validates one\n  (`LockError` implements `Display`); `resolve_prompt_aliases(lock: &HlLock) ->\n  Vec<String>` resolves the effective prompt-file aliases; `default_agent_config()\n  -> AgentConfig` builds the default agent config; the constant `DEFAULT_MODEL` is\n  the default model string and `Backend` is the backend enum (its `ClaudeCli`\n  variant is the default backend). Read `HlLock`'s public fields to construct one.\n- **`schemas_journal`** (`../schemas_journal`): the journal. `JournalEntry` is one\n  entry (serde-serializable); `read_journal_str(raw: &str) -> (Vec<JournalEntry>,\n  Vec<String>)` parses a whole journal into its valid entries and its\n  skip-warnings.\n- **`extensions`** (`../extensions`): `default_prompt_aliases() -> Vec<String>` is\n  the fallback set of prompt-file aliases.\n\n## `read_map(map_path)`\n\n`read_map(map_path: &Path) -> Result<NaplMap, String>`: read the file at\n`map_path`. If it is present, parse it with `parse_map` and return the result\n(propagating the parser's error string on failure). If it is absent, return\n`empty_map()`. An I/O error other than absence is returned as its display string.\n\n## `write_map(map_path, map)`\n\n`write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>`: write `map`\nserialized by `map_to_json` to `map_path`, creating parent directories. An I/O\nerror is returned as its display string.\n\n## `read_journal(journal_path)`\n\n`read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>),\nString>`: read the file at `journal_path`. If it is present, return\n`read_journal_str` applied to its contents (the valid entries and the\nskip-warnings, which the caller decides how to surface). If it is absent, return\ntwo empty vectors. An I/O error other than absence is returned as its display\nstring.\n\n## `append_journal_entry(journal_path, entry)`\n\n`append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(),\nString>`: append one journal line. First ensure the journal's parent directory\nexists. Serialize `entry` to a **compact** single-line JSON string (a\nserialization failure is returned as its display string). Read the existing\njournal contents (treating an absent file as empty), append the serialized line\nfollowed by a single `\\n`, and write the whole thing back to `journal_path`. An\nI/O error is returned as its display string.\n\n## `read_lock(lock_path)`\n\n`read_lock(lock_path: &Path) -> Result<HlLock, String>`: read the file at\n`lock_path`. If it is present, parse and validate it with `parse_lock` and return\nthe lock, returning the `LockError` rendered as a string on failure. If it is\nabsent, return the error string:\n\n    missing .napl/lock.json — run 'napl init' first\n\nAn I/O error other than absence is returned as its display string.\n\n## `write_lock(lock_path, lock)`\n\n`write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>`: serialize\n`lock` to **pretty** JSON, append a single trailing `\\n`, and write it to\n`lock_path`, creating parent directories. A serialization failure is returned as\nits display string; an I/O error is returned as its display string.\n\n## `default_lock()`\n\n`default_lock() -> HlLock`: build the default lock document written by `init`. Its\nmodel is `DEFAULT_MODEL`, its backend is the `ClaudeCli` backend, it carries no\nprompt aliases, and its agent is `default_agent_config()`.\n\n## `load_prompt_aliases(lock_path)`\n\n`load_prompt_aliases(lock_path: &Path) -> Vec<String>`: resolve the prompt-file\naliases, never failing. Read the file at `lock_path`; if it is present and parses\nas a lock, return `resolve_prompt_aliases` of it; in every other case — the file\nabsent, unreadable, or failing to parse — return `default_prompt_aliases()`.\n\n## Filesystem round-trip tests to include\n\nWrite the crate's own `#[cfg(test)]` tests against a unique temporary directory:\n\n- `read_map` on a path that does not exist returns `Ok`, and serializing that map\n  with `map_to_json` equals `map_to_json(&empty_map())`.\n- `read_lock` on a path that does not exist returns an `Err` whose message is\n  exactly `missing .napl/lock.json — run 'napl init' first`.\n- After `write_lock(path, &default_lock())`, the file exists and ends with a\n  newline, and `read_lock(path)` returns `Ok`.\n- After `write_map(path, &empty_map())`, `read_map(path)` returns `Ok`.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → state_io"
+      },
+      {
+        "type": "diff",
+        "path": "state_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,13 @@\n+# GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n+[package]\n+name = \"state_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+extensions = { path = \"../extensions\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_lock = { path = \"../schemas_lock\" }\n+schemas_map = { path = \"../schemas_map\" }\n+serde_json = \"1\""
+      },
+      {
+        "type": "file-edit",
+        "path": "state_io/Cargo.toml",
+        "content": "# GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n[package]\nname = \"state_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nextensions = { path = \"../extensions\" }\nfsutil_io = { path = \"../fsutil_io\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_lock = { path = \"../schemas_lock\" }\nschemas_map = { path = \"../schemas_map\" }\nserde_json = \"1\"\n"
+      },
+      {
+        "type": "diff",
+        "path": "state_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,220 @@\n+// GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n+//! On-disk state: the map, the journal, and the lock.\n+//!\n+//! The CLI's persistent-state seam. The pure parsing, serialization, and\n+//! validation live in the generated schema crates; this module adds the\n+//! filesystem I/O around them. Every function touches the real filesystem, so\n+//! this is an I/O shell — it declares no given/expect corpus and is pinned by\n+//! filesystem round-trip tests.\n+//!\n+//! Every error string is the bare underlying message: a parse failure is the\n+//! schema parser's error rendered as a string, an I/O failure is the I/O\n+//! error's display, a serialization failure is the serializer's error display.\n+//! The only hard-coded message is the missing-lock message.\n+\n+use std::path::Path;\n+\n+use extensions::default_prompt_aliases;\n+use schemas_journal::JournalEntry;\n+use schemas_lock::{default_agent_config, parse_lock, resolve_prompt_aliases, Backend, HlLock, DEFAULT_MODEL};\n+use schemas_map::{empty_map, map_to_json, parse_map, NaplMap};\n+\n+/// The message returned when the lock file is absent.\n+const MISSING_LOCK: &str = \"missing .napl/lock.json — run 'napl init' first\";\n+\n+/// Read and parse the module map at `map_path`, defaulting to the empty map\n+/// when the file is absent.\n+pub fn read_map(map_path: &Path) -> Result<NaplMap, String> {\n+    match fsutil_io::read_opt(map_path).map_err(|e| e.to_string())? {\n+        Some(raw) => parse_map(&raw),\n+        None => Ok(empty_map()),\n+    }\n+}\n+\n+/// Serialize `map` and write it to `map_path`, creating parent directories.\n+pub fn write_map(map_path: &Path, map: &NaplMap) -> Result<(), String> {\n+    fsutil_io::write(map_path, &map_to_json(map)).map_err(|e| e.to_string())\n+}\n+\n+/// Read the journal at `journal_path`, returning its valid entries and the\n+/// warnings for skipped lines. An absent journal reads as empty.\n+pub fn read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>), String> {\n+    match fsutil_io::read_opt(journal_path).map_err(|e| e.to_string())? {\n+        Some(raw) => Ok(schemas_journal::read_journal_str(&raw)),\n+        None => Ok((Vec::new(), Vec::new())),\n+    }\n+}\n+\n+/// Append one compact JSON line for `entry` to the journal at `journal_path`.\n+pub fn append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(), String> {\n+    fsutil_io::mkdir_parent(journal_path).map_err(|e| e.to_string())?;\n+    let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;\n+    let existing = fsutil_io::read_opt(journal_path)\n+        .map_err(|e| e.to_string())?\n+        .unwrap_or_default();\n+    let content = format!(\"{existing}{line}\\n\");\n+    fsutil_io::write(journal_path, &content).map_err(|e| e.to_string())\n+}\n+\n+/// Read, parse, and validate the lock at `lock_path`.\n+pub fn read_lock(lock_path: &Path) -> Result<HlLock, String> {\n+    match fsutil_io::read_opt(lock_path).map_err(|e| e.to_string())? {\n+        Some(raw) => parse_lock(&raw).map_err(|e| e.to_string()),\n+        None => Err(MISSING_LOCK.to_string()),\n+    }\n+}\n+\n+/// Write `lock` as pretty JSON with a trailing newline to `lock_path`.\n+pub fn write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String> {\n+    let mut json = serde_json::to_string_pretty(lock).map_err(|e| e.to_string())?;\n+    json.push('\\n');\n+    fsutil_io::write(lock_path, &json).map_err(|e| e.to_string())\n+}\n+\n+/// The default lock document written by `napl init`.\n+pub fn default_lock() -> HlLock {\n+    HlLock {\n+        model: DEFAULT_MODEL.to_string(),\n+        backend: Backend::ClaudeCli,\n+        prompt_aliases: None,\n+        agent: Some(default_agent_config()),\n+    }\n+}\n+\n+/// Resolve the effective prompt-file aliases, falling back to the defaults for\n+/// an absent, unreadable, or invalid lock.\n+pub fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {\n+    match fsutil_io::read_opt(lock_path) {\n+        Ok(Some(raw)) => match parse_lock(&raw) {\n+            Ok(lock) => resolve_prompt_aliases(&lock),\n+            Err(_) => default_prompt_aliases(),\n+        },\n+        _ => default_prompt_aliases(),\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::process;\n+\n+    struct TmpDir {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpDir {\n+        fn new(tag: &str) -> TmpDir {\n+            let mut path = std::env::temp_dir();\n+            // pid + a per-tag suffix keeps concurrent tests from colliding.\n+            path.push(format!(\"state_io-{}-{}\", process::id(), tag));\n+            fs::create_dir_all(&path).unwrap();\n+            TmpDir { path }\n+        }\n+\n+        fn join(&self, name: &str) -> PathBuf {\n+            self.path.join(name)\n+        }\n+    }\n+\n+    impl Drop for TmpDir {\n+        fn drop(&mut self) {\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    #[test]\n+    fn read_map_defaults_to_the_empty_map() {\n+        let dir = TmpDir::new(\"read-map-absent\");\n+        let map = read_map(&dir.join(\"missing/map.json\")).unwrap();\n+        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n+    }\n+\n+    #[test]\n+    fn read_lock_reports_the_missing_lock_message() {\n+        let dir = TmpDir::new(\"read-lock-absent\");\n+        let err = read_lock(&dir.join(\"lock.json\")).unwrap_err();\n+        assert_eq!(err, \"missing .napl/lock.json — run 'napl init' first\");\n+    }\n+\n+    #[test]\n+    fn write_lock_round_trips_the_default_lock() {\n+        let dir = TmpDir::new(\"write-lock\");\n+        let path = dir.join(\"nested/lock.json\");\n+        write_lock(&path, &default_lock()).unwrap();\n+        let raw = fs::read_to_string(&path).unwrap();\n+        assert!(raw.ends_with('\\n'));\n+        assert_eq!(read_lock(&path).unwrap(), default_lock());\n+    }\n+\n+    #[test]\n+    fn write_map_round_trips_the_empty_map() {\n+        let dir = TmpDir::new(\"write-map\");\n+        let path = dir.join(\"nested/map.json\");\n+        write_map(&path, &empty_map()).unwrap();\n+        let map = read_map(&path).unwrap();\n+        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n+    }\n+\n+    #[test]\n+    fn read_map_propagates_a_parse_error() {\n+        let dir = TmpDir::new(\"read-map-bad\");\n+        let path = dir.join(\"map.json\");\n+        fs::write(&path, \"{ not json\").unwrap();\n+        assert!(read_map(&path).is_err());\n+    }\n+\n+    #[test]\n+    fn read_journal_defaults_to_empty() {\n+        let dir = TmpDir::new(\"read-journal-absent\");\n+        let (entries, warnings) = read_journal(&dir.join(\"journal.jsonl\")).unwrap();\n+        assert!(entries.is_empty());\n+        assert!(warnings.is_empty());\n+    }\n+\n+    #[test]\n+    fn append_journal_entry_appends_one_line_each_time() {\n+        let dir = TmpDir::new(\"append-journal\");\n+        let path = dir.join(\"nested/journal.jsonl\");\n+        let entry = JournalEntry {\n+            gen: 1,\n+            timestamp: \"1970-01-01T00:00:00Z\".to_string(),\n+            module: \"state_io\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"abc\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: schemas_journal::JournalMode::Full,\n+            files: Vec::new(),\n+        };\n+        append_journal_entry(&path, &entry).unwrap();\n+        let mut second = entry.clone();\n+        second.gen = 2;\n+        append_journal_entry(&path, &second).unwrap();\n+\n+        let raw = fs::read_to_string(&path).unwrap();\n+        assert_eq!(raw.lines().count(), 2);\n+        assert!(!raw.lines().next().unwrap().contains('\\n'));\n+\n+        let (entries, warnings) = read_journal(&path).unwrap();\n+        assert_eq!(entries, vec![entry, second]);\n+        assert!(warnings.is_empty());\n+    }\n+\n+    #[test]\n+    fn load_prompt_aliases_falls_back_and_resolves() {\n+        let dir = TmpDir::new(\"aliases\");\n+        let missing = dir.join(\"lock.json\");\n+        assert_eq!(load_prompt_aliases(&missing), default_prompt_aliases());\n+\n+        let broken = dir.join(\"broken.json\");\n+        fs::write(&broken, \"{ not json\").unwrap();\n+        assert_eq!(load_prompt_aliases(&broken), default_prompt_aliases());\n+\n+        let custom = dir.join(\"custom.json\");\n+        let mut lock = default_lock();\n+        lock.prompt_aliases = Some(vec![\".🧑\".to_string()]);\n+        write_lock(&custom, &lock).unwrap();\n+        assert_eq!(load_prompt_aliases(&custom), resolve_prompt_aliases(&lock));\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "state_io/src/lib.rs",
+        "content": "// GENERATED BY NAPL from state_io.napl — edit the prompt, not this file\n//! On-disk state: the map, the journal, and the lock.\n//!\n//! The CLI's persistent-state seam. The pure parsing, serialization, and\n//! validation live in the generated schema crates; this module adds the\n//! filesystem I/O around them. Every function touches the real filesystem, so\n//! this is an I/O shell — it declares no given/expect corpus and is pinned by\n//! filesystem round-trip tests.\n//!\n//! Every error string is the bare underlying message: a parse failure is the\n//! schema parser's error rendered as a string, an I/O failure is the I/O\n//! error's display, a serialization failure is the serializer's error display.\n//! The only hard-coded message is the missing-lock message.\n\nuse std::path::Path;\n\nuse extensions::default_prompt_aliases;\nuse schemas_journal::JournalEntry;\nuse schemas_lock::{default_agent_config, parse_lock, resolve_prompt_aliases, Backend, HlLock, DEFAULT_MODEL};\nuse schemas_map::{empty_map, map_to_json, parse_map, NaplMap};\n\n/// The message returned when the lock file is absent.\nconst MISSING_LOCK: &str = \"missing .napl/lock.json — run 'napl init' first\";\n\n/// Read and parse the module map at `map_path`, defaulting to the empty map\n/// when the file is absent.\npub fn read_map(map_path: &Path) -> Result<NaplMap, String> {\n    match fsutil_io::read_opt(map_path).map_err(|e| e.to_string())? {\n        Some(raw) => parse_map(&raw),\n        None => Ok(empty_map()),\n    }\n}\n\n/// Serialize `map` and write it to `map_path`, creating parent directories.\npub fn write_map(map_path: &Path, map: &NaplMap) -> Result<(), String> {\n    fsutil_io::write(map_path, &map_to_json(map)).map_err(|e| e.to_string())\n}\n\n/// Read the journal at `journal_path`, returning its valid entries and the\n/// warnings for skipped lines. An absent journal reads as empty.\npub fn read_journal(journal_path: &Path) -> Result<(Vec<JournalEntry>, Vec<String>), String> {\n    match fsutil_io::read_opt(journal_path).map_err(|e| e.to_string())? {\n        Some(raw) => Ok(schemas_journal::read_journal_str(&raw)),\n        None => Ok((Vec::new(), Vec::new())),\n    }\n}\n\n/// Append one compact JSON line for `entry` to the journal at `journal_path`.\npub fn append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> Result<(), String> {\n    fsutil_io::mkdir_parent(journal_path).map_err(|e| e.to_string())?;\n    let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;\n    let existing = fsutil_io::read_opt(journal_path)\n        .map_err(|e| e.to_string())?\n        .unwrap_or_default();\n    let content = format!(\"{existing}{line}\\n\");\n    fsutil_io::write(journal_path, &content).map_err(|e| e.to_string())\n}\n\n/// Read, parse, and validate the lock at `lock_path`.\npub fn read_lock(lock_path: &Path) -> Result<HlLock, String> {\n    match fsutil_io::read_opt(lock_path).map_err(|e| e.to_string())? {\n        Some(raw) => parse_lock(&raw).map_err(|e| e.to_string()),\n        None => Err(MISSING_LOCK.to_string()),\n    }\n}\n\n/// Write `lock` as pretty JSON with a trailing newline to `lock_path`.\npub fn write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String> {\n    let mut json = serde_json::to_string_pretty(lock).map_err(|e| e.to_string())?;\n    json.push('\\n');\n    fsutil_io::write(lock_path, &json).map_err(|e| e.to_string())\n}\n\n/// The default lock document written by `napl init`.\npub fn default_lock() -> HlLock {\n    HlLock {\n        model: DEFAULT_MODEL.to_string(),\n        backend: Backend::ClaudeCli,\n        prompt_aliases: None,\n        agent: Some(default_agent_config()),\n    }\n}\n\n/// Resolve the effective prompt-file aliases, falling back to the defaults for\n/// an absent, unreadable, or invalid lock.\npub fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {\n    match fsutil_io::read_opt(lock_path) {\n        Ok(Some(raw)) => match parse_lock(&raw) {\n            Ok(lock) => resolve_prompt_aliases(&lock),\n            Err(_) => default_prompt_aliases(),\n        },\n        _ => default_prompt_aliases(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::fs;\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            // pid + a per-tag suffix keeps concurrent tests from colliding.\n            path.push(format!(\"state_io-{}-{}\", process::id(), tag));\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn join(&self, name: &str) -> PathBuf {\n            self.path.join(name)\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    #[test]\n    fn read_map_defaults_to_the_empty_map() {\n        let dir = TmpDir::new(\"read-map-absent\");\n        let map = read_map(&dir.join(\"missing/map.json\")).unwrap();\n        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n    }\n\n    #[test]\n    fn read_lock_reports_the_missing_lock_message() {\n        let dir = TmpDir::new(\"read-lock-absent\");\n        let err = read_lock(&dir.join(\"lock.json\")).unwrap_err();\n        assert_eq!(err, \"missing .napl/lock.json — run 'napl init' first\");\n    }\n\n    #[test]\n    fn write_lock_round_trips_the_default_lock() {\n        let dir = TmpDir::new(\"write-lock\");\n        let path = dir.join(\"nested/lock.json\");\n        write_lock(&path, &default_lock()).unwrap();\n        let raw = fs::read_to_string(&path).unwrap();\n        assert!(raw.ends_with('\\n'));\n        assert_eq!(read_lock(&path).unwrap(), default_lock());\n    }\n\n    #[test]\n    fn write_map_round_trips_the_empty_map() {\n        let dir = TmpDir::new(\"write-map\");\n        let path = dir.join(\"nested/map.json\");\n        write_map(&path, &empty_map()).unwrap();\n        let map = read_map(&path).unwrap();\n        assert_eq!(map_to_json(&map), map_to_json(&empty_map()));\n    }\n\n    #[test]\n    fn read_map_propagates_a_parse_error() {\n        let dir = TmpDir::new(\"read-map-bad\");\n        let path = dir.join(\"map.json\");\n        fs::write(&path, \"{ not json\").unwrap();\n        assert!(read_map(&path).is_err());\n    }\n\n    #[test]\n    fn read_journal_defaults_to_empty() {\n        let dir = TmpDir::new(\"read-journal-absent\");\n        let (entries, warnings) = read_journal(&dir.join(\"journal.jsonl\")).unwrap();\n        assert!(entries.is_empty());\n        assert!(warnings.is_empty());\n    }\n\n    #[test]\n    fn append_journal_entry_appends_one_line_each_time() {\n        let dir = TmpDir::new(\"append-journal\");\n        let path = dir.join(\"nested/journal.jsonl\");\n        let entry = JournalEntry {\n            gen: 1,\n            timestamp: \"1970-01-01T00:00:00Z\".to_string(),\n            module: \"state_io\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"abc\".to_string(),\n            prompt_diff: String::new(),\n            mode: schemas_journal::JournalMode::Full,\n            files: Vec::new(),\n        };\n        append_journal_entry(&path, &entry).unwrap();\n        let mut second = entry.clone();\n        second.gen = 2;\n        append_journal_entry(&path, &second).unwrap();\n\n        let raw = fs::read_to_string(&path).unwrap();\n        assert_eq!(raw.lines().count(), 2);\n        assert!(!raw.lines().next().unwrap().contains('\\n'));\n\n        let (entries, warnings) = read_journal(&path).unwrap();\n        assert_eq!(entries, vec![entry, second]);\n        assert!(warnings.is_empty());\n    }\n\n    #[test]\n    fn load_prompt_aliases_falls_back_and_resolves() {\n        let dir = TmpDir::new(\"aliases\");\n        let missing = dir.join(\"lock.json\");\n        assert_eq!(load_prompt_aliases(&missing), default_prompt_aliases());\n\n        let broken = dir.join(\"broken.json\");\n        fs::write(&broken, \"{ not json\").unwrap();\n        assert_eq!(load_prompt_aliases(&broken), default_prompt_aliases());\n\n        let custom = dir.join(\"custom.json\");\n        let mut lock = default_lock();\n        lock.prompt_aliases = Some(vec![\".🧑\".to_string()]);\n        write_lock(&custom, &lock).unwrap();\n        assert_eq!(load_prompt_aliases(&custom), resolve_prompt_aliases(&lock));\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "state_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              3,
+              9
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              2,
+              8
+            ],
+            "note": "module doc: persistent-state seam, I/O shell"
+          },
+          {
+            "promptLines": [
+              11,
+              19
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              10,
+              13
+            ],
+            "note": "doc: bare underlying error messages"
+          },
+          {
+            "promptLines": [
+              18,
+              19
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              22,
+              23
+            ],
+            "note": "hard-coded missing-lock constant"
+          },
+          {
+            "promptLines": [
+              28,
+              29
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              51,
+              51
+            ],
+            "note": "serde_json compact serialization"
+          },
+          {
+            "promptLines": [
+              36,
+              40
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "fsutil_io read_opt absence-tolerant read"
+          },
+          {
+            "promptLines": [
+              41,
+              45
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              20,
+              20
+            ],
+            "note": "imports schemas_map API"
+          },
+          {
+            "promptLines": [
+              46,
+              52
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              19,
+              19
+            ],
+            "note": "imports schemas_lock API"
+          },
+          {
+            "promptLines": [
+              53,
+              56
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "imports JournalEntry"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports default_prompt_aliases"
+          },
+          {
+            "promptLines": [
+              62,
+              65
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              25,
+              32
+            ],
+            "note": "read_map full body"
+          },
+          {
+            "promptLines": [
+              63,
+              64
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              29,
+              29
+            ],
+            "note": "parse_map propagates parser error string"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              30,
+              30
+            ],
+            "note": "absent file yields empty_map()"
+          },
+          {
+            "promptLines": [
+              65,
+              65
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "io error mapped to display string"
+          },
+          {
+            "promptLines": [
+              69,
+              71
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              34,
+              37
+            ],
+            "note": "write_map serializes and writes creating parents"
+          },
+          {
+            "promptLines": [
+              75,
+              80
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              39,
+              46
+            ],
+            "note": "read_journal full body"
+          },
+          {
+            "promptLines": [
+              76,
+              78
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              43,
+              43
+            ],
+            "note": "read_journal_str on contents"
+          },
+          {
+            "promptLines": [
+              78,
+              79
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              44,
+              44
+            ],
+            "note": "absent journal yields two empty vectors"
+          },
+          {
+            "promptLines": [
+              79,
+              80
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              42,
+              42
+            ],
+            "note": "io error as display string"
+          },
+          {
+            "promptLines": [
+              84,
+              90
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              48,
+              57
+            ],
+            "note": "append_journal_entry full body"
+          },
+          {
+            "promptLines": [
+              85,
+              86
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              50,
+              50
+            ],
+            "note": "ensure parent directory exists"
+          },
+          {
+            "promptLines": [
+              86,
+              87
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              51,
+              51
+            ],
+            "note": "compact single-line JSON, ser error as string"
+          },
+          {
+            "promptLines": [
+              88,
+              88
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              52,
+              54
+            ],
+            "note": "read existing, absent treated as empty"
+          },
+          {
+            "promptLines": [
+              88,
+              89
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              55,
+              55
+            ],
+            "note": "append line plus single newline"
+          },
+          {
+            "promptLines": [
+              89,
+              90
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              56,
+              56
+            ],
+            "note": "write content back, io error as string"
+          },
+          {
+            "promptLines": [
+              94,
+              101
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              59,
+              65
+            ],
+            "note": "read_lock full body"
+          },
+          {
+            "promptLines": [
+              95,
+              96
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              62,
+              62
+            ],
+            "note": "parse_lock with LockError rendered as string"
+          },
+          {
+            "promptLines": [
+              97,
+              99
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              63,
+              63
+            ],
+            "note": "absent lock returns missing-lock message"
+          },
+          {
+            "promptLines": [
+              101,
+              101
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              61,
+              61
+            ],
+            "note": "io error as display string"
+          },
+          {
+            "promptLines": [
+              105,
+              108
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              67,
+              72
+            ],
+            "note": "write_lock full body"
+          },
+          {
+            "promptLines": [
+              105,
+              106
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              69,
+              69
+            ],
+            "note": "pretty JSON, ser error as string"
+          },
+          {
+            "promptLines": [
+              106,
+              106
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              70,
+              70
+            ],
+            "note": "append trailing newline"
+          },
+          {
+            "promptLines": [
+              106,
+              108
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              71,
+              71
+            ],
+            "note": "write creating parents, io error as string"
+          },
+          {
+            "promptLines": [
+              112,
+              114
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              74,
+              82
+            ],
+            "note": "default_lock construction"
+          },
+          {
+            "promptLines": [
+              113,
+              113
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              77,
+              78
+            ],
+            "note": "DEFAULT_MODEL and ClaudeCli backend"
+          },
+          {
+            "promptLines": [
+              114,
+              114
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              79,
+              80
+            ],
+            "note": "no prompt aliases, default agent config"
+          },
+          {
+            "promptLines": [
+              118,
+              121
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              84,
+              94
+            ],
+            "note": "load_prompt_aliases never fails"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              88,
+              89
+            ],
+            "note": "present and parses: resolve_prompt_aliases"
+          },
+          {
+            "promptLines": [
+              120,
+              121
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              90,
+              92
+            ],
+            "note": "parse failure or unreadable/absent: defaults"
+          },
+          {
+            "promptLines": [
+              125,
+              125
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              103,
+              125
+            ],
+            "note": "unique temp dir helper with cleanup"
+          },
+          {
+            "promptLines": [
+              127,
+              128
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              127,
+              132
+            ],
+            "note": "test: read_map absent equals empty_map json"
+          },
+          {
+            "promptLines": [
+              129,
+              130
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              134,
+              139
+            ],
+            "note": "test: read_lock absent exact message"
+          },
+          {
+            "promptLines": [
+              131,
+              132
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              141,
+              149
+            ],
+            "note": "test: write_lock file ends newline, read_lock Ok"
+          },
+          {
+            "promptLines": [
+              133,
+              133
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              151,
+              158
+            ],
+            "note": "test: write_map then read_map Ok"
+          },
+          {
+            "promptLines": [
+              62,
+              65
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              160,
+              166
+            ],
+            "note": "test: read_map propagates parse error"
+          },
+          {
+            "promptLines": [
+              75,
+              80
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              168,
+              174
+            ],
+            "note": "test: read_journal absent empty"
+          },
+          {
+            "promptLines": [
+              84,
+              90
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              176,
+              202
+            ],
+            "note": "test: append one compact line per call, round-trip"
+          },
+          {
+            "promptLines": [
+              118,
+              121
+            ],
+            "file": "state_io/src/lib.rs",
+            "lines": [
+              204,
+              219
+            ],
+            "note": "test: aliases fallback and resolution"
+          }
+        ]
+      },
+      {
+        "type": "lock",
+        "module": "state_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "state_io/Cargo.toml",
+            "hash": "180e72787a34126ae9df6aa89b6da0c92cf3f8c64d60f456c387c84b70bacf31"
+          },
+          {
+            "path": "state_io/src/lib.rs",
+            "hash": "0ed3c75e47af9a5575b66fcedfefb80e48e228c8a14a9110701b2dd7697e383d"
+          }
+        ]
+      }
+    ]
+  }
+}

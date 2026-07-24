@@ -8,9 +8,9 @@
   "prompt": {
     "file": "incremental.napl",
     "path": "core/incremental.napl",
-    "content": "---\nmodule: incremental\ndeps: [schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: diffing two prompt bodies tracks the changed line and emits a unified diff\n    given: { old: \"Greet a person by name.\\\\n\", new: \"Greet a person by name, loudly.\\\\n\" }\n    expect: { unified_contains: [\"-Greet a person by name.\", \"+Greet a person by name, loudly.\"], changed_old_lines: [1], changed_new_lines: [1] }\n  - name: the unlock list is sorted and deduplicated\n    given: { owned: [\".napl/src/typescript/greet.ts\"], intersecting: [], target_rel: \".napl/src/typescript\" }\n    expect: { list: [\".napl/src/typescript/greet.ts\"] }\n---\n# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement their\nlogic or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n"
+    "content": "---\nmodule: incremental\ndeps: [schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: diffing two prompt bodies tracks the changed line and emits a unified diff\n    given: { old: \"Greet a person by name.\\\\n\", new: \"Greet a person by name, loudly.\\\\n\" }\n    expect: { unified_contains: [\"-Greet a person by name.\", \"+Greet a person by name, loudly.\"], changed_old_lines: [1], changed_new_lines: [1] }\n  - name: the unlock list is sorted and deduplicated\n    given: { owned: [\".napl/src/typescript/greet.ts\"], intersecting: [], target_rel: \".napl/src/typescript\" }\n    expect: { list: [\".napl/src/typescript/greet.ts\"] }\n---\n# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n"
   },
-  "promptAtGen": "# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement their\nlogic or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n",
+  "promptAtGen": "# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n",
   "summary": "Incremental regeneration: body-line diffing and the unlock list",
   "files": [
     {
@@ -29,39 +29,51 @@
   "attribution": [
     {
       "promptLines": [
-        24,
-        26
+        21,
+        23
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         222,
         222
       ],
-      "note": "uses LineRange from schemas_line_range"
+      "note": "uses LineRange from schemas_line_range crate"
     },
     {
       "promptLines": [
-        27,
-        31
+        24,
+        28
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         3,
         3
       ],
-      "note": "imports AttributionEntry"
+      "note": "imports AttributionEntry from sibling crate"
     },
     {
       "promptLines": [
-        35,
-        37
+        32,
+        34
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         15,
         20
       ],
-      "note": "BodyLineDiff struct with three public fields"
+      "note": "BodyLineDiff struct with unified and changed line vecs"
+    },
+    {
+      "promptLines": [
+        36,
+        37
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        155,
+        155
+      ],
+      "note": "diff_body_lines signature"
     },
     {
       "promptLines": [
@@ -70,75 +82,75 @@
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
-        155,
-        158
-      ],
-      "note": "diff_body_lines entry point"
-    },
-    {
-      "promptLines": [
-        42,
-        43
-      ],
-      "file": "incremental/src/lib.rs",
-      "lines": [
         22,
         26
       ],
-      "note": "split on \\n and strip trailing \\r"
+      "note": "split on \\n, strip trailing \\r"
     },
     {
       "promptLines": [
-        44,
-        48
+        39,
+        40
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        156,
+        158
+      ],
+      "note": "split both bodies and build ops"
+    },
+    {
+      "promptLines": [
+        41,
+        42
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         28,
         42
       ],
-      "note": "LCS table computation"
+      "note": "LCS table via bottom-up DP"
     },
     {
       "promptLines": [
-        44,
-        48
+        41,
+        47
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         44,
         88
       ],
-      "note": "backtrack into equal/delete/insert ops"
+      "note": "backtrack LCS into equal/delete/insert ops"
     },
     {
       "promptLines": [
-        8,
-        13
+        42,
+        45
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         9,
         13
       ],
-      "note": "DiffOp enum: equal, delete, insert"
+      "note": "DiffOp enum: equal/delete/insert with line numbers"
     },
     {
       "promptLines": [
-        49,
-        50
+        45,
+        47
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         59,
         64
       ],
-      "note": "tie prefers deletion (>=)"
+      "note": "tie prefers deletion (>= chooses delete)"
     },
     {
       "promptLines": [
-        51,
-        51
+        48,
+        48
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
@@ -149,8 +161,8 @@
     },
     {
       "promptLines": [
-        52,
-        52
+        49,
+        49
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
@@ -161,125 +173,198 @@
     },
     {
       "promptLines": [
-        53,
-        55
+        50,
+        52
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         6,
         6
       ],
-      "note": "context width constant 3"
+      "note": "3 lines of context constant"
     },
     {
       "promptLines": [
-        53,
-        55
+        50,
+        52
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         90,
         110
       ],
-      "note": "group ops into hunks within context"
+      "note": "group ops into hunks within context, merge adjacent"
     },
     {
       "promptLines": [
-        56,
+        51,
+        52
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        100,
+        107
+      ],
+      "note": "context window and merge on overlap"
+    },
+    {
+      "promptLines": [
+        53,
+        56
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        149,
+        149
+      ],
+      "note": "hunk header with old/new start,count"
+    },
+    {
+      "promptLines": [
+        53,
+        56
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        112,
+        147
+      ],
+      "note": "compute starts/counts over hunk ops"
+    },
+    {
+      "promptLines": [
+        57,
+        57
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        130,
+        130
+      ],
+      "note": "equal line leading space"
+    },
+    {
+      "promptLines": [
+        58,
+        58
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        137,
+        137
+      ],
+      "note": "deletion leading -"
+    },
+    {
+      "promptLines": [
+        58,
         59
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
-        113,
-        149
+        144,
+        144
       ],
-      "note": "compute hunk start/count and header"
+      "note": "insertion leading +"
     },
     {
       "promptLines": [
-        60,
-        62
+        59,
+        59
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
-        119,
+        150,
         152
       ],
-      "note": "prefix lines per op and join"
+      "note": "join hunk lines with newline"
     },
     {
       "promptLines": [
-        62,
-        66
+        50,
+        59
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         175,
-        187
+        180
       ],
-      "note": "join hunks, no trailing newline"
+      "note": "render hunks and join into unified"
     },
     {
       "promptLines": [
-        70,
-        73
+        67,
+        70
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         189,
         203
       ],
-      "note": "select entries whose prompt range intersects changed lines"
+      "note": "select entries whose prompt range hits changed lines, keep order"
     },
     {
       "promptLines": [
-        77,
-        79
+        68,
+        70
+      ],
+      "file": "incremental/src/lib.rs",
+      "lines": [
+        196,
+        201
+      ],
+      "note": "range intersects changed_old_lines, cloned"
+    },
+    {
+      "promptLines": [
+        74,
+        76
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         205,
         213
       ],
-      "note": "seed owned files, add target-joined entry files"
+      "note": "start from owned files, add target-prefixed entry files"
     },
     {
       "promptLines": [
-        80,
-        81
+        77,
+        78
       ],
       "file": "incremental/src/lib.rs",
       "lines": [
         214,
         216
       ],
-      "note": "sort and dedup"
+      "note": "sort, dedup, return"
     }
   ],
-  "attributionYaml": "module: incremental\ntarget: rust\nentries:\n  - promptLines:\n      - 24\n      - 26\n    file: incremental/src/lib.rs\n    lines:\n      - 222\n      - 222\n    note: uses LineRange from schemas_line_range\n  - promptLines:\n      - 27\n      - 31\n    file: incremental/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: imports AttributionEntry\n  - promptLines:\n      - 35\n      - 37\n    file: incremental/src/lib.rs\n    lines:\n      - 15\n      - 20\n    note: BodyLineDiff struct with three public fields\n  - promptLines:\n      - 39\n      - 40\n    file: incremental/src/lib.rs\n    lines:\n      - 155\n      - 158\n    note: diff_body_lines entry point\n  - promptLines:\n      - 42\n      - 43\n    file: incremental/src/lib.rs\n    lines:\n      - 22\n      - 26\n    note: split on \\n and strip trailing \\r\n  - promptLines:\n      - 44\n      - 48\n    file: incremental/src/lib.rs\n    lines:\n      - 28\n      - 42\n    note: LCS table computation\n  - promptLines:\n      - 44\n      - 48\n    file: incremental/src/lib.rs\n    lines:\n      - 44\n      - 88\n    note: backtrack into equal/delete/insert ops\n  - promptLines:\n      - 8\n      - 13\n    file: incremental/src/lib.rs\n    lines:\n      - 9\n      - 13\n    note: \"DiffOp enum: equal, delete, insert\"\n  - promptLines:\n      - 49\n      - 50\n    file: incremental/src/lib.rs\n    lines:\n      - 59\n      - 64\n    note: tie prefers deletion (>=)\n  - promptLines:\n      - 51\n      - 51\n    file: incremental/src/lib.rs\n    lines:\n      - 160\n      - 166\n    note: changed_old_lines from deletions\n  - promptLines:\n      - 52\n      - 52\n    file: incremental/src/lib.rs\n    lines:\n      - 167\n      - 173\n    note: changed_new_lines from insertions\n  - promptLines:\n      - 53\n      - 55\n    file: incremental/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: context width constant 3\n  - promptLines:\n      - 53\n      - 55\n    file: incremental/src/lib.rs\n    lines:\n      - 90\n      - 110\n    note: group ops into hunks within context\n  - promptLines:\n      - 56\n      - 59\n    file: incremental/src/lib.rs\n    lines:\n      - 113\n      - 149\n    note: compute hunk start/count and header\n  - promptLines:\n      - 60\n      - 62\n    file: incremental/src/lib.rs\n    lines:\n      - 119\n      - 152\n    note: prefix lines per op and join\n  - promptLines:\n      - 62\n      - 66\n    file: incremental/src/lib.rs\n    lines:\n      - 175\n      - 187\n    note: join hunks, no trailing newline\n  - promptLines:\n      - 70\n      - 73\n    file: incremental/src/lib.rs\n    lines:\n      - 189\n      - 203\n    note: select entries whose prompt range intersects changed lines\n  - promptLines:\n      - 77\n      - 79\n    file: incremental/src/lib.rs\n    lines:\n      - 205\n      - 213\n    note: seed owned files, add target-joined entry files\n  - promptLines:\n      - 80\n      - 81\n    file: incremental/src/lib.rs\n    lines:\n      - 214\n      - 216\n    note: sort and dedup\n",
+  "attributionYaml": "module: incremental\ntarget: rust\nentries:\n  - promptLines:\n      - 21\n      - 23\n    file: incremental/src/lib.rs\n    lines:\n      - 222\n      - 222\n    note: uses LineRange from schemas_line_range crate\n  - promptLines:\n      - 24\n      - 28\n    file: incremental/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: imports AttributionEntry from sibling crate\n  - promptLines:\n      - 32\n      - 34\n    file: incremental/src/lib.rs\n    lines:\n      - 15\n      - 20\n    note: BodyLineDiff struct with unified and changed line vecs\n  - promptLines:\n      - 36\n      - 37\n    file: incremental/src/lib.rs\n    lines:\n      - 155\n      - 155\n    note: diff_body_lines signature\n  - promptLines:\n      - 39\n      - 40\n    file: incremental/src/lib.rs\n    lines:\n      - 22\n      - 26\n    note: split on \\n, strip trailing \\r\n  - promptLines:\n      - 39\n      - 40\n    file: incremental/src/lib.rs\n    lines:\n      - 156\n      - 158\n    note: split both bodies and build ops\n  - promptLines:\n      - 41\n      - 42\n    file: incremental/src/lib.rs\n    lines:\n      - 28\n      - 42\n    note: LCS table via bottom-up DP\n  - promptLines:\n      - 41\n      - 47\n    file: incremental/src/lib.rs\n    lines:\n      - 44\n      - 88\n    note: backtrack LCS into equal/delete/insert ops\n  - promptLines:\n      - 42\n      - 45\n    file: incremental/src/lib.rs\n    lines:\n      - 9\n      - 13\n    note: \"DiffOp enum: equal/delete/insert with line numbers\"\n  - promptLines:\n      - 45\n      - 47\n    file: incremental/src/lib.rs\n    lines:\n      - 59\n      - 64\n    note: tie prefers deletion (>= chooses delete)\n  - promptLines:\n      - 48\n      - 48\n    file: incremental/src/lib.rs\n    lines:\n      - 160\n      - 166\n    note: changed_old_lines from deletions\n  - promptLines:\n      - 49\n      - 49\n    file: incremental/src/lib.rs\n    lines:\n      - 167\n      - 173\n    note: changed_new_lines from insertions\n  - promptLines:\n      - 50\n      - 52\n    file: incremental/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: 3 lines of context constant\n  - promptLines:\n      - 50\n      - 52\n    file: incremental/src/lib.rs\n    lines:\n      - 90\n      - 110\n    note: group ops into hunks within context, merge adjacent\n  - promptLines:\n      - 51\n      - 52\n    file: incremental/src/lib.rs\n    lines:\n      - 100\n      - 107\n    note: context window and merge on overlap\n  - promptLines:\n      - 53\n      - 56\n    file: incremental/src/lib.rs\n    lines:\n      - 149\n      - 149\n    note: hunk header with old/new start,count\n  - promptLines:\n      - 53\n      - 56\n    file: incremental/src/lib.rs\n    lines:\n      - 112\n      - 147\n    note: compute starts/counts over hunk ops\n  - promptLines:\n      - 57\n      - 57\n    file: incremental/src/lib.rs\n    lines:\n      - 130\n      - 130\n    note: equal line leading space\n  - promptLines:\n      - 58\n      - 58\n    file: incremental/src/lib.rs\n    lines:\n      - 137\n      - 137\n    note: deletion leading -\n  - promptLines:\n      - 58\n      - 59\n    file: incremental/src/lib.rs\n    lines:\n      - 144\n      - 144\n    note: insertion leading +\n  - promptLines:\n      - 59\n      - 59\n    file: incremental/src/lib.rs\n    lines:\n      - 150\n      - 152\n    note: join hunk lines with newline\n  - promptLines:\n      - 50\n      - 59\n    file: incremental/src/lib.rs\n    lines:\n      - 175\n      - 180\n    note: render hunks and join into unified\n  - promptLines:\n      - 67\n      - 70\n    file: incremental/src/lib.rs\n    lines:\n      - 189\n      - 203\n    note: select entries whose prompt range hits changed lines, keep order\n  - promptLines:\n      - 68\n      - 70\n    file: incremental/src/lib.rs\n    lines:\n      - 196\n      - 201\n    note: range intersects changed_old_lines, cloned\n  - promptLines:\n      - 74\n      - 76\n    file: incremental/src/lib.rs\n    lines:\n      - 205\n      - 213\n    note: start from owned files, add target-prefixed entry files\n  - promptLines:\n      - 77\n      - 78\n    file: incremental/src/lib.rs\n    lines:\n      - 214\n      - 216\n    note: sort, dedup, return\n",
   "mapl": [
     {
       "promptLines": [
-        1,
-        82
+        19,
+        19
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "No changes — prompt unchanged since prior compile, existing code already satisfies it.",
-      "reasoning": "Agent reported \"Empty prompt diff, code already matches prompt. All 11 tests pass.\" This is an incremental regeneration where the prompt body did not differ from the previously compiled version, so the existing `incremental/` crate (BodyLineDiff, diff_body_lines, select_intersecting_entries, incremental_unlock_list) already implements every requirement and its test suite passes. No edits were warranted."
+      "message": "Line 19 reword (public-API usage / no-reimplement / no-hand-written-dep) was already satisfied by existing Cargo.toml + lib.rs; no code change needed.",
+      "reasoning": "The only prompt change was a rewording of line 19: the old text spelled out the mechanism (\"Add a path dependency on each in your Cargo.toml ... use their public API, and do not reimplement their logic or depend on any hand-written crate\") while the new text states the same three requirements more tightly (\"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate\"). No named symbol, field, signature, struct, or behavior changed. The existing source already satisfies the new wording: incremental/Cargo.toml carries path deps on schemas_line_range and schemas_attribution (which, in a Cargo workspace, is how a sibling crate's public API is consumed), lib.rs uses their public types rather than reimplementing them, and no hand-written crate is depended upon. Tests pass 11/11. Editing source would be no-op churn against the \"touch nothing outside incremental/\" and minimal-edit constraints."
     },
     {
       "promptLines": [
-        53,
-        62
+        19,
+        19
       ],
       "kind": "note",
       "severity": "info",
-      "message": "Unified-diff hunk-grouping rules were not exercised by new work but carry latent ambiguity.",
-      "reasoning": "The spec for grouping operations into hunks (\"a hunk covers every operation within 3 of a change; a purely-equal run wider than the context splits hunks\") is prose that admits more than one boundary interpretation at hunk edges and around adjacent changes. Since no changes were made, the existing implementation's interpretation stands unverified against any new intent — worth confirming against the passing tests if hunk boundaries matter."
+      "message": "Reworded line 19 now only implies the path-dependency mechanism rather than stating it; correct here but leaves the how-to-depend step to inference.",
+      "reasoning": "The reworded line 19 dropped the explicit \"Add a path dependency on each in your Cargo.toml\" instruction that the prior version stated. The mechanism is now only implied (\"Use each ... crate's public API\"). This is fine for a Cargo workspace where a path dep is the standard way to consume a sibling, but the dependency mechanism is no longer stated outright, so a from-scratch compile relies on inferring that \"use the public API\" means \"declare a path dependency.\"",
+      "suggestion": "Use each generated sibling crate's public API via a path dependency in incremental/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate."
     }
   ],
-  "maplContent": "module: incremental\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 82\n    kind: no-op\n    message: No changes — prompt unchanged since prior compile, existing code already satisfies it.\n    reasoning: Agent reported \"Empty prompt diff, code already matches prompt. All 11 tests pass.\" This is an incremental regeneration where the prompt body did not differ from the previously compiled version, so the existing `incremental/` crate (BodyLineDiff, diff_body_lines, select_intersecting_entries, incremental_unlock_list) already implements every requirement and its test suite passes. No edits were warranted.\n  - promptLines:\n      - 53\n      - 62\n    kind: note\n    message: Unified-diff hunk-grouping rules were not exercised by new work but carry latent ambiguity.\n    reasoning: The spec for grouping operations into hunks (\"a hunk covers every operation within 3 of a change; a purely-equal run wider than the context splits hunks\") is prose that admits more than one boundary interpretation at hunk edges and around adjacent changes. Since no changes were made, the existing implementation's interpretation stands unverified against any new intent — worth confirming against the passing tests if hunk boundaries matter.\n",
+  "maplContent": "module: incremental\ntarget: rust\nentries:\n  - promptLines:\n      - 19\n      - 19\n    kind: no-op\n    message: Line 19 reword (public-API usage / no-reimplement / no-hand-written-dep) was already satisfied by existing Cargo.toml + lib.rs; no code change needed.\n    reasoning: \"The only prompt change was a rewording of line 19: the old text spelled out the mechanism (\\\"Add a path dependency on each in your Cargo.toml ... use their public API, and do not reimplement their logic or depend on any hand-written crate\\\") while the new text states the same three requirements more tightly (\\\"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate\\\"). No named symbol, field, signature, struct, or behavior changed. The existing source already satisfies the new wording: incremental/Cargo.toml carries path deps on schemas_line_range and schemas_attribution (which, in a Cargo workspace, is how a sibling crate's public API is consumed), lib.rs uses their public types rather than reimplementing them, and no hand-written crate is depended upon. Tests pass 11/11. Editing source would be no-op churn against the \\\"touch nothing outside incremental/\\\" and minimal-edit constraints.\"\n  - promptLines:\n      - 19\n      - 19\n    kind: note\n    message: Reworded line 19 now only implies the path-dependency mechanism rather than stating it; correct here but leaves the how-to-depend step to inference.\n    reasoning: The reworded line 19 dropped the explicit \"Add a path dependency on each in your Cargo.toml\" instruction that the prior version stated. The mechanism is now only implied (\"Use each ... crate's public API\"). This is fine for a Cargo workspace where a path dep is the standard way to consume a sibling, but the dependency mechanism is no longer stated outright, so a from-scratch compile relies on inferring that \"use the public API\" means \"declare a path dependency.\"\n    suggestion: Use each generated sibling crate's public API via a path dependency in incremental/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n",
   "maplFile": "incremental.mapl",
   "journal": [
     {
@@ -306,6 +391,13 @@
       "mode": "incremental",
       "promptHash": "daea8da01dc83d87a8a5435727784058ba5f2b6e9501a2532d74acd072d6ed7d",
       "files": []
+    },
+    {
+      "gen": 99,
+      "timestamp": "2026-07-24T15:10:24.995Z",
+      "mode": "incremental",
+      "promptHash": "424eb5cd2dfc92967a5791ea9ab0011f429caf5bf4156fad64e4b4730e5e2ebf",
+      "files": []
     }
   ],
   "lock": [
@@ -321,7 +413,7 @@
   "session": {
     "task": "napl gen rust → incremental",
     "files": {
-      "incremental.napl": "---\nmodule: incremental\ndeps: [schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: diffing two prompt bodies tracks the changed line and emits a unified diff\n    given: { old: \"Greet a person by name.\\\\n\", new: \"Greet a person by name, loudly.\\\\n\" }\n    expect: { unified_contains: [\"-Greet a person by name.\", \"+Greet a person by name, loudly.\"], changed_old_lines: [1], changed_new_lines: [1] }\n  - name: the unlock list is sorted and deduplicated\n    given: { owned: [\".napl/src/typescript/greet.ts\"], intersecting: [], target_rel: \".napl/src/typescript\" }\n    expect: { list: [\".napl/src/typescript/greet.ts\"] }\n---\n# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nBoth are sibling member crates generated into this same workspace. Add a path\ndependency on each in your `Cargo.toml` (workspace siblings, not external\ncrates.io dependencies), use their public API, and do **not** reimplement their\nlogic or depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n"
+      "incremental.napl": "---\nmodule: incremental\ndeps: [schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: diffing two prompt bodies tracks the changed line and emits a unified diff\n    given: { old: \"Greet a person by name.\\\\n\", new: \"Greet a person by name, loudly.\\\\n\" }\n    expect: { unified_contains: [\"-Greet a person by name.\", \"+Greet a person by name, loudly.\"], changed_old_lines: [1], changed_new_lines: [1] }\n  - name: the unlock list is sorted and deduplicated\n    given: { owned: [\".napl/src/typescript/greet.ts\"], intersecting: [], target_rel: \".napl/src/typescript\" }\n    expect: { list: [\".napl/src/typescript/greet.ts\"] }\n---\n# Incremental regeneration: body-line diffing and the unlock list\n\nThis module computes what an *incremental* (diff-scoped) regeneration must touch:\nit diffs two versions of a prompt body with per-line change tracking, selects the\nowned attribution regions that intersect the changed lines, and builds the sorted\nunlock list of files to reopen. It is pure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `incremental/`: `incremental/Cargo.toml` (package\nname `incremental`) and `incremental/src/lib.rs`. Touch nothing outside\n`incremental/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on two modules of this workspace\n\nUse each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start` and `end` fields (`u32`) and a\n  `new(start, end)` constructor.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry` (`Clone`), a mapping from prompt lines to code lines with\n  public fields `prompt_lines: LineRange`, `file: String`, `lines: LineRange`,\n  and `note: String`. This module reads `prompt_lines` and `file`, and returns\n  cloned `AttributionEntry` values.\n\n## The body-line diff\n\nExpose a public struct `BodyLineDiff` (`Debug`, `Clone`, `PartialEq`, `Eq`) with\npublic fields `unified: String`, `changed_old_lines: Vec<usize>`, and\n`changed_new_lines: Vec<usize>`.\n\n`diff_body_lines(old_body: &str, new_body: &str) -> BodyLineDiff` computes a\nline-level diff between the two bodies:\n\n- Split each body into lines on `\\n`, stripping a trailing `\\r` from each line\n  (so `\"a\\nb\\n\"` splits into `[\"a\", \"b\", \"\"]`).\n- Compute a longest-common-subsequence alignment of the two line sequences,\n  producing an ordered list of operations, each an **equal**, a **deletion** (a\n  line present only in the old body), or an **insertion** (a line present only in\n  the new body). Deletions carry a 1-based old-body line number; insertions carry\n  a 1-based new-body line number; equals carry both. When the choice between a\n  deletion and an insertion is free (neither extends the common subsequence\n  further), prefer the deletion.\n- `changed_old_lines` is the old-body line numbers of the deletions, in order.\n- `changed_new_lines` is the new-body line numbers of the insertions, in order.\n- `unified` is a unified diff of the two bodies with **3 lines of context**: group\n  the operations into hunks, where a hunk covers every operation within 3 of a\n  change; a purely-equal run wider than the context splits hunks. Each hunk begins\n  with a header `@@ -oldStart,oldCount +newStart,newCount @@`, where `oldStart`\n  and `oldCount` count the lines in the hunk present in the old body (equals and\n  deletions) and `newStart`/`newCount` those present in the new body (equals and\n  insertions); `oldStart`/`newStart` are the first such line number in the hunk,\n  or `0` if none. Under each header, one line per operation: a leading space then\n  the text for an equal, a leading `-` then the old text for a deletion, a leading\n  `+` then the new text for an insertion. Join all hunk lines with `\\n` (no\n  trailing newline). So changing the sole body line from\n  `Greet a person by name.` to `Greet a person by name, loudly.` yields a unified\n  diff containing the lines `-Greet a person by name.` and\n  `+Greet a person by name, loudly.`.\n\n## Selecting the intersecting regions\n\n`select_intersecting_entries(entries: &[AttributionEntry], changed_old_lines: &[usize]) -> Vec<AttributionEntry>`:\nkeep (cloned) every entry whose prompt range intersects the changed old lines —\nthat is, some line in the inclusive range `prompt_lines.start ..= prompt_lines.end`\n(compared as `usize`) appears in `changed_old_lines`. Preserve input order.\n\n## The unlock list\n\n`incremental_unlock_list(owned_files: &[String], intersecting_entries: &[AttributionEntry], target_rel_to_root: &str) -> Vec<String>`:\nstart from the owned files, then for each intersecting entry add the string\n`\"{target_rel_to_root}/{file}\"` (the entry's `file` joined under the target-\nrelative directory with a `/`). Sort the resulting list and remove duplicates,\nreturning the sorted, deduplicated vector.\n"
     },
     "events": [
       {
@@ -355,39 +447,51 @@
         "entries": [
           {
             "promptLines": [
-              24,
-              26
+              21,
+              23
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               222,
               222
             ],
-            "note": "uses LineRange from schemas_line_range"
+            "note": "uses LineRange from schemas_line_range crate"
           },
           {
             "promptLines": [
-              27,
-              31
+              24,
+              28
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               3,
               3
             ],
-            "note": "imports AttributionEntry"
+            "note": "imports AttributionEntry from sibling crate"
           },
           {
             "promptLines": [
-              35,
-              37
+              32,
+              34
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               15,
               20
             ],
-            "note": "BodyLineDiff struct with three public fields"
+            "note": "BodyLineDiff struct with unified and changed line vecs"
+          },
+          {
+            "promptLines": [
+              36,
+              37
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              155,
+              155
+            ],
+            "note": "diff_body_lines signature"
           },
           {
             "promptLines": [
@@ -396,75 +500,75 @@
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
-              155,
-              158
-            ],
-            "note": "diff_body_lines entry point"
-          },
-          {
-            "promptLines": [
-              42,
-              43
-            ],
-            "file": "incremental/src/lib.rs",
-            "lines": [
               22,
               26
             ],
-            "note": "split on \\n and strip trailing \\r"
+            "note": "split on \\n, strip trailing \\r"
           },
           {
             "promptLines": [
-              44,
-              48
+              39,
+              40
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              156,
+              158
+            ],
+            "note": "split both bodies and build ops"
+          },
+          {
+            "promptLines": [
+              41,
+              42
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               28,
               42
             ],
-            "note": "LCS table computation"
+            "note": "LCS table via bottom-up DP"
           },
           {
             "promptLines": [
-              44,
-              48
+              41,
+              47
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               44,
               88
             ],
-            "note": "backtrack into equal/delete/insert ops"
+            "note": "backtrack LCS into equal/delete/insert ops"
           },
           {
             "promptLines": [
-              8,
-              13
+              42,
+              45
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               9,
               13
             ],
-            "note": "DiffOp enum: equal, delete, insert"
+            "note": "DiffOp enum: equal/delete/insert with line numbers"
           },
           {
             "promptLines": [
-              49,
-              50
+              45,
+              47
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               59,
               64
             ],
-            "note": "tie prefers deletion (>=)"
+            "note": "tie prefers deletion (>= chooses delete)"
           },
           {
             "promptLines": [
-              51,
-              51
+              48,
+              48
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
@@ -475,8 +579,8 @@
           },
           {
             "promptLines": [
-              52,
-              52
+              49,
+              49
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
@@ -487,99 +591,171 @@
           },
           {
             "promptLines": [
-              53,
-              55
+              50,
+              52
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               6,
               6
             ],
-            "note": "context width constant 3"
+            "note": "3 lines of context constant"
           },
           {
             "promptLines": [
-              53,
-              55
+              50,
+              52
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               90,
               110
             ],
-            "note": "group ops into hunks within context"
+            "note": "group ops into hunks within context, merge adjacent"
           },
           {
             "promptLines": [
-              56,
+              51,
+              52
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              100,
+              107
+            ],
+            "note": "context window and merge on overlap"
+          },
+          {
+            "promptLines": [
+              53,
+              56
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              149,
+              149
+            ],
+            "note": "hunk header with old/new start,count"
+          },
+          {
+            "promptLines": [
+              53,
+              56
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              112,
+              147
+            ],
+            "note": "compute starts/counts over hunk ops"
+          },
+          {
+            "promptLines": [
+              57,
+              57
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              130,
+              130
+            ],
+            "note": "equal line leading space"
+          },
+          {
+            "promptLines": [
+              58,
+              58
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              137,
+              137
+            ],
+            "note": "deletion leading -"
+          },
+          {
+            "promptLines": [
+              58,
               59
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
-              113,
-              149
+              144,
+              144
             ],
-            "note": "compute hunk start/count and header"
+            "note": "insertion leading +"
           },
           {
             "promptLines": [
-              60,
-              62
+              59,
+              59
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
-              119,
+              150,
               152
             ],
-            "note": "prefix lines per op and join"
+            "note": "join hunk lines with newline"
           },
           {
             "promptLines": [
-              62,
-              66
+              50,
+              59
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               175,
-              187
+              180
             ],
-            "note": "join hunks, no trailing newline"
+            "note": "render hunks and join into unified"
           },
           {
             "promptLines": [
-              70,
-              73
+              67,
+              70
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               189,
               203
             ],
-            "note": "select entries whose prompt range intersects changed lines"
+            "note": "select entries whose prompt range hits changed lines, keep order"
           },
           {
             "promptLines": [
-              77,
-              79
+              68,
+              70
+            ],
+            "file": "incremental/src/lib.rs",
+            "lines": [
+              196,
+              201
+            ],
+            "note": "range intersects changed_old_lines, cloned"
+          },
+          {
+            "promptLines": [
+              74,
+              76
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               205,
               213
             ],
-            "note": "seed owned files, add target-joined entry files"
+            "note": "start from owned files, add target-prefixed entry files"
           },
           {
             "promptLines": [
-              80,
-              81
+              77,
+              78
             ],
             "file": "incremental/src/lib.rs",
             "lines": [
               214,
               216
             ],
-            "note": "sort and dedup"
+            "note": "sort, dedup, return"
           }
         ]
       },
@@ -588,13 +764,13 @@
         "path": "incremental.mapl",
         "entry": {
           "promptLines": [
-            1,
-            82
+            19,
+            19
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No changes — prompt unchanged since prior compile, existing code already satisfies it.",
-          "reasoning": "Agent reported \"Empty prompt diff, code already matches prompt. All 11 tests pass.\" This is an incremental regeneration where the prompt body did not differ from the previously compiled version, so the existing `incremental/` crate (BodyLineDiff, diff_body_lines, select_intersecting_entries, incremental_unlock_list) already implements every requirement and its test suite passes. No edits were warranted."
+          "message": "Line 19 reword (public-API usage / no-reimplement / no-hand-written-dep) was already satisfied by existing Cargo.toml + lib.rs; no code change needed.",
+          "reasoning": "The only prompt change was a rewording of line 19: the old text spelled out the mechanism (\"Add a path dependency on each in your Cargo.toml ... use their public API, and do not reimplement their logic or depend on any hand-written crate\") while the new text states the same three requirements more tightly (\"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate\"). No named symbol, field, signature, struct, or behavior changed. The existing source already satisfies the new wording: incremental/Cargo.toml carries path deps on schemas_line_range and schemas_attribution (which, in a Cargo workspace, is how a sibling crate's public API is consumed), lib.rs uses their public types rather than reimplementing them, and no hand-written crate is depended upon. Tests pass 11/11. Editing source would be no-op churn against the \"touch nothing outside incremental/\" and minimal-edit constraints."
         }
       },
       {
@@ -602,13 +778,14 @@
         "path": "incremental.mapl",
         "entry": {
           "promptLines": [
-            53,
-            62
+            19,
+            19
           ],
           "kind": "note",
           "severity": "info",
-          "message": "Unified-diff hunk-grouping rules were not exercised by new work but carry latent ambiguity.",
-          "reasoning": "The spec for grouping operations into hunks (\"a hunk covers every operation within 3 of a change; a purely-equal run wider than the context splits hunks\") is prose that admits more than one boundary interpretation at hunk edges and around adjacent changes. Since no changes were made, the existing implementation's interpretation stands unverified against any new intent — worth confirming against the passing tests if hunk boundaries matter."
+          "message": "Reworded line 19 now only implies the path-dependency mechanism rather than stating it; correct here but leaves the how-to-depend step to inference.",
+          "reasoning": "The reworded line 19 dropped the explicit \"Add a path dependency on each in your Cargo.toml\" instruction that the prior version stated. The mechanism is now only implied (\"Use each ... crate's public API\"). This is fine for a Cargo workspace where a path dep is the standard way to consume a sibling, but the dependency mechanism is no longer stated outright, so a from-scratch compile relies on inferring that \"use the public API\" means \"declare a path dependency.\"",
+          "suggestion": "Use each generated sibling crate's public API via a path dependency in incremental/Cargo.toml — do not reimplement its types or logic here, and do not depend on any hand-written crate."
         }
       },
       {

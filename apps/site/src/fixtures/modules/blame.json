@@ -8,9 +8,9 @@
   "prompt": {
     "file": "blame.napl",
     "path": "core/blame.napl",
-    "content": "---\nmodule: blame\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: a single-generation file attributes every line to that generation\n    given: { versions: \"[{gen:1, content:'A\\\\nB\\\\nC\\\\n'}]\", content: \"A\\nB\\nC\\n\" }\n    expect: { gens: [1, 1, 1] }\n  - name: an untouched line keeps its old generation while a modified line moves\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\nC\\\\n'},{gen:3,'A\\\\nB2\\\\nC\\\\n'}]\" }\n    expect: { gens: [1, 3, 1] }\n  - name: an appended line is attributed to the adding generation\n    given: { versions: \"[{gen:1,'A\\\\n'},{gen:2,'A\\\\nB\\\\n'}]\" }\n    expect: { gens: [1, 2] }\n  - name: a line moved down by an insertion above keeps its generation\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\n'},{gen:2,'X\\\\nA\\\\nB\\\\n'}]\" }\n    expect: { gens: [2, 1, 1] }\n  - name: a created-then-edited file spanning multiple hunks\n    given: { versions: \"[{gen:1,'a\\\\nb\\\\nc\\\\nd\\\\ne\\\\n'},{gen:3,'a\\\\nB\\\\nc\\\\nd\\\\nE\\\\nf\\\\n'}]\" }\n    expect: { gens: [1, 3, 1, 1, 3, 3] }\n  - name: a blamed line carries the timestamp and module of its attributing generation\n    given: { versions: \"[{gen:1,module:first,ts:ts1,'A\\\\nB\\\\n'},{gen:4,module:second,ts:ts4,'A\\\\nB2\\\\n'}]\" }\n    expect: { line0: { gen: 1, module: first, ts: ts1, text: A }, line1: { gen: 4, module: second, ts: ts4, text: B2 } }\n  - name: blame-line-at returns a single line by its 1-based number\n    given: { line: 2 }\n    expect: { gen: 2 }\n  - name: blame-line-at is none when out of range\n    given: { line: 9 }\n    expect: { none: true }\n  - name: applying a creation patch tags every inserted line with the generation\n    given: { patch: \"created x/y\", gen: 7 }\n    expect: { blame: [7, 7] }\n  - name: an empty patch is a no-op on the blame vector\n    given: { blame: [1, 2, 3], patch: \"\" }\n    expect: { blame: [1, 2, 3] }\n  - name: first-prompt-diff-line prefers the first added line\n    given: { diff: \"@@ -1,2 +1,2 @@\\n old\\n-was this\\n+now that\\n\" }\n    expect: { line: \"now that\" }\n  - name: first-prompt-diff-line falls back to the first removed line\n    given: { diff: \"@@ -1,1 +0,0 @@\\n-gone now\\n\" }\n    expect: { line: \"gone now\" }\n  - name: first-prompt-diff-line is empty when the diff is empty\n    given: { diff: \"\" }\n    expect: { line: \"\" }\n---\n# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `text_diff` crate by path — it lives at `../text_diff`) and use its hunk\nparsing, line splitting, and diffing. Do **not** reimplement diff parsing or line\nsplitting here, and do not depend on any hand-written crate — depend only on the\ngenerated sibling `text_diff` member crate. This sibling path dependency is part\nof the same workspace, not an external crates.io dependency, so add it even\nthough the general guidance is to avoid outside dependencies.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n"
+    "content": "---\nmodule: blame\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: a single-generation file attributes every line to that generation\n    given: { versions: \"[{gen:1, content:'A\\\\nB\\\\nC\\\\n'}]\", content: \"A\\nB\\nC\\n\" }\n    expect: { gens: [1, 1, 1] }\n  - name: an untouched line keeps its old generation while a modified line moves\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\nC\\\\n'},{gen:3,'A\\\\nB2\\\\nC\\\\n'}]\" }\n    expect: { gens: [1, 3, 1] }\n  - name: an appended line is attributed to the adding generation\n    given: { versions: \"[{gen:1,'A\\\\n'},{gen:2,'A\\\\nB\\\\n'}]\" }\n    expect: { gens: [1, 2] }\n  - name: a line moved down by an insertion above keeps its generation\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\n'},{gen:2,'X\\\\nA\\\\nB\\\\n'}]\" }\n    expect: { gens: [2, 1, 1] }\n  - name: a created-then-edited file spanning multiple hunks\n    given: { versions: \"[{gen:1,'a\\\\nb\\\\nc\\\\nd\\\\ne\\\\n'},{gen:3,'a\\\\nB\\\\nc\\\\nd\\\\nE\\\\nf\\\\n'}]\" }\n    expect: { gens: [1, 3, 1, 1, 3, 3] }\n  - name: a blamed line carries the timestamp and module of its attributing generation\n    given: { versions: \"[{gen:1,module:first,ts:ts1,'A\\\\nB\\\\n'},{gen:4,module:second,ts:ts4,'A\\\\nB2\\\\n'}]\" }\n    expect: { line0: { gen: 1, module: first, ts: ts1, text: A }, line1: { gen: 4, module: second, ts: ts4, text: B2 } }\n  - name: blame-line-at returns a single line by its 1-based number\n    given: { line: 2 }\n    expect: { gen: 2 }\n  - name: blame-line-at is none when out of range\n    given: { line: 9 }\n    expect: { none: true }\n  - name: applying a creation patch tags every inserted line with the generation\n    given: { patch: \"created x/y\", gen: 7 }\n    expect: { blame: [7, 7] }\n  - name: an empty patch is a no-op on the blame vector\n    given: { blame: [1, 2, 3], patch: \"\" }\n    expect: { blame: [1, 2, 3] }\n  - name: first-prompt-diff-line prefers the first added line\n    given: { diff: \"@@ -1,2 +1,2 @@\\n old\\n-was this\\n+now that\\n\" }\n    expect: { line: \"now that\" }\n  - name: first-prompt-diff-line falls back to the first removed line\n    given: { diff: \"@@ -1,1 +0,0 @@\\n-gone now\\n\" }\n    expect: { line: \"gone now\" }\n  - name: first-prompt-diff-line is empty when the diff is empty\n    given: { diff: \"\" }\n    expect: { line: \"\" }\n---\n# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nUse that generated sibling crate for all hunk parsing, line splitting, and diffing — do not reimplement any of it here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n"
   },
-  "promptAtGen": "# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `text_diff` crate by path — it lives at `../text_diff`) and use its hunk\nparsing, line splitting, and diffing. Do **not** reimplement diff parsing or line\nsplitting here, and do not depend on any hand-written crate — depend only on the\ngenerated sibling `text_diff` member crate. This sibling path dependency is part\nof the same workspace, not an external crates.io dependency, so add it even\nthough the general guidance is to avoid outside dependencies.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n",
+  "promptAtGen": "# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nUse that generated sibling crate for all hunk parsing, line splitting, and diffing — do not reimplement any of it here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n",
   "summary": "Patch-replay line ancestry (\"blame\")",
   "files": [
     {
@@ -29,56 +29,44 @@
   "attribution": [
     {
       "promptLines": [
-        24,
-        33
+        41,
+        44
       ],
       "file": "blame/src/lib.rs",
       "lines": [
-        8,
-        8
+        11,
+        18
       ],
-      "note": "import to_lines, parse_hunks, HunkKind from text_diff"
+      "note": "BlameSourceEntry public fields gen/timestamp/module/patch/prompt_diff"
     },
     {
       "promptLines": [
-        45,
-        45
+        39,
+        39
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         11,
         11
       ],
-      "note": "derive Clone, PartialEq, Eq for comparable/cloneable"
+      "note": "derive Clone/PartialEq/Eq for comparable+cloneable"
     },
     {
       "promptLines": [
-        47,
-        50
+        45,
+        47
       ],
       "file": "blame/src/lib.rs",
       "lines": [
-        12,
-        18
+        21,
+        28
       ],
-      "note": "BlameSourceEntry struct with public fields gen/timestamp/module/patch/prompt_diff"
+      "note": "BlameLine public fields line/gen/timestamp/module/text"
     },
     {
       "promptLines": [
         51,
-        53
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        22,
-        28
-      ],
-      "note": "BlameLine struct with line/gen/timestamp/module/text"
-    },
-    {
-      "promptLines": [
-        57,
-        60
+        54
       ],
       "file": "blame/src/lib.rs",
       "lines": [
@@ -89,8 +77,8 @@
     },
     {
       "promptLines": [
-        62,
-        63
+        56,
+        57
       ],
       "file": "blame/src/lib.rs",
       "lines": [
@@ -101,92 +89,80 @@
     },
     {
       "promptLines": [
-        64,
-        64
+        58,
+        58
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         37,
-        40
+        38
       ],
-      "note": "init result and old_idx cursor, loop hunks"
+      "note": "init result vec and old_idx cursor at 0"
     },
     {
       "promptLines": [
-        65,
-        67
+        59,
+        61
       ],
       "file": "blame/src/lib.rs",
       "lines": [
-        41,
+        40,
         45
       ],
-      "note": "copy untouched entries up to hunk start (saturating)"
+      "note": "copy untouched entries up to hunk start (saturating), in bounds"
     },
     {
       "promptLines": [
-        67,
-        67
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        47,
-        48
-      ],
-      "note": "iterate hunk lines by kind"
-    },
-    {
-      "promptLines": [
-        68,
-        69
+        62,
+        63
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         49,
         56
       ],
-      "note": "context: push blame[old_idx] or gen past end, advance"
+      "note": "context line pushes blame or gen past end, advances"
     },
     {
       "promptLines": [
-        70,
-        70
+        64,
+        64
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         57,
         59
       ],
-      "note": "deletion: advance without pushing"
+      "note": "deletion advances without pushing"
     },
     {
       "promptLines": [
-        71,
-        71
+        65,
+        65
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         60,
         62
       ],
-      "note": "insertion: push gen, no advance"
+      "note": "insertion pushes gen, no advance"
     },
     {
       "promptLines": [
-        72,
-        72
+        66,
+        66
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         67,
-        71
+        69
       ],
-      "note": "push remaining entries, return result"
+      "note": "push remaining trailing entries"
     },
     {
       "promptLines": [
-        76,
-        76
+        70,
+        70
       ],
       "file": "blame/src/lib.rs",
       "lines": [
@@ -197,8 +173,8 @@
     },
     {
       "promptLines": [
-        78,
-        78
+        72,
+        72
       ],
       "file": "blame/src/lib.rs",
       "lines": [
@@ -209,183 +185,125 @@
     },
     {
       "promptLines": [
-        79,
-        80
+        73,
+        74
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         79,
         82
       ],
-      "note": "fold patches into blame vector"
+      "note": "fold patches from empty blame vector"
     },
     {
       "promptLines": [
-        81,
-        82
+        75,
+        76
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         84,
         84
       ],
-      "note": "fallback gen: last entry's gen or 0"
+      "note": "fallback gen: last entry gen or 0"
     },
     {
       "promptLines": [
-        83,
-        83
+        77,
+        78
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         86,
-        90
-      ],
-      "note": "to_lines and enumerate 0-based index"
-    },
-    {
-      "promptLines": [
-        84,
-        84
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        91,
         92
       ],
-      "note": "gen = blame[index] else fallback; lookup entry"
+      "note": "per-line gen from blame or fallback, lookup entry"
     },
     {
       "promptLines": [
-        85,
-        86
+        79,
+        80
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         93,
         100
       ],
-      "note": "build BlameLine, line=index+1, empty strings if none"
+      "note": "build BlameLine with line index+1, timestamp/module empty if none"
     },
     {
       "promptLines": [
-        88,
-        89
+        82,
+        83
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         105,
         113
       ],
-      "note": "blame_line_at finds line by 1-based number or None"
+      "note": "blame_line_at finds BlameLine by 1-based line or None"
     },
     {
       "promptLines": [
-        93,
-        93
+        87,
+        89
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         116,
-        116
-      ],
-      "note": "first_prompt_diff_line signature"
-    },
-    {
-      "promptLines": [
-        94,
-        94
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        121,
-        122
-      ],
-      "note": "iterate lines, strip trailing CR"
-    },
-    {
-      "promptLines": [
-        95,
-        95
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        124,
         133
       ],
-      "note": "ignore until first @@ header; skip header lines"
+      "note": "scan lines strip trailing CR, ignore until first @@ hunk, skip headers"
     },
     {
       "promptLines": [
-        96,
-        97
+        90,
+        91
       ],
       "file": "blame/src/lib.rs",
       "lines": [
-        139,
+        135,
         143
       ],
       "note": "text after marker char, trimmed; skip empty"
     },
     {
       "promptLines": [
-        98,
-        99
+        92,
+        93
       ],
       "file": "blame/src/lib.rs",
       "lines": [
         145,
-        149
-      ],
-      "note": "capture first added/removed"
-    },
-    {
-      "promptLines": [
-        98,
-        99
-      ],
-      "file": "blame/src/lib.rs",
-      "lines": [
-        151,
         156
       ],
-      "note": "prefer added, else removed, else empty"
+      "note": "prefer first added, else first removed, else empty"
     }
   ],
-  "attributionYaml": "module: blame\ntarget: rust\nentries:\n  - promptLines:\n      - 24\n      - 33\n    file: blame/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: import to_lines, parse_hunks, HunkKind from text_diff\n  - promptLines:\n      - 45\n      - 45\n    file: blame/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: derive Clone, PartialEq, Eq for comparable/cloneable\n  - promptLines:\n      - 47\n      - 50\n    file: blame/src/lib.rs\n    lines:\n      - 12\n      - 18\n    note: BlameSourceEntry struct with public fields gen/timestamp/module/patch/prompt_diff\n  - promptLines:\n      - 51\n      - 53\n    file: blame/src/lib.rs\n    lines:\n      - 22\n      - 28\n    note: BlameLine struct with line/gen/timestamp/module/text\n  - promptLines:\n      - 57\n      - 60\n    file: blame/src/lib.rs\n    lines:\n      - 31\n      - 31\n    note: apply_patch_to_blame signature\n  - promptLines:\n      - 62\n      - 63\n    file: blame/src/lib.rs\n    lines:\n      - 32\n      - 35\n    note: parse hunks; empty returns input unchanged\n  - promptLines:\n      - 64\n      - 64\n    file: blame/src/lib.rs\n    lines:\n      - 37\n      - 40\n    note: init result and old_idx cursor, loop hunks\n  - promptLines:\n      - 65\n      - 67\n    file: blame/src/lib.rs\n    lines:\n      - 41\n      - 45\n    note: copy untouched entries up to hunk start (saturating)\n  - promptLines:\n      - 67\n      - 67\n    file: blame/src/lib.rs\n    lines:\n      - 47\n      - 48\n    note: iterate hunk lines by kind\n  - promptLines:\n      - 68\n      - 69\n    file: blame/src/lib.rs\n    lines:\n      - 49\n      - 56\n    note: \"context: push blame[old_idx] or gen past end, advance\"\n  - promptLines:\n      - 70\n      - 70\n    file: blame/src/lib.rs\n    lines:\n      - 57\n      - 59\n    note: \"deletion: advance without pushing\"\n  - promptLines:\n      - 71\n      - 71\n    file: blame/src/lib.rs\n    lines:\n      - 60\n      - 62\n    note: \"insertion: push gen, no advance\"\n  - promptLines:\n      - 72\n      - 72\n    file: blame/src/lib.rs\n    lines:\n      - 67\n      - 71\n    note: push remaining entries, return result\n  - promptLines:\n      - 76\n      - 76\n    file: blame/src/lib.rs\n    lines:\n      - 75\n      - 75\n    note: blame_file signature\n  - promptLines:\n      - 78\n      - 78\n    file: blame/src/lib.rs\n    lines:\n      - 76\n      - 77\n    note: sort copy of history ascending by gen\n  - promptLines:\n      - 79\n      - 80\n    file: blame/src/lib.rs\n    lines:\n      - 79\n      - 82\n    note: fold patches into blame vector\n  - promptLines:\n      - 81\n      - 82\n    file: blame/src/lib.rs\n    lines:\n      - 84\n      - 84\n    note: \"fallback gen: last entry's gen or 0\"\n  - promptLines:\n      - 83\n      - 83\n    file: blame/src/lib.rs\n    lines:\n      - 86\n      - 90\n    note: to_lines and enumerate 0-based index\n  - promptLines:\n      - 84\n      - 84\n    file: blame/src/lib.rs\n    lines:\n      - 91\n      - 92\n    note: gen = blame[index] else fallback; lookup entry\n  - promptLines:\n      - 85\n      - 86\n    file: blame/src/lib.rs\n    lines:\n      - 93\n      - 100\n    note: build BlameLine, line=index+1, empty strings if none\n  - promptLines:\n      - 88\n      - 89\n    file: blame/src/lib.rs\n    lines:\n      - 105\n      - 113\n    note: blame_line_at finds line by 1-based number or None\n  - promptLines:\n      - 93\n      - 93\n    file: blame/src/lib.rs\n    lines:\n      - 116\n      - 116\n    note: first_prompt_diff_line signature\n  - promptLines:\n      - 94\n      - 94\n    file: blame/src/lib.rs\n    lines:\n      - 121\n      - 122\n    note: iterate lines, strip trailing CR\n  - promptLines:\n      - 95\n      - 95\n    file: blame/src/lib.rs\n    lines:\n      - 124\n      - 133\n    note: ignore until first @@ header; skip header lines\n  - promptLines:\n      - 96\n      - 97\n    file: blame/src/lib.rs\n    lines:\n      - 139\n      - 143\n    note: text after marker char, trimmed; skip empty\n  - promptLines:\n      - 98\n      - 99\n    file: blame/src/lib.rs\n    lines:\n      - 145\n      - 149\n    note: capture first added/removed\n  - promptLines:\n      - 98\n      - 99\n    file: blame/src/lib.rs\n    lines:\n      - 151\n      - 156\n    note: prefer added, else removed, else empty\n",
+  "attributionYaml": "module: blame\ntarget: rust\nentries:\n  - promptLines:\n      - 41\n      - 44\n    file: blame/src/lib.rs\n    lines:\n      - 11\n      - 18\n    note: BlameSourceEntry public fields gen/timestamp/module/patch/prompt_diff\n  - promptLines:\n      - 39\n      - 39\n    file: blame/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: derive Clone/PartialEq/Eq for comparable+cloneable\n  - promptLines:\n      - 45\n      - 47\n    file: blame/src/lib.rs\n    lines:\n      - 21\n      - 28\n    note: BlameLine public fields line/gen/timestamp/module/text\n  - promptLines:\n      - 51\n      - 54\n    file: blame/src/lib.rs\n    lines:\n      - 31\n      - 31\n    note: apply_patch_to_blame signature\n  - promptLines:\n      - 56\n      - 57\n    file: blame/src/lib.rs\n    lines:\n      - 32\n      - 35\n    note: parse hunks; empty returns input unchanged\n  - promptLines:\n      - 58\n      - 58\n    file: blame/src/lib.rs\n    lines:\n      - 37\n      - 38\n    note: init result vec and old_idx cursor at 0\n  - promptLines:\n      - 59\n      - 61\n    file: blame/src/lib.rs\n    lines:\n      - 40\n      - 45\n    note: copy untouched entries up to hunk start (saturating), in bounds\n  - promptLines:\n      - 62\n      - 63\n    file: blame/src/lib.rs\n    lines:\n      - 49\n      - 56\n    note: context line pushes blame or gen past end, advances\n  - promptLines:\n      - 64\n      - 64\n    file: blame/src/lib.rs\n    lines:\n      - 57\n      - 59\n    note: deletion advances without pushing\n  - promptLines:\n      - 65\n      - 65\n    file: blame/src/lib.rs\n    lines:\n      - 60\n      - 62\n    note: insertion pushes gen, no advance\n  - promptLines:\n      - 66\n      - 66\n    file: blame/src/lib.rs\n    lines:\n      - 67\n      - 69\n    note: push remaining trailing entries\n  - promptLines:\n      - 70\n      - 70\n    file: blame/src/lib.rs\n    lines:\n      - 75\n      - 75\n    note: blame_file signature\n  - promptLines:\n      - 72\n      - 72\n    file: blame/src/lib.rs\n    lines:\n      - 76\n      - 77\n    note: sort copy of history ascending by gen\n  - promptLines:\n      - 73\n      - 74\n    file: blame/src/lib.rs\n    lines:\n      - 79\n      - 82\n    note: fold patches from empty blame vector\n  - promptLines:\n      - 75\n      - 76\n    file: blame/src/lib.rs\n    lines:\n      - 84\n      - 84\n    note: \"fallback gen: last entry gen or 0\"\n  - promptLines:\n      - 77\n      - 78\n    file: blame/src/lib.rs\n    lines:\n      - 86\n      - 92\n    note: per-line gen from blame or fallback, lookup entry\n  - promptLines:\n      - 79\n      - 80\n    file: blame/src/lib.rs\n    lines:\n      - 93\n      - 100\n    note: build BlameLine with line index+1, timestamp/module empty if none\n  - promptLines:\n      - 82\n      - 83\n    file: blame/src/lib.rs\n    lines:\n      - 105\n      - 113\n    note: blame_line_at finds BlameLine by 1-based line or None\n  - promptLines:\n      - 87\n      - 89\n    file: blame/src/lib.rs\n    lines:\n      - 116\n      - 133\n    note: scan lines strip trailing CR, ignore until first @@ hunk, skip headers\n  - promptLines:\n      - 90\n      - 91\n    file: blame/src/lib.rs\n    lines:\n      - 135\n      - 143\n    note: text after marker char, trimmed; skip empty\n  - promptLines:\n      - 92\n      - 93\n    file: blame/src/lib.rs\n    lines:\n      - 145\n      - 156\n    note: prefer first added, else first removed, else empty\n",
   "mapl": [
     {
       "promptLines": [
-        1,
-        100
+        35,
+        35
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "No changes made — existing blame/ crate already matches the full prompt.",
-      "reasoning": "The changes were \"NO CHANGES\". Per the coding agent, the prompt diff was empty (no behavior change requested) and the existing blame/ member crate already implements the module exactly as specified — the public types, apply_patch_to_blame, blame_file, blame_line_at, and first_prompt_diff_line — with all 16 tests passing. Nothing needed to be edited because the source already satisfied every requirement. "
+      "message": "New negative constraint already satisfied by existing code; nothing to change.",
+      "reasoning": "Line 35 adds a constraint — use the generated text_diff sibling crate for all hunk parsing, line splitting, and diffing, and depend on no hand-written crate. Existing blame/Cargo.toml depends only on text_diff = { path = \"../text_diff\" }, and blame/src/lib.rs already imports parse_hunks/to_lines/HunkKind from text_diff and uses text_diff::unified_diff in tests. No hunk-parsing, line-splitting, or diff logic is reimplemented in the module. Constraint is a fixpoint; editing anything would only violate minimal-edit discipline. cargo test -p blame: 16 passed."
     },
     {
       "promptLines": [
-        64,
-        67
+        35,
+        35
       ],
       "kind": "note",
       "severity": "info",
-      "message": "old_start - 1 with 'saturating at 0' guards a hunk header reporting old_start 0.",
-      "reasoning": "The copy-up loop condition `old_idx < hunk.old_start - 1` is computed on usize; the parenthetical \"saturating at 0\" is what keeps a hunk with old_start == 0 from underflowing to usize::MAX. This is a subtle but load-bearing detail; worth confirming the implementation actually uses saturating_sub rather than plain subtraction. "
-    },
-    {
-      "promptLines": [
-        96,
-        99
-      ],
-      "kind": "note",
-      "severity": "info",
-      "message": "Marker-stripping via \"everything after the first character\" assumes each body line has a 1-char marker.",
-      "reasoning": "first_prompt_diff_line takes text as everything after the first character of each post-header line. An empty body line (length 0) has no first character to strip; the spec relies on trimmed-empty lines being skipped afterward, so behavior on a zero-length line depends on the implementation slicing safely rather than panicking. Flagging as a correctness edge to confirm, not a defect."
+      "message": "Constraint is verifiable but not enforced by any test — regression could slip.",
+      "reasoning": "The \"do not reimplement / do not depend on any hand-written crate\" rule is a structural constraint with no automated check. Current code complies, but nothing prevents a future regeneration from adding a hand-written dependency or inlining diff logic. Worth surfacing that compliance rests on review, not on a test gate."
     }
   ],
-  "maplContent": "module: blame\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 100\n    kind: no-op\n    message: No changes made — existing blame/ crate already matches the full prompt.\n    reasoning: 'The changes were \"NO CHANGES\". Per the coding agent, the prompt diff was empty (no behavior change requested) and the existing blame/ member crate already implements the module exactly as specified — the public types, apply_patch_to_blame, blame_file, blame_line_at, and first_prompt_diff_line — with all 16 tests passing. Nothing needed to be edited because the source already satisfied every requirement.\n'\n  - promptLines:\n      - 64\n      - 67\n    kind: note\n    message: old_start - 1 with 'saturating at 0' guards a hunk header reporting old_start 0.\n    reasoning: 'The copy-up loop condition `old_idx < hunk.old_start - 1` is computed on usize; the parenthetical \"saturating at 0\" is what keeps a hunk with old_start == 0 from underflowing to usize::MAX. This is a subtle but load-bearing detail; worth confirming the implementation actually uses saturating_sub rather than plain subtraction.\n'\n  - promptLines:\n      - 96\n      - 99\n    kind: note\n    message: Marker-stripping via \"everything after the first character\" assumes each body line has a 1-char marker.\n    reasoning: first_prompt_diff_line takes text as everything after the first character of each post-header line. An empty body line (length 0) has no first character to strip; the spec relies on trimmed-empty lines being skipped afterward, so behavior on a zero-length line depends on the implementation slicing safely rather than panicking. Flagging as a correctness edge to confirm, not a defect.\n",
+  "maplContent": "module: blame\ntarget: rust\nentries:\n  - promptLines:\n      - 35\n      - 35\n    kind: no-op\n    message: New negative constraint already satisfied by existing code; nothing to change.\n    reasoning: 'Line 35 adds a constraint — use the generated text_diff sibling crate for all hunk parsing, line splitting, and diffing, and depend on no hand-written crate. Existing blame/Cargo.toml depends only on text_diff = { path = \"../text_diff\" }, and blame/src/lib.rs already imports parse_hunks/to_lines/HunkKind from text_diff and uses text_diff::unified_diff in tests. No hunk-parsing, line-splitting, or diff logic is reimplemented in the module. Constraint is a fixpoint; editing anything would only violate minimal-edit discipline. cargo test -p blame: 16 passed.'\n  - promptLines:\n      - 35\n      - 35\n    kind: note\n    message: Constraint is verifiable but not enforced by any test — regression could slip.\n    reasoning: The \"do not reimplement / do not depend on any hand-written crate\" rule is a structural constraint with no automated check. Current code complies, but nothing prevents a future regeneration from adding a hand-written dependency or inlining diff logic. Worth surfacing that compliance rests on review, not on a test gate.\n",
   "maplFile": "blame.mapl",
   "journal": [
     {
@@ -412,6 +330,20 @@
       "mode": "incremental",
       "promptHash": "84231fdf78a7aec9af8607958100baacdeaeb82fb08c87cf68fc75e66483de5f",
       "files": []
+    },
+    {
+      "gen": 91,
+      "timestamp": "2026-07-24T14:34:26.232Z",
+      "mode": "incremental",
+      "promptHash": "105683ffe4636cf51c31b7b2a213731b0d5ad27b3e6a01574a5b6a9c5f9358a2",
+      "files": []
+    },
+    {
+      "gen": 98,
+      "timestamp": "2026-07-24T15:07:53.192Z",
+      "mode": "incremental",
+      "promptHash": "b36168e2cb87ffab5a43876b5a70b2e86bceb709564d83608d9a2c2acef712f8",
+      "files": []
     }
   ],
   "lock": [
@@ -427,7 +359,7 @@
   "session": {
     "task": "napl gen rust → blame",
     "files": {
-      "blame.napl": "---\nmodule: blame\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: a single-generation file attributes every line to that generation\n    given: { versions: \"[{gen:1, content:'A\\\\nB\\\\nC\\\\n'}]\", content: \"A\\nB\\nC\\n\" }\n    expect: { gens: [1, 1, 1] }\n  - name: an untouched line keeps its old generation while a modified line moves\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\nC\\\\n'},{gen:3,'A\\\\nB2\\\\nC\\\\n'}]\" }\n    expect: { gens: [1, 3, 1] }\n  - name: an appended line is attributed to the adding generation\n    given: { versions: \"[{gen:1,'A\\\\n'},{gen:2,'A\\\\nB\\\\n'}]\" }\n    expect: { gens: [1, 2] }\n  - name: a line moved down by an insertion above keeps its generation\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\n'},{gen:2,'X\\\\nA\\\\nB\\\\n'}]\" }\n    expect: { gens: [2, 1, 1] }\n  - name: a created-then-edited file spanning multiple hunks\n    given: { versions: \"[{gen:1,'a\\\\nb\\\\nc\\\\nd\\\\ne\\\\n'},{gen:3,'a\\\\nB\\\\nc\\\\nd\\\\nE\\\\nf\\\\n'}]\" }\n    expect: { gens: [1, 3, 1, 1, 3, 3] }\n  - name: a blamed line carries the timestamp and module of its attributing generation\n    given: { versions: \"[{gen:1,module:first,ts:ts1,'A\\\\nB\\\\n'},{gen:4,module:second,ts:ts4,'A\\\\nB2\\\\n'}]\" }\n    expect: { line0: { gen: 1, module: first, ts: ts1, text: A }, line1: { gen: 4, module: second, ts: ts4, text: B2 } }\n  - name: blame-line-at returns a single line by its 1-based number\n    given: { line: 2 }\n    expect: { gen: 2 }\n  - name: blame-line-at is none when out of range\n    given: { line: 9 }\n    expect: { none: true }\n  - name: applying a creation patch tags every inserted line with the generation\n    given: { patch: \"created x/y\", gen: 7 }\n    expect: { blame: [7, 7] }\n  - name: an empty patch is a no-op on the blame vector\n    given: { blame: [1, 2, 3], patch: \"\" }\n    expect: { blame: [1, 2, 3] }\n  - name: first-prompt-diff-line prefers the first added line\n    given: { diff: \"@@ -1,2 +1,2 @@\\n old\\n-was this\\n+now that\\n\" }\n    expect: { line: \"now that\" }\n  - name: first-prompt-diff-line falls back to the first removed line\n    given: { diff: \"@@ -1,1 +0,0 @@\\n-gone now\\n\" }\n    expect: { line: \"gone now\" }\n  - name: first-prompt-diff-line is empty when the diff is empty\n    given: { diff: \"\" }\n    expect: { line: \"\" }\n---\n# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `text_diff` crate by path — it lives at `../text_diff`) and use its hunk\nparsing, line splitting, and diffing. Do **not** reimplement diff parsing or line\nsplitting here, and do not depend on any hand-written crate — depend only on the\ngenerated sibling `text_diff` member crate. This sibling path dependency is part\nof the same workspace, not an external crates.io dependency, so add it even\nthough the general guidance is to avoid outside dependencies.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n"
+      "blame.napl": "---\nmodule: blame\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: a single-generation file attributes every line to that generation\n    given: { versions: \"[{gen:1, content:'A\\\\nB\\\\nC\\\\n'}]\", content: \"A\\nB\\nC\\n\" }\n    expect: { gens: [1, 1, 1] }\n  - name: an untouched line keeps its old generation while a modified line moves\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\nC\\\\n'},{gen:3,'A\\\\nB2\\\\nC\\\\n'}]\" }\n    expect: { gens: [1, 3, 1] }\n  - name: an appended line is attributed to the adding generation\n    given: { versions: \"[{gen:1,'A\\\\n'},{gen:2,'A\\\\nB\\\\n'}]\" }\n    expect: { gens: [1, 2] }\n  - name: a line moved down by an insertion above keeps its generation\n    given: { versions: \"[{gen:1,'A\\\\nB\\\\n'},{gen:2,'X\\\\nA\\\\nB\\\\n'}]\" }\n    expect: { gens: [2, 1, 1] }\n  - name: a created-then-edited file spanning multiple hunks\n    given: { versions: \"[{gen:1,'a\\\\nb\\\\nc\\\\nd\\\\ne\\\\n'},{gen:3,'a\\\\nB\\\\nc\\\\nd\\\\nE\\\\nf\\\\n'}]\" }\n    expect: { gens: [1, 3, 1, 1, 3, 3] }\n  - name: a blamed line carries the timestamp and module of its attributing generation\n    given: { versions: \"[{gen:1,module:first,ts:ts1,'A\\\\nB\\\\n'},{gen:4,module:second,ts:ts4,'A\\\\nB2\\\\n'}]\" }\n    expect: { line0: { gen: 1, module: first, ts: ts1, text: A }, line1: { gen: 4, module: second, ts: ts4, text: B2 } }\n  - name: blame-line-at returns a single line by its 1-based number\n    given: { line: 2 }\n    expect: { gen: 2 }\n  - name: blame-line-at is none when out of range\n    given: { line: 9 }\n    expect: { none: true }\n  - name: applying a creation patch tags every inserted line with the generation\n    given: { patch: \"created x/y\", gen: 7 }\n    expect: { blame: [7, 7] }\n  - name: an empty patch is a no-op on the blame vector\n    given: { blame: [1, 2, 3], patch: \"\" }\n    expect: { blame: [1, 2, 3] }\n  - name: first-prompt-diff-line prefers the first added line\n    given: { diff: \"@@ -1,2 +1,2 @@\\n old\\n-was this\\n+now that\\n\" }\n    expect: { line: \"now that\" }\n  - name: first-prompt-diff-line falls back to the first removed line\n    given: { diff: \"@@ -1,1 +0,0 @@\\n-gone now\\n\" }\n    expect: { line: \"gone now\" }\n  - name: first-prompt-diff-line is empty when the diff is empty\n    given: { diff: \"\" }\n    expect: { line: \"\" }\n---\n# Patch-replay line ancestry (\"blame\")\n\nThis module computes **line-level generation ancestry** for a generated file: for\neach line of the current content, which generation last wrote it, plus that\ngeneration's timestamp and module. It replays the sequence of unified-diff\npatches recorded across generations against a per-line generation vector. It is\npure: no I/O.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `blame/`: `blame/Cargo.toml` (package name `blame`)\nand `blame/src/lib.rs`. Touch nothing outside `blame/`. Ensure `cargo test`\npasses from the workspace root before finishing.\n\n## Builds on the `text_diff` module of this workspace\n\nPatches are unified diffs. Parsing a patch into hunks, splitting content into\nlines, and (in your tests) producing a diff between two texts are all the\n**`text_diff`** module of this same workspace, generated as a sibling member\ncrate in the `text_diff/` directory (so `../text_diff` relative to this crate).\nIt exposes:\n\n- `to_lines(text: &str) -> Vec<String>`: split text into its lines (empty text →\n  no lines; a single trailing `\\n`/`\\r\\n` terminator removed).\n- `parse_hunks(diff: &str) -> Vec<Hunk>`: parse a unified diff into hunks. A\n  `Hunk` has public `old_start: usize` (the 1-based old-file start line),\n  `old_count`, `new_start`, `new_count`, and `lines: Vec<HunkLine>`. A `HunkLine`\n  has public `kind: HunkKind` and `text: String`, where `HunkKind` is one of\n  `Context`, `Del`, `Ins`.\n- `unified_diff(before: &str, after: &str) -> String`: the unified diff between\n  two texts (use this in your test helpers to build patches from file contents).\n\nUse that generated sibling crate for all hunk parsing, line splitting, and diffing — do not reimplement any of it here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types (comparable, cloneable):\n\n- `BlameSourceEntry`: one recorded generation touching a file, with public\n  fields `gen: i64`, `timestamp: String`, `module: String`, `patch: String`\n  (the unified-diff patch that generation applied to the file), and\n  `prompt_diff: String` (the diff of the prompt body at that generation).\n- `BlameLine`: one blamed line of the current content, with public fields\n  `line: usize` (1-based), `gen: i64`, `timestamp: String`, `module: String`,\n  and `text: String`.\n\n## Replaying a patch onto a blame vector\n\n`apply_patch_to_blame(blame: &[i64], patch: &str, gen: i64) -> Vec<i64>` replays\none patch against a per-line generation vector (`blame[i]` is the generation that\nwrote old line *i*), returning the new vector for the post-patch content, tagging\ninserted lines with `gen`:\n\n- Parse the patch into hunks. If there are none, return the input vector\n  unchanged.\n- Walk a cursor `old_idx` over the old lines starting at 0. For each hunk, first\n  copy untouched old entries up to (but not including) the hunk's start —\n  i.e. while `old_idx < hunk.old_start - 1` (saturating at 0) and within bounds,\n  push `blame[old_idx]` and advance. Then process the hunk's lines in order:\n  - a **context** line pushes `blame[old_idx]` (or `gen` if past the end) and\n    advances `old_idx`;\n  - a **deletion** line advances `old_idx` without pushing;\n  - an **insertion** line pushes `gen` and does not advance `old_idx`.\n- After the last hunk, push any remaining `blame[old_idx..]` entries in order.\n\n## Blaming a whole file\n\n`blame_file(history: &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>`:\n\n- Sort a copy of `history` ascending by `gen`.\n- Fold the patches: start with an empty blame vector and, for each entry in\n  ascending order, set `blame = apply_patch_to_blame(&blame, &entry.patch, entry.gen)`.\n- Build a lookup from `gen` to its entry. Choose a fallback generation: the last\n  (highest-gen) entry's `gen`, or `0` if history is empty.\n- For each line of `to_lines(current_content)` at 0-based `index`: its generation\n  is `blame[index]` if present, else the fallback. Produce a `BlameLine` with\n  `line = index + 1`, that `gen`, the `timestamp` and `module` of the looked-up\n  entry (empty strings if none), and `text` = the line.\n\n`blame_line_at(history, current_content, line) -> Option<BlameLine>`: the single\n`BlameLine` whose `line` equals the 1-based `line`, or `None` if out of range.\n\n## The most informative prompt-diff line\n\n`first_prompt_diff_line(prompt_diff: &str) -> String`: scan the diff's lines\n(stripping a trailing `\\r` from each). Ignore everything until the first hunk\nheader (a line starting with `@@`); skip header lines themselves. For each\nremaining line, take its text as everything after the first character (the\n`+`/`-`/space marker), trimmed; skip lines whose trimmed text is empty. Return the\nfirst added line's text (a line starting with `+`) if any; otherwise the first\nremoved line's text (a line starting with `-`); otherwise the empty string.\n"
     },
     "events": [
       {
@@ -461,56 +393,44 @@
         "entries": [
           {
             "promptLines": [
-              24,
-              33
+              41,
+              44
             ],
             "file": "blame/src/lib.rs",
             "lines": [
-              8,
-              8
+              11,
+              18
             ],
-            "note": "import to_lines, parse_hunks, HunkKind from text_diff"
+            "note": "BlameSourceEntry public fields gen/timestamp/module/patch/prompt_diff"
           },
           {
             "promptLines": [
-              45,
-              45
+              39,
+              39
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               11,
               11
             ],
-            "note": "derive Clone, PartialEq, Eq for comparable/cloneable"
+            "note": "derive Clone/PartialEq/Eq for comparable+cloneable"
           },
           {
             "promptLines": [
-              47,
-              50
+              45,
+              47
             ],
             "file": "blame/src/lib.rs",
             "lines": [
-              12,
-              18
+              21,
+              28
             ],
-            "note": "BlameSourceEntry struct with public fields gen/timestamp/module/patch/prompt_diff"
+            "note": "BlameLine public fields line/gen/timestamp/module/text"
           },
           {
             "promptLines": [
               51,
-              53
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              22,
-              28
-            ],
-            "note": "BlameLine struct with line/gen/timestamp/module/text"
-          },
-          {
-            "promptLines": [
-              57,
-              60
+              54
             ],
             "file": "blame/src/lib.rs",
             "lines": [
@@ -521,8 +441,8 @@
           },
           {
             "promptLines": [
-              62,
-              63
+              56,
+              57
             ],
             "file": "blame/src/lib.rs",
             "lines": [
@@ -533,92 +453,80 @@
           },
           {
             "promptLines": [
-              64,
-              64
+              58,
+              58
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               37,
-              40
+              38
             ],
-            "note": "init result and old_idx cursor, loop hunks"
+            "note": "init result vec and old_idx cursor at 0"
           },
           {
             "promptLines": [
-              65,
-              67
+              59,
+              61
             ],
             "file": "blame/src/lib.rs",
             "lines": [
-              41,
+              40,
               45
             ],
-            "note": "copy untouched entries up to hunk start (saturating)"
+            "note": "copy untouched entries up to hunk start (saturating), in bounds"
           },
           {
             "promptLines": [
-              67,
-              67
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              47,
-              48
-            ],
-            "note": "iterate hunk lines by kind"
-          },
-          {
-            "promptLines": [
-              68,
-              69
+              62,
+              63
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               49,
               56
             ],
-            "note": "context: push blame[old_idx] or gen past end, advance"
+            "note": "context line pushes blame or gen past end, advances"
           },
           {
             "promptLines": [
-              70,
-              70
+              64,
+              64
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               57,
               59
             ],
-            "note": "deletion: advance without pushing"
+            "note": "deletion advances without pushing"
           },
           {
             "promptLines": [
-              71,
-              71
+              65,
+              65
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               60,
               62
             ],
-            "note": "insertion: push gen, no advance"
+            "note": "insertion pushes gen, no advance"
           },
           {
             "promptLines": [
-              72,
-              72
+              66,
+              66
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               67,
-              71
+              69
             ],
-            "note": "push remaining entries, return result"
+            "note": "push remaining trailing entries"
           },
           {
             "promptLines": [
-              76,
-              76
+              70,
+              70
             ],
             "file": "blame/src/lib.rs",
             "lines": [
@@ -629,8 +537,8 @@
           },
           {
             "promptLines": [
-              78,
-              78
+              72,
+              72
             ],
             "file": "blame/src/lib.rs",
             "lines": [
@@ -641,147 +549,99 @@
           },
           {
             "promptLines": [
-              79,
-              80
+              73,
+              74
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               79,
               82
             ],
-            "note": "fold patches into blame vector"
+            "note": "fold patches from empty blame vector"
           },
           {
             "promptLines": [
-              81,
-              82
+              75,
+              76
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               84,
               84
             ],
-            "note": "fallback gen: last entry's gen or 0"
+            "note": "fallback gen: last entry gen or 0"
           },
           {
             "promptLines": [
-              83,
-              83
+              77,
+              78
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               86,
-              90
-            ],
-            "note": "to_lines and enumerate 0-based index"
-          },
-          {
-            "promptLines": [
-              84,
-              84
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              91,
               92
             ],
-            "note": "gen = blame[index] else fallback; lookup entry"
+            "note": "per-line gen from blame or fallback, lookup entry"
           },
           {
             "promptLines": [
-              85,
-              86
+              79,
+              80
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               93,
               100
             ],
-            "note": "build BlameLine, line=index+1, empty strings if none"
+            "note": "build BlameLine with line index+1, timestamp/module empty if none"
           },
           {
             "promptLines": [
-              88,
-              89
+              82,
+              83
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               105,
               113
             ],
-            "note": "blame_line_at finds line by 1-based number or None"
+            "note": "blame_line_at finds BlameLine by 1-based line or None"
           },
           {
             "promptLines": [
-              93,
-              93
+              87,
+              89
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               116,
-              116
-            ],
-            "note": "first_prompt_diff_line signature"
-          },
-          {
-            "promptLines": [
-              94,
-              94
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              121,
-              122
-            ],
-            "note": "iterate lines, strip trailing CR"
-          },
-          {
-            "promptLines": [
-              95,
-              95
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              124,
               133
             ],
-            "note": "ignore until first @@ header; skip header lines"
+            "note": "scan lines strip trailing CR, ignore until first @@ hunk, skip headers"
           },
           {
             "promptLines": [
-              96,
-              97
+              90,
+              91
             ],
             "file": "blame/src/lib.rs",
             "lines": [
-              139,
+              135,
               143
             ],
             "note": "text after marker char, trimmed; skip empty"
           },
           {
             "promptLines": [
-              98,
-              99
+              92,
+              93
             ],
             "file": "blame/src/lib.rs",
             "lines": [
               145,
-              149
-            ],
-            "note": "capture first added/removed"
-          },
-          {
-            "promptLines": [
-              98,
-              99
-            ],
-            "file": "blame/src/lib.rs",
-            "lines": [
-              151,
               156
             ],
-            "note": "prefer added, else removed, else empty"
+            "note": "prefer first added, else first removed, else empty"
           }
         ]
       },
@@ -790,13 +650,13 @@
         "path": "blame.mapl",
         "entry": {
           "promptLines": [
-            1,
-            100
+            35,
+            35
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No changes made — existing blame/ crate already matches the full prompt.",
-          "reasoning": "The changes were \"NO CHANGES\". Per the coding agent, the prompt diff was empty (no behavior change requested) and the existing blame/ member crate already implements the module exactly as specified — the public types, apply_patch_to_blame, blame_file, blame_line_at, and first_prompt_diff_line — with all 16 tests passing. Nothing needed to be edited because the source already satisfied every requirement. "
+          "message": "New negative constraint already satisfied by existing code; nothing to change.",
+          "reasoning": "Line 35 adds a constraint — use the generated text_diff sibling crate for all hunk parsing, line splitting, and diffing, and depend on no hand-written crate. Existing blame/Cargo.toml depends only on text_diff = { path = \"../text_diff\" }, and blame/src/lib.rs already imports parse_hunks/to_lines/HunkKind from text_diff and uses text_diff::unified_diff in tests. No hunk-parsing, line-splitting, or diff logic is reimplemented in the module. Constraint is a fixpoint; editing anything would only violate minimal-edit discipline. cargo test -p blame: 16 passed."
         }
       },
       {
@@ -804,27 +664,13 @@
         "path": "blame.mapl",
         "entry": {
           "promptLines": [
-            64,
-            67
+            35,
+            35
           ],
           "kind": "note",
           "severity": "info",
-          "message": "old_start - 1 with 'saturating at 0' guards a hunk header reporting old_start 0.",
-          "reasoning": "The copy-up loop condition `old_idx < hunk.old_start - 1` is computed on usize; the parenthetical \"saturating at 0\" is what keeps a hunk with old_start == 0 from underflowing to usize::MAX. This is a subtle but load-bearing detail; worth confirming the implementation actually uses saturating_sub rather than plain subtraction. "
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "blame.mapl",
-        "entry": {
-          "promptLines": [
-            96,
-            99
-          ],
-          "kind": "note",
-          "severity": "info",
-          "message": "Marker-stripping via \"everything after the first character\" assumes each body line has a 1-char marker.",
-          "reasoning": "first_prompt_diff_line takes text as everything after the first character of each post-header line. An empty body line (length 0) has no first character to strip; the spec relies on trimmed-empty lines being skipped afterward, so behavior on a zero-length line depends on the implementation slicing safely rather than panicking. Flagging as a correctness edge to confirm, not a defect."
+          "message": "Constraint is verifiable but not enforced by any test — regression could slip.",
+          "reasoning": "The \"do not reimplement / do not depend on any hand-written crate\" rule is a structural constraint with no automated check. Current code complies, but nothing prevents a future regeneration from adding a hand-written dependency or inlining diff logic. Worth surfacing that compliance rests on review, not on a test gate."
         }
       },
       {

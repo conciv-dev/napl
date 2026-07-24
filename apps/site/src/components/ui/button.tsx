@@ -9,15 +9,14 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default: 'bg-fd-primary text-fd-primary-foreground hover:brightness-110',
-        outline:
-          'border-fd-border bg-fd-card text-fd-foreground hover:border-fd-primary/50 hover:bg-fd-accent/40',
+        outline: 'border-fd-border bg-fd-card text-fd-foreground hover:border-fd-primary/50 hover:bg-fd-accent/40',
         secondary: 'bg-fd-secondary text-fd-secondary-foreground hover:bg-fd-accent',
         ghost: 'text-fd-muted-foreground hover:bg-fd-accent hover:text-fd-accent-foreground',
       },
       size: {
         default: 'h-8 px-3',
         sm: 'h-7 px-2.5 text-[0.8rem]',
-        xs: 'h-6 gap-1 px-2 text-xs [&_svg:not([class*=\'size-\'])]:size-3',
+        xs: "h-6 gap-1 px-2 text-xs [&_svg:not([class*='size-'])]:size-3",
         icon: 'size-8',
       },
     },
@@ -28,20 +27,11 @@ const buttonVariants = cva(
   },
 )
 
-export type ButtonProps = ComponentProps<'button'> &
-  VariantProps<typeof buttonVariants> & {asChild?: boolean}
+export type ButtonProps = ComponentProps<'button'> & VariantProps<typeof buttonVariants> & {asChild?: boolean}
 
-export function Button({
-  className,
-  variant,
-  size,
-  asChild = false,
-  ...props
-}: ButtonProps) {
+export function Button({className, variant, size, asChild = false, ...props}: ButtonProps) {
   const Comp = asChild ? Slot.Root : 'button'
-  return (
-    <Comp className={cn(buttonVariants({variant, size, className}))} {...props} />
-  )
+  return <Comp className={cn(buttonVariants({variant, size, className}))} {...props} />
 }
 
 export {buttonVariants}

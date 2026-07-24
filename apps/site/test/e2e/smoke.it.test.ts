@@ -15,12 +15,9 @@ afterAll(async () => {
 describe('site smoke', () => {
   it('highlights fenced code blocks in the docs', async () => {
     const page = await browser.newPage()
-    await page.goto(`${E2E_ORIGIN}/docs/format`, {waitUntil: 'domcontentloaded'})
+    await page.goto(`${E2E_ORIGIN}/docs/file-formats`, {waitUntil: 'domcontentloaded'})
     await expect
-      .poll(
-        () => page.locator('pre .line span, pre code span, .shiki span').count(),
-        {timeout: 20_000},
-      )
+      .poll(() => page.locator('pre .line span, pre code span, .shiki span').count(), {timeout: 20_000})
       .toBeGreaterThan(0)
     await page.close()
   })
@@ -44,9 +41,7 @@ describe('site smoke', () => {
         timeout: 30_000,
       })
       .toBe(1)
-    const promptLine = page
-      .locator('[data-napl-example="greeting"] .cm-line', {hasText: 'Expose'})
-      .first()
+    const promptLine = page.locator('[data-napl-example="greeting"] .cm-line', {hasText: 'Expose'}).first()
     await expect.poll(() => promptLine.count(), {timeout: 15_000}).toBeGreaterThan(0)
     await promptLine.hover()
     await expect

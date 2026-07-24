@@ -8,9 +8,9 @@
   "prompt": {
     "file": "reverse.napl",
     "path": "core/reverse.napl",
-    "content": "---\nmodule: reverse\ndeps: [body_lines, schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: a generated repo path splits into its target and target-relative path\n    given: { path: \".napl/src/typescript/src/greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: windows separators are normalized before splitting\n    given: { path: \".napl\\\\src\\\\typescript\\\\src\\\\greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: non-generated paths yield none\n    given: { paths: [\"examples/greeting.napl\", \".napl/src/typescript\", \"src/greeting.ts\"] }\n    expect: { result: none }\n  - name: reverse-matches finds the entry whose code range contains the line\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 2 }\n    expect: { notes: [\"trims name whitespace\"], prompt_lines: [7, 7] }\n  - name: reverse-matches matches a multi-line code range\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 4 }\n    expect: { notes: [\"rejects empty name\"] }\n  - name: reverse-matches returns nothing when target or file differs\n    given: { cases: [\"swift/src/greeting.ts@2\", \"typescript/src/other.ts@2\"] }\n    expect: { empty: true }\n  - name: a null code line returns every entry for the file\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: null }\n    expect: { count: 4 }\n  - name: multiple prompt files for one attribution become separate matches\n    given: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"], code_line: 4 }\n    expect: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"] }\n  - name: body-relative prompt lines convert to absolute document lines\n    given: { cases: [\"12+[7,7]\", \"12+[3,4]\", \"3+[1,1]\", \"3+[2,2]\"] }\n    expect: { results: [\"[18,18]\", \"[14,15]\", \"[3,3]\", \"[4,4]\"] }\n  - name: drift is detected when a recorded hash differs from the actual hash\n    given: { cases: [\"aaa/bbb\", \"aaa/aaa\", \"none/bbb\"] }\n    expect: { drifted: [true, false, false] }\n  - name: a code-lens title formats with and without a note\n    given: { basename: \"greeting.napl\", line: 19, notes: [\"trims name whitespace\", \"\"] }\n    expect: { titles: [\"⇠ greeting.napl:19 — trims name whitespace\", \"⇠ greeting.napl:19\"] }\n  - name: duplicate prompt spans collapse\n    given: { duplicated: true }\n    expect: { deduped_len_equals_original: true }\n---\n# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\nThis module builds on three sibling member crates of this same workspace,\ngenerated in directories named after each module. Add a path dependency on each\nin your `Cargo.toml` (depend on each crate by path — each lives one directory up\nand over from this crate) and use their public items directly. Do **not**\nreimplement any of them, and do not depend on any hand-written crate — depend\nonly on these generated sibling member crates. These sibling path dependencies\nare part of the same workspace, not external crates.io dependencies, so add them\neven though the general guidance is to avoid outside dependencies.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n"
+    "content": "---\nmodule: reverse\ndeps: [body_lines, schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: a generated repo path splits into its target and target-relative path\n    given: { path: \".napl/src/typescript/src/greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: windows separators are normalized before splitting\n    given: { path: \".napl\\\\src\\\\typescript\\\\src\\\\greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: non-generated paths yield none\n    given: { paths: [\"examples/greeting.napl\", \".napl/src/typescript\", \"src/greeting.ts\"] }\n    expect: { result: none }\n  - name: reverse-matches finds the entry whose code range contains the line\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 2 }\n    expect: { notes: [\"trims name whitespace\"], prompt_lines: [7, 7] }\n  - name: reverse-matches matches a multi-line code range\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 4 }\n    expect: { notes: [\"rejects empty name\"] }\n  - name: reverse-matches returns nothing when target or file differs\n    given: { cases: [\"swift/src/greeting.ts@2\", \"typescript/src/other.ts@2\"] }\n    expect: { empty: true }\n  - name: a null code line returns every entry for the file\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: null }\n    expect: { count: 4 }\n  - name: multiple prompt files for one attribution become separate matches\n    given: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"], code_line: 4 }\n    expect: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"] }\n  - name: body-relative prompt lines convert to absolute document lines\n    given: { cases: [\"12+[7,7]\", \"12+[3,4]\", \"3+[1,1]\", \"3+[2,2]\"] }\n    expect: { results: [\"[18,18]\", \"[14,15]\", \"[3,3]\", \"[4,4]\"] }\n  - name: drift is detected when a recorded hash differs from the actual hash\n    given: { cases: [\"aaa/bbb\", \"aaa/aaa\", \"none/bbb\"] }\n    expect: { drifted: [true, false, false] }\n  - name: a code-lens title formats with and without a note\n    given: { basename: \"greeting.napl\", line: 19, notes: [\"trims name whitespace\", \"\"] }\n    expect: { titles: [\"⇠ greeting.napl:19 — trims name whitespace\", \"⇠ greeting.napl:19\"] }\n  - name: duplicate prompt spans collapse\n    given: { duplicated: true }\n    expect: { deduped_len_equals_original: true }\n---\n# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n"
   },
-  "promptAtGen": "# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\nThis module builds on three sibling member crates of this same workspace,\ngenerated in directories named after each module. Add a path dependency on each\nin your `Cargo.toml` (depend on each crate by path — each lives one directory up\nand over from this crate) and use their public items directly. Do **not**\nreimplement any of them, and do not depend on any hand-written crate — depend\nonly on these generated sibling member crates. These sibling path dependencies\nare part of the same workspace, not external crates.io dependencies, so add them\neven though the general guidance is to avoid outside dependencies.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n",
+  "promptAtGen": "# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n",
   "summary": "Reverse navigation: from generated code back to the prompt sentence",
   "files": [
     {
@@ -29,8 +29,8 @@
   "attribution": [
     {
       "promptLines": [
-        45,
-        46
+        36,
+        37
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -41,8 +41,8 @@
     },
     {
       "promptLines": [
-        47,
-        48
+        38,
+        39
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -53,8 +53,8 @@
     },
     {
       "promptLines": [
-        52,
-        53
+        43,
+        44
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -65,80 +65,44 @@
     },
     {
       "promptLines": [
-        55,
-        55
+        46,
+        47
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         16,
-        16
-      ],
-      "note": "parse_generated_path signature"
-    },
-    {
-      "promptLines": [
-        56,
-        56
-      ],
-      "file": "reverse/src/lib.rs",
-      "lines": [
-        17,
-        17
-      ],
-      "note": "normalize backslashes to forward slashes"
-    },
-    {
-      "promptLines": [
-        56,
-        58
-      ],
-      "file": "reverse/src/lib.rs",
-      "lines": [
-        18,
         18
       ],
-      "note": "strip GENERATED_PREFIX, None if absent"
+      "note": "normalize backslashes and strip prefix"
     },
     {
       "promptLines": [
-        56,
-        58
+        48,
+        48
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         19,
-        19
-      ],
-      "note": "find first slash, None if none"
-    },
-    {
-      "promptLines": [
-        57,
-        57
-      ],
-      "file": "reverse/src/lib.rs",
-      "lines": [
-        20,
         21
       ],
-      "note": "target before slash, rest is target_rel_path"
+      "note": "split at first slash into target and rel path"
     },
     {
       "promptLines": [
-        58,
-        59
+        49,
+        50
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         22,
         24
       ],
-      "note": "None if target or rel path empty"
+      "note": "return None if target or rel path empty"
     },
     {
       "promptLines": [
-        55,
-        59
+        46,
+        50
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -149,8 +113,8 @@
     },
     {
       "promptLines": [
-        66,
-        69
+        57,
+        60
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -161,8 +125,8 @@
     },
     {
       "promptLines": [
-        70,
-        73
+        61,
+        64
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -173,8 +137,8 @@
     },
     {
       "promptLines": [
-        75,
-        75
+        66,
+        66
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -185,44 +149,44 @@
     },
     {
       "promptLines": [
-        76,
-        76
+        67,
+        67
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         56,
         59
       ],
-      "note": "filter sources by target"
+      "note": "filter sources by matching target"
     },
     {
       "promptLines": [
-        76,
-        76
+        67,
+        68
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         60,
         63
       ],
-      "note": "filter entries by file"
+      "note": "filter entries by matching file"
     },
     {
       "promptLines": [
-        77,
-        81
+        68,
+        68
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         64,
         68
       ],
-      "note": "code_line containment filter, None skips filter"
+      "note": "filter by code_line containment when Some"
     },
     {
       "promptLines": [
-        78,
-        80
+        69,
+        71
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -233,44 +197,44 @@
     },
     {
       "promptLines": [
-        81,
-        82
+        72,
+        73
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         81,
         81
       ],
-      "note": "return matches in order"
+      "note": "return accumulated matches in order"
     },
     {
       "promptLines": [
-        86,
-        88
+        77,
+        79
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         84,
         89
       ],
-      "note": "prompt_absolute_lines conversion"
+      "note": "prompt_absolute_lines body-relative to absolute conversion"
     },
     {
       "promptLines": [
-        90,
-        91
+        81,
+        82
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         91,
         93
       ],
-      "note": "match_prompt_lines uses body_start_line"
+      "note": "match_prompt_lines uses body.body_start_line"
     },
     {
       "promptLines": [
-        95,
-        97
+        86,
+        88
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -281,20 +245,32 @@
     },
     {
       "promptLines": [
-        98,
-        101
+        89,
+        90
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
         102,
-        108
+        104
       ],
-      "note": "code_lens_title with/without note"
+      "note": "code_lens_title without note"
     },
     {
       "promptLines": [
-        102,
-        104
+        91,
+        92
+      ],
+      "file": "reverse/src/lib.rs",
+      "lines": [
+        105,
+        107
+      ],
+      "note": "code_lens_title with note and em-dash separator"
+    },
+    {
+      "promptLines": [
+        93,
+        95
       ],
       "file": "reverse/src/lib.rs",
       "lines": [
@@ -304,40 +280,30 @@
       "note": "dedupe_matches keeps first per span"
     }
   ],
-  "attributionYaml": "module: reverse\ntarget: rust\nentries:\n  - promptLines:\n      - 45\n      - 46\n    file: reverse/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: GENERATED_PREFIX constant\n  - promptLines:\n      - 47\n      - 48\n    file: reverse/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: DRIFT_LENS_PREFIX constant\n  - promptLines:\n      - 52\n      - 53\n    file: reverse/src/lib.rs\n    lines:\n      - 10\n      - 14\n    note: GeneratedPathInfo struct with target and target_rel_path\n  - promptLines:\n      - 55\n      - 55\n    file: reverse/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: parse_generated_path signature\n  - promptLines:\n      - 56\n      - 56\n    file: reverse/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: normalize backslashes to forward slashes\n  - promptLines:\n      - 56\n      - 58\n    file: reverse/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: strip GENERATED_PREFIX, None if absent\n  - promptLines:\n      - 56\n      - 58\n    file: reverse/src/lib.rs\n    lines:\n      - 19\n      - 19\n    note: find first slash, None if none\n  - promptLines:\n      - 57\n      - 57\n    file: reverse/src/lib.rs\n    lines:\n      - 20\n      - 21\n    note: target before slash, rest is target_rel_path\n  - promptLines:\n      - 58\n      - 59\n    file: reverse/src/lib.rs\n    lines:\n      - 22\n      - 24\n    note: None if target or rel path empty\n  - promptLines:\n      - 55\n      - 59\n    file: reverse/src/lib.rs\n    lines:\n      - 25\n      - 28\n    note: build GeneratedPathInfo result\n  - promptLines:\n      - 66\n      - 69\n    file: reverse/src/lib.rs\n    lines:\n      - 31\n      - 37\n    note: AttributionSource struct\n  - promptLines:\n      - 70\n      - 73\n    file: reverse/src/lib.rs\n    lines:\n      - 39\n      - 47\n    note: ReverseMatch struct\n  - promptLines:\n      - 75\n      - 75\n    file: reverse/src/lib.rs\n    lines:\n      - 49\n      - 54\n    note: reverse_matches signature\n  - promptLines:\n      - 76\n      - 76\n    file: reverse/src/lib.rs\n    lines:\n      - 56\n      - 59\n    note: filter sources by target\n  - promptLines:\n      - 76\n      - 76\n    file: reverse/src/lib.rs\n    lines:\n      - 60\n      - 63\n    note: filter entries by file\n  - promptLines:\n      - 77\n      - 81\n    file: reverse/src/lib.rs\n    lines:\n      - 64\n      - 68\n    note: code_line containment filter, None skips filter\n  - promptLines:\n      - 78\n      - 80\n    file: reverse/src/lib.rs\n    lines:\n      - 69\n      - 78\n    note: emit one match per prompt file\n  - promptLines:\n      - 81\n      - 82\n    file: reverse/src/lib.rs\n    lines:\n      - 81\n      - 81\n    note: return matches in order\n  - promptLines:\n      - 86\n      - 88\n    file: reverse/src/lib.rs\n    lines:\n      - 84\n      - 89\n    note: prompt_absolute_lines conversion\n  - promptLines:\n      - 90\n      - 91\n    file: reverse/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: match_prompt_lines uses body_start_line\n  - promptLines:\n      - 95\n      - 97\n    file: reverse/src/lib.rs\n    lines:\n      - 95\n      - 100\n    note: is_file_drifted hash comparison\n  - promptLines:\n      - 98\n      - 101\n    file: reverse/src/lib.rs\n    lines:\n      - 102\n      - 108\n    note: code_lens_title with/without note\n  - promptLines:\n      - 102\n      - 104\n    file: reverse/src/lib.rs\n    lines:\n      - 110\n      - 120\n    note: dedupe_matches keeps first per span\n",
+  "attributionYaml": "module: reverse\ntarget: rust\nentries:\n  - promptLines:\n      - 36\n      - 37\n    file: reverse/src/lib.rs\n    lines:\n      - 7\n      - 7\n    note: GENERATED_PREFIX constant\n  - promptLines:\n      - 38\n      - 39\n    file: reverse/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: DRIFT_LENS_PREFIX constant\n  - promptLines:\n      - 43\n      - 44\n    file: reverse/src/lib.rs\n    lines:\n      - 10\n      - 14\n    note: GeneratedPathInfo struct with target and target_rel_path\n  - promptLines:\n      - 46\n      - 47\n    file: reverse/src/lib.rs\n    lines:\n      - 16\n      - 18\n    note: normalize backslashes and strip prefix\n  - promptLines:\n      - 48\n      - 48\n    file: reverse/src/lib.rs\n    lines:\n      - 19\n      - 21\n    note: split at first slash into target and rel path\n  - promptLines:\n      - 49\n      - 50\n    file: reverse/src/lib.rs\n    lines:\n      - 22\n      - 24\n    note: return None if target or rel path empty\n  - promptLines:\n      - 46\n      - 50\n    file: reverse/src/lib.rs\n    lines:\n      - 25\n      - 28\n    note: build GeneratedPathInfo result\n  - promptLines:\n      - 57\n      - 60\n    file: reverse/src/lib.rs\n    lines:\n      - 31\n      - 37\n    note: AttributionSource struct\n  - promptLines:\n      - 61\n      - 64\n    file: reverse/src/lib.rs\n    lines:\n      - 39\n      - 47\n    note: ReverseMatch struct\n  - promptLines:\n      - 66\n      - 66\n    file: reverse/src/lib.rs\n    lines:\n      - 49\n      - 54\n    note: reverse_matches signature\n  - promptLines:\n      - 67\n      - 67\n    file: reverse/src/lib.rs\n    lines:\n      - 56\n      - 59\n    note: filter sources by matching target\n  - promptLines:\n      - 67\n      - 68\n    file: reverse/src/lib.rs\n    lines:\n      - 60\n      - 63\n    note: filter entries by matching file\n  - promptLines:\n      - 68\n      - 68\n    file: reverse/src/lib.rs\n    lines:\n      - 64\n      - 68\n    note: filter by code_line containment when Some\n  - promptLines:\n      - 69\n      - 71\n    file: reverse/src/lib.rs\n    lines:\n      - 69\n      - 78\n    note: emit one match per prompt file\n  - promptLines:\n      - 72\n      - 73\n    file: reverse/src/lib.rs\n    lines:\n      - 81\n      - 81\n    note: return accumulated matches in order\n  - promptLines:\n      - 77\n      - 79\n    file: reverse/src/lib.rs\n    lines:\n      - 84\n      - 89\n    note: prompt_absolute_lines body-relative to absolute conversion\n  - promptLines:\n      - 81\n      - 82\n    file: reverse/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: match_prompt_lines uses body.body_start_line\n  - promptLines:\n      - 86\n      - 88\n    file: reverse/src/lib.rs\n    lines:\n      - 95\n      - 100\n    note: is_file_drifted hash comparison\n  - promptLines:\n      - 89\n      - 90\n    file: reverse/src/lib.rs\n    lines:\n      - 102\n      - 104\n    note: code_lens_title without note\n  - promptLines:\n      - 91\n      - 92\n    file: reverse/src/lib.rs\n    lines:\n      - 105\n      - 107\n    note: code_lens_title with note and em-dash separator\n  - promptLines:\n      - 93\n      - 95\n    file: reverse/src/lib.rs\n    lines:\n      - 110\n      - 120\n    note: dedupe_matches keeps first per span\n",
   "mapl": [
     {
       "promptLines": [
-        1,
-        105
+        16,
+        30
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "No source edits — prompt body unchanged, existing crate already realizes it.",
-      "reasoning": "Agent reported the prompt diff was empty and the existing `reverse` crate already implements the full body (constants, path parsing, reverse matching, line conversions, drift/title/dedupe). `cargo test` reported 16 passed / 0 failed, so no edits were produced. This is an incremental recompile with nothing new to apply."
+      "message": "Prompt edit only deleted \"how to consume sibling crates\" prose; surviving bullets still mandate same behavior, so code is byte-identical.",
+      "reasoning": "Changes were \"NO CHANGES\". The prompt diff removed the paragraph telling the implementer to add path deps on the three sibling crates and use their public items instead of reimplementing. That prose was scaffolding, not behavior: lines 18-30 still name each crate by relative path, still require the exact public types (LineRange, AttributionEntry, PromptBody), and still forbid redefining them (\"Use this exact type ... do not define your own\"). Existing reverse/Cargo.toml already carries all three path deps and reverse/src/lib.rs reimplements none. Removing the deps would break compilation since surviving bullets need the types. 16 tests pass. Correct minimal response is identical no-op — a NAPL fixpoint where prose-only edits regenerate identical code."
     },
     {
       "promptLines": [
-        45,
-        45
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "GENERATED_PREFIX = \".napl/src/\" already realized; not re-verified against source.",
-      "reasoning": "Since no changes were made, the literal prefix value and DRIFT_LENS_PREFIX string were assumed to match the existing constants exactly. If prior code drifted from these literals, the no-op would silently leave a mismatch — worth a spot check on the recorded strings."
-    },
-    {
-      "promptLines": [
-        55,
-        62
+        11,
+        11
       ],
       "kind": "note",
       "severity": "info",
-      "message": "Path-parse edge cases rely on existing tests already covering them.",
-      "reasoning": "The four rejection conditions (missing prefix, no trailing slash, empty target, empty rel path) and the worked examples are only guaranteed correct because the 16 existing tests pass. No new test was added to confirm each listed example, so coverage is inherited, not re-proven for this compile."
+      "message": "Prompt forbids touching workspace root manifest; verify no-op left it untouched.",
+      "reasoning": "Line 11 says the root manifest is toolchain-owned — leave it alone. A no-op trivially honors this, but worth surfacing that adding a new member crate normally requires registering it in root workspace members; agent reports the crate already exists and compiles, so registration predates this compile."
     }
   ],
-  "maplContent": "module: reverse\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 105\n    kind: no-op\n    message: No source edits — prompt body unchanged, existing crate already realizes it.\n    reasoning: Agent reported the prompt diff was empty and the existing `reverse` crate already implements the full body (constants, path parsing, reverse matching, line conversions, drift/title/dedupe). `cargo test` reported 16 passed / 0 failed, so no edits were produced. This is an incremental recompile with nothing new to apply.\n  - promptLines:\n      - 45\n      - 45\n    kind: assumption\n    message: GENERATED_PREFIX = \".napl/src/\" already realized; not re-verified against source.\n    reasoning: Since no changes were made, the literal prefix value and DRIFT_LENS_PREFIX string were assumed to match the existing constants exactly. If prior code drifted from these literals, the no-op would silently leave a mismatch — worth a spot check on the recorded strings.\n  - promptLines:\n      - 55\n      - 62\n    kind: note\n    message: Path-parse edge cases rely on existing tests already covering them.\n    reasoning: The four rejection conditions (missing prefix, no trailing slash, empty target, empty rel path) and the worked examples are only guaranteed correct because the 16 existing tests pass. No new test was added to confirm each listed example, so coverage is inherited, not re-proven for this compile.\n",
+  "maplContent": "module: reverse\ntarget: rust\nentries:\n  - promptLines:\n      - 16\n      - 30\n    kind: no-op\n    message: Prompt edit only deleted \"how to consume sibling crates\" prose; surviving bullets still mandate same behavior, so code is byte-identical.\n    reasoning: 'Changes were \"NO CHANGES\". The prompt diff removed the paragraph telling the implementer to add path deps on the three sibling crates and use their public items instead of reimplementing. That prose was scaffolding, not behavior: lines 18-30 still name each crate by relative path, still require the exact public types (LineRange, AttributionEntry, PromptBody), and still forbid redefining them (\"Use this exact type ... do not define your own\"). Existing reverse/Cargo.toml already carries all three path deps and reverse/src/lib.rs reimplements none. Removing the deps would break compilation since surviving bullets need the types. 16 tests pass. Correct minimal response is identical no-op — a NAPL fixpoint where prose-only edits regenerate identical code.'\n  - promptLines:\n      - 11\n      - 11\n    kind: note\n    message: Prompt forbids touching workspace root manifest; verify no-op left it untouched.\n    reasoning: Line 11 says the root manifest is toolchain-owned — leave it alone. A no-op trivially honors this, but worth surfacing that adding a new member crate normally requires registering it in root workspace members; agent reports the crate already exists and compiles, so registration predates this compile.\n",
   "maplFile": "reverse.mapl",
   "journal": [
     {
@@ -364,6 +330,13 @@
       "mode": "incremental",
       "promptHash": "8d0dcc75b9f8226646b762eadafe5b39bc69eecb8577487b957bfde287d315ac",
       "files": []
+    },
+    {
+      "gen": 92,
+      "timestamp": "2026-07-24T14:37:06.497Z",
+      "mode": "incremental",
+      "promptHash": "8fb1aac8bc3f6ebd93273eacbf3f4ab1faff70241646db5b48d8d80dcacc480e",
+      "files": []
     }
   ],
   "lock": [
@@ -379,7 +352,7 @@
   "session": {
     "task": "napl gen rust → reverse",
     "files": {
-      "reverse.napl": "---\nmodule: reverse\ndeps: [body_lines, schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: a generated repo path splits into its target and target-relative path\n    given: { path: \".napl/src/typescript/src/greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: windows separators are normalized before splitting\n    given: { path: \".napl\\\\src\\\\typescript\\\\src\\\\greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: non-generated paths yield none\n    given: { paths: [\"examples/greeting.napl\", \".napl/src/typescript\", \"src/greeting.ts\"] }\n    expect: { result: none }\n  - name: reverse-matches finds the entry whose code range contains the line\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 2 }\n    expect: { notes: [\"trims name whitespace\"], prompt_lines: [7, 7] }\n  - name: reverse-matches matches a multi-line code range\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 4 }\n    expect: { notes: [\"rejects empty name\"] }\n  - name: reverse-matches returns nothing when target or file differs\n    given: { cases: [\"swift/src/greeting.ts@2\", \"typescript/src/other.ts@2\"] }\n    expect: { empty: true }\n  - name: a null code line returns every entry for the file\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: null }\n    expect: { count: 4 }\n  - name: multiple prompt files for one attribution become separate matches\n    given: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"], code_line: 4 }\n    expect: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"] }\n  - name: body-relative prompt lines convert to absolute document lines\n    given: { cases: [\"12+[7,7]\", \"12+[3,4]\", \"3+[1,1]\", \"3+[2,2]\"] }\n    expect: { results: [\"[18,18]\", \"[14,15]\", \"[3,3]\", \"[4,4]\"] }\n  - name: drift is detected when a recorded hash differs from the actual hash\n    given: { cases: [\"aaa/bbb\", \"aaa/aaa\", \"none/bbb\"] }\n    expect: { drifted: [true, false, false] }\n  - name: a code-lens title formats with and without a note\n    given: { basename: \"greeting.napl\", line: 19, notes: [\"trims name whitespace\", \"\"] }\n    expect: { titles: [\"⇠ greeting.napl:19 — trims name whitespace\", \"⇠ greeting.napl:19\"] }\n  - name: duplicate prompt spans collapse\n    given: { duplicated: true }\n    expect: { deduped_len_equals_original: true }\n---\n# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\nThis module builds on three sibling member crates of this same workspace,\ngenerated in directories named after each module. Add a path dependency on each\nin your `Cargo.toml` (depend on each crate by path — each lives one directory up\nand over from this crate) and use their public items directly. Do **not**\nreimplement any of them, and do not depend on any hand-written crate — depend\nonly on these generated sibling member crates. These sibling path dependencies\nare part of the same workspace, not external crates.io dependencies, so add them\neven though the general guidance is to avoid outside dependencies.\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n"
+      "reverse.napl": "---\nmodule: reverse\ndeps: [body_lines, schemas_attribution, schemas_line_range]\ntargets: [rust]\ntests:\n  - name: a generated repo path splits into its target and target-relative path\n    given: { path: \".napl/src/typescript/src/greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: windows separators are normalized before splitting\n    given: { path: \".napl\\\\src\\\\typescript\\\\src\\\\greeting.ts\" }\n    expect: { target: typescript, target_rel_path: \"src/greeting.ts\" }\n  - name: non-generated paths yield none\n    given: { paths: [\"examples/greeting.napl\", \".napl/src/typescript\", \"src/greeting.ts\"] }\n    expect: { result: none }\n  - name: reverse-matches finds the entry whose code range contains the line\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 2 }\n    expect: { notes: [\"trims name whitespace\"], prompt_lines: [7, 7] }\n  - name: reverse-matches matches a multi-line code range\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: 4 }\n    expect: { notes: [\"rejects empty name\"] }\n  - name: reverse-matches returns nothing when target or file differs\n    given: { cases: [\"swift/src/greeting.ts@2\", \"typescript/src/other.ts@2\"] }\n    expect: { empty: true }\n  - name: a null code line returns every entry for the file\n    given: { target: typescript, file: \"src/greeting.ts\", code_line: null }\n    expect: { count: 4 }\n  - name: multiple prompt files for one attribution become separate matches\n    given: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"], code_line: 4 }\n    expect: { prompt_files: [\"examples/a.napl\", \"examples/b.napl\"] }\n  - name: body-relative prompt lines convert to absolute document lines\n    given: { cases: [\"12+[7,7]\", \"12+[3,4]\", \"3+[1,1]\", \"3+[2,2]\"] }\n    expect: { results: [\"[18,18]\", \"[14,15]\", \"[3,3]\", \"[4,4]\"] }\n  - name: drift is detected when a recorded hash differs from the actual hash\n    given: { cases: [\"aaa/bbb\", \"aaa/aaa\", \"none/bbb\"] }\n    expect: { drifted: [true, false, false] }\n  - name: a code-lens title formats with and without a note\n    given: { basename: \"greeting.napl\", line: 19, notes: [\"trims name whitespace\", \"\"] }\n    expect: { titles: [\"⇠ greeting.napl:19 — trims name whitespace\", \"⇠ greeting.napl:19\"] }\n  - name: duplicate prompt spans collapse\n    given: { duplicated: true }\n    expect: { deduped_len_equals_original: true }\n---\n# Reverse navigation: from generated code back to the prompt sentence\n\nThis module maps a location in a generated source file back to the prompt\nsentence(s) that produced it, using already-loaded attribution data. Every\nfunction is side-effect-free; there is no I/O. It ports the TypeScript LSP\n`reverse.ts` helpers.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name\n`reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\n## Builds on three modules of this workspace\n\n- **`schemas_line_range`** (`../schemas_line_range`): exposes `LineRange`, an\n  inclusive 1-based range with public `start`/`end` fields (`u32`) and a\n  `new(start, end)` constructor, comparable and copyable. Use it for every line\n  range below.\n- **`schemas_attribution`** (`../schemas_attribution`): exposes\n  `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`\n  (JSON key `promptLines`), `file: String`, `lines: LineRange`, and\n  `note: String`. Use this exact type for attribution entries — do not define your\n  own. (That crate already depends on `schemas_line_range` for its `LineRange`, so\n  the `LineRange` you use is the same type.)\n- **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into\n  frontmatter and body, with a public `body_start_line: usize` field (the 0-based\n  document line at which the body begins). Use it for `match_prompt_lines` below.\n\n## Constants\n\nExpose two public string constants:\n\n- `GENERATED_PREFIX: &str` equal to `\".napl/src/\"` — the prefix every generated\n  file path carries.\n- `DRIFT_LENS_PREFIX: &str` equal to\n  `\"DRIFT — edits here are not reflected in any prompt\"`.\n\n## Splitting a generated path\n\n`GeneratedPathInfo` is a public struct (comparable, cloneable) with public\n`target: String` and `target_rel_path: String`.\n\n`parse_generated_path(rel_full: &str) -> Option<GeneratedPathInfo>`: normalize\nbackslashes to forward slashes; strip the `GENERATED_PREFIX`; then the text up to\nthe first `/` is the `target` and the remainder is the `target_rel_path`. Return\n`None` if the prefix is absent, if there is no `/` after it, if the target would\nbe empty (a leading `/`), or if the target-relative path would be empty. So\n`.napl/src/typescript/src/greeting.ts` → target `typescript`, path\n`src/greeting.ts`; `.napl/src/typescript` (no trailing path) → `None`;\n`examples/greeting.napl` and `src/greeting.ts` → `None`.\n\n## Attribution sources and matches\n\n- `AttributionSource` is a public struct (comparable, cloneable) with public\n  fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,\n  and `prompt_files: Vec<String>` — one module's attribution together with the\n  prompt files contributing to it.\n- `ReverseMatch` is a public struct (comparable, cloneable) with public fields\n  `module: String`, `target: String`, `prompt_file: String`, `note: String`,\n  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the\n  prompt span behind it.\n\n`reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:\nfor each source whose `target` equals `target`, for each entry whose `file`\nequals `target_rel_path`, and (when `code_line` is `Some`) whose `lines` range\ncontains that line inclusive, emit **one match per prompt file** in\n`prompt_files`, carrying the source's module/target, that prompt file, the\nentry's `note`, `prompt_lines`, and (as `code_lines`) the entry's `lines`. A\n`None` `code_line` returns all entries for the file regardless of line. Order\nfollows sources, then entries, then prompt files.\n\n## Line-range conversions\n\n- `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:\n  convert body-relative 1-based prompt lines to absolute 0-based document lines —\n  `(body_start_line + start - 1, body_start_line + end - 1)`. So\n  `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.\n- `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:\n  the same conversion using `body.body_start_line`.\n\n## Drift, titles, dedupe\n\n- `is_file_drifted(recorded_hash: Option<&str>, actual_hash: &str) -> bool`: when\n  a hash was recorded, whether it differs from the actual hash; when none was\n  recorded, `false`.\n- `code_lens_title(prompt_basename: &str, absolute_line: usize, note: &str) -> String`:\n  when `note` is empty, `\"⇠ {prompt_basename}:{absolute_line}\"`; otherwise\n  `\"⇠ {prompt_basename}:{absolute_line} — {note}\"`. The leading glyph is U+21E0\n  (leftwards dashed arrow) and the separator is space, em-dash (U+2014), space.\n- `dedupe_matches(matches: &[ReverseMatch]) -> Vec<ReverseMatch>`: keep the first\n  match for each distinct `(prompt_file, prompt_lines.start, prompt_lines.end)`\n  span, dropping later duplicates, preserving order.\n"
     },
     "events": [
       {
@@ -413,8 +386,8 @@
         "entries": [
           {
             "promptLines": [
-              45,
-              46
+              36,
+              37
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -425,8 +398,8 @@
           },
           {
             "promptLines": [
-              47,
-              48
+              38,
+              39
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -437,8 +410,8 @@
           },
           {
             "promptLines": [
-              52,
-              53
+              43,
+              44
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -449,80 +422,44 @@
           },
           {
             "promptLines": [
-              55,
-              55
+              46,
+              47
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               16,
-              16
-            ],
-            "note": "parse_generated_path signature"
-          },
-          {
-            "promptLines": [
-              56,
-              56
-            ],
-            "file": "reverse/src/lib.rs",
-            "lines": [
-              17,
-              17
-            ],
-            "note": "normalize backslashes to forward slashes"
-          },
-          {
-            "promptLines": [
-              56,
-              58
-            ],
-            "file": "reverse/src/lib.rs",
-            "lines": [
-              18,
               18
             ],
-            "note": "strip GENERATED_PREFIX, None if absent"
+            "note": "normalize backslashes and strip prefix"
           },
           {
             "promptLines": [
-              56,
-              58
+              48,
+              48
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               19,
-              19
-            ],
-            "note": "find first slash, None if none"
-          },
-          {
-            "promptLines": [
-              57,
-              57
-            ],
-            "file": "reverse/src/lib.rs",
-            "lines": [
-              20,
               21
             ],
-            "note": "target before slash, rest is target_rel_path"
+            "note": "split at first slash into target and rel path"
           },
           {
             "promptLines": [
-              58,
-              59
+              49,
+              50
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               22,
               24
             ],
-            "note": "None if target or rel path empty"
+            "note": "return None if target or rel path empty"
           },
           {
             "promptLines": [
-              55,
-              59
+              46,
+              50
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -533,8 +470,8 @@
           },
           {
             "promptLines": [
-              66,
-              69
+              57,
+              60
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -545,8 +482,8 @@
           },
           {
             "promptLines": [
-              70,
-              73
+              61,
+              64
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -557,8 +494,8 @@
           },
           {
             "promptLines": [
-              75,
-              75
+              66,
+              66
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -569,44 +506,44 @@
           },
           {
             "promptLines": [
-              76,
-              76
+              67,
+              67
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               56,
               59
             ],
-            "note": "filter sources by target"
+            "note": "filter sources by matching target"
           },
           {
             "promptLines": [
-              76,
-              76
+              67,
+              68
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               60,
               63
             ],
-            "note": "filter entries by file"
+            "note": "filter entries by matching file"
           },
           {
             "promptLines": [
-              77,
-              81
+              68,
+              68
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               64,
               68
             ],
-            "note": "code_line containment filter, None skips filter"
+            "note": "filter by code_line containment when Some"
           },
           {
             "promptLines": [
-              78,
-              80
+              69,
+              71
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -617,44 +554,44 @@
           },
           {
             "promptLines": [
-              81,
-              82
+              72,
+              73
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               81,
               81
             ],
-            "note": "return matches in order"
+            "note": "return accumulated matches in order"
           },
           {
             "promptLines": [
-              86,
-              88
+              77,
+              79
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               84,
               89
             ],
-            "note": "prompt_absolute_lines conversion"
+            "note": "prompt_absolute_lines body-relative to absolute conversion"
           },
           {
             "promptLines": [
-              90,
-              91
+              81,
+              82
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               91,
               93
             ],
-            "note": "match_prompt_lines uses body_start_line"
+            "note": "match_prompt_lines uses body.body_start_line"
           },
           {
             "promptLines": [
-              95,
-              97
+              86,
+              88
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -665,20 +602,32 @@
           },
           {
             "promptLines": [
-              98,
-              101
+              89,
+              90
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
               102,
-              108
+              104
             ],
-            "note": "code_lens_title with/without note"
+            "note": "code_lens_title without note"
           },
           {
             "promptLines": [
-              102,
-              104
+              91,
+              92
+            ],
+            "file": "reverse/src/lib.rs",
+            "lines": [
+              105,
+              107
+            ],
+            "note": "code_lens_title with note and em-dash separator"
+          },
+          {
+            "promptLines": [
+              93,
+              95
             ],
             "file": "reverse/src/lib.rs",
             "lines": [
@@ -694,13 +643,13 @@
         "path": "reverse.mapl",
         "entry": {
           "promptLines": [
-            1,
-            105
+            16,
+            30
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "No source edits — prompt body unchanged, existing crate already realizes it.",
-          "reasoning": "Agent reported the prompt diff was empty and the existing `reverse` crate already implements the full body (constants, path parsing, reverse matching, line conversions, drift/title/dedupe). `cargo test` reported 16 passed / 0 failed, so no edits were produced. This is an incremental recompile with nothing new to apply."
+          "message": "Prompt edit only deleted \"how to consume sibling crates\" prose; surviving bullets still mandate same behavior, so code is byte-identical.",
+          "reasoning": "Changes were \"NO CHANGES\". The prompt diff removed the paragraph telling the implementer to add path deps on the three sibling crates and use their public items instead of reimplementing. That prose was scaffolding, not behavior: lines 18-30 still name each crate by relative path, still require the exact public types (LineRange, AttributionEntry, PromptBody), and still forbid redefining them (\"Use this exact type ... do not define your own\"). Existing reverse/Cargo.toml already carries all three path deps and reverse/src/lib.rs reimplements none. Removing the deps would break compilation since surviving bullets need the types. 16 tests pass. Correct minimal response is identical no-op — a NAPL fixpoint where prose-only edits regenerate identical code."
         }
       },
       {
@@ -708,27 +657,13 @@
         "path": "reverse.mapl",
         "entry": {
           "promptLines": [
-            45,
-            45
-          ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "GENERATED_PREFIX = \".napl/src/\" already realized; not re-verified against source.",
-          "reasoning": "Since no changes were made, the literal prefix value and DRIFT_LENS_PREFIX string were assumed to match the existing constants exactly. If prior code drifted from these literals, the no-op would silently leave a mismatch — worth a spot check on the recorded strings."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "reverse.mapl",
-        "entry": {
-          "promptLines": [
-            55,
-            62
+            11,
+            11
           ],
           "kind": "note",
           "severity": "info",
-          "message": "Path-parse edge cases rely on existing tests already covering them.",
-          "reasoning": "The four rejection conditions (missing prefix, no trailing slash, empty target, empty rel path) and the worked examples are only guaranteed correct because the 16 existing tests pass. No new test was added to confirm each listed example, so coverage is inherited, not re-proven for this compile."
+          "message": "Prompt forbids touching workspace root manifest; verify no-op left it untouched.",
+          "reasoning": "Line 11 says the root manifest is toolchain-owned — leave it alone. A no-op trivially honors this, but worth surfacing that adding a new member crate normally requires registering it in root workspace members; agent reports the crate already exists and compiles, so registration predates this compile."
         }
       },
       {

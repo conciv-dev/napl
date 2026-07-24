@@ -1,26 +1,12 @@
-export {
-  NaplEditor,
-  type HighlightRange,
-  type NaplEditorApi,
-  type NaplEditorProps,
-} from './NaplEditor.tsx';
-export {
-  languageForFilename,
-  resolveLanguage,
-  type EditorLanguage,
-} from './languages.ts';
-export {
-  naplDarkTheme,
-  naplLightTheme,
-  resolveEditorTheme,
-  type EditorTheme,
-} from './editor-theme.ts';
+export {NaplEditor, type HighlightRange, type NaplEditorApi, type NaplEditorProps} from './napl-editor.tsx'
+export {languageForFilename, resolveLanguage, type EditorLanguage} from './languages.ts'
+export {naplDarkTheme, naplLightTheme, resolveEditorTheme, type EditorTheme} from './editor-theme.ts'
 export {
   PlaygroundShell,
   type PlaygroundFile,
   type PlaygroundLanguage,
   type PlaygroundShellProps,
-} from './PlaygroundShell.tsx';
+} from './playground-shell.tsx'
 export {
   naplHover,
   naplLinter,
@@ -33,7 +19,7 @@ export {
   type HoverContext,
   type HoverResult,
   type HoverSource,
-} from './editor-extensions.ts';
+} from './editor-extensions.ts'
 export {
   naplFrontmatterKeyTag,
   naplHighlightStyle,
@@ -44,7 +30,7 @@ export {
   naplStreamParser,
   naplTestKeyTag,
   type NaplStreamState,
-} from './napl-language.ts';
+} from './napl-language.ts'
 export {
   type AttributionEntryEvent,
   type GenEngine,
@@ -54,7 +40,19 @@ export {
   type MaplEntryEvent,
   type MaplKind,
   type RecordedSession,
-} from './gen-engine.ts';
+} from './gen-engine.ts'
+export {
+  allPass,
+  runCheck,
+  runChecks,
+  type CheckDiagnostic,
+  type CheckInput,
+  type CheckKind,
+  type CheckLastRun,
+  type CheckResult,
+  type CheckSeverity,
+  type TutorialCheck,
+} from './objective-checker.ts'
 export {
   createReplayEngine,
   projectState,
@@ -65,4 +63,4 @@ export {
   type ReplayEngine,
   type ReplayOptions,
   type ReplaySnapshot,
-} from './replay-engine.ts';
+} from './replay-engine.ts'

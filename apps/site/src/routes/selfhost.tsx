@@ -14,8 +14,8 @@ function Selfhost() {
         <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <h1 className="text-xl font-semibold tracking-tight">Self-host showcase</h1>
           <p className="text-sm text-fd-muted-foreground">
-            36 modules of NAPL&apos;s own toolchain, each generated into Rust from a prompt — hover to
-            trace attribution both ways, replay the real generation.
+            36 modules of NAPL&apos;s own toolchain, each generated into Rust from a prompt. Hover to trace attribution
+            both ways, replay the real generation.
           </p>
           <Link
             to="/docs/$"

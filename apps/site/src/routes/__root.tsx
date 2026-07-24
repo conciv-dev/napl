@@ -3,7 +3,7 @@ import appCss from '@/styles/app.css?url'
 import {RootProvider} from 'fumadocs-ui/provider/tanstack'
 
 const SITE = 'https://napl.dev'
-const TITLE = "NAPL — NAPL Ain't a Programming Language"
+const TITLE = "NAPL: NAPL Ain't a Programming Language"
 const DESCRIPTION =
   'NAPL makes the prompt the source of truth. A coding agent generates and locks per-target code from your English, attributed line by line, gated by tests.'
 

@@ -14,10 +14,7 @@ interface FixtureModule {
 }
 
 const fixture = JSON.parse(
-  readFileSync(
-    resolve(__dirname, '../src/fixtures/modules/gen_prompt_diff.json'),
-    'utf8',
-  ),
+  readFileSync(resolve(__dirname, '../src/fixtures/modules/gen_prompt_diff.json'), 'utf8'),
 ) as FixtureModule
 
 afterEach(() => {
@@ -37,9 +34,7 @@ describe('playground renders a real fixture module', () => {
       })),
     ]
 
-    const {container, getByRole} = render(
-      createElement(PlaygroundShell, {files, title: 'gen_prompt_diff.napl'}),
-    )
+    const {container, getByRole} = render(createElement(PlaygroundShell, {files, title: 'gen_prompt_diff.napl'}))
     expect(container.querySelector('.cm-content')?.textContent).toContain('module: gen_prompt_diff')
 
     const libTab = fixture.files.find((file) => file.path.endsWith('lib.rs'))

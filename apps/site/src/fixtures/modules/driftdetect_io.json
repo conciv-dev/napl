@@ -1,0 +1,1269 @@
+{
+  "module": "driftdetect_io",
+  "collection": "selfhost",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "driftdetect_io.napl",
+    "path": "cli/driftdetect_io.napl",
+    "content": "---\nmodule: driftdetect_io\ndeps: [drift, driftdetect_replay, hash, schemas_journal, schemas_map, text_diff]\ntargets: [rust]\ntests: []\n---\n# Generation-time drift detection: reading current files off disk\n\nThis module is the CLI's generation-drift detector: for a given target it walks the\nrecorded module map, reconstructs each attributed generated file's baseline from\nthe journal, reads the current file off disk, and reports every file that has\ndrifted (been edited or deleted) from what the prompt last generated. It is an\n**I/O shell**, not a pure module — it reads generated files to compare them — so it\ndeclares no given/expect corpus; its behavior is pinned by the conformance suite\n(the drift scenarios) and the report formatting lives elsewhere. The pure\njournal-patch replay lives in a separate crate and is not part of this module.\n\nThe function returns `Result<T, String>` where the `String` is the bare I/O error\nmessage; the CLI shell that wraps this module maps that string into its own error\ntype unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `driftdetect_io/`: `driftdetect_io/Cargo.toml`\n(package name `driftdetect_io`) and `driftdetect_io/src/lib.rs`. Touch nothing\noutside `driftdetect_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on six modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`drift`** (`../drift`): the drift report types. `DriftedFile` has public fields\n  `file: String`, `reason: DriftReason`, `expected_hash: Option<String>`,\n  `actual_hash: Option<String>`, `baseline: Option<String>`, `current:\n  Option<String>`, `diff: Option<String>`. `DriftReason` is an enum with variants\n  `Edited` and `Missing`. `ModuleDrift` has public fields `module: String`,\n  `prompt_file: String`, `target: String`, `files: Vec<DriftedFile>`. Construct\n  these directly.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a file's last-generated baseline content (`None`\n  when the journal has no history for that path).\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the\n  current file content for comparison against the recorded hash.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record (the replay input type).\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (values `PromptRecord`, each with a `module` name and an ordered\n  `targets` map of `PromptTargetRecord` carrying `files` and an `unattributed`\n  flag) and an ordered `files` map (values carrying a `hash` field). Look up keys\n  and iterate these maps through their public API.\n- **`text_diff`** (`../text_diff`): `unified_diff(before: &str, after: &str) ->\n  String` renders the drift diff between the baseline and the current content.\n\n## Classifying one file (internal)\n\nFor one `file_path` under `root`, decide whether it has drifted:\n\n- Resolve `file_path` against `root`. Record the file's `expected_hash` as the hash\n  stored for that path in the map's `files` map (an `Option<String>`), and its\n  `baseline` as `reconstruct_file_content(journal, file_path)`.\n- If the resolved path does **not** exist on disk, the file is drifted with reason\n  `Missing`: a `DriftedFile` with the `expected_hash` and `baseline` as above,\n  `actual_hash` `None`, `current` `None`, and `diff` `None`.\n- Otherwise read the current content off disk (propagating any I/O error as its\n  display string) and hash it as `actual_hash`. If the `expected_hash` equals\n  `Some(actual_hash)`, the file is clean (no drift). Otherwise it is drifted with\n  reason `Edited`: a `DriftedFile` with the `expected_hash`, `baseline`,\n  `actual_hash` as `Some(actual_hash)`, `current` as `Some(content)`, and `diff` as\n  the `unified_diff` of the baseline and the current content when a baseline exists\n  (`None` when there is no baseline).\n\n## `detect_gen_drift(root, target, map, journal, module_scope, prompt_paths)`\n\n`detect_gen_drift(root: &std::path::Path, target: &str, map: &NaplMap, journal:\n&[JournalEntry], module_scope: Option<&str>, prompt_paths:\n&std::collections::BTreeMap<String, String>) -> Result<Vec<ModuleDrift>, String>`:\ndetect the drifted, attributed files of `target` across every module. Walk the\nmap's `prompts` in order; for each prompt record:\n\n- If `module_scope` is `Some(scope)` and the record's module is not `scope`, skip\n  it.\n- Look up `target` in the record's `targets`; skip the record if the target is\n  absent. Skip it if that target record's `unattributed` flag is exactly `true`.\n- Classify each of that target record's `files` in order (per the rules above),\n  collecting the drifted ones.\n- If any files drifted, push a `ModuleDrift` for this module: its `module` is the\n  record's module, its `target` is `target`, its `files` are the drifted files, and\n  its `prompt_file` is the value for this module in `prompt_paths` when present,\n  falling back to the module name itself.\n\nReturn the collected `ModuleDrift`s in map order.\n"
+  },
+  "promptAtGen": "# Generation-time drift detection: reading current files off disk\n\nThis module is the CLI's generation-drift detector: for a given target it walks the\nrecorded module map, reconstructs each attributed generated file's baseline from\nthe journal, reads the current file off disk, and reports every file that has\ndrifted (been edited or deleted) from what the prompt last generated. It is an\n**I/O shell**, not a pure module — it reads generated files to compare them — so it\ndeclares no given/expect corpus; its behavior is pinned by the conformance suite\n(the drift scenarios) and the report formatting lives elsewhere. The pure\njournal-patch replay lives in a separate crate and is not part of this module.\n\nThe function returns `Result<T, String>` where the `String` is the bare I/O error\nmessage; the CLI shell that wraps this module maps that string into its own error\ntype unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `driftdetect_io/`: `driftdetect_io/Cargo.toml`\n(package name `driftdetect_io`) and `driftdetect_io/src/lib.rs`. Touch nothing\noutside `driftdetect_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on six modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`drift`** (`../drift`): the drift report types. `DriftedFile` has public fields\n  `file: String`, `reason: DriftReason`, `expected_hash: Option<String>`,\n  `actual_hash: Option<String>`, `baseline: Option<String>`, `current:\n  Option<String>`, `diff: Option<String>`. `DriftReason` is an enum with variants\n  `Edited` and `Missing`. `ModuleDrift` has public fields `module: String`,\n  `prompt_file: String`, `target: String`, `files: Vec<DriftedFile>`. Construct\n  these directly.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a file's last-generated baseline content (`None`\n  when the journal has no history for that path).\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the\n  current file content for comparison against the recorded hash.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record (the replay input type).\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (values `PromptRecord`, each with a `module` name and an ordered\n  `targets` map of `PromptTargetRecord` carrying `files` and an `unattributed`\n  flag) and an ordered `files` map (values carrying a `hash` field). Look up keys\n  and iterate these maps through their public API.\n- **`text_diff`** (`../text_diff`): `unified_diff(before: &str, after: &str) ->\n  String` renders the drift diff between the baseline and the current content.\n\n## Classifying one file (internal)\n\nFor one `file_path` under `root`, decide whether it has drifted:\n\n- Resolve `file_path` against `root`. Record the file's `expected_hash` as the hash\n  stored for that path in the map's `files` map (an `Option<String>`), and its\n  `baseline` as `reconstruct_file_content(journal, file_path)`.\n- If the resolved path does **not** exist on disk, the file is drifted with reason\n  `Missing`: a `DriftedFile` with the `expected_hash` and `baseline` as above,\n  `actual_hash` `None`, `current` `None`, and `diff` `None`.\n- Otherwise read the current content off disk (propagating any I/O error as its\n  display string) and hash it as `actual_hash`. If the `expected_hash` equals\n  `Some(actual_hash)`, the file is clean (no drift). Otherwise it is drifted with\n  reason `Edited`: a `DriftedFile` with the `expected_hash`, `baseline`,\n  `actual_hash` as `Some(actual_hash)`, `current` as `Some(content)`, and `diff` as\n  the `unified_diff` of the baseline and the current content when a baseline exists\n  (`None` when there is no baseline).\n\n## `detect_gen_drift(root, target, map, journal, module_scope, prompt_paths)`\n\n`detect_gen_drift(root: &std::path::Path, target: &str, map: &NaplMap, journal:\n&[JournalEntry], module_scope: Option<&str>, prompt_paths:\n&std::collections::BTreeMap<String, String>) -> Result<Vec<ModuleDrift>, String>`:\ndetect the drifted, attributed files of `target` across every module. Walk the\nmap's `prompts` in order; for each prompt record:\n\n- If `module_scope` is `Some(scope)` and the record's module is not `scope`, skip\n  it.\n- Look up `target` in the record's `targets`; skip the record if the target is\n  absent. Skip it if that target record's `unattributed` flag is exactly `true`.\n- Classify each of that target record's `files` in order (per the rules above),\n  collecting the drifted ones.\n- If any files drifted, push a `ModuleDrift` for this module: its `module` is the\n  record's module, its `target` is `target`, its `files` are the drifted files, and\n  its `prompt_file` is the value for this module in `prompt_paths` when present,\n  falling back to the module name itself.\n\nReturn the collected `ModuleDrift`s in map order.\n",
+  "summary": "Generation-time drift detection: reading current files off disk",
+  "files": [
+    {
+      "path": "driftdetect_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/driftdetect_io/Cargo.toml",
+      "content": "# GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n[package]\nname = \"driftdetect_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndrift = { path = \"../drift\" }\ndriftdetect_replay = { path = \"../driftdetect_replay\" }\nhash = { path = \"../hash\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_map = { path = \"../schemas_map\" }\ntext_diff = { path = \"../text_diff\" }\n\n[dev-dependencies]\nschemas_ordered_map = { path = \"../schemas_ordered_map\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "driftdetect_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/driftdetect_io/src/lib.rs",
+      "content": "// GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n//! Generation-time drift detection: reading current files off disk.\n//!\n//! The I/O shell of the generation-drift detector. Walks the recorded module\n//! map, reconstructs each attributed generated file's baseline from the\n//! journal, reads the current file off disk, and reports every file that has\n//! drifted — been edited or deleted — from what the prompt last generated.\n//! The pure patch replay lives in `driftdetect_replay`; the report formatting\n//! lives in `drift`.\n\nuse std::collections::BTreeMap;\nuse std::path::Path;\n\nuse drift::{DriftReason, DriftedFile, ModuleDrift};\nuse driftdetect_replay::reconstruct_file_content;\nuse schemas_journal::JournalEntry;\nuse schemas_map::NaplMap;\n\n/// Classify one attributed file, returning `None` when it matches its\n/// recorded hash. I/O errors surface as their display string.\nfn classify_file(\n    root: &Path,\n    file_path: &str,\n    map: &NaplMap,\n    journal: &[JournalEntry],\n) -> Result<Option<DriftedFile>, String> {\n    let expected_hash = map.files.get(file_path).map(|record| record.hash.clone());\n    let baseline = reconstruct_file_content(journal, file_path);\n    let absolute = root.join(file_path);\n\n    if !absolute.exists() {\n        return Ok(Some(DriftedFile {\n            file: file_path.to_string(),\n            reason: DriftReason::Missing,\n            expected_hash,\n            actual_hash: None,\n            baseline,\n            current: None,\n            diff: None,\n        }));\n    }\n\n    let current = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n    let actual_hash = hash::content_hash(&current);\n    if expected_hash.as_deref() == Some(actual_hash.as_str()) {\n        return Ok(None);\n    }\n\n    let diff = baseline\n        .as_ref()\n        .map(|base| text_diff::unified_diff(base, &current));\n    Ok(Some(DriftedFile {\n        file: file_path.to_string(),\n        reason: DriftReason::Edited,\n        expected_hash,\n        actual_hash: Some(actual_hash),\n        baseline,\n        current: Some(current),\n        diff,\n    }))\n}\n\n/// Detect the drifted, attributed files of `target` across every module in\n/// `map`, in map order. `module_scope` narrows the walk to one module;\n/// `prompt_paths` supplies each module's prompt file, defaulting to the module\n/// name.\npub fn detect_gen_drift(\n    root: &Path,\n    target: &str,\n    map: &NaplMap,\n    journal: &[JournalEntry],\n    module_scope: Option<&str>,\n    prompt_paths: &BTreeMap<String, String>,\n) -> Result<Vec<ModuleDrift>, String> {\n    let mut drifts = Vec::new();\n\n    for (_, record) in map.prompts.iter() {\n        if let Some(scope) = module_scope {\n            if record.module != scope {\n                continue;\n            }\n        }\n        let Some(target_record) = record.targets.get(target) else {\n            continue;\n        };\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n\n        let mut files = Vec::new();\n        for file_path in &target_record.files {\n            if let Some(drifted) = classify_file(root, file_path, map, journal)? {\n                files.push(drifted);\n            }\n        }\n        if files.is_empty() {\n            continue;\n        }\n\n        let prompt_file = prompt_paths\n            .get(&record.module)\n            .cloned()\n            .unwrap_or_else(|| record.module.clone());\n        drifts.push(ModuleDrift {\n            module: record.module.clone(),\n            prompt_file,\n            target: target.to_string(),\n            files,\n        });\n    }\n\n    Ok(drifts)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_journal::{JournalFile, JournalMode};\n    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n    use schemas_ordered_map::OrderedMap;\n    use std::fs;\n    use std::path::PathBuf;\n    use std::process;\n\n    /// A unique temporary directory for one test, removed on drop.\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> Self {\n            let mut path = std::env::temp_dir();\n            path.push(format!(\"driftdetect_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            if let Some(parent) = target.parent() {\n                fs::create_dir_all(parent).unwrap();\n            }\n            fs::write(target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    fn journal_entry(\n        gen: i64,\n        module: &str,\n        path: &str,\n        before: &str,\n        after: &str,\n    ) -> JournalEntry {\n        JournalEntry {\n            gen,\n            timestamp: \"2024-01-01T00:00:00Z\".to_string(),\n            module: module.to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Full,\n            files: vec![JournalFile {\n                path: path.to_string(),\n                patch: text_diff::unified_diff(before, after),\n                hash_before: None,\n                hash_after: hash::content_hash(after),\n            }],\n        }\n    }\n\n    fn target_record(files: &[&str], unattributed: Option<bool>) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(\"ph\".to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    fn prompt_record(module: &str, targets: &[(&str, PromptTargetRecord)]) -> PromptRecord {\n        let mut map = OrderedMap::new();\n        for (name, record) in targets {\n            map.insert(name.to_string(), record.clone());\n        }\n        PromptRecord {\n            module: module.to_string(),\n            prompt_hash: \"ph\".to_string(),\n            declared_targets: vec![\"rust\".to_string()],\n            targets: map,\n        }\n    }\n\n    /// A map with one prompt, one `rust` target, and recorded hashes for the\n    /// contents in `files` (path, content).\n    fn map_with(module: &str, files: &[(&str, &str)]) -> NaplMap {\n        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();\n        let mut prompts = OrderedMap::new();\n        prompts.insert(\n            format!(\"{module}.napl\"),\n            prompt_record(module, &[(\"rust\", target_record(&paths, None))]),\n        );\n        let mut file_records = OrderedMap::new();\n        for (path, content) in files {\n            file_records.insert(\n                path.to_string(),\n                FileRecord {\n                    target: \"rust\".to_string(),\n                    hash: hash::content_hash(content),\n                    prompts: vec![format!(\"{module}.napl\")],\n                },\n            );\n        }\n        NaplMap {\n            version: 2,\n            prompts,\n            files: file_records,\n        }\n    }\n\n    #[test]\n    fn clean_file_matching_recorded_hash_is_not_drifted() {\n        let tmp = TmpDir::new(\"clean\");\n        tmp.write(\"src/a.rs\", \"generated\\n\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn edited_file_reports_diff_against_journal_baseline() {\n        let tmp = TmpDir::new(\"edited\");\n        tmp.write(\"src/a.rs\", \"one\\ntwo edited\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"one\\ntwo\")]);\n        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"one\\ntwo\")];\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n\n        assert_eq!(drifts.len(), 1);\n        let module = &drifts[0];\n        assert_eq!(module.module, \"alpha\");\n        assert_eq!(module.target, \"rust\");\n        // No prompt_paths entry: falls back to the module name.\n        assert_eq!(module.prompt_file, \"alpha\");\n\n        assert_eq!(module.files.len(), 1);\n        let file = &module.files[0];\n        assert_eq!(file.file, \"src/a.rs\");\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.expected_hash, Some(hash::content_hash(\"one\\ntwo\")));\n        assert_eq!(\n            file.actual_hash,\n            Some(hash::content_hash(\"one\\ntwo edited\"))\n        );\n        assert_eq!(file.baseline, Some(\"one\\ntwo\".to_string()));\n        assert_eq!(file.current, Some(\"one\\ntwo edited\".to_string()));\n        assert_eq!(\n            file.diff,\n            Some(text_diff::unified_diff(\"one\\ntwo\", \"one\\ntwo edited\"))\n        );\n    }\n\n    #[test]\n    fn edited_file_without_journal_history_has_no_diff_or_baseline() {\n        let tmp = TmpDir::new(\"nobaseline\");\n        tmp.write(\"src/a.rs\", \"hand written\\n\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.baseline, None);\n        assert_eq!(file.diff, None);\n        assert_eq!(file.current, Some(\"hand written\\n\".to_string()));\n    }\n\n    #[test]\n    fn deleted_file_is_missing_with_baseline_but_no_current() {\n        let tmp = TmpDir::new(\"missing\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\")]);\n        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"generated\")];\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Missing);\n        assert_eq!(file.expected_hash, Some(hash::content_hash(\"generated\")));\n        assert_eq!(file.actual_hash, None);\n        assert_eq!(file.baseline, Some(\"generated\".to_string()));\n        assert_eq!(file.current, None);\n        assert_eq!(file.diff, None);\n    }\n\n    #[test]\n    fn file_absent_from_the_files_map_has_no_expected_hash() {\n        let tmp = TmpDir::new(\"unrecorded\");\n        tmp.write(\"src/a.rs\", \"whatever\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.files.remove(\"src/a.rs\");\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.expected_hash, None);\n    }\n\n    #[test]\n    fn unattributed_targets_are_skipped() {\n        let tmp = TmpDir::new(\"unattributed\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(true)))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn explicitly_attributed_targets_are_walked() {\n        let tmp = TmpDir::new(\"attributed-false\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(false)))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert_eq!(drifts.len(), 1);\n    }\n\n    #[test]\n    fn records_without_the_requested_target_are_skipped() {\n        let tmp = TmpDir::new(\"othertarget\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\"alpha\", &[(\"ts\", target_record(&[\"src/a.rs\"], None))]),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn module_scope_limits_the_walk_and_prompt_paths_name_the_prompt() {\n        let tmp = TmpDir::new(\"scope\");\n        tmp.write(\"src/a.rs\", \"edited a\\n\");\n        tmp.write(\"src/b.rs\", \"edited b\\n\");\n\n        let mut prompts = OrderedMap::new();\n        prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\"alpha\", &[(\"rust\", target_record(&[\"src/a.rs\"], None))]),\n        );\n        prompts.insert(\n            \"beta.napl\".to_string(),\n            prompt_record(\"beta\", &[(\"rust\", target_record(&[\"src/b.rs\"], None))]),\n        );\n        let mut files = OrderedMap::new();\n        for (path, content) in [(\"src/a.rs\", \"gen a\\n\"), (\"src/b.rs\", \"gen b\\n\")] {\n            files.insert(\n                path.to_string(),\n                FileRecord {\n                    target: \"rust\".to_string(),\n                    hash: hash::content_hash(content),\n                    prompts: vec![],\n                },\n            );\n        }\n        let map = NaplMap {\n            version: 2,\n            prompts,\n            files,\n        };\n\n        let mut prompt_paths = BTreeMap::new();\n        prompt_paths.insert(\"beta\".to_string(), \".napl/beta.napl\".to_string());\n\n        let all = detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &prompt_paths).unwrap();\n        assert_eq!(\n            all.iter().map(|d| d.module.as_str()).collect::<Vec<_>>(),\n            vec![\"alpha\", \"beta\"]\n        );\n        assert_eq!(all[0].prompt_file, \"alpha\");\n        assert_eq!(all[1].prompt_file, \".napl/beta.napl\");\n\n        let scoped =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], Some(\"beta\"), &prompt_paths).unwrap();\n        assert_eq!(scoped.len(), 1);\n        assert_eq!(scoped[0].module, \"beta\");\n    }\n\n    #[test]\n    fn files_are_classified_in_declared_order() {\n        let tmp = TmpDir::new(\"order\");\n        tmp.write(\"src/z.rs\", \"edited z\\n\");\n        tmp.write(\"src/a.rs\", \"edited a\\n\");\n\n        let mut map = map_with(\"alpha\", &[(\"src/z.rs\", \"gen z\\n\"), (\"src/a.rs\", \"gen a\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/z.rs\", \"src/a.rs\"], None))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert_eq!(\n            drifts[0]\n                .files\n                .iter()\n                .map(|f| f.file.as_str())\n                .collect::<Vec<_>>(),\n            vec![\"src/z.rs\", \"src/a.rs\"]\n        );\n    }\n\n    #[test]\n    fn unreadable_file_propagates_the_io_error_message() {\n        let tmp = TmpDir::new(\"ioerror\");\n        // A directory where a file is expected: reading it fails.\n        fs::create_dir_all(tmp.path.join(\"src/a.rs\")).unwrap();\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let error =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap_err();\n        assert!(!error.is_empty());\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        3,
+        7
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        2,
+        9
+      ],
+      "note": "module doc restating the detector's role and delegated concerns"
+    },
+    {
+      "promptLines": [
+        12,
+        14
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        26,
+        26
+      ],
+      "note": "Result with bare String I/O error message"
+    },
+    {
+      "promptLines": [
+        30,
+        36
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "imports DriftReason, DriftedFile, ModuleDrift from drift crate"
+    },
+    {
+      "promptLines": [
+        37,
+        40
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        15,
+        15
+      ],
+      "note": "imports reconstruct_file_content from driftdetect_replay"
+    },
+    {
+      "promptLines": [
+        37,
+        40
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "replays journal to rebuild baseline content"
+    },
+    {
+      "promptLines": [
+        41,
+        42
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        44,
+        44
+      ],
+      "note": "hashes current content via hash::content_hash"
+    },
+    {
+      "promptLines": [
+        43,
+        44
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "imports JournalEntry as replay input type"
+    },
+    {
+      "promptLines": [
+        45,
+        49
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports NaplMap module map type"
+    },
+    {
+      "promptLines": [
+        45,
+        49
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        77,
+        77
+      ],
+      "note": "iterates the ordered prompts map through its public API"
+    },
+    {
+      "promptLines": [
+        46,
+        48
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        83,
+        85
+      ],
+      "note": "looks up target in the record's ordered targets map"
+    },
+    {
+      "promptLines": [
+        50,
+        51
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        49,
+        51
+      ],
+      "note": "renders unified diff of baseline vs current"
+    },
+    {
+      "promptLines": [
+        55,
+        56
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        21,
+        26
+      ],
+      "note": "internal classify_file signature over root/file_path/map/journal"
+    },
+    {
+      "promptLines": [
+        57,
+        57
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        29,
+        29
+      ],
+      "note": "resolves file_path against root"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        27,
+        27
+      ],
+      "note": "expected_hash from the map's files map as Option<String>"
+    },
+    {
+      "promptLines": [
+        59,
+        59
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "baseline via reconstruct_file_content"
+    },
+    {
+      "promptLines": [
+        60,
+        62
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        31,
+        41
+      ],
+      "note": "nonexistent path yields Missing drift with no actual_hash/current/diff"
+    },
+    {
+      "promptLines": [
+        63,
+        64
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        43,
+        44
+      ],
+      "note": "reads current content, mapping I/O error to display string; hashes it"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        45,
+        47
+      ],
+      "note": "hash match means clean — returns None"
+    },
+    {
+      "promptLines": [
+        66,
+        69
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        49,
+        60
+      ],
+      "note": "Edited drift with actual_hash, current, and diff only when baseline exists"
+    },
+    {
+      "promptLines": [
+        71,
+        76
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        67,
+        74
+      ],
+      "note": "public detect_gen_drift signature"
+    },
+    {
+      "promptLines": [
+        76,
+        77
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        75,
+        77
+      ],
+      "note": "accumulator and walk of prompts in map order"
+    },
+    {
+      "promptLines": [
+        79,
+        80
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        78,
+        82
+      ],
+      "note": "skips records outside module_scope"
+    },
+    {
+      "promptLines": [
+        81,
+        82
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        83,
+        85
+      ],
+      "note": "skips record when target absent"
+    },
+    {
+      "promptLines": [
+        82,
+        82
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        86,
+        88
+      ],
+      "note": "skips target when unattributed is exactly true"
+    },
+    {
+      "promptLines": [
+        83,
+        84
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        90,
+        95
+      ],
+      "note": "classifies each target file in order, collecting drifted ones"
+    },
+    {
+      "promptLines": [
+        85,
+        85
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        96,
+        98
+      ],
+      "note": "no drifted files means no ModuleDrift pushed"
+    },
+    {
+      "promptLines": [
+        87,
+        88
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        100,
+        103
+      ],
+      "note": "prompt_file from prompt_paths, falling back to module name"
+    },
+    {
+      "promptLines": [
+        85,
+        88
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        104,
+        109
+      ],
+      "note": "pushes ModuleDrift with module, prompt_file, target, files"
+    },
+    {
+      "promptLines": [
+        90,
+        90
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        112,
+        112
+      ],
+      "note": "returns collected ModuleDrifts in map order"
+    },
+    {
+      "promptLines": [
+        8,
+        9
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        226,
+        235
+      ],
+      "note": "conformance-style scenario: clean file not drifted"
+    },
+    {
+      "promptLines": [
+        63,
+        69
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        237,
+        269
+      ],
+      "note": "scenario: edited file diffed against journal baseline"
+    },
+    {
+      "promptLines": [
+        68,
+        69
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        271,
+        285
+      ],
+      "note": "scenario: no baseline means no diff"
+    },
+    {
+      "promptLines": [
+        60,
+        62
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        287,
+        303
+      ],
+      "note": "scenario: deleted file reported Missing"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        305,
+        318
+      ],
+      "note": "scenario: unrecorded path has no expected_hash"
+    },
+    {
+      "promptLines": [
+        82,
+        82
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        320,
+        354
+      ],
+      "note": "scenarios: unattributed=true skipped, false walked"
+    },
+    {
+      "promptLines": [
+        81,
+        82
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        356,
+        369
+      ],
+      "note": "scenario: other-target records skipped"
+    },
+    {
+      "promptLines": [
+        79,
+        88
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        371,
+        418
+      ],
+      "note": "scenario: module_scope narrowing and prompt_paths lookup/fallback"
+    },
+    {
+      "promptLines": [
+        83,
+        84
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        420,
+        445
+      ],
+      "note": "scenario: files classified in declared order"
+    },
+    {
+      "promptLines": [
+        12,
+        14
+      ],
+      "file": "driftdetect_io/src/lib.rs",
+      "lines": [
+        447,
+        457
+      ],
+      "note": "scenario: I/O error propagated as message"
+    }
+  ],
+  "attributionYaml": "module: driftdetect_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 7\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 2\n      - 9\n    note: module doc restating the detector's role and delegated concerns\n  - promptLines:\n      - 12\n      - 14\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 26\n      - 26\n    note: Result with bare String I/O error message\n  - promptLines:\n      - 30\n      - 36\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: imports DriftReason, DriftedFile, ModuleDrift from drift crate\n  - promptLines:\n      - 37\n      - 40\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: imports reconstruct_file_content from driftdetect_replay\n  - promptLines:\n      - 37\n      - 40\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: replays journal to rebuild baseline content\n  - promptLines:\n      - 41\n      - 42\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 44\n      - 44\n    note: hashes current content via hash::content_hash\n  - promptLines:\n      - 43\n      - 44\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: imports JournalEntry as replay input type\n  - promptLines:\n      - 45\n      - 49\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports NaplMap module map type\n  - promptLines:\n      - 45\n      - 49\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 77\n      - 77\n    note: iterates the ordered prompts map through its public API\n  - promptLines:\n      - 46\n      - 48\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 83\n      - 85\n    note: looks up target in the record's ordered targets map\n  - promptLines:\n      - 50\n      - 51\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 49\n      - 51\n    note: renders unified diff of baseline vs current\n  - promptLines:\n      - 55\n      - 56\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 21\n      - 26\n    note: internal classify_file signature over root/file_path/map/journal\n  - promptLines:\n      - 57\n      - 57\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 29\n      - 29\n    note: resolves file_path against root\n  - promptLines:\n      - 57\n      - 58\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 27\n      - 27\n    note: expected_hash from the map's files map as Option<String>\n  - promptLines:\n      - 59\n      - 59\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: baseline via reconstruct_file_content\n  - promptLines:\n      - 60\n      - 62\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 31\n      - 41\n    note: nonexistent path yields Missing drift with no actual_hash/current/diff\n  - promptLines:\n      - 63\n      - 64\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 43\n      - 44\n    note: reads current content, mapping I/O error to display string; hashes it\n  - promptLines:\n      - 64\n      - 65\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 45\n      - 47\n    note: hash match means clean — returns None\n  - promptLines:\n      - 66\n      - 69\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 49\n      - 60\n    note: Edited drift with actual_hash, current, and diff only when baseline exists\n  - promptLines:\n      - 71\n      - 76\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 67\n      - 74\n    note: public detect_gen_drift signature\n  - promptLines:\n      - 76\n      - 77\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 75\n      - 77\n    note: accumulator and walk of prompts in map order\n  - promptLines:\n      - 79\n      - 80\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 78\n      - 82\n    note: skips records outside module_scope\n  - promptLines:\n      - 81\n      - 82\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 83\n      - 85\n    note: skips record when target absent\n  - promptLines:\n      - 82\n      - 82\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 86\n      - 88\n    note: skips target when unattributed is exactly true\n  - promptLines:\n      - 83\n      - 84\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 90\n      - 95\n    note: classifies each target file in order, collecting drifted ones\n  - promptLines:\n      - 85\n      - 85\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 96\n      - 98\n    note: no drifted files means no ModuleDrift pushed\n  - promptLines:\n      - 87\n      - 88\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 100\n      - 103\n    note: prompt_file from prompt_paths, falling back to module name\n  - promptLines:\n      - 85\n      - 88\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 104\n      - 109\n    note: pushes ModuleDrift with module, prompt_file, target, files\n  - promptLines:\n      - 90\n      - 90\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 112\n      - 112\n    note: returns collected ModuleDrifts in map order\n  - promptLines:\n      - 8\n      - 9\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 226\n      - 235\n    note: \"conformance-style scenario: clean file not drifted\"\n  - promptLines:\n      - 63\n      - 69\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 237\n      - 269\n    note: \"scenario: edited file diffed against journal baseline\"\n  - promptLines:\n      - 68\n      - 69\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 271\n      - 285\n    note: \"scenario: no baseline means no diff\"\n  - promptLines:\n      - 60\n      - 62\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 287\n      - 303\n    note: \"scenario: deleted file reported Missing\"\n  - promptLines:\n      - 57\n      - 58\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 305\n      - 318\n    note: \"scenario: unrecorded path has no expected_hash\"\n  - promptLines:\n      - 82\n      - 82\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 320\n      - 354\n    note: \"scenarios: unattributed=true skipped, false walked\"\n  - promptLines:\n      - 81\n      - 82\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 356\n      - 369\n    note: \"scenario: other-target records skipped\"\n  - promptLines:\n      - 79\n      - 88\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 371\n      - 418\n    note: \"scenario: module_scope narrowing and prompt_paths lookup/fallback\"\n  - promptLines:\n      - 83\n      - 84\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 420\n      - 445\n    note: \"scenario: files classified in declared order\"\n  - promptLines:\n      - 12\n      - 14\n    file: driftdetect_io/src/lib.rs\n    lines:\n      - 447\n      - 457\n    note: \"scenario: I/O error propagated as message\"\n",
+  "mapl": [
+    {
+      "promptLines": [
+        8,
+        9
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Module declares no given/expect corpus, so the agent wrote its own unit tests instead.",
+      "reasoning": "The prompt says behavior is pinned by an external conformance suite (the drift scenarios) and that no given/expect corpus is declared. The agent nonetheless added 11 in-crate `#[cfg(test)]` tests plus a hand-rolled `TmpDir` helper and a `schemas_ordered_map` dev-dependency. That is extra surface the prompt neither asked for nor forbade — and `schemas_ordered_map` is a workspace crate not listed among the six modules this builds on.",
+      "suggestion": "State explicitly whether in-crate tests are wanted, and whether dev-dependencies on workspace crates outside the six listed modules are allowed."
+    },
+    {
+      "promptLines": [
+        82,
+        82
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"unattributed flag is exactly true\" — the phrasing implies a tri-state, but the type is never stated.",
+      "reasoning": "\"exactly `true`\" is unusual wording that only makes sense if the flag is `Option<bool>` (or similar) where absent and `Some(false)` both mean attributed. Line 47 calls it \"an `unattributed` flag\" with no type. The agent read the real type and wrote `target_record.unattributed == Some(true)`, adding a test asserting `Some(false)` is walked. Correct, but inferred from source, not the prompt.",
+      "suggestion": "Skip the record if the target record's `unattributed` is `Some(true)`; treat `None` and `Some(false)` as attributed."
+    },
+    {
+      "promptLines": [
+        57,
+        57
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "\"Resolve `file_path` against `root`\" left the resolution rule open; agent used `root.join(file_path)`.",
+      "reasoning": "The prompt does not say whether to canonicalize, reject absolute paths, or guard against `..` escaping `root`. The agent used a plain `Path::join`, which means an absolute `file_path` in the map silently replaces `root` entirely, and `../` components escape the target tree. Fine for trusted map data; worth pinning if the map is ever untrusted.",
+      "suggestion": "Resolve as `root.join(file_path)` with no canonicalization; map paths are trusted relative paths."
+    },
+    {
+      "promptLines": [
+        60,
+        62
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Existence check uses `Path::exists()`, so a permissions error on stat is reported as `Missing`, not an I/O error.",
+      "reasoning": "\"does not exist on disk\" was implemented as `!absolute.exists()`, which swallows every stat error (permission denied, broken symlink) into `false` and classifies the file as `Missing`. The prompt says I/O errors propagate (line 63) but only for the read step, so this reading is defensible — yet a permission-denied file is silently reported as deleted rather than erroring.",
+      "suggestion": "If the resolved path does not exist (treat any stat failure as not existing), the file is drifted with reason `Missing`."
+    },
+    {
+      "promptLines": [
+        63,
+        65
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Clean-file rule makes a file with no recorded hash always drift as `Edited`, which the prompt never states.",
+      "reasoning": "`expected_hash` is `Option<String>` (line 57–58) and cleanliness requires `expected_hash == Some(actual_hash)`. So a path listed in a target's `files` but absent from the map's `files` map can never be clean — it always reports `Edited` even if untouched. The agent implemented this literally and pinned it with a test, but the prompt never acknowledges the case, so it reads as a possibly-unintended consequence rather than a decision.",
+      "suggestion": "Say explicitly what happens when a file has no recorded hash — always `Edited`, or skipped as unrecorded."
+    },
+    {
+      "promptLines": [
+        12,
+        14
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "\"bare I/O error message\" implemented as `std::io::Error::to_string()`.",
+      "reasoning": "The prompt says the `String` is the bare I/O message and line 63 says \"its display string\", but does not say whether the failing path is included. The agent used `e.to_string()`, which yields e.g. `\"Is a directory (os error 21)\"` with no path — so the error does not identify which file failed. Confirmed by the test only asserting the message is non-empty.",
+      "suggestion": "Map I/O errors with `err.to_string()` — the bare message, with no path prefix."
+    },
+    {
+      "promptLines": [
+        76,
+        77
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Prompt-map keys are ignored; the module name comes only from the record's `module` field.",
+      "reasoning": "The prompt says to walk `prompts` in order and that `ModuleDrift.module` is \"the record's module\", but never says what the map's keys are or whether two records can share a module name. The agent discards the key (`for (_, record)`) and does not merge or dedupe records with the same module — two prompts for one module would produce two `ModuleDrift` entries.",
+      "suggestion": "State whether prompt-map keys matter and whether multiple prompt records may share one module name (and if so, whether their drifts merge)."
+    },
+    {
+      "promptLines": [
+        85,
+        88
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "A module whose target has zero files, or whose files are all clean, yields no `ModuleDrift` at all.",
+      "reasoning": "\"If any files drifted, push a `ModuleDrift`\" was implemented as `if files.is_empty() { continue }`, so clean modules are absent from the result rather than present with an empty `files` vec. This matches the prompt, but callers that expect one entry per walked module will see gaps — worth confirming the report layer relies on the omission."
+    }
+  ],
+  "maplContent": "module: driftdetect_io\ntarget: rust\nentries:\n  - promptLines:\n      - 8\n      - 9\n    kind: note\n    message: Module declares no given/expect corpus, so the agent wrote its own unit tests instead.\n    reasoning: The prompt says behavior is pinned by an external conformance suite (the drift scenarios) and that no given/expect corpus is declared. The agent nonetheless added 11 in-crate `#[cfg(test)]` tests plus a hand-rolled `TmpDir` helper and a `schemas_ordered_map` dev-dependency. That is extra surface the prompt neither asked for nor forbade — and `schemas_ordered_map` is a workspace crate not listed among the six modules this builds on.\n    suggestion: State explicitly whether in-crate tests are wanted, and whether dev-dependencies on workspace crates outside the six listed modules are allowed.\n  - promptLines:\n      - 82\n      - 82\n    kind: ambiguity\n    message: '\"unattributed flag is exactly true\" — the phrasing implies a tri-state, but the type is never stated.'\n    reasoning: '\"exactly `true`\" is unusual wording that only makes sense if the flag is `Option<bool>` (or similar) where absent and `Some(false)` both mean attributed. Line 47 calls it \"an `unattributed` flag\" with no type. The agent read the real type and wrote `target_record.unattributed == Some(true)`, adding a test asserting `Some(false)` is walked. Correct, but inferred from source, not the prompt.'\n    suggestion: Skip the record if the target record's `unattributed` is `Some(true)`; treat `None` and `Some(false)` as attributed.\n  - promptLines:\n      - 57\n      - 57\n    kind: assumption\n    message: '\"Resolve `file_path` against `root`\" left the resolution rule open; agent used `root.join(file_path)`.'\n    reasoning: The prompt does not say whether to canonicalize, reject absolute paths, or guard against `..` escaping `root`. The agent used a plain `Path::join`, which means an absolute `file_path` in the map silently replaces `root` entirely, and `../` components escape the target tree. Fine for trusted map data; worth pinning if the map is ever untrusted.\n    suggestion: Resolve as `root.join(file_path)` with no canonicalization; map paths are trusted relative paths.\n  - promptLines:\n      - 60\n      - 62\n    kind: assumption\n    message: Existence check uses `Path::exists()`, so a permissions error on stat is reported as `Missing`, not an I/O error.\n    reasoning: '\"does not exist on disk\" was implemented as `!absolute.exists()`, which swallows every stat error (permission denied, broken symlink) into `false` and classifies the file as `Missing`. The prompt says I/O errors propagate (line 63) but only for the read step, so this reading is defensible — yet a permission-denied file is silently reported as deleted rather than erroring.'\n    suggestion: If the resolved path does not exist (treat any stat failure as not existing), the file is drifted with reason `Missing`.\n  - promptLines:\n      - 63\n      - 65\n    kind: ambiguity\n    message: Clean-file rule makes a file with no recorded hash always drift as `Edited`, which the prompt never states.\n    reasoning: \"`expected_hash` is `Option<String>` (line 57–58) and cleanliness requires `expected_hash == Some(actual_hash)`. So a path listed in a target's `files` but absent from the map's `files` map can never be clean — it always reports `Edited` even if untouched. The agent implemented this literally and pinned it with a test, but the prompt never acknowledges the case, so it reads as a possibly-unintended consequence rather than a decision.\"\n    suggestion: Say explicitly what happens when a file has no recorded hash — always `Edited`, or skipped as unrecorded.\n  - promptLines:\n      - 12\n      - 14\n    kind: assumption\n    message: '\"bare I/O error message\" implemented as `std::io::Error::to_string()`.'\n    reasoning: The prompt says the `String` is the bare I/O message and line 63 says \"its display string\", but does not say whether the failing path is included. The agent used `e.to_string()`, which yields e.g. `\"Is a directory (os error 21)\"` with no path — so the error does not identify which file failed. Confirmed by the test only asserting the message is non-empty.\n    suggestion: Map I/O errors with `err.to_string()` — the bare message, with no path prefix.\n  - promptLines:\n      - 76\n      - 77\n    kind: assumption\n    message: Prompt-map keys are ignored; the module name comes only from the record's `module` field.\n    reasoning: The prompt says to walk `prompts` in order and that `ModuleDrift.module` is \"the record's module\", but never says what the map's keys are or whether two records can share a module name. The agent discards the key (`for (_, record)`) and does not merge or dedupe records with the same module — two prompts for one module would produce two `ModuleDrift` entries.\n    suggestion: State whether prompt-map keys matter and whether multiple prompt records may share one module name (and if so, whether their drifts merge).\n  - promptLines:\n      - 85\n      - 88\n    kind: note\n    message: A module whose target has zero files, or whose files are all clean, yields no `ModuleDrift` at all.\n    reasoning: '\"If any files drifted, push a `ModuleDrift`\" was implemented as `if files.is_empty() { continue }`, so clean modules are absent from the result rather than present with an empty `files` vec. This matches the prompt, but callers that expect one entry per walked module will see gaps — worth confirming the report layer relies on the omission.'\n",
+  "maplFile": "driftdetect_io.mapl",
+  "journal": [
+    {
+      "gen": 115,
+      "timestamp": "2026-07-24T19:44:04.263Z",
+      "mode": "full",
+      "promptHash": "8c24d1e0ef43a481399ff7bf482fcb15f5c38b64629e8a970fe574a04d991404",
+      "files": []
+    },
+    {
+      "gen": 116,
+      "timestamp": "2026-07-24T19:49:50.367Z",
+      "mode": "full",
+      "promptHash": "8c24d1e0ef43a481399ff7bf482fcb15f5c38b64629e8a970fe574a04d991404",
+      "files": [
+        {
+          "path": "driftdetect_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/driftdetect_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,16 @@\n+# GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n+[package]\n+name = \"driftdetect_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+drift = { path = \"../drift\" }\n+driftdetect_replay = { path = \"../driftdetect_replay\" }\n+hash = { path = \"../hash\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_map = { path = \"../schemas_map\" }\n+text_diff = { path = \"../text_diff\" }\n+\n+[dev-dependencies]\n+schemas_ordered_map = { path = \"../schemas_ordered_map\" }"
+        },
+        {
+          "path": "driftdetect_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/driftdetect_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,458 @@\n+// GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n+//! Generation-time drift detection: reading current files off disk.\n+//!\n+//! The I/O shell of the generation-drift detector. Walks the recorded module\n+//! map, reconstructs each attributed generated file's baseline from the\n+//! journal, reads the current file off disk, and reports every file that has\n+//! drifted — been edited or deleted — from what the prompt last generated.\n+//! The pure patch replay lives in `driftdetect_replay`; the report formatting\n+//! lives in `drift`.\n+\n+use std::collections::BTreeMap;\n+use std::path::Path;\n+\n+use drift::{DriftReason, DriftedFile, ModuleDrift};\n+use driftdetect_replay::reconstruct_file_content;\n+use schemas_journal::JournalEntry;\n+use schemas_map::NaplMap;\n+\n+/// Classify one attributed file, returning `None` when it matches its\n+/// recorded hash. I/O errors surface as their display string.\n+fn classify_file(\n+    root: &Path,\n+    file_path: &str,\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+) -> Result<Option<DriftedFile>, String> {\n+    let expected_hash = map.files.get(file_path).map(|record| record.hash.clone());\n+    let baseline = reconstruct_file_content(journal, file_path);\n+    let absolute = root.join(file_path);\n+\n+    if !absolute.exists() {\n+        return Ok(Some(DriftedFile {\n+            file: file_path.to_string(),\n+            reason: DriftReason::Missing,\n+            expected_hash,\n+            actual_hash: None,\n+            baseline,\n+            current: None,\n+            diff: None,\n+        }));\n+    }\n+\n+    let current = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n+    let actual_hash = hash::content_hash(&current);\n+    if expected_hash.as_deref() == Some(actual_hash.as_str()) {\n+        return Ok(None);\n+    }\n+\n+    let diff = baseline\n+        .as_ref()\n+        .map(|base| text_diff::unified_diff(base, &current));\n+    Ok(Some(DriftedFile {\n+        file: file_path.to_string(),\n+        reason: DriftReason::Edited,\n+        expected_hash,\n+        actual_hash: Some(actual_hash),\n+        baseline,\n+        current: Some(current),\n+        diff,\n+    }))\n+}\n+\n+/// Detect the drifted, attributed files of `target` across every module in\n+/// `map`, in map order. `module_scope` narrows the walk to one module;\n+/// `prompt_paths` supplies each module's prompt file, defaulting to the module\n+/// name.\n+pub fn detect_gen_drift(\n+    root: &Path,\n+    target: &str,\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+    module_scope: Option<&str>,\n+    prompt_paths: &BTreeMap<String, String>,\n+) -> Result<Vec<ModuleDrift>, String> {\n+    let mut drifts = Vec::new();\n+\n+    for (_, record) in map.prompts.iter() {\n+        if let Some(scope) = module_scope {\n+            if record.module != scope {\n+                continue;\n+            }\n+        }\n+        let Some(target_record) = record.targets.get(target) else {\n+            continue;\n+        };\n+        if target_record.unattributed == Some(true) {\n+            continue;\n+        }\n+\n+        let mut files = Vec::new();\n+        for file_path in &target_record.files {\n+            if let Some(drifted) = classify_file(root, file_path, map, journal)? {\n+                files.push(drifted);\n+            }\n+        }\n+        if files.is_empty() {\n+            continue;\n+        }\n+\n+        let prompt_file = prompt_paths\n+            .get(&record.module)\n+            .cloned()\n+            .unwrap_or_else(|| record.module.clone());\n+        drifts.push(ModuleDrift {\n+            module: record.module.clone(),\n+            prompt_file,\n+            target: target.to_string(),\n+            files,\n+        });\n+    }\n+\n+    Ok(drifts)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_journal::{JournalFile, JournalMode};\n+    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n+    use schemas_ordered_map::OrderedMap;\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::process;\n+\n+    /// A unique temporary directory for one test, removed on drop.\n+    struct TmpDir {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpDir {\n+        fn new(tag: &str) -> Self {\n+            let mut path = std::env::temp_dir();\n+            path.push(format!(\"driftdetect_io-{}-{}\", process::id(), tag));\n+            let _ = fs::remove_dir_all(&path);\n+            fs::create_dir_all(&path).unwrap();\n+            TmpDir { path }\n+        }\n+\n+        fn write(&self, rel: &str, content: &str) {\n+            let target = self.path.join(rel);\n+            if let Some(parent) = target.parent() {\n+                fs::create_dir_all(parent).unwrap();\n+            }\n+            fs::write(target, content).unwrap();\n+        }\n+    }\n+\n+    impl Drop for TmpDir {\n+        fn drop(&mut self) {\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    fn journal_entry(\n+        gen: i64,\n+        module: &str,\n+        path: &str,\n+        before: &str,\n+        after: &str,\n+    ) -> JournalEntry {\n+        JournalEntry {\n+            gen,\n+            timestamp: \"2024-01-01T00:00:00Z\".to_string(),\n+            module: module.to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Full,\n+            files: vec![JournalFile {\n+                path: path.to_string(),\n+                patch: text_diff::unified_diff(before, after),\n+                hash_before: None,\n+                hash_after: hash::content_hash(after),\n+            }],\n+        }\n+    }\n+\n+    fn target_record(files: &[&str], unattributed: Option<bool>) -> PromptTargetRecord {\n+        PromptTargetRecord {\n+            prompt_hash_at_gen: Some(\"ph\".to_string()),\n+            files: files.iter().map(|f| f.to_string()).collect(),\n+            unattributed,\n+        }\n+    }\n+\n+    fn prompt_record(module: &str, targets: &[(&str, PromptTargetRecord)]) -> PromptRecord {\n+        let mut map = OrderedMap::new();\n+        for (name, record) in targets {\n+            map.insert(name.to_string(), record.clone());\n+        }\n+        PromptRecord {\n+            module: module.to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            declared_targets: vec![\"rust\".to_string()],\n+            targets: map,\n+        }\n+    }\n+\n+    /// A map with one prompt, one `rust` target, and recorded hashes for the\n+    /// contents in `files` (path, content).\n+    fn map_with(module: &str, files: &[(&str, &str)]) -> NaplMap {\n+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();\n+        let mut prompts = OrderedMap::new();\n+        prompts.insert(\n+            format!(\"{module}.napl\"),\n+            prompt_record(module, &[(\"rust\", target_record(&paths, None))]),\n+        );\n+        let mut file_records = OrderedMap::new();\n+        for (path, content) in files {\n+            file_records.insert(\n+                path.to_string(),\n+                FileRecord {\n+                    target: \"rust\".to_string(),\n+                    hash: hash::content_hash(content),\n+                    prompts: vec![format!(\"{module}.napl\")],\n+                },\n+            );\n+        }\n+        NaplMap {\n+            version: 2,\n+            prompts,\n+            files: file_records,\n+        }\n+    }\n+\n+    #[test]\n+    fn clean_file_matching_recorded_hash_is_not_drifted() {\n+        let tmp = TmpDir::new(\"clean\");\n+        tmp.write(\"src/a.rs\", \"generated\\n\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn edited_file_reports_diff_against_journal_baseline() {\n+        let tmp = TmpDir::new(\"edited\");\n+        tmp.write(\"src/a.rs\", \"one\\ntwo edited\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"one\\ntwo\")]);\n+        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"one\\ntwo\")];\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n+\n+        assert_eq!(drifts.len(), 1);\n+        let module = &drifts[0];\n+        assert_eq!(module.module, \"alpha\");\n+        assert_eq!(module.target, \"rust\");\n+        // No prompt_paths entry: falls back to the module name.\n+        assert_eq!(module.prompt_file, \"alpha\");\n+\n+        assert_eq!(module.files.len(), 1);\n+        let file = &module.files[0];\n+        assert_eq!(file.file, \"src/a.rs\");\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.expected_hash, Some(hash::content_hash(\"one\\ntwo\")));\n+        assert_eq!(\n+            file.actual_hash,\n+            Some(hash::content_hash(\"one\\ntwo edited\"))\n+        );\n+        assert_eq!(file.baseline, Some(\"one\\ntwo\".to_string()));\n+        assert_eq!(file.current, Some(\"one\\ntwo edited\".to_string()));\n+        assert_eq!(\n+            file.diff,\n+            Some(text_diff::unified_diff(\"one\\ntwo\", \"one\\ntwo edited\"))\n+        );\n+    }\n+\n+    #[test]\n+    fn edited_file_without_journal_history_has_no_diff_or_baseline() {\n+        let tmp = TmpDir::new(\"nobaseline\");\n+        tmp.write(\"src/a.rs\", \"hand written\\n\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.baseline, None);\n+        assert_eq!(file.diff, None);\n+        assert_eq!(file.current, Some(\"hand written\\n\".to_string()));\n+    }\n+\n+    #[test]\n+    fn deleted_file_is_missing_with_baseline_but_no_current() {\n+        let tmp = TmpDir::new(\"missing\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\")]);\n+        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"generated\")];\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Missing);\n+        assert_eq!(file.expected_hash, Some(hash::content_hash(\"generated\")));\n+        assert_eq!(file.actual_hash, None);\n+        assert_eq!(file.baseline, Some(\"generated\".to_string()));\n+        assert_eq!(file.current, None);\n+        assert_eq!(file.diff, None);\n+    }\n+\n+    #[test]\n+    fn file_absent_from_the_files_map_has_no_expected_hash() {\n+        let tmp = TmpDir::new(\"unrecorded\");\n+        tmp.write(\"src/a.rs\", \"whatever\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.files.remove(\"src/a.rs\");\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.expected_hash, None);\n+    }\n+\n+    #[test]\n+    fn unattributed_targets_are_skipped() {\n+        let tmp = TmpDir::new(\"unattributed\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(true)))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn explicitly_attributed_targets_are_walked() {\n+        let tmp = TmpDir::new(\"attributed-false\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(false)))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert_eq!(drifts.len(), 1);\n+    }\n+\n+    #[test]\n+    fn records_without_the_requested_target_are_skipped() {\n+        let tmp = TmpDir::new(\"othertarget\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\"alpha\", &[(\"ts\", target_record(&[\"src/a.rs\"], None))]),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn module_scope_limits_the_walk_and_prompt_paths_name_the_prompt() {\n+        let tmp = TmpDir::new(\"scope\");\n+        tmp.write(\"src/a.rs\", \"edited a\\n\");\n+        tmp.write(\"src/b.rs\", \"edited b\\n\");\n+\n+        let mut prompts = OrderedMap::new();\n+        prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\"alpha\", &[(\"rust\", target_record(&[\"src/a.rs\"], None))]),\n+        );\n+        prompts.insert(\n+            \"beta.napl\".to_string(),\n+            prompt_record(\"beta\", &[(\"rust\", target_record(&[\"src/b.rs\"], None))]),\n+        );\n+        let mut files = OrderedMap::new();\n+        for (path, content) in [(\"src/a.rs\", \"gen a\\n\"), (\"src/b.rs\", \"gen b\\n\")] {\n+            files.insert(\n+                path.to_string(),\n+                FileRecord {\n+                    target: \"rust\".to_string(),\n+                    hash: hash::content_hash(content),\n+                    prompts: vec![],\n+                },\n+            );\n+        }\n+        let map = NaplMap {\n+            version: 2,\n+            prompts,\n+            files,\n+        };\n+\n+        let mut prompt_paths = BTreeMap::new();\n+        prompt_paths.insert(\"beta\".to_string(), \".napl/beta.napl\".to_string());\n+\n+        let all = detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &prompt_paths).unwrap();\n+        assert_eq!(\n+            all.iter().map(|d| d.module.as_str()).collect::<Vec<_>>(),\n+            vec![\"alpha\", \"beta\"]\n+        );\n+        assert_eq!(all[0].prompt_file, \"alpha\");\n+        assert_eq!(all[1].prompt_file, \".napl/beta.napl\");\n+\n+        let scoped =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], Some(\"beta\"), &prompt_paths).unwrap();\n+        assert_eq!(scoped.len(), 1);\n+        assert_eq!(scoped[0].module, \"beta\");\n+    }\n+\n+    #[test]\n+    fn files_are_classified_in_declared_order() {\n+        let tmp = TmpDir::new(\"order\");\n+        tmp.write(\"src/z.rs\", \"edited z\\n\");\n+        tmp.write(\"src/a.rs\", \"edited a\\n\");\n+\n+        let mut map = map_with(\"alpha\", &[(\"src/z.rs\", \"gen z\\n\"), (\"src/a.rs\", \"gen a\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/z.rs\", \"src/a.rs\"], None))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert_eq!(\n+            drifts[0]\n+                .files\n+                .iter()\n+                .map(|f| f.file.as_str())\n+                .collect::<Vec<_>>(),\n+            vec![\"src/z.rs\", \"src/a.rs\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn unreadable_file_propagates_the_io_error_message() {\n+        let tmp = TmpDir::new(\"ioerror\");\n+        // A directory where a file is expected: reading it fails.\n+        fs::create_dir_all(tmp.path.join(\"src/a.rs\")).unwrap();\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let error =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap_err();\n+        assert!(!error.is_empty());\n+    }\n+}"
+        }
+      ]
+    }
+  ],
+  "lock": [
+    {
+      "path": "driftdetect_io/Cargo.toml",
+      "hash": "29bccb504f7b157eb986410cd7c71e2f63a9c7b447a9021b9e55f4a77e76e129"
+    },
+    {
+      "path": "driftdetect_io/src/lib.rs",
+      "hash": "b8c890034e7879551f79b4d46cb7145f9b91b82cb44344f2a1459e34d273067d"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → driftdetect_io",
+    "files": {
+      "driftdetect_io.napl": "---\nmodule: driftdetect_io\ndeps: [drift, driftdetect_replay, hash, schemas_journal, schemas_map, text_diff]\ntargets: [rust]\ntests: []\n---\n# Generation-time drift detection: reading current files off disk\n\nThis module is the CLI's generation-drift detector: for a given target it walks the\nrecorded module map, reconstructs each attributed generated file's baseline from\nthe journal, reads the current file off disk, and reports every file that has\ndrifted (been edited or deleted) from what the prompt last generated. It is an\n**I/O shell**, not a pure module — it reads generated files to compare them — so it\ndeclares no given/expect corpus; its behavior is pinned by the conformance suite\n(the drift scenarios) and the report formatting lives elsewhere. The pure\njournal-patch replay lives in a separate crate and is not part of this module.\n\nThe function returns `Result<T, String>` where the `String` is the bare I/O error\nmessage; the CLI shell that wraps this module maps that string into its own error\ntype unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `driftdetect_io/`: `driftdetect_io/Cargo.toml`\n(package name `driftdetect_io`) and `driftdetect_io/src/lib.rs`. Touch nothing\noutside `driftdetect_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on six modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`drift`** (`../drift`): the drift report types. `DriftedFile` has public fields\n  `file: String`, `reason: DriftReason`, `expected_hash: Option<String>`,\n  `actual_hash: Option<String>`, `baseline: Option<String>`, `current:\n  Option<String>`, `diff: Option<String>`. `DriftReason` is an enum with variants\n  `Edited` and `Missing`. `ModuleDrift` has public fields `module: String`,\n  `prompt_file: String`, `target: String`, `files: Vec<DriftedFile>`. Construct\n  these directly.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a file's last-generated baseline content (`None`\n  when the journal has no history for that path).\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the\n  current file content for comparison against the recorded hash.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record (the replay input type).\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (values `PromptRecord`, each with a `module` name and an ordered\n  `targets` map of `PromptTargetRecord` carrying `files` and an `unattributed`\n  flag) and an ordered `files` map (values carrying a `hash` field). Look up keys\n  and iterate these maps through their public API.\n- **`text_diff`** (`../text_diff`): `unified_diff(before: &str, after: &str) ->\n  String` renders the drift diff between the baseline and the current content.\n\n## Classifying one file (internal)\n\nFor one `file_path` under `root`, decide whether it has drifted:\n\n- Resolve `file_path` against `root`. Record the file's `expected_hash` as the hash\n  stored for that path in the map's `files` map (an `Option<String>`), and its\n  `baseline` as `reconstruct_file_content(journal, file_path)`.\n- If the resolved path does **not** exist on disk, the file is drifted with reason\n  `Missing`: a `DriftedFile` with the `expected_hash` and `baseline` as above,\n  `actual_hash` `None`, `current` `None`, and `diff` `None`.\n- Otherwise read the current content off disk (propagating any I/O error as its\n  display string) and hash it as `actual_hash`. If the `expected_hash` equals\n  `Some(actual_hash)`, the file is clean (no drift). Otherwise it is drifted with\n  reason `Edited`: a `DriftedFile` with the `expected_hash`, `baseline`,\n  `actual_hash` as `Some(actual_hash)`, `current` as `Some(content)`, and `diff` as\n  the `unified_diff` of the baseline and the current content when a baseline exists\n  (`None` when there is no baseline).\n\n## `detect_gen_drift(root, target, map, journal, module_scope, prompt_paths)`\n\n`detect_gen_drift(root: &std::path::Path, target: &str, map: &NaplMap, journal:\n&[JournalEntry], module_scope: Option<&str>, prompt_paths:\n&std::collections::BTreeMap<String, String>) -> Result<Vec<ModuleDrift>, String>`:\ndetect the drifted, attributed files of `target` across every module. Walk the\nmap's `prompts` in order; for each prompt record:\n\n- If `module_scope` is `Some(scope)` and the record's module is not `scope`, skip\n  it.\n- Look up `target` in the record's `targets`; skip the record if the target is\n  absent. Skip it if that target record's `unattributed` flag is exactly `true`.\n- Classify each of that target record's `files` in order (per the rules above),\n  collecting the drifted ones.\n- If any files drifted, push a `ModuleDrift` for this module: its `module` is the\n  record's module, its `target` is `target`, its `files` are the drifted files, and\n  its `prompt_file` is the value for this module in `prompt_paths` when present,\n  falling back to the module name itself.\n\nReturn the collected `ModuleDrift`s in map order.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → driftdetect_io"
+      },
+      {
+        "type": "diff",
+        "path": "driftdetect_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,16 @@\n+# GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n+[package]\n+name = \"driftdetect_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+drift = { path = \"../drift\" }\n+driftdetect_replay = { path = \"../driftdetect_replay\" }\n+hash = { path = \"../hash\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_map = { path = \"../schemas_map\" }\n+text_diff = { path = \"../text_diff\" }\n+\n+[dev-dependencies]\n+schemas_ordered_map = { path = \"../schemas_ordered_map\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "driftdetect_io/Cargo.toml",
+        "content": "# GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n[package]\nname = \"driftdetect_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndrift = { path = \"../drift\" }\ndriftdetect_replay = { path = \"../driftdetect_replay\" }\nhash = { path = \"../hash\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_map = { path = \"../schemas_map\" }\ntext_diff = { path = \"../text_diff\" }\n\n[dev-dependencies]\nschemas_ordered_map = { path = \"../schemas_ordered_map\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "driftdetect_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,458 @@\n+// GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n+//! Generation-time drift detection: reading current files off disk.\n+//!\n+//! The I/O shell of the generation-drift detector. Walks the recorded module\n+//! map, reconstructs each attributed generated file's baseline from the\n+//! journal, reads the current file off disk, and reports every file that has\n+//! drifted — been edited or deleted — from what the prompt last generated.\n+//! The pure patch replay lives in `driftdetect_replay`; the report formatting\n+//! lives in `drift`.\n+\n+use std::collections::BTreeMap;\n+use std::path::Path;\n+\n+use drift::{DriftReason, DriftedFile, ModuleDrift};\n+use driftdetect_replay::reconstruct_file_content;\n+use schemas_journal::JournalEntry;\n+use schemas_map::NaplMap;\n+\n+/// Classify one attributed file, returning `None` when it matches its\n+/// recorded hash. I/O errors surface as their display string.\n+fn classify_file(\n+    root: &Path,\n+    file_path: &str,\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+) -> Result<Option<DriftedFile>, String> {\n+    let expected_hash = map.files.get(file_path).map(|record| record.hash.clone());\n+    let baseline = reconstruct_file_content(journal, file_path);\n+    let absolute = root.join(file_path);\n+\n+    if !absolute.exists() {\n+        return Ok(Some(DriftedFile {\n+            file: file_path.to_string(),\n+            reason: DriftReason::Missing,\n+            expected_hash,\n+            actual_hash: None,\n+            baseline,\n+            current: None,\n+            diff: None,\n+        }));\n+    }\n+\n+    let current = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n+    let actual_hash = hash::content_hash(&current);\n+    if expected_hash.as_deref() == Some(actual_hash.as_str()) {\n+        return Ok(None);\n+    }\n+\n+    let diff = baseline\n+        .as_ref()\n+        .map(|base| text_diff::unified_diff(base, &current));\n+    Ok(Some(DriftedFile {\n+        file: file_path.to_string(),\n+        reason: DriftReason::Edited,\n+        expected_hash,\n+        actual_hash: Some(actual_hash),\n+        baseline,\n+        current: Some(current),\n+        diff,\n+    }))\n+}\n+\n+/// Detect the drifted, attributed files of `target` across every module in\n+/// `map`, in map order. `module_scope` narrows the walk to one module;\n+/// `prompt_paths` supplies each module's prompt file, defaulting to the module\n+/// name.\n+pub fn detect_gen_drift(\n+    root: &Path,\n+    target: &str,\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+    module_scope: Option<&str>,\n+    prompt_paths: &BTreeMap<String, String>,\n+) -> Result<Vec<ModuleDrift>, String> {\n+    let mut drifts = Vec::new();\n+\n+    for (_, record) in map.prompts.iter() {\n+        if let Some(scope) = module_scope {\n+            if record.module != scope {\n+                continue;\n+            }\n+        }\n+        let Some(target_record) = record.targets.get(target) else {\n+            continue;\n+        };\n+        if target_record.unattributed == Some(true) {\n+            continue;\n+        }\n+\n+        let mut files = Vec::new();\n+        for file_path in &target_record.files {\n+            if let Some(drifted) = classify_file(root, file_path, map, journal)? {\n+                files.push(drifted);\n+            }\n+        }\n+        if files.is_empty() {\n+            continue;\n+        }\n+\n+        let prompt_file = prompt_paths\n+            .get(&record.module)\n+            .cloned()\n+            .unwrap_or_else(|| record.module.clone());\n+        drifts.push(ModuleDrift {\n+            module: record.module.clone(),\n+            prompt_file,\n+            target: target.to_string(),\n+            files,\n+        });\n+    }\n+\n+    Ok(drifts)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_journal::{JournalFile, JournalMode};\n+    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n+    use schemas_ordered_map::OrderedMap;\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::process;\n+\n+    /// A unique temporary directory for one test, removed on drop.\n+    struct TmpDir {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpDir {\n+        fn new(tag: &str) -> Self {\n+            let mut path = std::env::temp_dir();\n+            path.push(format!(\"driftdetect_io-{}-{}\", process::id(), tag));\n+            let _ = fs::remove_dir_all(&path);\n+            fs::create_dir_all(&path).unwrap();\n+            TmpDir { path }\n+        }\n+\n+        fn write(&self, rel: &str, content: &str) {\n+            let target = self.path.join(rel);\n+            if let Some(parent) = target.parent() {\n+                fs::create_dir_all(parent).unwrap();\n+            }\n+            fs::write(target, content).unwrap();\n+        }\n+    }\n+\n+    impl Drop for TmpDir {\n+        fn drop(&mut self) {\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    fn journal_entry(\n+        gen: i64,\n+        module: &str,\n+        path: &str,\n+        before: &str,\n+        after: &str,\n+    ) -> JournalEntry {\n+        JournalEntry {\n+            gen,\n+            timestamp: \"2024-01-01T00:00:00Z\".to_string(),\n+            module: module.to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Full,\n+            files: vec![JournalFile {\n+                path: path.to_string(),\n+                patch: text_diff::unified_diff(before, after),\n+                hash_before: None,\n+                hash_after: hash::content_hash(after),\n+            }],\n+        }\n+    }\n+\n+    fn target_record(files: &[&str], unattributed: Option<bool>) -> PromptTargetRecord {\n+        PromptTargetRecord {\n+            prompt_hash_at_gen: Some(\"ph\".to_string()),\n+            files: files.iter().map(|f| f.to_string()).collect(),\n+            unattributed,\n+        }\n+    }\n+\n+    fn prompt_record(module: &str, targets: &[(&str, PromptTargetRecord)]) -> PromptRecord {\n+        let mut map = OrderedMap::new();\n+        for (name, record) in targets {\n+            map.insert(name.to_string(), record.clone());\n+        }\n+        PromptRecord {\n+            module: module.to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            declared_targets: vec![\"rust\".to_string()],\n+            targets: map,\n+        }\n+    }\n+\n+    /// A map with one prompt, one `rust` target, and recorded hashes for the\n+    /// contents in `files` (path, content).\n+    fn map_with(module: &str, files: &[(&str, &str)]) -> NaplMap {\n+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();\n+        let mut prompts = OrderedMap::new();\n+        prompts.insert(\n+            format!(\"{module}.napl\"),\n+            prompt_record(module, &[(\"rust\", target_record(&paths, None))]),\n+        );\n+        let mut file_records = OrderedMap::new();\n+        for (path, content) in files {\n+            file_records.insert(\n+                path.to_string(),\n+                FileRecord {\n+                    target: \"rust\".to_string(),\n+                    hash: hash::content_hash(content),\n+                    prompts: vec![format!(\"{module}.napl\")],\n+                },\n+            );\n+        }\n+        NaplMap {\n+            version: 2,\n+            prompts,\n+            files: file_records,\n+        }\n+    }\n+\n+    #[test]\n+    fn clean_file_matching_recorded_hash_is_not_drifted() {\n+        let tmp = TmpDir::new(\"clean\");\n+        tmp.write(\"src/a.rs\", \"generated\\n\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn edited_file_reports_diff_against_journal_baseline() {\n+        let tmp = TmpDir::new(\"edited\");\n+        tmp.write(\"src/a.rs\", \"one\\ntwo edited\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"one\\ntwo\")]);\n+        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"one\\ntwo\")];\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n+\n+        assert_eq!(drifts.len(), 1);\n+        let module = &drifts[0];\n+        assert_eq!(module.module, \"alpha\");\n+        assert_eq!(module.target, \"rust\");\n+        // No prompt_paths entry: falls back to the module name.\n+        assert_eq!(module.prompt_file, \"alpha\");\n+\n+        assert_eq!(module.files.len(), 1);\n+        let file = &module.files[0];\n+        assert_eq!(file.file, \"src/a.rs\");\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.expected_hash, Some(hash::content_hash(\"one\\ntwo\")));\n+        assert_eq!(\n+            file.actual_hash,\n+            Some(hash::content_hash(\"one\\ntwo edited\"))\n+        );\n+        assert_eq!(file.baseline, Some(\"one\\ntwo\".to_string()));\n+        assert_eq!(file.current, Some(\"one\\ntwo edited\".to_string()));\n+        assert_eq!(\n+            file.diff,\n+            Some(text_diff::unified_diff(\"one\\ntwo\", \"one\\ntwo edited\"))\n+        );\n+    }\n+\n+    #[test]\n+    fn edited_file_without_journal_history_has_no_diff_or_baseline() {\n+        let tmp = TmpDir::new(\"nobaseline\");\n+        tmp.write(\"src/a.rs\", \"hand written\\n\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.baseline, None);\n+        assert_eq!(file.diff, None);\n+        assert_eq!(file.current, Some(\"hand written\\n\".to_string()));\n+    }\n+\n+    #[test]\n+    fn deleted_file_is_missing_with_baseline_but_no_current() {\n+        let tmp = TmpDir::new(\"missing\");\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\")]);\n+        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"generated\")];\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Missing);\n+        assert_eq!(file.expected_hash, Some(hash::content_hash(\"generated\")));\n+        assert_eq!(file.actual_hash, None);\n+        assert_eq!(file.baseline, Some(\"generated\".to_string()));\n+        assert_eq!(file.current, None);\n+        assert_eq!(file.diff, None);\n+    }\n+\n+    #[test]\n+    fn file_absent_from_the_files_map_has_no_expected_hash() {\n+        let tmp = TmpDir::new(\"unrecorded\");\n+        tmp.write(\"src/a.rs\", \"whatever\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.files.remove(\"src/a.rs\");\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+\n+        let file = &drifts[0].files[0];\n+        assert_eq!(file.reason, DriftReason::Edited);\n+        assert_eq!(file.expected_hash, None);\n+    }\n+\n+    #[test]\n+    fn unattributed_targets_are_skipped() {\n+        let tmp = TmpDir::new(\"unattributed\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(true)))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn explicitly_attributed_targets_are_walked() {\n+        let tmp = TmpDir::new(\"attributed-false\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(false)))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert_eq!(drifts.len(), 1);\n+    }\n+\n+    #[test]\n+    fn records_without_the_requested_target_are_skipped() {\n+        let tmp = TmpDir::new(\"othertarget\");\n+        tmp.write(\"src/a.rs\", \"edited\\n\");\n+        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\"alpha\", &[(\"ts\", target_record(&[\"src/a.rs\"], None))]),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert!(drifts.is_empty());\n+    }\n+\n+    #[test]\n+    fn module_scope_limits_the_walk_and_prompt_paths_name_the_prompt() {\n+        let tmp = TmpDir::new(\"scope\");\n+        tmp.write(\"src/a.rs\", \"edited a\\n\");\n+        tmp.write(\"src/b.rs\", \"edited b\\n\");\n+\n+        let mut prompts = OrderedMap::new();\n+        prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\"alpha\", &[(\"rust\", target_record(&[\"src/a.rs\"], None))]),\n+        );\n+        prompts.insert(\n+            \"beta.napl\".to_string(),\n+            prompt_record(\"beta\", &[(\"rust\", target_record(&[\"src/b.rs\"], None))]),\n+        );\n+        let mut files = OrderedMap::new();\n+        for (path, content) in [(\"src/a.rs\", \"gen a\\n\"), (\"src/b.rs\", \"gen b\\n\")] {\n+            files.insert(\n+                path.to_string(),\n+                FileRecord {\n+                    target: \"rust\".to_string(),\n+                    hash: hash::content_hash(content),\n+                    prompts: vec![],\n+                },\n+            );\n+        }\n+        let map = NaplMap {\n+            version: 2,\n+            prompts,\n+            files,\n+        };\n+\n+        let mut prompt_paths = BTreeMap::new();\n+        prompt_paths.insert(\"beta\".to_string(), \".napl/beta.napl\".to_string());\n+\n+        let all = detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &prompt_paths).unwrap();\n+        assert_eq!(\n+            all.iter().map(|d| d.module.as_str()).collect::<Vec<_>>(),\n+            vec![\"alpha\", \"beta\"]\n+        );\n+        assert_eq!(all[0].prompt_file, \"alpha\");\n+        assert_eq!(all[1].prompt_file, \".napl/beta.napl\");\n+\n+        let scoped =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], Some(\"beta\"), &prompt_paths).unwrap();\n+        assert_eq!(scoped.len(), 1);\n+        assert_eq!(scoped[0].module, \"beta\");\n+    }\n+\n+    #[test]\n+    fn files_are_classified_in_declared_order() {\n+        let tmp = TmpDir::new(\"order\");\n+        tmp.write(\"src/z.rs\", \"edited z\\n\");\n+        tmp.write(\"src/a.rs\", \"edited a\\n\");\n+\n+        let mut map = map_with(\"alpha\", &[(\"src/z.rs\", \"gen z\\n\"), (\"src/a.rs\", \"gen a\\n\")]);\n+        map.prompts.insert(\n+            \"alpha.napl\".to_string(),\n+            prompt_record(\n+                \"alpha\",\n+                &[(\"rust\", target_record(&[\"src/z.rs\", \"src/a.rs\"], None))],\n+            ),\n+        );\n+\n+        let drifts =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n+        assert_eq!(\n+            drifts[0]\n+                .files\n+                .iter()\n+                .map(|f| f.file.as_str())\n+                .collect::<Vec<_>>(),\n+            vec![\"src/z.rs\", \"src/a.rs\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn unreadable_file_propagates_the_io_error_message() {\n+        let tmp = TmpDir::new(\"ioerror\");\n+        // A directory where a file is expected: reading it fails.\n+        fs::create_dir_all(tmp.path.join(\"src/a.rs\")).unwrap();\n+        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n+\n+        let error =\n+            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap_err();\n+        assert!(!error.is_empty());\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "driftdetect_io/src/lib.rs",
+        "content": "// GENERATED BY NAPL from driftdetect_io.napl — edit the prompt, not this file\n//! Generation-time drift detection: reading current files off disk.\n//!\n//! The I/O shell of the generation-drift detector. Walks the recorded module\n//! map, reconstructs each attributed generated file's baseline from the\n//! journal, reads the current file off disk, and reports every file that has\n//! drifted — been edited or deleted — from what the prompt last generated.\n//! The pure patch replay lives in `driftdetect_replay`; the report formatting\n//! lives in `drift`.\n\nuse std::collections::BTreeMap;\nuse std::path::Path;\n\nuse drift::{DriftReason, DriftedFile, ModuleDrift};\nuse driftdetect_replay::reconstruct_file_content;\nuse schemas_journal::JournalEntry;\nuse schemas_map::NaplMap;\n\n/// Classify one attributed file, returning `None` when it matches its\n/// recorded hash. I/O errors surface as their display string.\nfn classify_file(\n    root: &Path,\n    file_path: &str,\n    map: &NaplMap,\n    journal: &[JournalEntry],\n) -> Result<Option<DriftedFile>, String> {\n    let expected_hash = map.files.get(file_path).map(|record| record.hash.clone());\n    let baseline = reconstruct_file_content(journal, file_path);\n    let absolute = root.join(file_path);\n\n    if !absolute.exists() {\n        return Ok(Some(DriftedFile {\n            file: file_path.to_string(),\n            reason: DriftReason::Missing,\n            expected_hash,\n            actual_hash: None,\n            baseline,\n            current: None,\n            diff: None,\n        }));\n    }\n\n    let current = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n    let actual_hash = hash::content_hash(&current);\n    if expected_hash.as_deref() == Some(actual_hash.as_str()) {\n        return Ok(None);\n    }\n\n    let diff = baseline\n        .as_ref()\n        .map(|base| text_diff::unified_diff(base, &current));\n    Ok(Some(DriftedFile {\n        file: file_path.to_string(),\n        reason: DriftReason::Edited,\n        expected_hash,\n        actual_hash: Some(actual_hash),\n        baseline,\n        current: Some(current),\n        diff,\n    }))\n}\n\n/// Detect the drifted, attributed files of `target` across every module in\n/// `map`, in map order. `module_scope` narrows the walk to one module;\n/// `prompt_paths` supplies each module's prompt file, defaulting to the module\n/// name.\npub fn detect_gen_drift(\n    root: &Path,\n    target: &str,\n    map: &NaplMap,\n    journal: &[JournalEntry],\n    module_scope: Option<&str>,\n    prompt_paths: &BTreeMap<String, String>,\n) -> Result<Vec<ModuleDrift>, String> {\n    let mut drifts = Vec::new();\n\n    for (_, record) in map.prompts.iter() {\n        if let Some(scope) = module_scope {\n            if record.module != scope {\n                continue;\n            }\n        }\n        let Some(target_record) = record.targets.get(target) else {\n            continue;\n        };\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n\n        let mut files = Vec::new();\n        for file_path in &target_record.files {\n            if let Some(drifted) = classify_file(root, file_path, map, journal)? {\n                files.push(drifted);\n            }\n        }\n        if files.is_empty() {\n            continue;\n        }\n\n        let prompt_file = prompt_paths\n            .get(&record.module)\n            .cloned()\n            .unwrap_or_else(|| record.module.clone());\n        drifts.push(ModuleDrift {\n            module: record.module.clone(),\n            prompt_file,\n            target: target.to_string(),\n            files,\n        });\n    }\n\n    Ok(drifts)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_journal::{JournalFile, JournalMode};\n    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n    use schemas_ordered_map::OrderedMap;\n    use std::fs;\n    use std::path::PathBuf;\n    use std::process;\n\n    /// A unique temporary directory for one test, removed on drop.\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> Self {\n            let mut path = std::env::temp_dir();\n            path.push(format!(\"driftdetect_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            if let Some(parent) = target.parent() {\n                fs::create_dir_all(parent).unwrap();\n            }\n            fs::write(target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    fn journal_entry(\n        gen: i64,\n        module: &str,\n        path: &str,\n        before: &str,\n        after: &str,\n    ) -> JournalEntry {\n        JournalEntry {\n            gen,\n            timestamp: \"2024-01-01T00:00:00Z\".to_string(),\n            module: module.to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Full,\n            files: vec![JournalFile {\n                path: path.to_string(),\n                patch: text_diff::unified_diff(before, after),\n                hash_before: None,\n                hash_after: hash::content_hash(after),\n            }],\n        }\n    }\n\n    fn target_record(files: &[&str], unattributed: Option<bool>) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(\"ph\".to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    fn prompt_record(module: &str, targets: &[(&str, PromptTargetRecord)]) -> PromptRecord {\n        let mut map = OrderedMap::new();\n        for (name, record) in targets {\n            map.insert(name.to_string(), record.clone());\n        }\n        PromptRecord {\n            module: module.to_string(),\n            prompt_hash: \"ph\".to_string(),\n            declared_targets: vec![\"rust\".to_string()],\n            targets: map,\n        }\n    }\n\n    /// A map with one prompt, one `rust` target, and recorded hashes for the\n    /// contents in `files` (path, content).\n    fn map_with(module: &str, files: &[(&str, &str)]) -> NaplMap {\n        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();\n        let mut prompts = OrderedMap::new();\n        prompts.insert(\n            format!(\"{module}.napl\"),\n            prompt_record(module, &[(\"rust\", target_record(&paths, None))]),\n        );\n        let mut file_records = OrderedMap::new();\n        for (path, content) in files {\n            file_records.insert(\n                path.to_string(),\n                FileRecord {\n                    target: \"rust\".to_string(),\n                    hash: hash::content_hash(content),\n                    prompts: vec![format!(\"{module}.napl\")],\n                },\n            );\n        }\n        NaplMap {\n            version: 2,\n            prompts,\n            files: file_records,\n        }\n    }\n\n    #[test]\n    fn clean_file_matching_recorded_hash_is_not_drifted() {\n        let tmp = TmpDir::new(\"clean\");\n        tmp.write(\"src/a.rs\", \"generated\\n\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn edited_file_reports_diff_against_journal_baseline() {\n        let tmp = TmpDir::new(\"edited\");\n        tmp.write(\"src/a.rs\", \"one\\ntwo edited\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"one\\ntwo\")]);\n        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"one\\ntwo\")];\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n\n        assert_eq!(drifts.len(), 1);\n        let module = &drifts[0];\n        assert_eq!(module.module, \"alpha\");\n        assert_eq!(module.target, \"rust\");\n        // No prompt_paths entry: falls back to the module name.\n        assert_eq!(module.prompt_file, \"alpha\");\n\n        assert_eq!(module.files.len(), 1);\n        let file = &module.files[0];\n        assert_eq!(file.file, \"src/a.rs\");\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.expected_hash, Some(hash::content_hash(\"one\\ntwo\")));\n        assert_eq!(\n            file.actual_hash,\n            Some(hash::content_hash(\"one\\ntwo edited\"))\n        );\n        assert_eq!(file.baseline, Some(\"one\\ntwo\".to_string()));\n        assert_eq!(file.current, Some(\"one\\ntwo edited\".to_string()));\n        assert_eq!(\n            file.diff,\n            Some(text_diff::unified_diff(\"one\\ntwo\", \"one\\ntwo edited\"))\n        );\n    }\n\n    #[test]\n    fn edited_file_without_journal_history_has_no_diff_or_baseline() {\n        let tmp = TmpDir::new(\"nobaseline\");\n        tmp.write(\"src/a.rs\", \"hand written\\n\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.baseline, None);\n        assert_eq!(file.diff, None);\n        assert_eq!(file.current, Some(\"hand written\\n\".to_string()));\n    }\n\n    #[test]\n    fn deleted_file_is_missing_with_baseline_but_no_current() {\n        let tmp = TmpDir::new(\"missing\");\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\")]);\n        let journal = vec![journal_entry(1, \"alpha\", \"src/a.rs\", \"\", \"generated\")];\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &journal, None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Missing);\n        assert_eq!(file.expected_hash, Some(hash::content_hash(\"generated\")));\n        assert_eq!(file.actual_hash, None);\n        assert_eq!(file.baseline, Some(\"generated\".to_string()));\n        assert_eq!(file.current, None);\n        assert_eq!(file.diff, None);\n    }\n\n    #[test]\n    fn file_absent_from_the_files_map_has_no_expected_hash() {\n        let tmp = TmpDir::new(\"unrecorded\");\n        tmp.write(\"src/a.rs\", \"whatever\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.files.remove(\"src/a.rs\");\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n\n        let file = &drifts[0].files[0];\n        assert_eq!(file.reason, DriftReason::Edited);\n        assert_eq!(file.expected_hash, None);\n    }\n\n    #[test]\n    fn unattributed_targets_are_skipped() {\n        let tmp = TmpDir::new(\"unattributed\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(true)))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn explicitly_attributed_targets_are_walked() {\n        let tmp = TmpDir::new(\"attributed-false\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/a.rs\"], Some(false)))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert_eq!(drifts.len(), 1);\n    }\n\n    #[test]\n    fn records_without_the_requested_target_are_skipped() {\n        let tmp = TmpDir::new(\"othertarget\");\n        tmp.write(\"src/a.rs\", \"edited\\n\");\n        let mut map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\"alpha\", &[(\"ts\", target_record(&[\"src/a.rs\"], None))]),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert!(drifts.is_empty());\n    }\n\n    #[test]\n    fn module_scope_limits_the_walk_and_prompt_paths_name_the_prompt() {\n        let tmp = TmpDir::new(\"scope\");\n        tmp.write(\"src/a.rs\", \"edited a\\n\");\n        tmp.write(\"src/b.rs\", \"edited b\\n\");\n\n        let mut prompts = OrderedMap::new();\n        prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\"alpha\", &[(\"rust\", target_record(&[\"src/a.rs\"], None))]),\n        );\n        prompts.insert(\n            \"beta.napl\".to_string(),\n            prompt_record(\"beta\", &[(\"rust\", target_record(&[\"src/b.rs\"], None))]),\n        );\n        let mut files = OrderedMap::new();\n        for (path, content) in [(\"src/a.rs\", \"gen a\\n\"), (\"src/b.rs\", \"gen b\\n\")] {\n            files.insert(\n                path.to_string(),\n                FileRecord {\n                    target: \"rust\".to_string(),\n                    hash: hash::content_hash(content),\n                    prompts: vec![],\n                },\n            );\n        }\n        let map = NaplMap {\n            version: 2,\n            prompts,\n            files,\n        };\n\n        let mut prompt_paths = BTreeMap::new();\n        prompt_paths.insert(\"beta\".to_string(), \".napl/beta.napl\".to_string());\n\n        let all = detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &prompt_paths).unwrap();\n        assert_eq!(\n            all.iter().map(|d| d.module.as_str()).collect::<Vec<_>>(),\n            vec![\"alpha\", \"beta\"]\n        );\n        assert_eq!(all[0].prompt_file, \"alpha\");\n        assert_eq!(all[1].prompt_file, \".napl/beta.napl\");\n\n        let scoped =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], Some(\"beta\"), &prompt_paths).unwrap();\n        assert_eq!(scoped.len(), 1);\n        assert_eq!(scoped[0].module, \"beta\");\n    }\n\n    #[test]\n    fn files_are_classified_in_declared_order() {\n        let tmp = TmpDir::new(\"order\");\n        tmp.write(\"src/z.rs\", \"edited z\\n\");\n        tmp.write(\"src/a.rs\", \"edited a\\n\");\n\n        let mut map = map_with(\"alpha\", &[(\"src/z.rs\", \"gen z\\n\"), (\"src/a.rs\", \"gen a\\n\")]);\n        map.prompts.insert(\n            \"alpha.napl\".to_string(),\n            prompt_record(\n                \"alpha\",\n                &[(\"rust\", target_record(&[\"src/z.rs\", \"src/a.rs\"], None))],\n            ),\n        );\n\n        let drifts =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap();\n        assert_eq!(\n            drifts[0]\n                .files\n                .iter()\n                .map(|f| f.file.as_str())\n                .collect::<Vec<_>>(),\n            vec![\"src/z.rs\", \"src/a.rs\"]\n        );\n    }\n\n    #[test]\n    fn unreadable_file_propagates_the_io_error_message() {\n        let tmp = TmpDir::new(\"ioerror\");\n        // A directory where a file is expected: reading it fails.\n        fs::create_dir_all(tmp.path.join(\"src/a.rs\")).unwrap();\n        let map = map_with(\"alpha\", &[(\"src/a.rs\", \"generated\\n\")]);\n\n        let error =\n            detect_gen_drift(&tmp.path, \"rust\", &map, &[], None, &BTreeMap::new()).unwrap_err();\n        assert!(!error.is_empty());\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "driftdetect_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              3,
+              7
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              2,
+              9
+            ],
+            "note": "module doc restating the detector's role and delegated concerns"
+          },
+          {
+            "promptLines": [
+              12,
+              14
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              26,
+              26
+            ],
+            "note": "Result with bare String I/O error message"
+          },
+          {
+            "promptLines": [
+              30,
+              36
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "imports DriftReason, DriftedFile, ModuleDrift from drift crate"
+          },
+          {
+            "promptLines": [
+              37,
+              40
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              15,
+              15
+            ],
+            "note": "imports reconstruct_file_content from driftdetect_replay"
+          },
+          {
+            "promptLines": [
+              37,
+              40
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "replays journal to rebuild baseline content"
+          },
+          {
+            "promptLines": [
+              41,
+              42
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              44,
+              44
+            ],
+            "note": "hashes current content via hash::content_hash"
+          },
+          {
+            "promptLines": [
+              43,
+              44
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "imports JournalEntry as replay input type"
+          },
+          {
+            "promptLines": [
+              45,
+              49
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports NaplMap module map type"
+          },
+          {
+            "promptLines": [
+              45,
+              49
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              77,
+              77
+            ],
+            "note": "iterates the ordered prompts map through its public API"
+          },
+          {
+            "promptLines": [
+              46,
+              48
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              83,
+              85
+            ],
+            "note": "looks up target in the record's ordered targets map"
+          },
+          {
+            "promptLines": [
+              50,
+              51
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              49,
+              51
+            ],
+            "note": "renders unified diff of baseline vs current"
+          },
+          {
+            "promptLines": [
+              55,
+              56
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              21,
+              26
+            ],
+            "note": "internal classify_file signature over root/file_path/map/journal"
+          },
+          {
+            "promptLines": [
+              57,
+              57
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              29,
+              29
+            ],
+            "note": "resolves file_path against root"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              27,
+              27
+            ],
+            "note": "expected_hash from the map's files map as Option<String>"
+          },
+          {
+            "promptLines": [
+              59,
+              59
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "baseline via reconstruct_file_content"
+          },
+          {
+            "promptLines": [
+              60,
+              62
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              31,
+              41
+            ],
+            "note": "nonexistent path yields Missing drift with no actual_hash/current/diff"
+          },
+          {
+            "promptLines": [
+              63,
+              64
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              43,
+              44
+            ],
+            "note": "reads current content, mapping I/O error to display string; hashes it"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              45,
+              47
+            ],
+            "note": "hash match means clean — returns None"
+          },
+          {
+            "promptLines": [
+              66,
+              69
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              49,
+              60
+            ],
+            "note": "Edited drift with actual_hash, current, and diff only when baseline exists"
+          },
+          {
+            "promptLines": [
+              71,
+              76
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              67,
+              74
+            ],
+            "note": "public detect_gen_drift signature"
+          },
+          {
+            "promptLines": [
+              76,
+              77
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              75,
+              77
+            ],
+            "note": "accumulator and walk of prompts in map order"
+          },
+          {
+            "promptLines": [
+              79,
+              80
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              78,
+              82
+            ],
+            "note": "skips records outside module_scope"
+          },
+          {
+            "promptLines": [
+              81,
+              82
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              83,
+              85
+            ],
+            "note": "skips record when target absent"
+          },
+          {
+            "promptLines": [
+              82,
+              82
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              86,
+              88
+            ],
+            "note": "skips target when unattributed is exactly true"
+          },
+          {
+            "promptLines": [
+              83,
+              84
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              90,
+              95
+            ],
+            "note": "classifies each target file in order, collecting drifted ones"
+          },
+          {
+            "promptLines": [
+              85,
+              85
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              96,
+              98
+            ],
+            "note": "no drifted files means no ModuleDrift pushed"
+          },
+          {
+            "promptLines": [
+              87,
+              88
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              100,
+              103
+            ],
+            "note": "prompt_file from prompt_paths, falling back to module name"
+          },
+          {
+            "promptLines": [
+              85,
+              88
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              104,
+              109
+            ],
+            "note": "pushes ModuleDrift with module, prompt_file, target, files"
+          },
+          {
+            "promptLines": [
+              90,
+              90
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              112,
+              112
+            ],
+            "note": "returns collected ModuleDrifts in map order"
+          },
+          {
+            "promptLines": [
+              8,
+              9
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              226,
+              235
+            ],
+            "note": "conformance-style scenario: clean file not drifted"
+          },
+          {
+            "promptLines": [
+              63,
+              69
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              237,
+              269
+            ],
+            "note": "scenario: edited file diffed against journal baseline"
+          },
+          {
+            "promptLines": [
+              68,
+              69
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              271,
+              285
+            ],
+            "note": "scenario: no baseline means no diff"
+          },
+          {
+            "promptLines": [
+              60,
+              62
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              287,
+              303
+            ],
+            "note": "scenario: deleted file reported Missing"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              305,
+              318
+            ],
+            "note": "scenario: unrecorded path has no expected_hash"
+          },
+          {
+            "promptLines": [
+              82,
+              82
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              320,
+              354
+            ],
+            "note": "scenarios: unattributed=true skipped, false walked"
+          },
+          {
+            "promptLines": [
+              81,
+              82
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              356,
+              369
+            ],
+            "note": "scenario: other-target records skipped"
+          },
+          {
+            "promptLines": [
+              79,
+              88
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              371,
+              418
+            ],
+            "note": "scenario: module_scope narrowing and prompt_paths lookup/fallback"
+          },
+          {
+            "promptLines": [
+              83,
+              84
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              420,
+              445
+            ],
+            "note": "scenario: files classified in declared order"
+          },
+          {
+            "promptLines": [
+              12,
+              14
+            ],
+            "file": "driftdetect_io/src/lib.rs",
+            "lines": [
+              447,
+              457
+            ],
+            "note": "scenario: I/O error propagated as message"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            8,
+            9
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Module declares no given/expect corpus, so the agent wrote its own unit tests instead.",
+          "reasoning": "The prompt says behavior is pinned by an external conformance suite (the drift scenarios) and that no given/expect corpus is declared. The agent nonetheless added 11 in-crate `#[cfg(test)]` tests plus a hand-rolled `TmpDir` helper and a `schemas_ordered_map` dev-dependency. That is extra surface the prompt neither asked for nor forbade — and `schemas_ordered_map` is a workspace crate not listed among the six modules this builds on.",
+          "suggestion": "State explicitly whether in-crate tests are wanted, and whether dev-dependencies on workspace crates outside the six listed modules are allowed."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            82,
+            82
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"unattributed flag is exactly true\" — the phrasing implies a tri-state, but the type is never stated.",
+          "reasoning": "\"exactly `true`\" is unusual wording that only makes sense if the flag is `Option<bool>` (or similar) where absent and `Some(false)` both mean attributed. Line 47 calls it \"an `unattributed` flag\" with no type. The agent read the real type and wrote `target_record.unattributed == Some(true)`, adding a test asserting `Some(false)` is walked. Correct, but inferred from source, not the prompt.",
+          "suggestion": "Skip the record if the target record's `unattributed` is `Some(true)`; treat `None` and `Some(false)` as attributed."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            57,
+            57
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "\"Resolve `file_path` against `root`\" left the resolution rule open; agent used `root.join(file_path)`.",
+          "reasoning": "The prompt does not say whether to canonicalize, reject absolute paths, or guard against `..` escaping `root`. The agent used a plain `Path::join`, which means an absolute `file_path` in the map silently replaces `root` entirely, and `../` components escape the target tree. Fine for trusted map data; worth pinning if the map is ever untrusted.",
+          "suggestion": "Resolve as `root.join(file_path)` with no canonicalization; map paths are trusted relative paths."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            60,
+            62
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Existence check uses `Path::exists()`, so a permissions error on stat is reported as `Missing`, not an I/O error.",
+          "reasoning": "\"does not exist on disk\" was implemented as `!absolute.exists()`, which swallows every stat error (permission denied, broken symlink) into `false` and classifies the file as `Missing`. The prompt says I/O errors propagate (line 63) but only for the read step, so this reading is defensible — yet a permission-denied file is silently reported as deleted rather than erroring.",
+          "suggestion": "If the resolved path does not exist (treat any stat failure as not existing), the file is drifted with reason `Missing`."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            63,
+            65
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Clean-file rule makes a file with no recorded hash always drift as `Edited`, which the prompt never states.",
+          "reasoning": "`expected_hash` is `Option<String>` (line 57–58) and cleanliness requires `expected_hash == Some(actual_hash)`. So a path listed in a target's `files` but absent from the map's `files` map can never be clean — it always reports `Edited` even if untouched. The agent implemented this literally and pinned it with a test, but the prompt never acknowledges the case, so it reads as a possibly-unintended consequence rather than a decision.",
+          "suggestion": "Say explicitly what happens when a file has no recorded hash — always `Edited`, or skipped as unrecorded."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            12,
+            14
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "\"bare I/O error message\" implemented as `std::io::Error::to_string()`.",
+          "reasoning": "The prompt says the `String` is the bare I/O message and line 63 says \"its display string\", but does not say whether the failing path is included. The agent used `e.to_string()`, which yields e.g. `\"Is a directory (os error 21)\"` with no path — so the error does not identify which file failed. Confirmed by the test only asserting the message is non-empty.",
+          "suggestion": "Map I/O errors with `err.to_string()` — the bare message, with no path prefix."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            76,
+            77
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Prompt-map keys are ignored; the module name comes only from the record's `module` field.",
+          "reasoning": "The prompt says to walk `prompts` in order and that `ModuleDrift.module` is \"the record's module\", but never says what the map's keys are or whether two records can share a module name. The agent discards the key (`for (_, record)`) and does not merge or dedupe records with the same module — two prompts for one module would produce two `ModuleDrift` entries.",
+          "suggestion": "State whether prompt-map keys matter and whether multiple prompt records may share one module name (and if so, whether their drifts merge)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "driftdetect_io.mapl",
+        "entry": {
+          "promptLines": [
+            85,
+            88
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "A module whose target has zero files, or whose files are all clean, yields no `ModuleDrift` at all.",
+          "reasoning": "\"If any files drifted, push a `ModuleDrift`\" was implemented as `if files.is_empty() { continue }`, so clean modules are absent from the result rather than present with an empty `files` vec. This matches the prompt, but callers that expect one entry per walked module will see gaps — worth confirming the report layer relies on the omission."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "driftdetect_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "driftdetect_io/Cargo.toml",
+            "hash": "29bccb504f7b157eb986410cd7c71e2f63a9c7b447a9021b9e55f4a77e76e129"
+          },
+          {
+            "path": "driftdetect_io/src/lib.rs",
+            "hash": "b8c890034e7879551f79b4d46cb7145f9b91b82cb44344f2a1459e34d273067d"
+          }
+        ]
+      }
+    ]
+  }
+}

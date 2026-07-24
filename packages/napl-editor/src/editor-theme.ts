@@ -1,14 +1,14 @@
-import { githubDarkInit, githubLightInit } from '@uiw/codemirror-theme-github';
-import type { Extension } from '@codemirror/state';
+import {githubDarkInit, githubLightInit} from '@uiw/codemirror-theme-github'
+import type {Extension} from '@codemirror/state'
 
-export type EditorTheme = 'light' | 'dark';
+export type EditorTheme = 'light' | 'dark'
 
 const sharedSettings = {
   background: 'transparent',
   gutterBackground: 'transparent',
   gutterBorder: 'transparent',
   fontFamily: 'inherit',
-} as const;
+} as const
 
 export const naplDarkTheme: Extension = githubDarkInit({
   settings: {
@@ -21,7 +21,7 @@ export const naplDarkTheme: Extension = githubDarkInit({
     selectionMatch: 'var(--napl-selection)',
     lineHighlight: 'var(--napl-active-line)',
   },
-});
+})
 
 export const naplLightTheme: Extension = githubLightInit({
   settings: {
@@ -34,7 +34,7 @@ export const naplLightTheme: Extension = githubLightInit({
     selectionMatch: 'var(--napl-selection)',
     lineHighlight: 'var(--napl-active-line)',
   },
-});
+})
 
 export const resolveEditorTheme = (theme: EditorTheme): Extension =>
-  theme === 'light' ? naplLightTheme : naplDarkTheme;
+  theme === 'light' ? naplLightTheme : naplDarkTheme

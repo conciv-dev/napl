@@ -15,9 +15,7 @@ afterAll(async () => {
 const openSelfhost = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/selfhost`, {waitUntil: 'domcontentloaded'})
   await expect.poll(() => page.getByTestId('showcase-detail').count(), {timeout: 30_000}).toBe(1)
-  await expect
-    .poll(() => page.getByTestId('module-name').textContent(), {timeout: 30_000})
-    .not.toBe('')
+  await expect.poll(() => page.getByTestId('module-name').textContent(), {timeout: 30_000}).not.toBe('')
 }
 
 describe('/selfhost workbench interactions', () => {
@@ -37,14 +35,9 @@ describe('/selfhost workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSelfhost(page)
     await page.getByTestId('tree-file-gen_prompt_diff').click()
+    await expect.poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000}).toBe('gen_prompt_diff')
     await expect
-      .poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000})
-      .toBe('gen_prompt_diff')
-    await expect
-      .poll(
-        () => page.getByTestId('prompt-pane').locator('.cm-content').textContent(),
-        {timeout: 15_000},
-      )
+      .poll(() => page.getByTestId('prompt-pane').locator('.cm-content').textContent(), {timeout: 15_000})
       .toContain('gen_prompt_diff')
     await page.close()
   })
@@ -73,17 +66,12 @@ describe('/selfhost workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSelfhost(page)
     await page.getByTestId('tree-file-gen_prompt_diff').click()
-    await expect
-      .poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000})
-      .toBe('gen_prompt_diff')
+    await expect.poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000}).toBe('gen_prompt_diff')
     const replay = page.getByTestId('replay-gen')
     await expect.poll(() => replay.isEnabled(), {timeout: 15_000}).toBe(true)
     await replay.click()
     await expect
-      .poll(
-        () => page.getByTestId('generated-pane').locator('.cm-content').textContent(),
-        {timeout: 20_000},
-      )
+      .poll(() => page.getByTestId('generated-pane').locator('.cm-content').textContent(), {timeout: 20_000})
       .toContain('compute_prompt_diff')
     await page.close()
   })
@@ -92,10 +80,7 @@ describe('/selfhost workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSelfhost(page)
     await page.getByTestId('tree-file-gen_prompt_diff').click()
-    const genLine = page
-      .getByTestId('generated-pane')
-      .locator('.cm-line', {hasText: 'compute_prompt_diff'})
-      .first()
+    const genLine = page.getByTestId('generated-pane').locator('.cm-line', {hasText: 'compute_prompt_diff'}).first()
     await expect.poll(() => genLine.count(), {timeout: 15_000}).toBeGreaterThan(0)
     await genLine.hover()
     const card = page.locator('.cm-napl-card')
@@ -129,17 +114,15 @@ describe('/selfhost workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSelfhost(page)
     await page.getByTestId('tree-file-body_lines').click()
-    await expect
-      .poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000})
-      .toBe('body_lines')
-    const maplTab = page.locator('button').filter({hasText: /\.mapl$/}).first()
+    await expect.poll(() => page.getByTestId('module-name').textContent(), {timeout: 15_000}).toBe('body_lines')
+    const maplTab = page
+      .locator('button')
+      .filter({hasText: /\.mapl$/})
+      .first()
     await expect.poll(() => maplTab.count(), {timeout: 15_000}).toBeGreaterThan(0)
     await maplTab.click()
     await expect
-      .poll(
-        () => page.getByTestId('generated-pane').locator('.cm-content').textContent(),
-        {timeout: 15_000},
-      )
+      .poll(() => page.getByTestId('generated-pane').locator('.cm-content').textContent(), {timeout: 15_000})
       .toContain('kind')
     const content = await page.getByTestId('generated-pane').locator('.cm-content').textContent()
     expect(content).toContain('entries')
@@ -150,10 +133,7 @@ describe('/selfhost workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSelfhost(page)
     await page.getByTestId('tree-file-gen_prompt_diff').click()
-    const genLine = page
-      .getByTestId('generated-pane')
-      .locator('.cm-line', {hasText: 'compute_prompt_diff'})
-      .first()
+    const genLine = page.getByTestId('generated-pane').locator('.cm-line', {hasText: 'compute_prompt_diff'}).first()
     await expect.poll(() => genLine.count(), {timeout: 15_000}).toBeGreaterThan(0)
     await genLine.hover()
     const card = page.locator('.cm-napl-card')
@@ -179,9 +159,7 @@ describe('/selfhost workbench interactions', () => {
     await openSelfhost(page)
     await page.getByTestId('tree-file-gen_prompt_diff').click()
     const genPane = page.getByTestId('generated-pane')
-    const genLine = genPane
-      .locator('.cm-line', {hasText: 'compute_prompt_diff'})
-      .first()
+    const genLine = genPane.locator('.cm-line', {hasText: 'compute_prompt_diff'}).first()
     await expect.poll(() => genLine.count(), {timeout: 15_000}).toBeGreaterThan(0)
     await genLine.hover()
     const card = page.locator('.cm-napl-card')

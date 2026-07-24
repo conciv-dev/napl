@@ -8,9 +8,9 @@
   "prompt": {
     "file": "schemas_map.napl",
     "path": "schemas/schemas_map.napl",
-    "content": "---\nmodule: schemas_map\ndeps: [schemas_ordered_map]\ntargets: [rust]\ntests:\n  - name: an empty map is version 2 with no prompts\n    given: { call: empty_map }\n    expect: { version: 2, prompts: 0 }\n  - name: a written map round-trips through parse with a trailing newline\n    given: { seeded: true }\n    expect: { ends_with_newline: true, reparses_equal: true }\n  - name: corrupt json is rejected\n    given: { json: \"{ not json\" }\n    expect: { accepts: false }\n  - name: a sparse prompt record applies defaults\n    given: { json: \"{version:2, prompts:{'a.napl':{module:m, promptHash:h}}}\" }\n    expect: { declaredTargets: 0, targets: 0 }\n  - name: membership, declared targets and files resolve for a seeded module\n    given: { seeded: true, module: greeting }\n    expect: { has_module: true, declaredTargets: [typescript], files: 2 }\n  - name: a file attributed by two prompts records both\n    given: { seeded_plus_extra_prompt_same_file: true }\n    expect: { prompts: [\"examples/extra.napl\", \"examples/greeting.napl\"] }\n  - name: re-attributing a prompt to fewer files drops the orphaned file\n    given: { reattribute_greeting_to_one_file: true }\n    expect: { orphan_removed: true, remaining_files: [\".napl/src/typescript/greeting.ts\"] }\n  - name: is-prompt-gen-stale covers hash, target, missing and force cases\n    given: { seeded: true }\n    expect: { same_hash: false, changed_hash: true, other_target: true, no_record: true, forced: true }\n  - name: marking a target unattributed detaches its files and is stale\n    given: { unattribute_greeting: true }\n    expect: { unattributed: true, promptHashAtGen: null, files_detached: true, stale: true }\n  - name: a later attribution clears the unattributed flag\n    given: { unattribute_then_reattribute: true }\n    expect: { unattributed: null, promptHashAtGen: \"p2\" }\n---\n# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `schemas_ordered_map` crate by path — it lives at `../schemas_ordered_map`)\nand use its `OrderedMap<V>` for every ordered-map field below. Do **not**\nreimplement an ordered map here, and do not depend on any hand-written crate —\ndepend only on the generated sibling `schemas_ordered_map` member crate. This\nsibling path dependency is part of the same workspace, not an external crates.io\ndependency, so add it even though the general guidance is to avoid outside\ndependencies.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n"
+    "content": "---\nmodule: schemas_map\ndeps: [schemas_ordered_map]\ntargets: [rust]\ntests:\n  - name: an empty map is version 2 with no prompts\n    given: { call: empty_map }\n    expect: { version: 2, prompts: 0 }\n  - name: a written map round-trips through parse with a trailing newline\n    given: { seeded: true }\n    expect: { ends_with_newline: true, reparses_equal: true }\n  - name: corrupt json is rejected\n    given: { json: \"{ not json\" }\n    expect: { accepts: false }\n  - name: a sparse prompt record applies defaults\n    given: { json: \"{version:2, prompts:{'a.napl':{module:m, promptHash:h}}}\" }\n    expect: { declaredTargets: 0, targets: 0 }\n  - name: membership, declared targets and files resolve for a seeded module\n    given: { seeded: true, module: greeting }\n    expect: { has_module: true, declaredTargets: [typescript], files: 2 }\n  - name: a file attributed by two prompts records both\n    given: { seeded_plus_extra_prompt_same_file: true }\n    expect: { prompts: [\"examples/extra.napl\", \"examples/greeting.napl\"] }\n  - name: re-attributing a prompt to fewer files drops the orphaned file\n    given: { reattribute_greeting_to_one_file: true }\n    expect: { orphan_removed: true, remaining_files: [\".napl/src/typescript/greeting.ts\"] }\n  - name: is-prompt-gen-stale covers hash, target, missing and force cases\n    given: { seeded: true }\n    expect: { same_hash: false, changed_hash: true, other_target: true, no_record: true, forced: true }\n  - name: marking a target unattributed detaches its files and is stale\n    given: { unattribute_greeting: true }\n    expect: { unattributed: true, promptHashAtGen: null, files_detached: true, stale: true }\n  - name: a later attribution clears the unattributed flag\n    given: { unattribute_then_reattribute: true }\n    expect: { unattributed: null, promptHashAtGen: \"p2\" }\n---\n# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nUse that generated sibling crate's `OrderedMap<V>` for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n"
   },
-  "promptAtGen": "# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `schemas_ordered_map` crate by path — it lives at `../schemas_ordered_map`)\nand use its `OrderedMap<V>` for every ordered-map field below. Do **not**\nreimplement an ordered map here, and do not depend on any hand-written crate —\ndepend only on the generated sibling `schemas_ordered_map` member crate. This\nsibling path dependency is part of the same workspace, not an external crates.io\ndependency, so add it even though the general guidance is to avoid outside\ndependencies.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n",
+  "promptAtGen": "# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nUse that generated sibling crate's `OrderedMap<V>` for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n",
   "summary": "The NAPL map v2 schema and its pure query/mutation helpers",
   "files": [
     {
@@ -34,87 +34,99 @@
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
-        3,
+        4,
         4
       ],
-      "note": "imports serde and ordered map"
+      "note": "brings in serde derive"
     },
     {
       "promptLines": [
         24,
-        28
+        24
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         3,
         3
       ],
-      "note": "uses OrderedMap from sibling crate"
+      "note": "imports OrderedMap from sibling crate"
     },
     {
       "promptLines": [
-        44,
-        50
+        34,
+        35
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         10,
-        18
+        10
       ],
-      "note": "PromptTargetRecord struct with serde attrs"
+      "note": "derives serde, Eq, Clone on PromptTargetRecord"
     },
     {
       "promptLines": [
-        46,
-        47
+        37,
+        38
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        11,
+        11
+      ],
+      "note": "PromptTargetRecord struct"
+    },
+    {
+      "promptLines": [
+        39,
+        40
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         12,
         13
       ],
-      "note": "promptHashAtGen rename, default, skip when None"
+      "note": "promptHashAtGen renamed, skip-if-none, default"
     },
     {
       "promptLines": [
-        48,
-        48
+        41,
+        41
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         14,
         15
       ],
-      "note": "files default empty"
+      "note": "files defaults to empty"
     },
     {
       "promptLines": [
-        49,
-        50
+        42,
+        43
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         16,
         17
       ],
-      "note": "unattributed skip when None, default None"
+      "note": "unattributed skip-if-none, default none"
     },
     {
       "promptLines": [
-        51,
-        56
+        44,
+        44
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         20,
-        29
+        21
       ],
-      "note": "PromptRecord struct"
+      "note": "PromptRecord struct with derives"
     },
     {
       "promptLines": [
-        52,
-        52
+        45,
+        45
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -125,8 +137,8 @@
     },
     {
       "promptLines": [
-        53,
-        53
+        46,
+        46
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -137,8 +149,8 @@
     },
     {
       "promptLines": [
-        54,
-        55
+        47,
+        48
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -149,32 +161,56 @@
     },
     {
       "promptLines": [
-        56,
-        56
+        49,
+        49
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         27,
         28
       ],
-      "note": "targets ordered map default empty"
+      "note": "targets OrderedMap default empty"
     },
     {
       "promptLines": [
-        57,
-        60
+        50,
+        50
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         31,
-        37
+        32
       ],
-      "note": "FileRecord struct"
+      "note": "FileRecord struct with derives"
     },
     {
       "promptLines": [
-        60,
-        60
+        51,
+        51
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        33,
+        33
+      ],
+      "note": "target field"
+    },
+    {
+      "promptLines": [
+        52,
+        52
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        34,
+        34
+      ],
+      "note": "hash field"
+    },
+    {
+      "promptLines": [
+        53,
+        53
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -185,20 +221,32 @@
     },
     {
       "promptLines": [
-        61,
-        64
+        54,
+        54
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         39,
-        47
+        40
       ],
-      "note": "NaplMap struct"
+      "note": "NaplMap struct with derives"
     },
     {
       "promptLines": [
-        62,
-        62
+        55,
+        55
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        41,
+        42
+      ],
+      "note": "version default 2"
+    },
+    {
+      "promptLines": [
+        55,
+        55
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -209,75 +257,87 @@
     },
     {
       "promptLines": [
-        62,
-        62
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        41,
-        42
-      ],
-      "note": "version defaults to 2"
-    },
-    {
-      "promptLines": [
-        63,
-        63
+        56,
+        56
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         43,
         44
       ],
-      "note": "prompts default empty"
+      "note": "prompts OrderedMap default empty"
     },
     {
       "promptLines": [
-        64,
-        64
+        57,
+        57
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         45,
         46
       ],
-      "note": "files default empty"
+      "note": "files OrderedMap default empty"
     },
     {
       "promptLines": [
-        68,
-        68
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        49,
-        53
-      ],
-      "note": "ModuleFile plain struct"
-    },
-    {
-      "promptLines": [
-        69,
-        69
+        59,
+        61
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         55,
         59
       ],
-      "note": "FileInput plain struct"
+      "note": "ModuleFile plain struct"
     },
     {
       "promptLines": [
-        70,
-        72
+        62,
+        62
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         61,
         69
       ],
-      "note": "AttributionInput struct"
+      "note": "FileInput plain struct"
+    },
+    {
+      "promptLines": [
+        63,
+        65
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        61,
+        69
+      ],
+      "note": "AttributionInput plain struct"
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        71,
+        79
+      ],
+      "note": "UnattributedInput plain struct"
+    },
+    {
+      "promptLines": [
+        72,
+        72
+      ],
+      "file": "schemas_map/src/lib.rs",
+      "lines": [
+        81,
+        87
+      ],
+      "note": "empty_map version 2 empty"
     },
     {
       "promptLines": [
@@ -286,63 +346,27 @@
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
-        71,
-        79
-      ],
-      "note": "UnattributedInput struct"
-    },
-    {
-      "promptLines": [
-        79,
-        79
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        81,
-        87
-      ],
-      "note": "empty_map builds version 2 empty"
-    },
-    {
-      "promptLines": [
-        80,
-        82
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
         89,
         95
       ],
-      "note": "parse_map deserialize and version check"
+      "note": "parse_map, version check, error"
     },
     {
       "promptLines": [
-        81,
-        81
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        91,
-        93
-      ],
-      "note": "unsupported map version error"
-    },
-    {
-      "promptLines": [
-        83,
-        84
+        76,
+        77
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         97,
         101
       ],
-      "note": "map_to_json pretty print plus newline"
+      "note": "map_to_json pretty + trailing newline"
     },
     {
       "promptLines": [
-        88,
-        89
+        81,
+        82
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -353,8 +377,8 @@
     },
     {
       "promptLines": [
-        90,
-        90
+        83,
+        83
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -365,8 +389,8 @@
     },
     {
       "promptLines": [
-        91,
-        93
+        84,
+        86
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -377,20 +401,20 @@
     },
     {
       "promptLines": [
-        94,
-        97
+        87,
+        90
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         130,
         151
       ],
-      "note": "files_for_module dedup by target+path"
+      "note": "files_for_module dedup by (target,path)"
     },
     {
       "promptLines": [
-        98,
-        102
+        91,
+        95
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -401,116 +425,32 @@
     },
     {
       "promptLines": [
-        99,
-        99
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        159,
-        164
-      ],
-      "note": "force or absent record stale"
-    },
-    {
-      "promptLines": [
-        100,
-        100
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        165,
-        167
-      ],
-      "note": "missing target sub-record stale"
-    },
-    {
-      "promptLines": [
-        101,
-        101
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        168,
-        170
-      ],
-      "note": "unattributed true stale"
-    },
-    {
-      "promptLines": [
-        101,
-        102
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        171,
-        174
-      ],
-      "note": "hash absent or differs stale"
-    },
-    {
-      "promptLines": [
-        131,
-        135
+        124,
+        128
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         177,
         185
       ],
-      "note": "detach_file removes rel, drops empty entry"
+      "note": "detach_file removes rel, drops empty file"
     },
     {
       "promptLines": [
-        108,
-        121
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        187,
-        247
-      ],
-      "note": "record_attribution full body"
-    },
-    {
-      "promptLines": [
-        110,
-        111
+        103,
+        106
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         188,
-        192
-      ],
-      "note": "existing targets clone"
-    },
-    {
-      "promptLines": [
-        111,
-        112
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        194,
-        197
-      ],
-      "note": "prior_files of target"
-    },
-    {
-      "promptLines": [
-        112,
-        113
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        199,
         205
       ],
-      "note": "detach prior files not in new set"
+      "note": "existing targets, prior files, detach removed"
     },
     {
       "promptLines": [
-        114,
-        116
+        107,
+        109
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
@@ -521,112 +461,89 @@
     },
     {
       "promptLines": [
-        116,
-        117
+        109,
+        110
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         216,
         224
       ],
-      "note": "store prompt record"
+      "note": "store prompt record under rel"
     },
     {
       "promptLines": [
-        118,
-        121
+        111,
+        114
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         226,
         246
       ],
-      "note": "ensure FileRecord per file, append rel once"
+      "note": "ensure FileRecord, append prompt once"
     },
     {
       "promptLines": [
-        123,
-        129
+        118,
+        119
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
-        249,
-        283
-      ],
-      "note": "record_unattributed full body"
-    },
-    {
-      "promptLines": [
-        125,
-        126
-      ],
-      "file": "schemas_map/src/lib.rs",
-      "lines": [
-        256,
+        250,
         263
       ],
       "note": "detach every prior file"
     },
     {
       "promptLines": [
-        127,
-        128
+        120,
+        121
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         265,
         272
       ],
-      "note": "sub-record unattributed true"
+      "note": "set unattributed sub-record"
     },
     {
       "promptLines": [
-        128,
-        128
+        121,
+        122
       ],
       "file": "schemas_map/src/lib.rs",
       "lines": [
         274,
         282
       ],
-      "note": "store prompt record"
+      "note": "store prompt record, no FileRecord"
     }
   ],
-  "attributionYaml": "module: schemas_map\ntarget: rust\nentries:\n  - promptLines:\n      - 7\n      - 7\n    file: schemas_map/src/lib.rs\n    lines:\n      - 3\n      - 4\n    note: imports serde and ordered map\n  - promptLines:\n      - 24\n      - 28\n    file: schemas_map/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: uses OrderedMap from sibling crate\n  - promptLines:\n      - 44\n      - 50\n    file: schemas_map/src/lib.rs\n    lines:\n      - 10\n      - 18\n    note: PromptTargetRecord struct with serde attrs\n  - promptLines:\n      - 46\n      - 47\n    file: schemas_map/src/lib.rs\n    lines:\n      - 12\n      - 13\n    note: promptHashAtGen rename, default, skip when None\n  - promptLines:\n      - 48\n      - 48\n    file: schemas_map/src/lib.rs\n    lines:\n      - 14\n      - 15\n    note: files default empty\n  - promptLines:\n      - 49\n      - 50\n    file: schemas_map/src/lib.rs\n    lines:\n      - 16\n      - 17\n    note: unattributed skip when None, default None\n  - promptLines:\n      - 51\n      - 56\n    file: schemas_map/src/lib.rs\n    lines:\n      - 20\n      - 29\n    note: PromptRecord struct\n  - promptLines:\n      - 52\n      - 52\n    file: schemas_map/src/lib.rs\n    lines:\n      - 22\n      - 22\n    note: module field\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_map/src/lib.rs\n    lines:\n      - 23\n      - 24\n    note: prompt_hash renamed promptHash\n  - promptLines:\n      - 54\n      - 55\n    file: schemas_map/src/lib.rs\n    lines:\n      - 25\n      - 26\n    note: declared_targets renamed, default empty\n  - promptLines:\n      - 56\n      - 56\n    file: schemas_map/src/lib.rs\n    lines:\n      - 27\n      - 28\n    note: targets ordered map default empty\n  - promptLines:\n      - 57\n      - 60\n    file: schemas_map/src/lib.rs\n    lines:\n      - 31\n      - 37\n    note: FileRecord struct\n  - promptLines:\n      - 60\n      - 60\n    file: schemas_map/src/lib.rs\n    lines:\n      - 35\n      - 36\n    note: prompts default empty\n  - promptLines:\n      - 61\n      - 64\n    file: schemas_map/src/lib.rs\n    lines:\n      - 39\n      - 47\n    note: NaplMap struct\n  - promptLines:\n      - 62\n      - 62\n    file: schemas_map/src/lib.rs\n    lines:\n      - 6\n      - 8\n    note: default_version returns 2\n  - promptLines:\n      - 62\n      - 62\n    file: schemas_map/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: version defaults to 2\n  - promptLines:\n      - 63\n      - 63\n    file: schemas_map/src/lib.rs\n    lines:\n      - 43\n      - 44\n    note: prompts default empty\n  - promptLines:\n      - 64\n      - 64\n    file: schemas_map/src/lib.rs\n    lines:\n      - 45\n      - 46\n    note: files default empty\n  - promptLines:\n      - 68\n      - 68\n    file: schemas_map/src/lib.rs\n    lines:\n      - 49\n      - 53\n    note: ModuleFile plain struct\n  - promptLines:\n      - 69\n      - 69\n    file: schemas_map/src/lib.rs\n    lines:\n      - 55\n      - 59\n    note: FileInput plain struct\n  - promptLines:\n      - 70\n      - 72\n    file: schemas_map/src/lib.rs\n    lines:\n      - 61\n      - 69\n    note: AttributionInput struct\n  - promptLines:\n      - 73\n      - 75\n    file: schemas_map/src/lib.rs\n    lines:\n      - 71\n      - 79\n    note: UnattributedInput struct\n  - promptLines:\n      - 79\n      - 79\n    file: schemas_map/src/lib.rs\n    lines:\n      - 81\n      - 87\n    note: empty_map builds version 2 empty\n  - promptLines:\n      - 80\n      - 82\n    file: schemas_map/src/lib.rs\n    lines:\n      - 89\n      - 95\n    note: parse_map deserialize and version check\n  - promptLines:\n      - 81\n      - 81\n    file: schemas_map/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: unsupported map version error\n  - promptLines:\n      - 83\n      - 84\n    file: schemas_map/src/lib.rs\n    lines:\n      - 97\n      - 101\n    note: map_to_json pretty print plus newline\n  - promptLines:\n      - 88\n      - 89\n    file: schemas_map/src/lib.rs\n    lines:\n      - 103\n      - 109\n    note: prompts_for_module filters by module\n  - promptLines:\n      - 90\n      - 90\n    file: schemas_map/src/lib.rs\n    lines:\n      - 111\n      - 113\n    note: has_module any match\n  - promptLines:\n      - 91\n      - 93\n    file: schemas_map/src/lib.rs\n    lines:\n      - 115\n      - 128\n    note: declared_targets_for_module dedup first-seen\n  - promptLines:\n      - 94\n      - 97\n    file: schemas_map/src/lib.rs\n    lines:\n      - 130\n      - 151\n    note: files_for_module dedup by target+path\n  - promptLines:\n      - 98\n      - 102\n    file: schemas_map/src/lib.rs\n    lines:\n      - 153\n      - 175\n    note: is_prompt_gen_stale all cases\n  - promptLines:\n      - 99\n      - 99\n    file: schemas_map/src/lib.rs\n    lines:\n      - 159\n      - 164\n    note: force or absent record stale\n  - promptLines:\n      - 100\n      - 100\n    file: schemas_map/src/lib.rs\n    lines:\n      - 165\n      - 167\n    note: missing target sub-record stale\n  - promptLines:\n      - 101\n      - 101\n    file: schemas_map/src/lib.rs\n    lines:\n      - 168\n      - 170\n    note: unattributed true stale\n  - promptLines:\n      - 101\n      - 102\n    file: schemas_map/src/lib.rs\n    lines:\n      - 171\n      - 174\n    note: hash absent or differs stale\n  - promptLines:\n      - 131\n      - 135\n    file: schemas_map/src/lib.rs\n    lines:\n      - 177\n      - 185\n    note: detach_file removes rel, drops empty entry\n  - promptLines:\n      - 108\n      - 121\n    file: schemas_map/src/lib.rs\n    lines:\n      - 187\n      - 247\n    note: record_attribution full body\n  - promptLines:\n      - 110\n      - 111\n    file: schemas_map/src/lib.rs\n    lines:\n      - 188\n      - 192\n    note: existing targets clone\n  - promptLines:\n      - 111\n      - 112\n    file: schemas_map/src/lib.rs\n    lines:\n      - 194\n      - 197\n    note: prior_files of target\n  - promptLines:\n      - 112\n      - 113\n    file: schemas_map/src/lib.rs\n    lines:\n      - 199\n      - 205\n    note: detach prior files not in new set\n  - promptLines:\n      - 114\n      - 116\n    file: schemas_map/src/lib.rs\n    lines:\n      - 207\n      - 214\n    note: set target sub-record\n  - promptLines:\n      - 116\n      - 117\n    file: schemas_map/src/lib.rs\n    lines:\n      - 216\n      - 224\n    note: store prompt record\n  - promptLines:\n      - 118\n      - 121\n    file: schemas_map/src/lib.rs\n    lines:\n      - 226\n      - 246\n    note: ensure FileRecord per file, append rel once\n  - promptLines:\n      - 123\n      - 129\n    file: schemas_map/src/lib.rs\n    lines:\n      - 249\n      - 283\n    note: record_unattributed full body\n  - promptLines:\n      - 125\n      - 126\n    file: schemas_map/src/lib.rs\n    lines:\n      - 256\n      - 263\n    note: detach every prior file\n  - promptLines:\n      - 127\n      - 128\n    file: schemas_map/src/lib.rs\n    lines:\n      - 265\n      - 272\n    note: sub-record unattributed true\n  - promptLines:\n      - 128\n      - 128\n    file: schemas_map/src/lib.rs\n    lines:\n      - 274\n      - 282\n    note: store prompt record\n",
+  "attributionYaml": "module: schemas_map\ntarget: rust\nentries:\n  - promptLines:\n      - 7\n      - 7\n    file: schemas_map/src/lib.rs\n    lines:\n      - 4\n      - 4\n    note: brings in serde derive\n  - promptLines:\n      - 24\n      - 24\n    file: schemas_map/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: imports OrderedMap from sibling crate\n  - promptLines:\n      - 34\n      - 35\n    file: schemas_map/src/lib.rs\n    lines:\n      - 10\n      - 10\n    note: derives serde, Eq, Clone on PromptTargetRecord\n  - promptLines:\n      - 37\n      - 38\n    file: schemas_map/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: PromptTargetRecord struct\n  - promptLines:\n      - 39\n      - 40\n    file: schemas_map/src/lib.rs\n    lines:\n      - 12\n      - 13\n    note: promptHashAtGen renamed, skip-if-none, default\n  - promptLines:\n      - 41\n      - 41\n    file: schemas_map/src/lib.rs\n    lines:\n      - 14\n      - 15\n    note: files defaults to empty\n  - promptLines:\n      - 42\n      - 43\n    file: schemas_map/src/lib.rs\n    lines:\n      - 16\n      - 17\n    note: unattributed skip-if-none, default none\n  - promptLines:\n      - 44\n      - 44\n    file: schemas_map/src/lib.rs\n    lines:\n      - 20\n      - 21\n    note: PromptRecord struct with derives\n  - promptLines:\n      - 45\n      - 45\n    file: schemas_map/src/lib.rs\n    lines:\n      - 22\n      - 22\n    note: module field\n  - promptLines:\n      - 46\n      - 46\n    file: schemas_map/src/lib.rs\n    lines:\n      - 23\n      - 24\n    note: prompt_hash renamed promptHash\n  - promptLines:\n      - 47\n      - 48\n    file: schemas_map/src/lib.rs\n    lines:\n      - 25\n      - 26\n    note: declared_targets renamed, default empty\n  - promptLines:\n      - 49\n      - 49\n    file: schemas_map/src/lib.rs\n    lines:\n      - 27\n      - 28\n    note: targets OrderedMap default empty\n  - promptLines:\n      - 50\n      - 50\n    file: schemas_map/src/lib.rs\n    lines:\n      - 31\n      - 32\n    note: FileRecord struct with derives\n  - promptLines:\n      - 51\n      - 51\n    file: schemas_map/src/lib.rs\n    lines:\n      - 33\n      - 33\n    note: target field\n  - promptLines:\n      - 52\n      - 52\n    file: schemas_map/src/lib.rs\n    lines:\n      - 34\n      - 34\n    note: hash field\n  - promptLines:\n      - 53\n      - 53\n    file: schemas_map/src/lib.rs\n    lines:\n      - 35\n      - 36\n    note: prompts default empty\n  - promptLines:\n      - 54\n      - 54\n    file: schemas_map/src/lib.rs\n    lines:\n      - 39\n      - 40\n    note: NaplMap struct with derives\n  - promptLines:\n      - 55\n      - 55\n    file: schemas_map/src/lib.rs\n    lines:\n      - 41\n      - 42\n    note: version default 2\n  - promptLines:\n      - 55\n      - 55\n    file: schemas_map/src/lib.rs\n    lines:\n      - 6\n      - 8\n    note: default_version returns 2\n  - promptLines:\n      - 56\n      - 56\n    file: schemas_map/src/lib.rs\n    lines:\n      - 43\n      - 44\n    note: prompts OrderedMap default empty\n  - promptLines:\n      - 57\n      - 57\n    file: schemas_map/src/lib.rs\n    lines:\n      - 45\n      - 46\n    note: files OrderedMap default empty\n  - promptLines:\n      - 59\n      - 61\n    file: schemas_map/src/lib.rs\n    lines:\n      - 55\n      - 59\n    note: ModuleFile plain struct\n  - promptLines:\n      - 62\n      - 62\n    file: schemas_map/src/lib.rs\n    lines:\n      - 61\n      - 69\n    note: FileInput plain struct\n  - promptLines:\n      - 63\n      - 65\n    file: schemas_map/src/lib.rs\n    lines:\n      - 61\n      - 69\n    note: AttributionInput plain struct\n  - promptLines:\n      - 66\n      - 68\n    file: schemas_map/src/lib.rs\n    lines:\n      - 71\n      - 79\n    note: UnattributedInput plain struct\n  - promptLines:\n      - 72\n      - 72\n    file: schemas_map/src/lib.rs\n    lines:\n      - 81\n      - 87\n    note: empty_map version 2 empty\n  - promptLines:\n      - 73\n      - 75\n    file: schemas_map/src/lib.rs\n    lines:\n      - 89\n      - 95\n    note: parse_map, version check, error\n  - promptLines:\n      - 76\n      - 77\n    file: schemas_map/src/lib.rs\n    lines:\n      - 97\n      - 101\n    note: map_to_json pretty + trailing newline\n  - promptLines:\n      - 81\n      - 82\n    file: schemas_map/src/lib.rs\n    lines:\n      - 103\n      - 109\n    note: prompts_for_module filters by module\n  - promptLines:\n      - 83\n      - 83\n    file: schemas_map/src/lib.rs\n    lines:\n      - 111\n      - 113\n    note: has_module any match\n  - promptLines:\n      - 84\n      - 86\n    file: schemas_map/src/lib.rs\n    lines:\n      - 115\n      - 128\n    note: declared_targets_for_module dedup first-seen\n  - promptLines:\n      - 87\n      - 90\n    file: schemas_map/src/lib.rs\n    lines:\n      - 130\n      - 151\n    note: files_for_module dedup by (target,path)\n  - promptLines:\n      - 91\n      - 95\n    file: schemas_map/src/lib.rs\n    lines:\n      - 153\n      - 175\n    note: is_prompt_gen_stale all cases\n  - promptLines:\n      - 124\n      - 128\n    file: schemas_map/src/lib.rs\n    lines:\n      - 177\n      - 185\n    note: detach_file removes rel, drops empty file\n  - promptLines:\n      - 103\n      - 106\n    file: schemas_map/src/lib.rs\n    lines:\n      - 188\n      - 205\n    note: existing targets, prior files, detach removed\n  - promptLines:\n      - 107\n      - 109\n    file: schemas_map/src/lib.rs\n    lines:\n      - 207\n      - 214\n    note: set target sub-record\n  - promptLines:\n      - 109\n      - 110\n    file: schemas_map/src/lib.rs\n    lines:\n      - 216\n      - 224\n    note: store prompt record under rel\n  - promptLines:\n      - 111\n      - 114\n    file: schemas_map/src/lib.rs\n    lines:\n      - 226\n      - 246\n    note: ensure FileRecord, append prompt once\n  - promptLines:\n      - 118\n      - 119\n    file: schemas_map/src/lib.rs\n    lines:\n      - 250\n      - 263\n    note: detach every prior file\n  - promptLines:\n      - 120\n      - 121\n    file: schemas_map/src/lib.rs\n    lines:\n      - 265\n      - 272\n    note: set unattributed sub-record\n  - promptLines:\n      - 121\n      - 122\n    file: schemas_map/src/lib.rs\n    lines:\n      - 274\n      - 282\n    note: store prompt record, no FileRecord\n",
   "mapl": [
     {
       "promptLines": [
-        1,
-        142
+        30,
+        30
       ],
       "kind": "no-op",
       "severity": "warning",
-      "message": "Module already matched the prompt; agent made no changes.",
-      "reasoning": "The changes were \"NO CHANGES\". Agent reports the schemas_map crate already exists and conforms to the current prompt — all 15 tests pass and `cargo test -p schemas_map` is green. The prompt describes an existing module state rather than requesting a delta, so nothing needed editing. This is expected when the prompt is re-compiled against source that already satisfies it."
+      "message": "New sentence restates an already-satisfied ordered-map constraint; no source change needed.",
+      "reasoning": "Line 30 tightens the prose (\"Use that generated sibling crate's OrderedMap<V> for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate\") but describes exactly what the existing code already does. lib.rs imports schemas_ordered_map::OrderedMap and uses it for all three ordered-map fields (PromptRecord.targets, NaplMap.prompts, NaplMap.files); no local OrderedMap type exists; Cargo.toml depends only on serde, serde_json, and the generated sibling crate. A minimal correct realization is zero edits. Agent verified cargo test -p schemas_map green (15 passed)."
     },
     {
       "promptLines": [
-        80,
-        82
-      ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "parse_map return error type left as `_`; concrete error type unspecified.",
-      "reasoning": "Signature is `Result<NaplMap, _>`. Prompt distinguishes two failure modes (\"unsupported map version\" validation error vs. corrupt-JSON deserialization error) but never names the error type unifying them. Existing code already picked one (no change needed here), but the prompt itself does not pin the type — a re-implementer would have to guess (e.g. a custom enum, Box<dyn Error>, serde_json::Error, String).",
-      "suggestion": "Specify the error type explicitly, e.g. \"returns Result<NaplMap, ParseMapError> where ParseMapError has variants for unsupported-version and JSON-decode failures.\""
-    },
-    {
-      "promptLines": [
-        98,
-        102
+        23,
+        24
       ],
       "kind": "note",
       "severity": "info",
-      "message": "is_prompt_gen_stale takes Option<&PromptRecord> rather than (map, rel).",
-      "reasoning": "Unlike the other query helpers which take `map` and a key, this helper takes a pre-resolved `Option<&PromptRecord>`. Not contradictory, but the asymmetry with siblings is worth surfacing; caller must do the lookup. Existing code matches this signature, so no change was required."
+      "message": "Correctness of the no-op depends on the sibling schemas_ordered_map crate existing as described.",
+      "reasoning": "The prompt assumes ../schemas_ordered_map is already generated and exposes the OrderedMap<V> API. The agent relied on this existing sibling crate rather than verifying its generation in this compile. If that sibling is absent or its API drifts, the unchanged schemas_map would fail to build despite the reported green tests."
     }
   ],
-  "maplContent": "module: schemas_map\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 142\n    kind: no-op\n    message: Module already matched the prompt; agent made no changes.\n    reasoning: The changes were \"NO CHANGES\". Agent reports the schemas_map crate already exists and conforms to the current prompt — all 15 tests pass and `cargo test -p schemas_map` is green. The prompt describes an existing module state rather than requesting a delta, so nothing needed editing. This is expected when the prompt is re-compiled against source that already satisfies it.\n  - promptLines:\n      - 80\n      - 82\n    kind: ambiguity\n    message: parse_map return error type left as `_`; concrete error type unspecified.\n    reasoning: Signature is `Result<NaplMap, _>`. Prompt distinguishes two failure modes (\"unsupported map version\" validation error vs. corrupt-JSON deserialization error) but never names the error type unifying them. Existing code already picked one (no change needed here), but the prompt itself does not pin the type — a re-implementer would have to guess (e.g. a custom enum, Box<dyn Error>, serde_json::Error, String).\n    suggestion: Specify the error type explicitly, e.g. \"returns Result<NaplMap, ParseMapError> where ParseMapError has variants for unsupported-version and JSON-decode failures.\"\n  - promptLines:\n      - 98\n      - 102\n    kind: note\n    message: is_prompt_gen_stale takes Option<&PromptRecord> rather than (map, rel).\n    reasoning: Unlike the other query helpers which take `map` and a key, this helper takes a pre-resolved `Option<&PromptRecord>`. Not contradictory, but the asymmetry with siblings is worth surfacing; caller must do the lookup. Existing code matches this signature, so no change was required.\n",
+  "maplContent": "module: schemas_map\ntarget: rust\nentries:\n  - promptLines:\n      - 30\n      - 30\n    kind: no-op\n    message: New sentence restates an already-satisfied ordered-map constraint; no source change needed.\n    reasoning: Line 30 tightens the prose (\"Use that generated sibling crate's OrderedMap<V> for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate\") but describes exactly what the existing code already does. lib.rs imports schemas_ordered_map::OrderedMap and uses it for all three ordered-map fields (PromptRecord.targets, NaplMap.prompts, NaplMap.files); no local OrderedMap type exists; Cargo.toml depends only on serde, serde_json, and the generated sibling crate. A minimal correct realization is zero edits. Agent verified cargo test -p schemas_map green (15 passed).\n  - promptLines:\n      - 23\n      - 24\n    kind: note\n    message: Correctness of the no-op depends on the sibling schemas_ordered_map crate existing as described.\n    reasoning: The prompt assumes ../schemas_ordered_map is already generated and exposes the OrderedMap<V> API. The agent relied on this existing sibling crate rather than verifying its generation in this compile. If that sibling is absent or its API drifts, the unchanged schemas_map would fail to build despite the reported green tests.\n",
   "maplFile": "schemas_map.mapl",
   "journal": [
     {
@@ -653,6 +570,20 @@
       "mode": "incremental",
       "promptHash": "fa144f25203c81777b06913519ce5d3e026a33dd2e48c5ab68dc6f178c0b978f",
       "files": []
+    },
+    {
+      "gen": 90,
+      "timestamp": "2026-07-24T14:29:15.221Z",
+      "mode": "incremental",
+      "promptHash": "d687fef322864b6725856029496fcb9f26f6e41823967f0967dbd4516cad60e4",
+      "files": []
+    },
+    {
+      "gen": 96,
+      "timestamp": "2026-07-24T15:03:03.499Z",
+      "mode": "incremental",
+      "promptHash": "0d1ca4c847b493db809e51ff70c63437686e5b955731d6f68026b3687f584c6b",
+      "files": []
     }
   ],
   "lock": [
@@ -668,7 +599,7 @@
   "session": {
     "task": "napl gen rust → schemas_map",
     "files": {
-      "schemas_map.napl": "---\nmodule: schemas_map\ndeps: [schemas_ordered_map]\ntargets: [rust]\ntests:\n  - name: an empty map is version 2 with no prompts\n    given: { call: empty_map }\n    expect: { version: 2, prompts: 0 }\n  - name: a written map round-trips through parse with a trailing newline\n    given: { seeded: true }\n    expect: { ends_with_newline: true, reparses_equal: true }\n  - name: corrupt json is rejected\n    given: { json: \"{ not json\" }\n    expect: { accepts: false }\n  - name: a sparse prompt record applies defaults\n    given: { json: \"{version:2, prompts:{'a.napl':{module:m, promptHash:h}}}\" }\n    expect: { declaredTargets: 0, targets: 0 }\n  - name: membership, declared targets and files resolve for a seeded module\n    given: { seeded: true, module: greeting }\n    expect: { has_module: true, declaredTargets: [typescript], files: 2 }\n  - name: a file attributed by two prompts records both\n    given: { seeded_plus_extra_prompt_same_file: true }\n    expect: { prompts: [\"examples/extra.napl\", \"examples/greeting.napl\"] }\n  - name: re-attributing a prompt to fewer files drops the orphaned file\n    given: { reattribute_greeting_to_one_file: true }\n    expect: { orphan_removed: true, remaining_files: [\".napl/src/typescript/greeting.ts\"] }\n  - name: is-prompt-gen-stale covers hash, target, missing and force cases\n    given: { seeded: true }\n    expect: { same_hash: false, changed_hash: true, other_target: true, no_record: true, forced: true }\n  - name: marking a target unattributed detaches its files and is stale\n    given: { unattribute_greeting: true }\n    expect: { unattributed: true, promptHashAtGen: null, files_detached: true, stale: true }\n  - name: a later attribution clears the unattributed flag\n    given: { unattribute_then_reattribute: true }\n    expect: { unattributed: null, promptHashAtGen: \"p2\" }\n---\n# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nAdd a path dependency on that sibling member crate in your `Cargo.toml` (depend\non the `schemas_ordered_map` crate by path — it lives at `../schemas_ordered_map`)\nand use its `OrderedMap<V>` for every ordered-map field below. Do **not**\nreimplement an ordered map here, and do not depend on any hand-written crate —\ndepend only on the generated sibling `schemas_ordered_map` member crate. This\nsibling path dependency is part of the same workspace, not an external crates.io\ndependency, so add it even though the general guidance is to avoid outside\ndependencies.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n"
+      "schemas_map.napl": "---\nmodule: schemas_map\ndeps: [schemas_ordered_map]\ntargets: [rust]\ntests:\n  - name: an empty map is version 2 with no prompts\n    given: { call: empty_map }\n    expect: { version: 2, prompts: 0 }\n  - name: a written map round-trips through parse with a trailing newline\n    given: { seeded: true }\n    expect: { ends_with_newline: true, reparses_equal: true }\n  - name: corrupt json is rejected\n    given: { json: \"{ not json\" }\n    expect: { accepts: false }\n  - name: a sparse prompt record applies defaults\n    given: { json: \"{version:2, prompts:{'a.napl':{module:m, promptHash:h}}}\" }\n    expect: { declaredTargets: 0, targets: 0 }\n  - name: membership, declared targets and files resolve for a seeded module\n    given: { seeded: true, module: greeting }\n    expect: { has_module: true, declaredTargets: [typescript], files: 2 }\n  - name: a file attributed by two prompts records both\n    given: { seeded_plus_extra_prompt_same_file: true }\n    expect: { prompts: [\"examples/extra.napl\", \"examples/greeting.napl\"] }\n  - name: re-attributing a prompt to fewer files drops the orphaned file\n    given: { reattribute_greeting_to_one_file: true }\n    expect: { orphan_removed: true, remaining_files: [\".napl/src/typescript/greeting.ts\"] }\n  - name: is-prompt-gen-stale covers hash, target, missing and force cases\n    given: { seeded: true }\n    expect: { same_hash: false, changed_hash: true, other_target: true, no_record: true, forced: true }\n  - name: marking a target unattributed detaches its files and is stale\n    given: { unattribute_greeting: true }\n    expect: { unattributed: true, promptHashAtGen: null, files_detached: true, stale: true }\n  - name: a later attribution clears the unattributed flag\n    given: { unattribute_then_reattribute: true }\n    expect: { unattributed: null, promptHashAtGen: \"p2\" }\n---\n# The NAPL map v2 schema and its pure query/mutation helpers\n\nThis module defines the serde types and pure helpers for the NAPL **map** — the\n`v2` on-disk index recording, for every prompt, which target files it generated\n(with content hashes), and the reverse file→prompt attribution. It is pure: no\nI/O; every helper takes data in and returns data or mutates a passed map. Bring\nin `serde`, `serde_json`, and the standard library.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `schemas_map/`: `schemas_map/Cargo.toml` (package\nname `schemas_map`) and `schemas_map/src/lib.rs`. Touch nothing outside\n`schemas_map/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `schemas_ordered_map` module of this workspace\n\nThe map preserves **insertion order** of its prompt keys, file keys, and each\nprompt's per-target sub-records. That ordered-map value type is the\n**`schemas_ordered_map`** module of this same workspace, generated as a sibling\nmember crate in the `schemas_ordered_map/` directory (so `../schemas_ordered_map`\nrelative to this crate). It exposes a public generic type `OrderedMap<V>` — an\ninsertion-ordered string-keyed map — with `new`, `len`, `is_empty`,\n`contains_key`, `get`, `get_mut`, `insert`, `remove`, `iter` (yielding\n`(&String, &V)` in insertion order), `keys`, and `values`, plus serde\n`Serialize`/`Deserialize` that round-trips as a JSON object preserving key order.\n\nUse that generated sibling crate's `OrderedMap<V>` for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate.\n\n## The types\n\nExpose these public types, all deriving serde serialize + deserialize, equality,\nand clone:\n\n- `PromptTargetRecord`: a per-target record inside a prompt entry, with public\n  fields:\n  - `prompt_hash_at_gen: Option<String>`, JSON key **`promptHashAtGen`**, omitted\n    from output when `None`, defaulting to `None` when absent.\n  - `files: Vec<String>`, defaulting to empty when absent.\n  - `unattributed: Option<bool>`, omitted from output when `None`, defaulting to\n    `None` when absent.\n- `PromptRecord`: a prompt entry, with public fields:\n  - `module: String`.\n  - `prompt_hash: String`, JSON key **`promptHash`**.\n  - `declared_targets: Vec<String>`, JSON key **`declaredTargets`**, defaulting to\n    empty when absent.\n  - `targets: OrderedMap<PromptTargetRecord>`, defaulting to empty when absent.\n- `FileRecord`: a file entry, with public fields:\n  - `target: String`.\n  - `hash: String`.\n  - `prompts: Vec<String>`, defaulting to empty when absent.\n- `NaplMap`: the whole map, with public fields:\n  - `version: u32`, defaulting to `2` when absent.\n  - `prompts: OrderedMap<PromptRecord>`, defaulting to empty when absent.\n  - `files: OrderedMap<FileRecord>`, defaulting to empty when absent.\n\nAnd these plain data structs (comparable/cloneable; no serde needed):\n\n- `ModuleFile` with public `target: String` and `file_path: String`.\n- `FileInput` with public `file_path: String` and `hash: String`.\n- `AttributionInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<FileInput>`.\n- `UnattributedInput` with public `rel: String`, `module: String`,\n  `prompt_hash: String`, `target: String`, `declared_targets: Vec<String>`, and\n  `files: Vec<String>`.\n\n## Construction and (de)serialization\n\n- `empty_map() -> NaplMap`: version 2, empty prompts, empty files.\n- `parse_map(raw: &str) -> Result<NaplMap, _>`: deserialize a JSON string; then\n  if `version` is not `2`, it is a validation error (\"unsupported map version\").\n  Corrupt JSON is a deserialization error. Neither panics.\n- `map_to_json(map: &NaplMap) -> String`: pretty-print the map as JSON and append\n  a single trailing newline. A written map re-parses to an equal map.\n\n## Query helpers\n\n- `prompts_for_module(map, module) -> Vec<String>`: the relative prompt keys\n  whose record's `module` equals `module`, in insertion order.\n- `has_module(map, module) -> bool`: whether the module has any prompts.\n- `declared_targets_for_module(map, module) -> Vec<String>`: the union of the\n  `declared_targets` across the module's prompt records, deduplicated, in first-\n  seen order.\n- `files_for_module(map, module) -> Vec<ModuleFile>`: for each of the module's\n  prompts, for each `(target, target_record)` pair in insertion order, each file\n  path in `target_record.files`, deduplicated by the `(target, file_path)` pair,\n  in first-seen order.\n- `is_prompt_gen_stale(record: Option<&PromptRecord>, target, prompt_hash, force) -> bool`:\n  `true` if `force`; else `true` if the record is absent; else `true` if the\n  record has no target sub-record for `target`; else `true` if that sub-record's\n  `unattributed` is `Some(true)`; else `true` if its `prompt_hash_at_gen` is\n  absent or differs from `prompt_hash`; otherwise `false`.\n\n## Mutation helpers\n\nBoth mutate the passed map in place.\n\n### `record_attribution(map, input: &AttributionInput)`\n\nRecords a successful generation. Let `existing_targets` be the current prompt\nrecord's `targets` (if the prompt `rel` already exists), and `prior_files` be the\nfiles the `input.target` sub-record previously listed. For every prior file that\nis **not** among the new `input.files` paths, detach it (see \"Detaching\" below).\nThen set the `input.target` sub-record to a `PromptTargetRecord` with\n`prompt_hash_at_gen = Some(input.prompt_hash)`, `files` = the new file paths in\norder, and `unattributed = None`, keeping any other targets. Store the prompt\nrecord under `input.rel` with `module`, `prompt_hash`, `declared_targets`, and\nthose `targets`. Finally, for each new file, ensure a `FileRecord` under its path\nwith `target = input.target`, `hash` = that file's hash, and a `prompts` list\nthat includes `input.rel` (appended once if not already present, preserving any\nexisting prompts for a file shared across prompts).\n\n### `record_unattributed(map, input: &UnattributedInput)`\n\nRecords a generation that produced files but could not be attributed. As above,\ndetach **every** prior file of the `input.target` sub-record. Then set that\nsub-record to `prompt_hash_at_gen = None`, `files = input.files`, and\n`unattributed = Some(true)`, keeping other targets, and store the prompt record\nunder `input.rel`. Do **not** create `FileRecord` entries for the files.\n\n### Detaching a file from a prompt\n\nTo detach `file_path` from prompt `rel`: if the map has a `FileRecord` for\n`file_path`, remove `rel` from its `prompts`; if no prompts remain, remove the\nfile entry entirely; otherwise keep the file entry with the reduced `prompts`.\n\nThis is why re-attributing a prompt to a strictly smaller set of files drops the\nnow-orphaned file entry, and why marking a target unattributed detaches all of\nits files. A subsequent successful `record_attribution` for the same prompt/target\noverwrites the sub-record, clearing the `unattributed` flag and restoring a\n`prompt_hash_at_gen`.\n"
     },
     "events": [
       {
@@ -707,87 +638,99 @@
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
-              3,
+              4,
               4
             ],
-            "note": "imports serde and ordered map"
+            "note": "brings in serde derive"
           },
           {
             "promptLines": [
               24,
-              28
+              24
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               3,
               3
             ],
-            "note": "uses OrderedMap from sibling crate"
+            "note": "imports OrderedMap from sibling crate"
           },
           {
             "promptLines": [
-              44,
-              50
+              34,
+              35
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               10,
-              18
+              10
             ],
-            "note": "PromptTargetRecord struct with serde attrs"
+            "note": "derives serde, Eq, Clone on PromptTargetRecord"
           },
           {
             "promptLines": [
-              46,
-              47
+              37,
+              38
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              11,
+              11
+            ],
+            "note": "PromptTargetRecord struct"
+          },
+          {
+            "promptLines": [
+              39,
+              40
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               12,
               13
             ],
-            "note": "promptHashAtGen rename, default, skip when None"
+            "note": "promptHashAtGen renamed, skip-if-none, default"
           },
           {
             "promptLines": [
-              48,
-              48
+              41,
+              41
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               14,
               15
             ],
-            "note": "files default empty"
+            "note": "files defaults to empty"
           },
           {
             "promptLines": [
-              49,
-              50
+              42,
+              43
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               16,
               17
             ],
-            "note": "unattributed skip when None, default None"
+            "note": "unattributed skip-if-none, default none"
           },
           {
             "promptLines": [
-              51,
-              56
+              44,
+              44
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               20,
-              29
+              21
             ],
-            "note": "PromptRecord struct"
+            "note": "PromptRecord struct with derives"
           },
           {
             "promptLines": [
-              52,
-              52
+              45,
+              45
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -798,8 +741,8 @@
           },
           {
             "promptLines": [
-              53,
-              53
+              46,
+              46
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -810,8 +753,8 @@
           },
           {
             "promptLines": [
-              54,
-              55
+              47,
+              48
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -822,32 +765,56 @@
           },
           {
             "promptLines": [
-              56,
-              56
+              49,
+              49
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               27,
               28
             ],
-            "note": "targets ordered map default empty"
+            "note": "targets OrderedMap default empty"
           },
           {
             "promptLines": [
-              57,
-              60
+              50,
+              50
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               31,
-              37
+              32
             ],
-            "note": "FileRecord struct"
+            "note": "FileRecord struct with derives"
           },
           {
             "promptLines": [
-              60,
-              60
+              51,
+              51
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              33,
+              33
+            ],
+            "note": "target field"
+          },
+          {
+            "promptLines": [
+              52,
+              52
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              34,
+              34
+            ],
+            "note": "hash field"
+          },
+          {
+            "promptLines": [
+              53,
+              53
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -858,20 +825,32 @@
           },
           {
             "promptLines": [
-              61,
-              64
+              54,
+              54
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               39,
-              47
+              40
             ],
-            "note": "NaplMap struct"
+            "note": "NaplMap struct with derives"
           },
           {
             "promptLines": [
-              62,
-              62
+              55,
+              55
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              41,
+              42
+            ],
+            "note": "version default 2"
+          },
+          {
+            "promptLines": [
+              55,
+              55
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -882,75 +861,87 @@
           },
           {
             "promptLines": [
-              62,
-              62
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              41,
-              42
-            ],
-            "note": "version defaults to 2"
-          },
-          {
-            "promptLines": [
-              63,
-              63
+              56,
+              56
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               43,
               44
             ],
-            "note": "prompts default empty"
+            "note": "prompts OrderedMap default empty"
           },
           {
             "promptLines": [
-              64,
-              64
+              57,
+              57
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               45,
               46
             ],
-            "note": "files default empty"
+            "note": "files OrderedMap default empty"
           },
           {
             "promptLines": [
-              68,
-              68
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              49,
-              53
-            ],
-            "note": "ModuleFile plain struct"
-          },
-          {
-            "promptLines": [
-              69,
-              69
+              59,
+              61
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               55,
               59
             ],
-            "note": "FileInput plain struct"
+            "note": "ModuleFile plain struct"
           },
           {
             "promptLines": [
-              70,
-              72
+              62,
+              62
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               61,
               69
             ],
-            "note": "AttributionInput struct"
+            "note": "FileInput plain struct"
+          },
+          {
+            "promptLines": [
+              63,
+              65
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              61,
+              69
+            ],
+            "note": "AttributionInput plain struct"
+          },
+          {
+            "promptLines": [
+              66,
+              68
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              71,
+              79
+            ],
+            "note": "UnattributedInput plain struct"
+          },
+          {
+            "promptLines": [
+              72,
+              72
+            ],
+            "file": "schemas_map/src/lib.rs",
+            "lines": [
+              81,
+              87
+            ],
+            "note": "empty_map version 2 empty"
           },
           {
             "promptLines": [
@@ -959,63 +950,27 @@
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
-              71,
-              79
-            ],
-            "note": "UnattributedInput struct"
-          },
-          {
-            "promptLines": [
-              79,
-              79
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              81,
-              87
-            ],
-            "note": "empty_map builds version 2 empty"
-          },
-          {
-            "promptLines": [
-              80,
-              82
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
               89,
               95
             ],
-            "note": "parse_map deserialize and version check"
+            "note": "parse_map, version check, error"
           },
           {
             "promptLines": [
-              81,
-              81
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              91,
-              93
-            ],
-            "note": "unsupported map version error"
-          },
-          {
-            "promptLines": [
-              83,
-              84
+              76,
+              77
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               97,
               101
             ],
-            "note": "map_to_json pretty print plus newline"
+            "note": "map_to_json pretty + trailing newline"
           },
           {
             "promptLines": [
-              88,
-              89
+              81,
+              82
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -1026,8 +981,8 @@
           },
           {
             "promptLines": [
-              90,
-              90
+              83,
+              83
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -1038,8 +993,8 @@
           },
           {
             "promptLines": [
-              91,
-              93
+              84,
+              86
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -1050,20 +1005,20 @@
           },
           {
             "promptLines": [
-              94,
-              97
+              87,
+              90
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               130,
               151
             ],
-            "note": "files_for_module dedup by target+path"
+            "note": "files_for_module dedup by (target,path)"
           },
           {
             "promptLines": [
-              98,
-              102
+              91,
+              95
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -1074,116 +1029,32 @@
           },
           {
             "promptLines": [
-              99,
-              99
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              159,
-              164
-            ],
-            "note": "force or absent record stale"
-          },
-          {
-            "promptLines": [
-              100,
-              100
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              165,
-              167
-            ],
-            "note": "missing target sub-record stale"
-          },
-          {
-            "promptLines": [
-              101,
-              101
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              168,
-              170
-            ],
-            "note": "unattributed true stale"
-          },
-          {
-            "promptLines": [
-              101,
-              102
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              171,
-              174
-            ],
-            "note": "hash absent or differs stale"
-          },
-          {
-            "promptLines": [
-              131,
-              135
+              124,
+              128
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               177,
               185
             ],
-            "note": "detach_file removes rel, drops empty entry"
+            "note": "detach_file removes rel, drops empty file"
           },
           {
             "promptLines": [
-              108,
-              121
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              187,
-              247
-            ],
-            "note": "record_attribution full body"
-          },
-          {
-            "promptLines": [
-              110,
-              111
+              103,
+              106
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               188,
-              192
-            ],
-            "note": "existing targets clone"
-          },
-          {
-            "promptLines": [
-              111,
-              112
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              194,
-              197
-            ],
-            "note": "prior_files of target"
-          },
-          {
-            "promptLines": [
-              112,
-              113
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              199,
               205
             ],
-            "note": "detach prior files not in new set"
+            "note": "existing targets, prior files, detach removed"
           },
           {
             "promptLines": [
-              114,
-              116
+              107,
+              109
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
@@ -1194,75 +1065,63 @@
           },
           {
             "promptLines": [
-              116,
-              117
+              109,
+              110
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               216,
               224
             ],
-            "note": "store prompt record"
+            "note": "store prompt record under rel"
           },
           {
             "promptLines": [
-              118,
-              121
+              111,
+              114
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               226,
               246
             ],
-            "note": "ensure FileRecord per file, append rel once"
+            "note": "ensure FileRecord, append prompt once"
           },
           {
             "promptLines": [
-              123,
-              129
+              118,
+              119
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
-              249,
-              283
-            ],
-            "note": "record_unattributed full body"
-          },
-          {
-            "promptLines": [
-              125,
-              126
-            ],
-            "file": "schemas_map/src/lib.rs",
-            "lines": [
-              256,
+              250,
               263
             ],
             "note": "detach every prior file"
           },
           {
             "promptLines": [
-              127,
-              128
+              120,
+              121
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               265,
               272
             ],
-            "note": "sub-record unattributed true"
+            "note": "set unattributed sub-record"
           },
           {
             "promptLines": [
-              128,
-              128
+              121,
+              122
             ],
             "file": "schemas_map/src/lib.rs",
             "lines": [
               274,
               282
             ],
-            "note": "store prompt record"
+            "note": "store prompt record, no FileRecord"
           }
         ]
       },
@@ -1271,13 +1130,13 @@
         "path": "schemas_map.mapl",
         "entry": {
           "promptLines": [
-            1,
-            142
+            30,
+            30
           ],
           "kind": "no-op",
           "severity": "warning",
-          "message": "Module already matched the prompt; agent made no changes.",
-          "reasoning": "The changes were \"NO CHANGES\". Agent reports the schemas_map crate already exists and conforms to the current prompt — all 15 tests pass and `cargo test -p schemas_map` is green. The prompt describes an existing module state rather than requesting a delta, so nothing needed editing. This is expected when the prompt is re-compiled against source that already satisfies it."
+          "message": "New sentence restates an already-satisfied ordered-map constraint; no source change needed.",
+          "reasoning": "Line 30 tightens the prose (\"Use that generated sibling crate's OrderedMap<V> for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate\") but describes exactly what the existing code already does. lib.rs imports schemas_ordered_map::OrderedMap and uses it for all three ordered-map fields (PromptRecord.targets, NaplMap.prompts, NaplMap.files); no local OrderedMap type exists; Cargo.toml depends only on serde, serde_json, and the generated sibling crate. A minimal correct realization is zero edits. Agent verified cargo test -p schemas_map green (15 passed)."
         }
       },
       {
@@ -1285,28 +1144,13 @@
         "path": "schemas_map.mapl",
         "entry": {
           "promptLines": [
-            80,
-            82
-          ],
-          "kind": "ambiguity",
-          "severity": "error",
-          "message": "parse_map return error type left as `_`; concrete error type unspecified.",
-          "reasoning": "Signature is `Result<NaplMap, _>`. Prompt distinguishes two failure modes (\"unsupported map version\" validation error vs. corrupt-JSON deserialization error) but never names the error type unifying them. Existing code already picked one (no change needed here), but the prompt itself does not pin the type — a re-implementer would have to guess (e.g. a custom enum, Box<dyn Error>, serde_json::Error, String).",
-          "suggestion": "Specify the error type explicitly, e.g. \"returns Result<NaplMap, ParseMapError> where ParseMapError has variants for unsupported-version and JSON-decode failures.\""
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "schemas_map.mapl",
-        "entry": {
-          "promptLines": [
-            98,
-            102
+            23,
+            24
           ],
           "kind": "note",
           "severity": "info",
-          "message": "is_prompt_gen_stale takes Option<&PromptRecord> rather than (map, rel).",
-          "reasoning": "Unlike the other query helpers which take `map` and a key, this helper takes a pre-resolved `Option<&PromptRecord>`. Not contradictory, but the asymmetry with siblings is worth surfacing; caller must do the lookup. Existing code matches this signature, so no change was required."
+          "message": "Correctness of the no-op depends on the sibling schemas_ordered_map crate existing as described.",
+          "reasoning": "The prompt assumes ../schemas_ordered_map is already generated and exposes the OrderedMap<V> API. The agent relied on this existing sibling crate rather than verifying its generation in this compile. If that sibling is absent or its API drifts, the unchanged schemas_map would fail to build despite the reported green tests."
         }
       },
       {
