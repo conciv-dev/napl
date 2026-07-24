@@ -1,6 +1,18 @@
 # Removing tests from frontmatter: the prompt is the prompt
 
-Date: 2026-07-25. Status: DRAFT rev 3, after two adversarial review rounds (gpt-5.6-sol r1: 2 critical, 5 high, 5 medium, rethink; r2: 11 of 12 resolved, 1 high 1 medium 1 low remaining, sound with fixes; all applied below). Planned only, nothing scheduled, no implementation until approved and sequenced.
+Date: 2026-07-25. Status: rev 4, DIRECTION APPROVED by the maintainer with adjustments (recorded below), after two adversarial review rounds (gpt-5.6-sol r1: rethink; r2: sound with fixes, all applied). Implementation starts only after rust-final and the AST/docs feature, as prompt-only feature three, and this doc graduates to a full design through the review chain first.
+
+Maintainer decisions (2026-07-25): direction approved; the corpus lives in the IR layer, not a parallel tree; NO manual test-insertion side channel of any kind (the no-escape-hatch rule applies: a deriver blind spot blocks the module until prose, directive, or deriver is fixed); migration bar is 100 percent oracle coverage or written triage, empty before the flip; sanctioning via both interactive gen acceptance and a standalone review command, CI never accepts; exact cases the author insists on are expressed IN the prompt body via the reserved directive syntax below.
+
+## Body directives: the dual-meaning syntax (maintainer addition)
+
+The language body grammar gains reserved directive blocks, the extended-markdown pattern from the AST/docs design where every DSL construct is dual-meaning: it constrains generation AND renders as structured documentation. The first reserved directive is `::: test`:
+
+- A `::: test` block in the prompt body states one exact case (name, given, expect) as language syntax. It is specification prose with teeth, not frontmatter metadata: it lives where the argument lives, next to the sentences it sharpens, and the docs surface renders it as a labeled example.
+- Directive blocks are extracted MECHANICALLY by the AST parser into the sanctioned corpus. No model sits in that path, so a case the author insists on cannot be missed, which dissolves the deriver-blind-spot problem without any side channel: the response to a blind spot is writing the case into the prompt, and the prompt is the prompt.
+- The LLM derivation phase still runs over the surrounding prose and proposes ADDITIONAL cases; those go through the sanctioning flow as before. Directive-extracted cases enter the corpus marked as author-stated; derived cases as machine-proposed. Both freeze identically during code attempts.
+- Directive names are reserved keywords of the language (`test` first; `example` and others later), with a user-extensible directive namespace as future work once the core set stabilizes. Recognizing directives is a grammar evolution: an astVersion bump per the AST design's pinned evolution rule, which is one more reason this feature sequences after the AST parser ships.
+- Discipline guard: a prompt consisting mostly of `::: test` blocks with thin prose has recreated the leak in prettier syntax. The mapl reply reports the directive-to-prose ratio, and review culture (not a gate, v1) holds the line: directives pin the exact corners, prose carries the meaning.
 
 ## The problem
 
@@ -46,21 +58,21 @@ The corpus is given/expect data plus a per-target CALL BINDING derived and sanct
 
 ### Storage
 
-`.napl/tests/<module>/<target>.yaml`, target-scoped from day one (adopting the attribution v2 lesson; one file per module would recreate the multi-target clobber bug). Versioned schema, byte-pinned serialization, locked like generated sources, journaled. The corpus joins the same atomic generation transaction as source, map, attribution, mapl, and journal: staged, committed under the durable-commit protocol the AST/docs design defines, rolled back preserving the previously sanctioned corpus. This is machine state that participates in correctness and gets the same recovery rigor.
+The IR layer (maintainer decision): the sanctioned corpus is part of `.napl/ir/`, target-scoped from day one (adopting the attribution v2 lesson; one file per module would recreate the multi-target clobber bug), so the gate reads one machine-state home and the existing IR enforcement machinery covers it. The corpus entries carry a sanction state (proposed versus accepted, author-stated versus machine-proposed) that plain IR documents do not need; the full design specifies that extension. Versioned schema, byte-pinned serialization, locked like generated sources, journaled. The corpus joins the same atomic generation transaction as source, map, attribution, mapl, and journal: staged, committed under the durable-commit protocol the AST/docs design defines, rolled back preserving the previously sanctioned corpus. This is machine state that participates in correctness and gets the same recovery rigor.
 
 ### Amendment (narrow, visible, not a sibling corpus)
 
-Prose-first correction remains the primary lever: a missing case is a prose bug. But rev 1's absolute "no amendment channel" was too brittle for the real cases (a systematically missed stated case, a permanently pinned security regression, a target-specific representation prose cannot carry). The mechanism: a human may PIN an individual case into the sanctioned corpus through the same acceptance flow, with mandatory prompt-line provenance and a reason string; pinned cases are marked, surfaced by `napl status` as standing debt, and re-validated against derivation on every gen. When a derivation starts producing a pinned case naturally, the pin is NOT cleared automatically (that would be an unsanctioned corpus change); the clearing appears as a proposed metadata diff in the same acceptance flow. No free-form sibling test files, ever.
+There is NO side-channel amendment mechanism (maintainer decision, superseding the rev 2 pin design the review rounds discussed). The two levers are both in the prompt: sharpen the prose, or state the exact case as a `::: test` directive block in the body, which the AST extracts mechanically into the corpus. A deriver blind spot on prose-stated behavior is answered by writing the directive, which is still the prompt speaking, not a bypass. If neither lever resolves a gap, the module blocks and the deriver or template grammar gets fixed; descoping is a maintainer decision. No free-form sibling test files, no hand-edits to corpus state, ever.
 
 ### mapl and ambiguity
 
-The mapl reply gains a `tests` section per gen: cases derived, prompt-line anchors, diffs against the prior sanctioned corpus, pins outstanding. A derivation that is unstable across attempts for unchanged prose surfaces as an ambiguity entry on the offending sentences: the language telling the author to write a better sentence.
+The mapl reply gains a `tests` section per gen: cases extracted from directives, cases derived from prose, prompt-line anchors, diffs against the prior sanctioned corpus, and the directive-to-prose ratio. A derivation that is unstable across attempts for unchanged prose surfaces as an ambiguity entry on the offending sentences: the language telling the author to write a better sentence.
 
 ## Blast radius (a major version, not a cleanup)
 
 - Frontmatter schema drops `tests:`; presence is a parse error with a migration message. This flip is the LAST step, not the first.
 - Toolchain: derivation step, sanctioning flow, correspondence validator, corpus state and recovery, cmd_test successor, journal and mapl schema, status. All prompted modules by then; every change is a prompt edit plus classified regen.
-- Conformance: new scenarios for derivation, sanctioning, diff-acceptance, correspondence enforcement, pin lifecycle, corrupt-state refusals, and the frontmatter-to-gate connection itself (the review found today's corpus does not even pin that link explicitly; add those scenarios regardless of this plan's fate).
+- Conformance: new scenarios for derivation, sanctioning, diff-acceptance, correspondence enforcement, directive extraction, corrupt-state refusals, and the frontmatter-to-gate connection itself (the review found today's corpus does not even pin that link explicitly; add those scenarios regardless of this plan's fate).
 - Selfhost: roughly 50 prompts carry `tests:`. Migration is NOT mechanical (the review is right): each module's prose must be audited to carry what its block pinned before the block can go.
 - Site: tutorial lessons 2 and 4 and two docs pages rewritten. The tutorial must teach the full loop, not hide it: how prose produces exact cases, how to inspect the proposed corpus, how to reject a wrong derivation, why a prose edit changed cases, how to express boundary examples in prose without recreating YAML as awkward sentences.
 
@@ -74,11 +86,11 @@ The mapl reply gains a `tests` section per gen: cases derived, prompt-line ancho
 
 After rust-final and after the AST/docs feature ships, as prompt-only feature three. Confirmed reasons: derived-test provenance display needs the AST sentence layer and docs surface, and the corpus transaction needs the durable-commit machinery AST/docs D2 builds. The plan adopts that design's target scoping and recovery lessons wholesale.
 
-## Open questions for the maintainer
+## Decisions (all maintainer-resolved 2026-07-25, no open questions remain)
 
-1. Sanctioning UX: interactive accept inside `napl gen`, a separate `napl tests review` command, or both? Recommendation: both. CI never accepts: it inspects and FAILS on pending proposals or pins past the cap; acceptance is exclusively a human, local act.
-2. Should the shadow phase's comparison report block at less than 100 percent existing-case coverage, or is a triaged allowlist acceptable during migration? Recommendation: 100 percent or triaged-with-reason, no silent gaps.
-3. Derivation backend: pinned to the project's lock.json agent, with provenance recorded and any backend change treated as a corpus-diff event to re-review. Confirm.
-4. Does the pin mechanism cap (a maximum pinned-case count per module before status escalates from note to warning)? Recommendation: yes, small, pins are debt.
+1. Sanctioning UX: both interactive accept inside `napl gen` and a standalone `napl tests review` command. CI never accepts: it inspects and FAILS on pending proposals; acceptance is exclusively a human, local act.
+2. Migration bar: 100 percent existing-case coverage per module, or triaged-with-reason; the triage list is empty before the strict flip.
+3. Derivation backend: pinned to the project's lock.json agent, provenance recorded, any backend change is a corpus-diff event to re-review.
+4. No manual amendment mechanism; exact cases are `::: test` directives in the body. Corpus storage: the IR layer, target-scoped.
 
 When approved, this graduates to a full design (corpus schema grammar, derivation task contract, correspondence validator rules, scenario list) and re-enters the review chain before any slice is cut.
