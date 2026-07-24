@@ -1,0 +1,44 @@
+module: cmd_watch_io
+target: rust
+entries:
+  - promptLines:
+      - 10
+      - 12
+    kind: ambiguity
+    message: Byte-for-byte match against hand-written `cmd_watch.rs` unverifiable — that file is outside the crate and was never read.
+    reasoning: "The prompt pins output to a reference implementation the agent may not touch or depend on (line 24 forbids anything outside `cmd_watch_io/`, line 138 forbids depending on hand-written crates). The formats were reproduced from the literal lines given in the prompt (61, 78, 97, 117, and `napl: {error}`) and pinned in unit tests via private helpers (`once_announcement`, `loop_announcement`, `change_line`, `error_line`). No actual comparison against `cmd_watch.rs` happened."
+    suggestion: Quote every output line literally in the prompt (as done) and drop the byte-for-byte reference to `cmd_watch.rs`, or state explicitly that it may be read for reference but not depended on.
+  - promptLines:
+      - 85
+      - 91
+    kind: ambiguity
+    message: "`Closed` during debounce stops only the burst, not the loop — unclear whether it should also end watching."
+    reasoning: "Line 85 says `Closed` on the tick poll breaks the loop, but line 91 lumps `Closed` with `Idle` as merely 'stop debouncing'. Implemented literally: `while let WatchPoll::Event(next) = poll_event(debounce_ms)` exits the debounce on `Closed`, the burst is processed, and the outer loop polls again — which will typically get `Closed` a second time and then break. If the source is truly gone that extra poll is wasted but harmless; if `poll_event` panics or blocks after close, it is a bug."
+    suggestion: State whether `Closed` seen during debounce must also terminate the outer loop after the burst is processed, or is deliberately re-observed on the next tick.
+  - promptLines:
+      - 88
+      - 91
+    kind: ambiguity
+    message: Stop-signal check inside debounce is ordered after collecting the batch; sequencing not pinned.
+    reasoning: "Line 90 reads 'collect that batch's prompt paths too, and if `running()` has become false, stop debouncing'. Implemented in that written order: collect, then check `running()` and break. The alternative (check before collecting, discarding the last batch) would change which paths reach gen. Also note the burst still runs gen after `running()` drops — the prompt never says a stopped watch should skip the final gen pass."
+    suggestion: "Say explicitly: 'collect the batch, then if `running()` is false stop debouncing; the settled burst still runs gen.'"
+  - promptLines:
+      - 104
+      - 107
+    kind: assumption
+    message: "'its `to_string_lossy` name' taken as the full path string, not the file name."
+    reasoning: "The prompt says 'take its `to_string_lossy` name', which could mean `path.file_name()`. Implemented as `path.to_string_lossy()` on the whole path, since that is the literal method named and `is_prompt_file` takes a `path: &str`. Behaviour differs only for aliases containing separators, but the wording is loose."
+    suggestion: "'take `path.to_string_lossy()` (the whole path, not just the file name)'."
+  - promptLines:
+      - 74
+      - 74
+    kind: note
+    message: "`load_prompt_aliases` takes `&Path`, so the call is written `load_prompt_aliases(&resolve_paths(root).lock_path)`."
+    reasoning: "Line 74 writes the call without the borrow while line 154 declares the signature as `lock_path: &Path`. Compiled with the borrow added; no behavioural difference."
+  - promptLines:
+      - 9
+      - 12
+    kind: note
+    message: Module declares no given/expect corpus, but 15 Rust unit tests were written.
+    reasoning: The prompt calls this an I/O shell with no corpus and only pins `--once` via the conformance suite, yet line 25 requires `cargo test` to pass. Tests were added covering line formats (via private helpers, so no stdout capture is needed), path collection, burst→module mapping, scope filtering, gen-error tolerance, and the `Closed`/stop-signal exits. If in-crate tests are unwanted for shell modules, say so.
+    suggestion: State whether an I/O shell should carry in-crate unit tests, or only be exercised by the conformance scenario.

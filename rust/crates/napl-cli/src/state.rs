@@ -8,8 +8,6 @@ use napl_core::schemas::{HlLock, JournalEntry, NaplMap};
 
 use crate::error::{CliError, CliResult};
 
-pub use state_io::default_lock;
-
 /// Read the map, or an empty map when absent, mirroring `readMap`.
 pub fn read_map(map_path: &Path) -> CliResult<NaplMap> {
     state_io::read_map(map_path).map_err(CliError::new)
@@ -34,11 +32,6 @@ pub fn append_journal_entry(journal_path: &Path, entry: &JournalEntry) -> CliRes
 /// Read and validate the lock, mirroring `readLock`.
 pub fn read_lock(lock_path: &Path) -> CliResult<HlLock> {
     state_io::read_lock(lock_path).map_err(CliError::new)
-}
-
-/// Write the lock pretty-printed with a trailing newline, mirroring `writeLock`.
-pub fn write_lock(lock_path: &Path, lock: &HlLock) -> CliResult<()> {
-    state_io::write_lock(lock_path, lock).map_err(CliError::new)
 }
 
 /// Resolve prompt aliases from the lock, falling back to defaults, mirroring

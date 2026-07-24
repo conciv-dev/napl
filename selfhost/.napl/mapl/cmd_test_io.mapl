@@ -1,0 +1,50 @@
+module: cmd_test_io
+target: rust
+entries:
+  - promptLines:
+      - 9
+      - 11
+    kind: ambiguity
+    message: Prompt demands byte-for-byte match with `cmd_test.rs` and a conformance suite, neither of which is inspectable from this module.
+    reasoning: Lines 9-11 pin behavior to a hand-written `cmd_test.rs` and a `test-passthrough` conformance scenario, but line 25 forbids touching anything outside `cmd_test_io/` and line 32 forbids depending on hand-written crates. The agent could not read or link against the reference implementation, so the match was reconstructed solely from the numbered steps in section `run`. Any divergence between prose and the real `cmd_test.rs` would go undetected.
+    suggestion: Give the reference file's path relative to the workspace root, or inline the exact printed lines expected, and state explicitly that the reference may be read but not modified or depended on.
+  - promptLines:
+      - 60
+      - 63
+    kind: ambiguity
+    message: Format `running {command} {args} (in {dir})` yields a double space when the command has zero arguments.
+    reasoning: With an empty `args` vec, `args.join(" ")` is the empty string and the literal spaces around it collapse into `running make  (in /w)` — two spaces. The prompt says "exactly one line" and "a single space" join, but does not say whether the empty-args case should degrade gracefully. The agent implemented the literal format string (double space preserved) on the assumption byte-identity with `cmd_test.rs` matters more than cosmetics, and pinned the behavior in a test at lib.rs:118.
+    suggestion: State whether an empty argument list should print `running make (in /w)` (single space) or `running make  (in /w)` (literal format, double space).
+  - promptLines:
+      - 58
+      - 63
+    kind: assumption
+    message: The same `to_string_lossy` value is reused for both `test_command`'s argument and the printed `{dir}`.
+    reasoning: Step 4 says to pass "the target directory's string form" and step 5 separately specifies `to_string_lossy` for `{dir}`. The prompt never says the two string forms must be the same value. The agent computed `target_dir.to_string_lossy()` once and used it for both, so a non-UTF-8 path is lossily converted identically in the call and the printout.
+    suggestion: "Say: compute the target directory's `to_string_lossy` once and use that same string both as the `test_command` argument and as `{dir}` in the printed line."
+  - promptLines:
+      - 64
+      - 65
+    kind: assumption
+    message: "`run_command` is given the original `PathBuf`, not the lossy string form, as its cwd."
+    reasoning: 'Step 6 says "the target directory as the working directory" without specifying string vs path. Since `run_command` takes `cwd: &Path`, the agent passed `&target_dir` directly, preserving non-UTF-8 bytes rather than round-tripping through `to_string_lossy`.'
+  - promptLines:
+      - 66
+      - 68
+    kind: ambiguity
+    message: Emptiness is tested with `trim` but printing uses `trim_end` — leading whitespace survives.
+    reasoning: Step 7 gates on the output being non-empty after trimming *surrounding* whitespace, but prints with only *trailing* whitespace removed. So output that is leading-whitespace plus content prints with the leading whitespace intact. Implemented literally (lib.rs:41-42) since the prompt is explicit about both functions, but the asymmetry looks like it was inherited from the reference rather than intended.
+    suggestion: If the asymmetry is deliberate, say so — e.g. "gate on `trim()`, print `trim_end()`; leading whitespace is deliberately preserved to match `cmd_test.rs`."
+  - promptLines:
+      - 56
+      - 57
+    kind: note
+    message: Step 3 creates the target directory before knowing whether the test command will run — a side effect on the failure path.
+    reasoning: "`create_dir_all` runs unconditionally after adapter resolution, so even a test command that immediately fails leaves the directory behind. This is what the prompt says (`ensures the target's source directory exists`, line 5), and the agent pinned it in a test, but it is a filesystem mutation from a nominally read-only-feeling `test` command and worth confirming as intended."
+  - promptLines:
+      - 7
+      - 11
+    kind: note
+    message: Module declares no given/expect corpus, so the agent wrote four hand-rolled Rust unit tests instead.
+    reasoning: Lines 7-9 say this is an I/O shell with no given/expect corpus, and lines 9-11 delegate pinning to an external conformance suite. The prompt gives no instruction about in-crate tests. The agent added four `#[cfg(test)]` tests plus a private `announcement` helper (lib.rs:17) extracted purely to make the printed line assertable — an implementation-shaping decision the prompt did not request. Test three (`the_target_directory_is_created_...`) actually spawns `cargo test` in an empty temp directory and asserts a non-zero exit, which is environment-dependent.
+    suggestion: State whether the module should carry its own unit tests and whether tests may spawn real subprocesses, or whether it relies entirely on the conformance suite.

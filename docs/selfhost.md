@@ -1503,3 +1503,45 @@ Gate results (post-batch-4): conformance **48/48 byte-identical** (heal scenario
 `cargo test --workspace` **247/247** · clippy **clean** · `napl status` **47/47
 clean** · generated-tree `cargo test` all-ok (`healing_core` 19, `healing_io` 10) ·
 both crates locked `0444`. Escape-hatch list still **empty**.
+
+### Batch 5 — the command shells (DONE)
+
+Every `napl` subcommand shell self-hosted as a generated `cmd_*_io` crate, each
+converged on **attempt 1 of 3**, swapped in behind the unchanged `main.rs` dispatch
+and the unchanged `*Args` structs, conformance **48/48 byte-identical** after every
+swap.
+
+| Generated crate    | Replaces (napl-cli surface)       | Seams injected by the shell                             |
+| ------------------ | --------------------------------- | ------------------------------------------------------ |
+| `cmd_test_io`      | `cmd_test::run`                   | none                                                   |
+| `cmd_init_io`      | `cmd_init::run`                   | none                                                   |
+| `cmd_blame_io`     | `cmd_blame::run`                  | none                                                   |
+| `cmd_status_io`    | `cmd_status::run`                 | `now` clock                                            |
+| `cmd_reconcile_io` | `cmd_reconcile::run`              | `run_agent` closure + `now` clock                      |
+| `cmd_watch_io`     | `cmd_watch::{run_once, run_loop}` | `run_gen` + `poll_event` (`WatchPoll`) + `running`     |
+
+- **`cmd_reconcile_io`** owns the whole detect-amend-accept flow: drift detection
+  (`driftdetect_io`), the gen lock (`process_run`), the per-drift loop, and the map
+  and journal writes (`state_io`), composing on `reconcile_derive`, `prompts`,
+  `incremental`, `text_diff`, `hash`, and `fsutil_io`. The coding-agent run and the
+  clock cross as injected `&dyn Fn` refs; all agent-engine dispatch (the lock backend
+  check, `get_adapter`, `resolve_engine`, `require_engine`, the model and agent tools)
+  stays in the `cmd_reconcile.rs` shell, which folds `run_coding_agent` into the
+  injected closure. The `parse_frontmatter` error bridge is reproduced in-crate.
+- **`cmd_watch_io`** captures the full debounce loop as spec, not just the
+  deterministic `--once` path. Because a generated crate takes no external dependency
+  and cannot call the hand-written `cmd_gen`, the gen dispatch, the raw
+  filesystem-event source (`poll_event` returning `WatchPoll::Event`/`Idle`/`Closed`),
+  and the stop signal cross as injected refs. The generated `run_loop` owns the
+  announce line, the 200 ms tick, the debounce drain, the ignored-path filter
+  (`watch_filter` + `extensions`), the `change` reporting, the module collection, the
+  scope filter, and the per-module dispatch; the `cmd_watch.rs` shell shrinks to the
+  `notify`/`ctrlc` wiring and the three closures. `cmd_watch` did **not** escape-hatch.
+
+Gate results (post-batch-5): conformance **48/48 byte-identical** (incl
+`reconcile-nothing` and `80-watch-once`) · equivalence **239/239** (unchanged — the six
+command crates are I/O shells with no pure equivalence surface) · `cargo test
+--workspace` **247/247** · clippy **clean** · `napl status` **53/53 clean** ·
+generated-tree `cargo test` all-ok (`cmd_reconcile_io` 13, `cmd_watch_io` 15) · every
+crate locked `0444`. Escape-hatch list still **empty**. What remains is batch 6: the
+`cmd_gen` skeleton plus the `main`/`error`/`clock` glue-collapse.

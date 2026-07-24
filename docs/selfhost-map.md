@@ -568,8 +568,10 @@ a golden change = revert and investigate.
 - **`fsutil_io`** has no isolated scenario — it is exercised transitively by every
   fs-touching scenario, which is sufficient as a gate but leaves no single pin.
 - **`cmd_watch`** live loop: only the `--once` path (`80`) is pinned; the debounce +
-  `notify` event stream is uncovered and depends on an external crate + threads —
-  the most likely escape-hatch of the wave.
+  `notify` event stream is uncovered and depends on an external crate + threads. It
+  did **not** escape-hatch: batch 5 captured the debounce loop as spec inside
+  `cmd_watch_io` behind an injected `poll_event`/`running`/`run_gen` seam, leaving only
+  the `notify`/`ctrlc` wiring hand-written.
 - **`clock::now()`** wall-clock branch is inherently untestable (only the
   `NAPL_FIXED_NOW` branch is exercised); `now()` stays a hand-written env-read seam.
 - **`process`** kill/timeout paths beyond lockfile contention (`25`) and normal
@@ -751,3 +753,52 @@ scenarios `28`/`29`/`35` byte-identical) · equivalence **239/239** (231 + `heal
 8) · `cargo test --workspace` **247/247** · clippy **clean** · `napl status`
 (selfhost) **47/47 clean** · generated-tree `cargo test` all-ok (`healing_core` 19,
 `healing_io` 10) · both crates locked `0444`.
+
+### Batch 5 — results (the command shells)
+
+Every `napl` subcommand shell self-hosted as a generated `cmd_*_io` crate, each
+converged on **attempt 1 of 3**, swapped in behind the unchanged `main.rs` dispatch
+and the unchanged `*Args` structs, conformance **48/48 byte-identical** after every
+swap. Totals: **53/53 generated modules**, escape-hatch list still empty (`cmd_watch`
+did **not** escape-hatch: the live loop is captured behind injected seams, below).
+
+| Generated crate    | Replaces (napl-cli surface) | Gen | Seams injected by the shell                              | Pins                     |
+| ------------------ | --------------------------- | --- | ------------------------------------------------------- | ------------------------ |
+| `cmd_test_io`      | `cmd_test::run`             | 124 | none                                                    | test-passthrough         |
+| `cmd_init_io`      | `cmd_init::run`             | 125 | none                                                    | `01`,`02`,`62`,`63`      |
+| `cmd_blame_io`     | `cmd_blame::run`            | 126 | none                                                    | `30`–`33`                |
+| `cmd_status_io`    | `cmd_status::run`           | 127 | `now` clock                                             | `20`–`24`                |
+| `cmd_reconcile_io` | `cmd_reconcile::run`        | 128 | `run_agent` closure + `now` clock                       | `72`,`73`                |
+| `cmd_watch_io`     | `cmd_watch::{run_once, run_loop}` | 129 | `run_gen` + `poll_event` (`WatchPoll`) + `running` | `80-watch-once`          |
+
+`cmd_reconcile_io` is the fattest: it owns the whole detect-amend-accept flow
+(drift detection, gen-lock acquisition, the per-drift loop, the map and journal
+writes, every printed line), composing on `driftdetect_io`, `reconcile_derive`,
+`state_io`, `prompts`, `incremental`, `text_diff`, `hash`, and `fsutil_io`. The two
+behaviors it cannot reach cross as injected `&dyn Fn` refs (the `process_run` /
+`healing_io` precedent): the coding-agent run (`run_agent: &dyn Fn(&str) ->
+Result<(), String>`) and the clock (`now`). All agent-engine dispatch — the lock
+backend check, `get_adapter`, `resolve_engine`, `require_engine`, the model and
+agent-tools — stays in the `cmd_reconcile.rs` shell, which resolves it once and folds
+`run_coding_agent` into the injected closure. The `parse_frontmatter` error bridge
+(the four-variant byte-exact contract) is reproduced in-crate, as in `cmd_status_io`.
+
+`cmd_watch_io` captures the full debounce loop as spec, not just the deterministic
+`--once` path. Because a generated crate takes no external dependency and cannot call
+the hand-written `cmd_gen`, three behaviors cross as injected refs: the gen dispatch
+(`run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>`), the raw filesystem-event
+source (`poll_event: &dyn Fn(u64) -> WatchPoll`, whose `WatchPoll` is `Event(Vec<
+PathBuf>)` / `Idle` / `Closed`), and the stop signal (`running: &dyn Fn() -> bool`).
+The generated `run_loop` owns the announce line, the 200 ms responsiveness tick, the
+debounce drain, the ignored-path filter (`watch_filter` + `extensions`), the
+`change  {rel}` reporting, the frontmatter-to-module collection, the scope filter,
+and the per-module dispatch. The `cmd_watch.rs` shell shrinks to the `notify` watcher
+setup, the `ctrlc` handler, and the three closures. This is what leaves the shell wave
+with an empty escape-hatch list.
+
+**Gate numbers (post-batch-5):** conformance **48/48 byte-identical** (incl
+`reconcile-nothing` and `80-watch-once`) · equivalence **239/239** (unchanged — the six
+command crates are I/O shells with no pure equivalence surface) · `cargo test
+--workspace` **247/247** · clippy **clean** · `napl status` (selfhost) **53/53 clean** ·
+generated-tree `cargo test` all-ok (`cmd_reconcile_io` 13, `cmd_watch_io` 15) · every
+crate locked `0444`.

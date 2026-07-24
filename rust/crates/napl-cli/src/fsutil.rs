@@ -1,10 +1,9 @@
-pub use fsutil_io::{
-    exists, read_opt, set_mode, write, EXEC_MODE, READONLY_MODE, WRITABLE_MODE,
-};
+pub use fsutil_io::{set_mode, write, READONLY_MODE, WRITABLE_MODE};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fsutil_io::read_opt;
 
     #[test]
     fn read_opt_returns_none_for_missing() {

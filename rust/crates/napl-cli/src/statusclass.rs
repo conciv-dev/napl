@@ -1,44 +1,15 @@
-//! Per-prompt status classification (the I/O counterpart of `status-core.ts`).
+//! Per-prompt status classification.
 //!
 //! Stage1: the pure status enum and one-line rendering (`FileStatus`,
 //! `StatusEntry`, `line`, `is_error`) are the NAPL-generated `statusclass_render`
-//! crate and the fs classification (`classify`, reading generated files off disk)
-//! is the NAPL-generated `statusclass_io` crate — both re-exported/wrapped here
-//! behind the unchanged public surface. The frontmatter parse (and its bridged
-//! error text) stays in this shell. The unit corpus below rides along as the
+//! crate and the fs classification (`classify`) is the NAPL-generated
+//! `statusclass_io` crate; the whole `napl status` command now composes them in the
+//! generated `cmd_status_io` crate. The unit corpus below rides along as the
 //! regression net.
-
-use std::path::Path;
-
-use napl_core::schemas::{parse_frontmatter, NaplMap};
-
-use crate::error::{CliError, CliResult};
-
-pub use statusclass_render::StatusEntry;
-
-/// Classify one prompt, mirroring `classifyPrompt`.
-pub fn classify_prompt(
-    root: &Path,
-    rel_path: &str,
-    raw: &str,
-    map: &NaplMap,
-) -> CliResult<StatusEntry> {
-    let parsed = parse_frontmatter(raw)?;
-    statusclass_io::classify(
-        root,
-        rel_path,
-        raw,
-        &parsed.frontmatter.module,
-        &parsed.frontmatter.targets,
-        map,
-    )
-    .map_err(CliError::new)
-}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use statusclass_render::FileStatus;
+    use statusclass_render::{FileStatus, StatusEntry};
 
     fn entry(status: FileStatus, detail: &str) -> StatusEntry {
         StatusEntry {

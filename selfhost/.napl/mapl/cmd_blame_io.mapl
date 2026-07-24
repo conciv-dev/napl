@@ -1,0 +1,60 @@
+module: cmd_blame_io
+target: rust
+entries:
+  - promptLines:
+      - 8
+      - 10
+    kind: note
+    message: Byte-for-byte match with hand-written `cmd_blame.rs` asserted but not verifiable from prompt alone.
+    reasoning: Prompt says output must match `cmd_blame.rs` byte for byte, but also says not to depend on hand-written crates and the module declares no given/expect corpus. Agent implemented from the step list only; equivalence with `cmd_blame.rs` was never mechanically checked — it rests on the numbered spec being a faithful transcription.
+    suggestion: State whether the conformance suite is run as part of `cargo test`, or that the numbered steps are authoritative and `cmd_blame.rs` is informational only.
+  - promptLines:
+      - 76
+      - 78
+    kind: assumption
+    message: Public API is only `run`; printing indirection added as a private sink for tests.
+    reasoning: "Prompt specifies `run` prints to standard output, which makes output unassertable in unit tests. Agent added a private `blame(root, args, out: &mut dyn FnMut(&str))` and made `run` a thin wrapper that prints with `println!`. Public surface is unchanged, but the prompt did not authorize or forbid the extra internal function."
+    suggestion: 'Add: "`run` may delegate to a private helper parameterized by an output sink; the only public items are `BlameArgs` and `run`."'
+  - promptLines:
+      - 83
+      - 83
+    kind: assumption
+    message: Skip-warnings printed before the empty-journal check, i.e. always.
+    reasoning: "Step 1 says print warnings, step 2 handles the empty-journal case. Agent read this as strict ordering: warnings print even when there are zero entries. A test pins that. The prompt never says explicitly whether warnings should be suppressed when the journal yields no entries."
+  - promptLines:
+      - 104
+      - 108
+    kind: assumption
+    message: Existence check uses `Path::exists`, which follows symlinks and swallows permission errors.
+    reasoning: '"If it does not exist on disk" was implemented as `!absolute.exists()`. That returns false for a broken symlink or an unreadable parent directory, producing the "file not found on disk" line rather than the step-7 I/O error path. Prompt does not specify symlink or permission semantics.'
+  - promptLines:
+      - 113
+      - 118
+    kind: assumption
+    message: Out-of-range message emitted only when `args.line` is `Some`; empty file with no line filter prints nothing and returns 0.
+    reasoning: Prompt guards the out-of-range diagnostic on `args.line` being `Some`, so a zero-line file with no `--line` falls through to step 9 with no rows and returns `Ok(0)` — no output at all. Implemented as written; flagging because silent success may not be intended.
+  - promptLines:
+      - 123
+      - 125
+    kind: ambiguity
+    message: '"the empty string when there is no such record" is unreachable given history-derived gens.'
+    reasoning: Rows come from `blame_file(&history, ...)`, so every row's `gen` should already appear in `history`. The `unwrap_or("")` fallback is dead code unless `blame` can attribute a line to a gen outside the passed history. Agent implemented the fallback verbatim; it is untested and its trigger condition is unclear.
+    suggestion: Either drop the clause, or state the concrete case where `blame_file` returns a gen absent from the history (e.g. a sentinel gen for unattributed lines).
+  - promptLines:
+      - 120
+      - 126
+    kind: assumption
+    message: Explained-set insertion happens even though the prompt orders it after the membership test.
+    reasoning: Prompt says check membership, then add, then look up and print. Agent used `explained.insert(row.gen)` as a combined test-and-insert short-circuited by `args.verbose`. Behaviorally identical to the spec, but note the set stays empty when `verbose` is false — the prompt's "keep a set … starting empty" reads as unconditional bookkeeping.
+  - promptLines:
+      - 25
+      - 26
+    kind: note
+    message: Tests depend on `schemas_journal` and `blame_render` items not listed in the module contract.
+    reasoning: The test module uses `file_patch`, `JournalFile`, `JournalMode` from `schemas_journal` and `blame_render::mode_str` to hand-serialize journal JSON. None appear in the "Builds on other modules" list, so tests couple to a wider public surface than the prompt documents. No external dependencies were added, so the stated constraint holds.
+  - promptLines:
+      - 12
+      - 17
+    kind: note
+    message: "Agent flagged a `why_line` precondition the prompt does not mention: prompt diffs need an `@@` hunk header."
+    reasoning: Final message reports that `why_line` → `blame::first_prompt_diff_line` only reads lines after an `@@` header, so fixtures must include one. Real diffs presumably always do, but the prompt describes `why_line(prompt_diff)` as rendering "the one-line reason" with no format precondition. Worth pinning if journal `prompt_diff` values can be free text.

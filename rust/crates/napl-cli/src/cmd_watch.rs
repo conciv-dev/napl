@@ -1,32 +1,19 @@
-//! `napl watch <target>`: toolchain-owned auto-compile. Filesystem events on the
-//! prompt files are debounced; on settle, the same code path as `napl gen` runs,
-//! scoped to the changed modules and serialized via the existing gen.lock.
-//!
-//! `--once` is the deterministic conformance seam: it runs a single gen pass over
-//! whatever is currently pending (stale) and exits, so a scenario can pin the
-//! full output without racing real filesystem events.
-//!
-//! Stage1: the pure ignore predicate (`is_ignored`) is the NAPL-generated
-//! `watch_filter` crate, re-exported here; this shell keeps the event loop, the
-//! debounce, and the gen dispatch. The unit corpus below rides along as the
-//! regression net.
+//! `napl watch <target>`: toolchain-owned auto-compile. The announce, debounce,
+//! and gen-dispatch flow is the NAPL-generated `cmd_watch_io` crate; this shell
+//! owns the filesystem-watcher and Ctrl-C wiring the generated loop injects, builds
+//! the gen-dispatch closure, and maps its error string to `CliError`. The unit
+//! corpus below rides along as the regression net.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use napl_core::extensions::is_prompt_file;
-use napl_core::schemas::parse_frontmatter;
+use cmd_watch_io::WatchPoll;
 
 use crate::cmd_gen::{self, GenArgs};
 use crate::error::{CliError, CliResult};
-use crate::paths::{rel_to, resolve_paths};
-use crate::state::load_prompt_aliases;
-
-use watch_filter::is_ignored;
 
 /// Arguments for the watch command.
 pub struct WatchArgs<'a> {
@@ -40,39 +27,33 @@ pub struct WatchArgs<'a> {
     pub once: bool,
 }
 
-fn gen_once(root: &Path, args: &WatchArgs) -> CliResult<i32> {
-    cmd_gen::run(
-        root,
-        &GenArgs {
-            target: args.target,
-            force: false,
-            full: false,
-            module: args.module,
-        },
-    )
-}
-
-fn module_of(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_frontmatter(&raw).ok().map(|p| p.frontmatter.module)
-}
-
 /// Run watch.
 pub fn run(root: &Path, args: &WatchArgs) -> CliResult<i32> {
+    let run_gen = |scope: Option<&str>| -> Result<i32, String> {
+        cmd_gen::run(
+            root,
+            &GenArgs {
+                target: args.target,
+                force: false,
+                full: false,
+                module: scope,
+            },
+        )
+        .map_err(|error| error.0)
+    };
     if args.once {
-        println!(
-            "watch   {} (once) — running gen for pending changes",
-            args.target
-        );
-        return gen_once(root, args);
+        return cmd_watch_io::run_once(root, args.target, args.module, &run_gen).map_err(CliError::new);
     }
-    run_loop(root, args)
+    run_loop(root, args, &run_gen)
 }
 
-fn run_loop(root: &Path, args: &WatchArgs) -> CliResult<i32> {
+fn run_loop(
+    root: &Path,
+    args: &WatchArgs,
+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,
+) -> CliResult<i32> {
     use notify::{RecursiveMode, Watcher};
 
-    let aliases = load_prompt_aliases(&resolve_paths(root).lock_path);
     let (tx, rx) = channel::<notify::Event>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
@@ -91,87 +72,32 @@ fn run_loop(root: &Path, args: &WatchArgs) -> CliResult<i32> {
             .map_err(|e| CliError::new(format!("could not install the Ctrl-C handler: {e}")))?;
     }
 
-    println!(
-        "watch   {} — watching prompt files (debounce {}ms). Press Ctrl-C to stop.",
-        args.target, args.debounce
-    );
+    let poll_event = |timeout_ms: u64| -> WatchPoll {
+        match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+            Ok(event) => WatchPoll::Event(event.paths),
+            Err(RecvTimeoutError::Timeout) => WatchPoll::Idle,
+            Err(RecvTimeoutError::Disconnected) => WatchPoll::Closed,
+        }
+    };
+    let is_running = || running.load(Ordering::SeqCst);
 
-    let poll = Duration::from_millis(200);
-    let debounce = Duration::from_millis(args.debounce);
-    while running.load(Ordering::SeqCst) {
-        let event = match rx.recv_timeout(poll) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
-        collect_prompt_paths(&event, root, &aliases, &mut changed);
-        while let Ok(next) = rx.recv_timeout(debounce) {
-            collect_prompt_paths(&next, root, &aliases, &mut changed);
-            if !running.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-        if changed.is_empty() {
-            continue;
-        }
-        run_for_changed(root, args, &changed);
-    }
-
-    println!("watch stopped.");
-    Ok(0)
-}
-
-fn collect_prompt_paths(
-    event: &notify::Event,
-    root: &Path,
-    aliases: &[String],
-    out: &mut BTreeSet<PathBuf>,
-) {
-    for path in &event.paths {
-        if is_ignored(path, root) {
-            continue;
-        }
-        let name = path.to_string_lossy();
-        if is_prompt_file(&name, Some(aliases)) {
-            out.insert(path.clone());
-        }
-    }
-}
-
-fn run_for_changed(root: &Path, args: &WatchArgs, changed: &BTreeSet<PathBuf>) {
-    let mut modules: BTreeSet<String> = BTreeSet::new();
-    for path in changed {
-        println!("change  {}", rel_to(root, path));
-        if let Some(module) = module_of(path) {
-            modules.insert(module);
-        }
-    }
-    if let Some(scope) = args.module {
-        modules.retain(|m| m == scope);
-    }
-    if modules.is_empty() {
-        return;
-    }
-    for module in &modules {
-        let result = cmd_gen::run(
-            root,
-            &GenArgs {
-                target: args.target,
-                force: false,
-                full: false,
-                module: Some(module),
-            },
-        );
-        if let Err(error) = result {
-            eprintln!("napl: {error}");
-        }
-    }
+    cmd_watch_io::run_loop(
+        root,
+        args.target,
+        args.module,
+        args.debounce,
+        run_gen,
+        &poll_event,
+        &is_running,
+    )
+    .map_err(CliError::new)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
+
+    use watch_filter::is_ignored;
 
     #[test]
     fn ignores_paths_under_toolchain_and_vcs_dirs() {

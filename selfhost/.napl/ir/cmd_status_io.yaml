@@ -1,0 +1,60 @@
+module: cmd_status_io
+deps:
+  - paths_core
+  - state_io
+  - healing_io
+  - paths_walk
+  - discovery_core
+  - statusclass_io
+  - statusclass_render
+  - schemas_frontmatter
+  - schemas_map
+  - schemas_journal
+types: []
+functions:
+  - name: run
+    signature: "run(root: Path, now: () -> String) -> Result<Int, String>"
+    behavior: "I/O shell for the `napl status` command; prints one status line per prompt to standard output and returns an exit code. Precondition: `root` is a project root; `now` is an injected timestamp source, the only clock seam (the module never reads the wall clock itself). Postconditions, in exactly this order: (1) resolve project paths via `resolve_paths(root)`; (2) read the module map via `read_map(map_path)`, propagating its error string unchanged; (3) read the journal via `read_journal(journal_path)`, propagating its error string unchanged, keeping only the entries and discarding the skip-warnings; (4) call `heal_moved_files(root, paths, map, journal, now)` which may mutate the map in place, propagating its error string unchanged, and when the returned heal vector is non-empty persist the mutated map with `write_map(map_path, map)` propagating its error unchanged, otherwise leave the map file untouched; (5) resolve prompt aliases via `load_prompt_aliases(lock_path)` which never fails; (6) discover prompt files via `find_prompt_files(root, aliases)` in sorted order, returning the I/O error's display string on failure; (7) build `(raw, rel)` pairs by reading each discovered file, silently skipping files whose read fails, pairing contents with `rel_to(root, path)`, and if `find_duplicate_module(pairs)` returns a message return it as the error immediately, before any line is printed; (8) for each discovered file in order compute `rel` via `rel_to`, read its contents returning the I/O error's display string on failure, parse frontmatter via `parse_frontmatter` converting any failure into the pinned frontmatter message and returning it as the error, classify via `classify(root, rel, raw, frontmatter.module, frontmatter.targets, map)` propagating its error unchanged, set the error flag when the entry `is_error`, and print the entry's `line` on its own line; (9) return 0 when no prompt was in an error state and 1 when at least one was (the error flag as an integer). All error strings are bare, with no prefix or wrapping, and must be byte-identical to what the hand-written `cmd_status.rs` surfaces."
+  - name: status
+    signature: "status(root: Path, now: () -> String, out: (String) -> Unit) -> Result<Int, String>"
+    behavior: "Internal seam behind `run`: identical contract to `run` except each status line is emitted through the `out` sink instead of standard output, which makes the printed lines observable in tests. `run` delegates to it with a sink that prints each line followed by a newline."
+  - name: frontmatter_message
+    signature: "frontmatter_message(err: FrontmatterError) -> String"
+    behavior: "Internal conversion of a frontmatter parse failure into the exact pinned message the CLI surfaces; `FrontmatterError`'s own display is deliberately not used because it rewords these. `MissingFrontmatter` maps to \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"; `InvalidYaml(inner)` maps to \"invalid YAML frontmatter: {inner}\" where `{inner}` is the inner serde_yaml error's display; `EmptyModule` maps to \"module must not be empty\"; `InvalidTestField { field, .. }` maps to \"{field} must be a mapping\"."
+tests:
+  - name: an_empty_project_prints_nothing_and_exits_zero
+    given: An empty project root with no prompt files, no map, and no journal.
+    expect: Result is exit code 0 and no lines are emitted.
+  - name: an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero
+    given: A project root containing `demo.napl` with frontmatter module `demo` and targets `[rust]`, and no module map.
+    expect: 'Result is exit code 0 and exactly one line: "prompt-stale demo.napl (never generated)".'
+  - name: a_missing_generated_file_is_drift_and_exits_one
+    given: A prompt `demo.napl` whose map records module `demo` at the prompt's own content hash generating `.napl/src/rust/demo/src/lib.rs` with hash "deadbeef", while that generated file does not exist on disk.
+    expect: Result is exit code 1 and exactly one line, starting with "DRIFT        demo.napl" and containing "is missing".
+  - name: an_edited_generated_file_is_drift
+    given: A prompt `demo.napl` whose map records the generated file `.napl/src/rust/demo/src/lib.rs` with hash "not-the-hash", while that file exists on disk containing "fn main() {}".
+    expect: Result is exit code 1 and the first line contains "was edited".
+  - name: a_generated_prompt_whose_files_match_is_clean
+    given: A prompt `demo.napl` whose map records the prompt's own content hash and the generated file `.napl/src/rust/demo/src/lib.rs` with the true content hash of the file on disk.
+    expect: 'Result is exit code 0 and exactly one line: "clean        demo.napl".'
+  - name: prompts_print_in_discovery_order
+    given: "Two prompt files written out of order: `b.napl` with module `bee` then `a.napl` with module `ay`, neither generated."
+    expect: 'Result is exit code 0 and lines appear in sorted discovery order: "prompt-stale a.napl (never generated)" then "prompt-stale b.napl (never generated)".'
+  - name: a_duplicate_module_is_an_error_before_any_line_prints
+    given: Two prompt files `a.napl` and `b.napl` that both declare module `demo`.
+    expect: Result is the error message `find_duplicate_module` returns for those `(raw, rel)` pairs, and no lines are emitted.
+  - name: a_prompt_without_frontmatter_reports_the_pinned_message
+    given: A prompt file `demo.napl` whose contents are plain text with no frontmatter block.
+    expect: 'Result is the error "missing YAML frontmatter: a prompt file must start with a --- delimited block".'
+  - name: an_empty_module_reports_the_pinned_message
+    given: A prompt file `demo.napl` with frontmatter declaring an empty `module` value.
+    expect: Result is the error "module must not be empty".
+  - name: invalid_yaml_frontmatter_is_prefixed_with_its_own_wording
+    given: "A prompt file `demo.napl` whose frontmatter block contains malformed YAML (`module: [unclosed`)."
+    expect: 'Result is an error whose message starts with "invalid YAML frontmatter: ".'
+  - name: a_moved_generated_file_heals_and_rewrites_the_map
+    given: A prompt `demo.napl` whose map records the generated file at `.napl/src/rust/demo/src/lib.rs`, while the file with that exact content now lives at `.napl/src/rust/moved/src/lib.rs`.
+    expect: Result is exit code 0 with the single line "clean        demo.napl", and the map on disk has been rewritten so the new path is present and the old path is absent.
+  - name: no_heals_leaves_the_map_unwritten
+    given: A project with a single ungenerated prompt `demo.napl` and no map file on disk, so nothing heals.
+    expect: Result is exit code 0 and the map path still does not exist — status must not write the map when nothing healed.
