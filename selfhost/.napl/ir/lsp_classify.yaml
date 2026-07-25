@@ -1,0 +1,74 @@
+module: lsp_classify
+deps:
+  - hash
+  - schemas_frontmatter
+  - schemas_map
+types:
+  - name: PromptStatus
+    description: 'Diagnostic status of a single prompt. Exactly four variants: "Clean" (no payload; prompt locked, attributed, matching its last generation), "PromptStale" with one named field "detail: String" (never generated, a declared target not generated, or prompt changed since last generation), "Drift" with two named fields "target: String" and "file: String" (a generated file was edited or deleted relative to its recorded hash), and "Unattributed" (no payload; generated files exist but attribution failed). Comparable for equality and inspectable for debugging.'
+  - name: Prepared
+    description: "Opaque stage-one state produced by \"prepare\". Holds privately: the prompt's content hash, the declared target names in declaration order, and whether the map already holds a record for the prompt path. Only accessor is \"needs_drift\"."
+  - name: NaplMap
+    description: Borrowed from the schemas_map sibling crate; not defined here. A map of prompt records keyed by project-relative prompt path. Each prompt record holds per-target records keyed by target name; each per-target record carries an optional recorded prompt hash from its last generation and an optional unattributed flag.
+functions:
+  - name: prepare
+    signature: "prepare(rel_path: string, raw: string, map: NaplMap) -> Result<Prepared, string>"
+    behavior: "Pure: no filesystem, hashing of on-disk files, or process spawning. Parses the frontmatter of \"raw\"; on failure returns Err with a pinned message string derived from the frontmatter error, never that error's own Display: missing frontmatter maps exactly to \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"; invalid YAML maps to \"invalid YAML frontmatter: {inner}\" with the inner YAML error's display; empty module maps exactly to \"module must not be empty\"; an invalid test field maps to \"{field} must be a mapping\" using the offending field's name. On success computes the content hash over the full \"raw\" string, takes the declared targets list from the parsed frontmatter, records whether the map holds a record for \"rel_path\", and returns a Prepared carrying those three pieces of state."
+  - name: Prepared.needs_drift
+    signature: "needs_drift(self: Prepared) -> boolean"
+    behavior: Returns true exactly when the map already held a record for the prompt path at prepare time. The read path samples drift only when this is true, so drift sampling never happens for an unrecorded prompt.
+  - name: finish
+    signature: "finish(prepared: Prepared, rel_path: string, map: NaplMap, drift: Optional<(target: string, file: string)>) -> PromptStatus"
+    behavior: "Pure combination of stage-one state with the precomputed drift sample; performs no file reads itself. Classifies in this exact order: (1) look up the map record for \"rel_path\"; if absent, return PromptStale with detail exactly \"never generated\", ignoring any supplied drift. (2) With a record present, if drift is Some((target, file)), return Drift { target, file } immediately — drift wins over unattributed. (3) Otherwise, if any of the record's per-target records has its unattributed flag set to true, return Unattributed. (4) Otherwise walk the prompt's declared targets in declaration order: if the record has no per-target record for a declared target, return PromptStale with detail exactly \"{target}: not generated\" and stop; if that per-target record's recorded prompt hash is absent or differs from the prompt's content hash, return PromptStale with detail exactly \"prompt changed since gen\" and stop. (5) When every declared target has a per-target record whose recorded hash equals the prompt's content hash — including the vacuous case of no declared targets — return Clean."
+tests:
+  - name: prepare_reports_no_drift_sampling_without_a_record
+    given: A valid prompt and an empty map.
+    expect: prepare succeeds and the resulting Prepared reports needs_drift false.
+  - name: prepare_reports_drift_sampling_when_a_record_exists
+    given: A valid prompt and a map holding a record for its path.
+    expect: prepare succeeds and the resulting Prepared reports needs_drift true.
+  - name: prepare_rejects_missing_frontmatter
+    given: Raw text with no --- delimited frontmatter block.
+    expect: 'Err exactly "missing YAML frontmatter: a prompt file must start with a --- delimited block".'
+  - name: prepare_rejects_empty_module
+    given: Frontmatter declaring an empty module string.
+    expect: Err exactly "module must not be empty".
+  - name: prepare_rejects_invalid_yaml_with_the_inner_message
+    given: Frontmatter whose YAML does not match the expected shape (e.g. only a deps list, no module).
+    expect: 'Err starts with "invalid YAML frontmatter: " and is strictly longer than that prefix, carrying the inner YAML message.'
+  - name: prepare_rejects_a_non_mapping_test_field
+    given: Frontmatter with a test whose "given" is a sequence, and separately one whose "expect" is a scalar.
+    expect: Err exactly "given must be a mapping" and exactly "expect must be a mapping" respectively.
+  - name: missing_record_is_never_generated
+    given: A valid prompt prepared against an empty map, finished with no drift.
+    expect: PromptStale with detail "never generated".
+  - name: sampled_drift_wins_over_unattributed
+    given: A record whose only target has a matching recorded hash and the unattributed flag set true, finished with a sampled drift pair.
+    expect: Drift carrying that sampled target and file.
+  - name: unattributed_flag_beats_a_stale_hash
+    given: A record whose target has a non-matching recorded hash and the unattributed flag set true, finished with no drift.
+    expect: Unattributed.
+  - name: unattributed_is_detected_on_any_target
+    given: A record with one matching target having no flag and a second target with the unattributed flag set true, finished with no drift.
+    expect: Unattributed.
+  - name: a_declared_target_without_a_record_is_not_generated
+    given: A prompt declaring target "ts" against a record that only holds a per-target record for "rust", no drift.
+    expect: 'PromptStale with detail "ts: not generated".'
+  - name: a_differing_recorded_hash_is_a_changed_prompt
+    given: A record whose declared target's recorded prompt hash differs from the prompt's content hash, no drift.
+    expect: PromptStale with detail "prompt changed since gen".
+  - name: an_absent_recorded_hash_is_a_changed_prompt
+    given: A record whose declared target has no recorded prompt hash, no drift.
+    expect: PromptStale with detail "prompt changed since gen".
+  - name: declared_targets_are_walked_in_order
+    given: A prompt declaring targets "ts" then "rust", with a record holding only a "rust" per-target record whose hash is stale, no drift.
+    expect: 'PromptStale with detail "ts: not generated" — the first declared target decides, ahead of the later stale one.'
+  - name: every_target_matching_its_recorded_hash_is_clean
+    given: A record whose single declared target's recorded hash equals the prompt's content hash, no drift and no unattributed flag.
+    expect: Clean.
+  - name: a_prompt_declaring_no_targets_is_clean_once_recorded
+    given: A prompt with no declared targets and a record present holding no per-target records, no drift.
+    expect: Clean.
+  - name: drift_is_ignored_when_there_is_no_record
+    given: An empty map and a supplied drift pair.
+    expect: PromptStale with detail "never generated" — the missing record decides before drift.

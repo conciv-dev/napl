@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use napl_lsp::convert::{
+use lsp_convert::{
     position, range, scan_position, scan_span, split_lines, uri_for_path, utf16_len,
 };
 use scanner::{Position as ScanPosition, Span as ScanSpan};

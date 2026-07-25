@@ -4,9 +4,9 @@
 //! machine-layer state the CLI reads, so the two surfaces never diverge.
 
 mod backend;
-pub mod classify;
+pub use lsp_classify as classify;
 pub mod context;
-pub mod convert;
+pub use lsp_convert as convert;
 mod diagnostics;
 pub mod diagnostics_render;
 mod hover;

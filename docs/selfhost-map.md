@@ -361,15 +361,15 @@ The order below is leaves first, verified against the actual `use crate::` edges
 
 Pure transforms (L1 targets):
 
-| Module               | LOC | Internal deps     | Character                          |
-| -------------------- | --: | ----------------- | ---------------------------------- |
-| `convert`            |  61 | (none)            | position / URI / text conversions  |
-| `classify`           | 114 | (none)            | prompt status; staged prepare/finish |
-| `ml`                 | 144 | convert           | machine-layer diagnostics + hover  |
-| `context`            | 133 | convert           | body / span / order / blame labels |
-| `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   |
-| `navigation_render`  |  77 | convert           | CodeLens + definition assembly     |
-| `hover_render`       | 164 | convert, context  | reverse / module / attribution md  |
+| Module               | LOC | Internal deps     | Character                          | Status                                     |
+| -------------------- | --: | ----------------- | ---------------------------------- | ------------------------------------------ |
+| `convert`            |  61 | (none)            | position / URI / text conversions  | **generated** (`lsp_convert`, batch L1a)   |
+| `classify`           | 114 | (none)            | prompt status; staged prepare/finish | **generated** (`lsp_classify`, batch L1a) |
+| `ml`                 | 144 | convert           | machine-layer diagnostics + hover  | pending (batch L1b)                        |
+| `context`            | 133 | convert           | body / span / order / blame labels | pending (batch L1b)                        |
+| `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   | pending (batch L1b)                        |
+| `navigation_render`  |  77 | convert           | CodeLens + definition assembly     | pending (batch L1b)                        |
+| `hover_render`       | 164 | convert, context  | reverse / module / attribution md  | pending (batch L1c)                        |
 
 Read shells (filesystem; stay hand-written into L2):
 

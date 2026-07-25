@@ -1,5 +1,5 @@
 use hash::content_hash;
-use napl_lsp::classify::{finish, prepare, PromptStatus};
+use lsp_classify::{finish, prepare, PromptStatus};
 use schemas_map::{
     empty_map, record_attribution, record_unattributed, AttributionInput, FileInput, NaplMap,
     UnattributedInput,
