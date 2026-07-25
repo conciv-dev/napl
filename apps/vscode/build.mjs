@@ -1,8 +1,8 @@
-import {build} from 'esbuild'
-import {dirname, resolve} from 'node:path'
-import {fileURLToPath} from 'node:url'
+import { build } from 'esbuild';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const here = dirname(fileURLToPath(import.meta.url))
+const here = dirname(fileURLToPath(import.meta.url));
 
 await build({
   bundle: true,
@@ -14,6 +14,6 @@ await build({
   entryPoints: [resolve(here, 'src', 'extension.ts')],
   outfile: resolve(here, 'dist', 'extension.js'),
   external: ['vscode'],
-})
+});
 
-console.log('extension bundled to dist/')
+console.log('extension bundled to dist/');
