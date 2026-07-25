@@ -13,25 +13,31 @@ const LESSON_ID = 'justification-proof'
 const STARTER_PROMPT = '---\nmodule: greeting\n---\nstarter\n'
 const SOLUTION_PROMPT = '---\nmodule: greeting\n---\nhello world\n'
 
-const manifestWith = (checksYaml: string): string =>
-  `id: ${LESSON_ID}
+const lessonMdxWith = (checksYaml: string): string =>
+  `---
+title: Justification guard proof
+description: Prove the build guards prompt-contains justifications.
+id: ${LESSON_ID}
 part: 99
 partTitle: Synthetic proof
 order: 1
-title: Justification guard proof
 objective: Prove the build guards prompt-contains justifications.
 engine: none
 files:
   - name: greeting.napl
     language: napl
 checks:
-${checksYaml}`
+${checksYaml}
+---
 
-const writeLesson = (root: string, manifestText: string): void => {
+Write a greeting that contains hello.
+`
+
+const writeLesson = (root: string, lessonText: string): void => {
   const lessonDir = join(root, 'content', LESSON_ID)
   mkdirSync(join(lessonDir, 'files'), {recursive: true})
   mkdirSync(join(lessonDir, 'solution'), {recursive: true})
-  writeFileSync(join(lessonDir, 'manifest.yaml'), manifestText)
+  writeFileSync(join(lessonDir, 'lesson.mdx'), lessonText)
   writeFileSync(join(lessonDir, 'files/greeting.napl'), STARTER_PROMPT)
   writeFileSync(join(lessonDir, 'solution/greeting.napl'), SOLUTION_PROMPT)
 }
@@ -108,7 +114,7 @@ describe('build-tutorial prompt-contains justification guard', () => {
   })
 
   it('builds a lesson whose prompt-contains check carries a justification and strips it from the generated fixture', () => {
-    writeLesson(root, manifestWith(validCheck))
+    writeLesson(root, lessonMdxWith(validCheck))
     const result = runBuild(root)
     expect(result.code, result.output).toBe(0)
 
@@ -121,7 +127,7 @@ describe('build-tutorial prompt-contains justification guard', () => {
   })
 
   it('fails the build when a prompt-contains check has no justification, naming the lesson and check', () => {
-    writeLesson(root, manifestWith(missingJustificationCheck))
+    writeLesson(root, lessonMdxWith(missingJustificationCheck))
     const result = runBuild(root)
     expect(result.code).toBe(1)
     expect(result.output).toContain(`lesson ${LESSON_ID}`)
@@ -130,7 +136,7 @@ describe('build-tutorial prompt-contains justification guard', () => {
   })
 
   it('fails the build when a prompt-contains justification is not a string', () => {
-    writeLesson(root, manifestWith(nonStringJustificationCheck))
+    writeLesson(root, lessonMdxWith(nonStringJustificationCheck))
     const result = runBuild(root)
     expect(result.code).toBe(1)
     expect(result.output).toContain(`lesson ${LESSON_ID}`)
@@ -139,7 +145,7 @@ describe('build-tutorial prompt-contains justification guard', () => {
   })
 
   it('examines every prompt-contains check, flagging a later one that is missing its justification', () => {
-    writeLesson(root, manifestWith(laterMissingChecks))
+    writeLesson(root, lessonMdxWith(laterMissingChecks))
     const result = runBuild(root)
     expect(result.code).toBe(1)
     expect(result.output).toContain(`lesson ${LESSON_ID}`)

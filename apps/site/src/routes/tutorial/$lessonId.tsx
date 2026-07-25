@@ -8,6 +8,7 @@ import browserCollections from 'collections/browser'
 import {baseOptions} from '@/lib/layout.shared'
 import {useMDXComponents} from '@/components/mdx'
 import {tutorialSource} from '@/lib/tutorial-source'
+import {tutorialRouteMetadataSchema} from '@/lib/tutorial-schema'
 import {lessonById, tutorialLessons} from '@/lib/tutorial-index.gen'
 import {useTutorialProgress} from '@/lib/tutorial-progress'
 import {TutorialRail} from '@/components/tutorial/tutorial-rail'
@@ -30,7 +31,32 @@ const serverLoader = createServerFn({method: 'GET'})
     if (!lesson) throw notFound()
     const page = tutorialSource.getPage(lesson.slug)
     if (!page) throw notFound()
-    return {lessonId, path: page.path}
+    const metadata = tutorialRouteMetadataSchema.parse({
+      id: page.data.id,
+      part: page.data.part,
+      partTitle: page.data.partTitle,
+      order: page.data.order,
+      title: page.data.title,
+      objective: page.data.objective,
+      engine: page.data.engine,
+      completeOnVisit: page.data.checks.length === 0,
+    })
+    if (
+      metadata.id !== lesson.id ||
+      metadata.part !== lesson.part ||
+      metadata.partTitle !== lesson.partTitle ||
+      metadata.order !== lesson.order ||
+      metadata.title !== lesson.title ||
+      metadata.objective !== lesson.objective ||
+      metadata.engine !== lesson.engine ||
+      metadata.completeOnVisit !== lesson.completeOnVisit
+    ) {
+      throw new Error(
+        `tutorial drift for "${lessonId}": lesson.mdx frontmatter and the generated catalog disagree. ` +
+          `Run pnpm --filter site build:tutorial.`,
+      )
+    }
+    return {metadata, path: page.path}
   })
 
 const clientLoader = browserCollections.tutorial.createClientLoader({
@@ -40,15 +66,13 @@ const clientLoader = browserCollections.tutorial.createClientLoader({
 })
 
 function LessonPage() {
-  const {lessonId, path} = useFumadocsLoader(Route.useLoaderData())
-  const lesson = lessonById(lessonId)
+  const {metadata, path} = useFumadocsLoader(Route.useLoaderData())
+  const lesson = metadata
   const {progress, ready, markComplete, saveEditorState, clearEditorState, setLastLesson} = useTutorialProgress()
 
   useEffect(() => {
-    if (lesson) setLastLesson(lesson.id)
-  }, [lesson, setLastLesson])
-
-  if (!lesson) return null
+    setLastLesson(lesson.id)
+  }, [lesson.id, setLastLesson])
 
   const orderedIds = tutorialLessons.map((entry) => entry.id)
   const index = orderedIds.indexOf(lesson.id)
@@ -112,6 +136,7 @@ function LessonPage() {
               key={lesson.id}
               lessonId={lesson.id}
               objective={lesson.objective}
+              engine={lesson.engine}
               completeOnVisit={lesson.completeOnVisit}
               savedFiles={progress.editorState[lesson.id]}
               savedSolved={progress.solved[lesson.id]}

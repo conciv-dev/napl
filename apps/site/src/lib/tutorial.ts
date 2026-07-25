@@ -7,20 +7,9 @@ export interface TutorialLessonFile {
 }
 
 export interface TutorialLessonData {
-  id: string
-  dir: string
-  slug: string[]
-  part: number
-  partTitle: string
-  order: number
-  title: string
-  objective: string
-  engine: 'none' | 'replay' | 'live'
-  checks: TutorialCheck[]
-  completeOnVisit: boolean
   files: TutorialLessonFile[]
+  checks: TutorialCheck[]
   solution: Record<string, string>
-  notes: string | null
   replay: {fixture: ReplayFixture} | null
 }
 

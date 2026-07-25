@@ -1,6 +1,7 @@
 import {defineConfig, defineDocs} from 'fumadocs-mdx/config'
 import {remarkMdxMermaid} from 'fumadocs-core/mdx-plugins'
 import {naplLanguage, maplLanguage, naplHelpLanguage} from '@napl-lang/grammar'
+import {lessonFrontmatterSchema} from './src/lib/tutorial-schema'
 
 export const docs = defineDocs({
   dir: 'content/docs',
@@ -15,6 +16,7 @@ export const tutorial = defineDocs({
   dir: 'content/tutorial',
   docs: {
     files: ['**/lesson.mdx'],
+    schema: lessonFrontmatterSchema,
   },
   meta: {
     files: ['**/meta.json'],

@@ -18,6 +18,7 @@ import {ObjectiveBar} from './objective-bar'
 export interface TutorialPlaygroundProps {
   lessonId: string
   objective: string
+  engine: 'none' | 'replay' | 'live'
   completeOnVisit: boolean
   savedFiles: Record<string, string> | undefined
   savedSolved: boolean | undefined
@@ -53,6 +54,7 @@ const filesMatchSolution = (files: Record<string, string>, solution: Record<stri
 export function TutorialPlayground({
   lessonId,
   objective,
+  engine,
   completeOnVisit,
   savedFiles,
   savedSolved,
@@ -212,7 +214,7 @@ export function TutorialPlayground({
           onFileChange={handleFileChange}
           diagnostics={diagnostics}
           output={
-            lesson.engine === 'none' ? (
+            engine === 'none' ? (
               <div className="napl-playground__placeholder">
                 This is the prompt itself. The toolchain checks it live as you edit. Later, in Part 2, you load a local
                 model and watch the agent generate the code right here.

@@ -18,11 +18,13 @@ const noopInvalidator: TraceStep = {kind: 'mutate', files: {}}
 
 const canonicalTrace = (): TraceStep[] => [GEN_TS, {kind: 'mutate', files: {'greeting.napl': FIXED_PROMPT}}, GEN_TS]
 
-const manifestYaml = `id: replay-proof
+const lessonMdx = `---
+title: Synthetic replay proof
+description: Prove the build validates a replay trace.
+id: replay-proof
 part: 99
 partTitle: Synthetic proof
 order: 1
-title: Synthetic replay proof
 objective: Prove the build validates a replay trace.
 engine: replay
 files:
@@ -39,6 +41,9 @@ checks:
     id: reach-clean
     label: Reach the clean generated state
     nodeId: ${nid('clean')}
+---
+
+Run the flagged generation, then the clean one.
 `
 
 const traceDoc = (checkPlans: ReplayTraceDoc['checkPlans']): ReplayTraceDoc => ({
@@ -55,7 +60,7 @@ const writeLesson = (root: string, doc: ReplayTraceDoc): void => {
   const lessonDir = join(root, 'content/replay-proof')
   mkdirSync(join(lessonDir, 'files'), {recursive: true})
   mkdirSync(join(lessonDir, 'replay'), {recursive: true})
-  writeFileSync(join(lessonDir, 'manifest.yaml'), manifestYaml)
+  writeFileSync(join(lessonDir, 'lesson.mdx'), lessonMdx)
   writeFileSync(join(lessonDir, 'files/greeting.napl'), trees.start['greeting.napl'] as string)
   writeFileSync(join(lessonDir, 'replay/fixture.json'), `${JSON.stringify(buildReplayGraph(), null, 2)}\n`)
   writeFileSync(join(lessonDir, 'replay/trace.json'), `${JSON.stringify(doc, null, 2)}\n`)

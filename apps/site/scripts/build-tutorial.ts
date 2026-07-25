@@ -1,11 +1,12 @@
-import {mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises'
+import {access, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {initNaplWasm, parseFrontmatterDiagnostics, type Diagnostic} from '@napl-lang/wasm'
 import type {ReplayFixture, TutorialCheck} from '@napl-lang/editor'
-import {tutorialCheckSchema} from '@napl-lang/editor/replay'
+import {frontmatter} from 'fumadocs-core/content/md/frontmatter'
 import {parse as parseYaml} from 'yaml'
 import {z} from 'zod'
+import {lessonFrontmatterSchema, type LessonFrontmatter} from '../src/lib/tutorial-schema.ts'
 import {makeReplayDerive, parseReplayTraceDoc, validateReplayLesson} from './replay-build.ts'
 import {validateReplayFixtures} from './validate-replay-fixtures.ts'
 
@@ -15,20 +16,7 @@ const contentDir = process.env.TUTORIAL_CONTENT_DIR ?? join(siteRoot, 'content/t
 const fixturesDir = process.env.TUTORIAL_FIXTURES_DIR ?? join(siteRoot, 'src/fixtures/tutorial')
 const indexFile = process.env.TUTORIAL_INDEX_FILE ?? join(siteRoot, 'src/lib/tutorial-index.gen.ts')
 
-const manifestSchema = z.object({
-  id: z.string().regex(/^[a-z0-9-]+$/),
-  part: z.number().int().positive(),
-  partTitle: z.string(),
-  order: z.number().int().positive(),
-  title: z.string(),
-  objective: z.string(),
-  engine: z.enum(['none', 'replay', 'live']),
-  files: z.array(z.object({name: z.string(), language: z.enum(['napl', 'source', 'mapl'])})).min(1),
-  checks: z.array(tutorialCheckSchema),
-  notes: z.string().optional(),
-})
-
-type Manifest = z.infer<typeof manifestSchema>
+type Manifest = LessonFrontmatter
 
 interface BuildCheckState {
   diagnostics: Diagnostic[]
@@ -115,9 +103,9 @@ const checkHasDiagnostic = (check: CheckOf<'has-diagnostic'>, state: BuildCheckS
   state.diagnostics.some((diagnostic) => diagnosticMatches(diagnostic, check.code, check.severity))
 
 const checkFrontmatterKey = (check: CheckOf<'frontmatter-key'>, state: BuildCheckState): boolean => {
-  const frontmatter = state.frontmatter
-  if (!frontmatter || !Object.prototype.hasOwnProperty.call(frontmatter, check.key)) return false
-  const value = frontmatter[check.key]
+  const promptFrontmatter = state.frontmatter
+  if (!promptFrontmatter || !Object.prototype.hasOwnProperty.call(promptFrontmatter, check.key)) return false
+  const value = promptFrontmatter[check.key]
   if (check.equals !== undefined) return String(value) === check.equals
   if (check.contains !== undefined) return valueContains(value, check.contains)
   return value !== undefined && value !== null && value !== ''
@@ -197,16 +185,33 @@ const assertPromptJustifications = (raw: unknown, id: string): void => {
   }
 }
 
+const pathExists = async (path: string): Promise<boolean> => {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
 const buildLesson = async (dirName: string): Promise<BuiltEntry> => {
   const lessonDir = join(contentDir, dirName)
-  const manifestRaw = await readFile(join(lessonDir, 'manifest.yaml'), 'utf8')
-  const rawManifest: unknown = parseYaml(manifestRaw)
-  const parsed = manifestSchema.safeParse(rawManifest)
+  if (await pathExists(join(lessonDir, 'manifest.yaml'))) {
+    throw new Error(
+      `lesson ${dirName}: manifest.yaml is no longer supported. ` +
+        `Merge its fields into lesson.mdx frontmatter and delete the file.`,
+    )
+  }
+  const lessonSource = await readFile(join(lessonDir, 'lesson.mdx'), 'utf8')
+  const rawFrontmatter: unknown = frontmatter(lessonSource).data
+  const parsed = lessonFrontmatterSchema.safeParse(rawFrontmatter)
   if (!parsed.success) {
-    throw new Error(`manifest ${dirName} is invalid:\n${JSON.stringify(z.treeifyError(parsed.error), null, 2)}`)
+    throw new Error(
+      `lesson ${dirName} frontmatter is invalid:\n${JSON.stringify(z.treeifyError(parsed.error), null, 2)}`,
+    )
   }
   const manifest = parsed.data
-  assertPromptJustifications(rawManifest, manifest.id)
+  assertPromptJustifications(rawFrontmatter, manifest.id)
 
   const startFiles = await readDir(join(lessonDir, 'files'))
   for (const file of manifest.files) {
@@ -373,7 +378,13 @@ const run = async (): Promise<void> => {
   await mkdir(fixturesDir, {recursive: true})
 
   for (const entry of lessons) {
-    await writeFile(join(fixturesDir, `${entry.lesson.id}.json`), `${JSON.stringify(entry.lesson, null, 2)}\n`)
+    const payload = {
+      files: entry.lesson.files,
+      checks: entry.lesson.checks,
+      solution: entry.lesson.solution,
+      replay: entry.lesson.replay,
+    }
+    await writeFile(join(fixturesDir, `${entry.lesson.id}.json`), `${JSON.stringify(payload, null, 2)}\n`)
   }
 
   await writeFile(indexFile, renderIndex(lessons))
