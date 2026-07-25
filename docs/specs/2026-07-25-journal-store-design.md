@@ -25,7 +25,7 @@ The journal is one global `journal.jsonl`: a flat append-only JSONL file with a 
 Maintainer decisions (2026-07-25):
 
 1. **Scope: full parallel-gen architecture**, landed in staged slices.
-2. **Leaf unit: prompt blocks** (semantic units), aligned with attribution.
+2. **Leaf unit: prompt blocks** (semantic units), aligned with attribution; sentence precision from day one via the two-level block index (maintainer ruling below).
 3. **Migration: clean break**, one-shot `napl migrate`, sanctioned golden rewrites, no dual-format tolerance.
 4. **Store content: full content-addressed blobs**; patches are derived.
 5. **Concurrency: CRDT object layer plus coordinated head**; per-module order is a semantic requirement, so heads are deliberately not a CRDT.
@@ -55,7 +55,7 @@ Raw content: a generated file, the complete prompt file bytes, an attribution do
 
 ### block-index
 
-The segmentation index for one prompt blob: `segVersion` plus an ordered vector of occurrences `{index, blobHash, byteStart, byteEnd, lineStart, lineEnd}` over the prompt bytes. Derived deterministically from the prompt blob by the versioned segmentation function (frontmatter split per top-level field; body split on markdown block boundaries: paragraph, heading, list item, fenced code block; pure, no LLM). Because the index carries byte and line spans against the stored prompt blob, prompt bytes reconstruct exactly and line-based attribution coordinates map to occurrences by pure span intersection. A `segVersion` bump regenerates indexes from stored prompt blobs; prompt identity (the blob hash) is untouched, so nothing becomes stale and history stays comparable.
+The segmentation index for one prompt blob: `segVersion` plus a two-level ordered structure over the prompt bytes. Level one is the structural layer: frontmatter split per top-level field, body split on markdown block boundaries (paragraph, heading, list item, fenced code block), each an occurrence `{index, blobHash, byteStart, byteEnd, lineStart, lineEnd}`. Level two gives sentence precision from day one: inside each prose paragraph and list item, sentence sub-spans with the same span fields, split by a pinned deterministic rule set (terminator followed by whitespace and a sentence opener; protected spans are never split: backticked code, fenced blocks, version-number and path patterns, a pinned abbreviation list). The splitter is conservative by construction: any text it cannot split with certainty stays a single sub-span equal to its paragraph atom, so splitter ambiguity can only coarsen a bundle, never corrupt one. Headings and fenced blocks carry no sub-spans. The whole function is pure, no LLM, and conformance-pinned at both levels. Because the index carries byte and line spans against the stored prompt blob, prompt bytes reconstruct exactly and line-based attribution coordinates map to occurrences by pure span intersection; diff and bundles operate on sub-spans, falling back to the enclosing atom where a sub-span boundary is unavailable. A `segVersion` bump regenerates indexes from stored prompt blobs; prompt identity (the blob hash) is untouched, so nothing becomes stale and history stays comparable.
 
 ### tree
 
@@ -212,8 +212,8 @@ Avoided: loose files at ecosystem scale (ours is module scale, with the pack/SQL
 
 Each slice is its own prompts-only convergence unit with independent gates. Reword implementation follows slice 3.
 
-## Open questions (maintainer)
+## Maintainer rulings (2026-07-25, closing the open questions)
 
-1. Should the shadow slice run for a while on the real repo (days of normal campaign work with the parity harness on) before the authority flip is scheduled, or flip as soon as the corpus gate is green? (Recommendation: run it through at least one real multi-module campaign; parity bugs surface in real traffic, not fixtures.)
-2. Block granularity inside long paragraphs: paragraph atoms in v1 (recommendation, matches markdown structure) with sentence-level split as a later segVersion bump, or sentence-level now?
-3. Is the site replay fixture builder repointed at the store at the authority flip (slice 2, with the migration) or with bundles (slice 3)? (Recommendation: slice 2; it consumes `eventGraph`, which exists from the start, and legacy nodes carry payloads it can render.)
+1. **Shadow duration**: the shadow slice runs through at least one real multi-module campaign of normal work with the parity harness on before the authority flip is scheduled. Parity bugs surface in real traffic, not fixtures.
+2. **Block granularity**: sentence precision from day one, no deferred-quality tiers ("this is the complete redesign"). Implemented as the two-level index above: paragraph atoms structurally, sentence sub-spans within them, conservative splitter that degrades to the paragraph atom rather than guessing. `segVersion` remains as format-versioning discipline, not a deferred-quality lever.
+3. **Site replay fixture builder**: repointed at `eventGraph` at the authority flip (slice 2, with the migration), since journal.jsonl retires there; legacy nodes carry payloads the builder can render.
