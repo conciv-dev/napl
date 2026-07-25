@@ -1,19 +1,19 @@
 //! Path resolution and prompt-file discovery (the I/O counterparts of
 //! `paths.ts`).
 //!
-//! Stage1: the pure path algebra (`NaplPaths`, `resolve_paths`, `rel_to`) is the
+//! The pure path algebra (`NaplPaths`, `resolve_paths`, `rel_to`) is the
 //! NAPL-generated `paths_core` crate and the discovery filesystem walk
-//! (`find_prompt_files`) is the NAPL-generated `paths_walk` crate; both are
-//! re-exported here behind the unchanged public surface. The unit corpus below
-//! rides along as the regression net.
+//! (`find_prompt_files`) is the NAPL-generated `paths_walk` crate; the commands
+//! compose them. The unit corpus below rides along as the regression net.
 
-pub use paths_core::{rel_to, resolve_paths, NaplPaths};
-pub use paths_walk::find_prompt_files;
+pub use paths_core::resolve_paths;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::path::Path;
+
+    use paths_core::rel_to;
+    use paths_walk::find_prompt_files;
 
     #[test]
     fn rel_to_produces_posix_paths() {

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::error::{CliError, CliResult};
 
-pub use process_run::{run_command, GenLock, RunOutput};
+pub use process_run::RunOutput;
 
 /// Probe that the `claude` CLI exists, mirroring `requireClaudeAgent`/`requireClaudeCli`.
 pub fn require_claude() -> CliResult<()> {
@@ -105,25 +105,9 @@ pub fn llm_complete(model: &str, system: &str, user: &str) -> CliResult<String> 
     process_run::llm_complete(model, system, user).map_err(CliError::new)
 }
 
-/// Acquire the gen lock, mirroring `acquireGenLock` (pid + liveness injectable
-/// for tests).
-pub fn acquire_gen_lock_with(
-    lock_path: &Path,
-    pid: i32,
-    is_alive: &dyn Fn(i32) -> bool,
-) -> CliResult<GenLock> {
-    process_run::acquire_gen_lock_with(lock_path, pid, is_alive).map_err(CliError::new)
-}
-
-/// Acquire the gen lock with the real process id and liveness check.
-pub fn acquire_gen_lock(lock_path: &Path) -> CliResult<GenLock> {
-    let pid = i32::try_from(std::process::id()).unwrap_or(0);
-    acquire_gen_lock_with(lock_path, pid, &process_run::is_alive)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use process_run::acquire_gen_lock_with;
 
     #[test]
     fn acquire_creates_lock_and_release_removes_it() {
@@ -148,9 +132,7 @@ mod tests {
         let result = acquire_gen_lock_with(&path, 4242, &|_| true);
         match result {
             Err(error) => {
-                assert!(error
-                    .0
-                    .contains("another napl gen is already running (pid 9999)"));
+                assert!(error.contains("another napl gen is already running (pid 9999)"));
             }
             Ok(_) => panic!("expected a contention error"),
         }

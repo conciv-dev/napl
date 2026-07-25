@@ -1,38 +1,16 @@
 //! Generation-time drift detection (the I/O counterpart of `drift.ts`); the
 //! report formatting lives in `napl_core::drift`.
 //!
-//! Stage1: the pure journal-patch replay (`reconstruct_file_content`) is the
+//! The pure journal-patch replay (`reconstruct_file_content`) is the
 //! NAPL-generated `driftdetect_replay` crate, and the on-disk drift walk
-//! (`detect_gen_drift`) is the NAPL-generated `driftdetect_io` crate — both
-//! re-exported here behind the unchanged public surface. The unit corpus below
-//! rides along as the regression net.
-
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use napl_core::drift::ModuleDrift;
-use napl_core::schemas::{JournalEntry, NaplMap};
-
-use crate::error::{CliError, CliResult};
-
-/// Detect drifted, attributed files for a target, mirroring `detectGenDrift`.
-pub fn detect_gen_drift(
-    root: &Path,
-    target: &str,
-    map: &NaplMap,
-    journal: &[JournalEntry],
-    module_scope: Option<&str>,
-    prompt_paths: &BTreeMap<String, String>,
-) -> CliResult<Vec<ModuleDrift>> {
-    driftdetect_io::detect_gen_drift(root, target, map, journal, module_scope, prompt_paths)
-        .map_err(CliError::new)
-}
+//! (`detect_gen_drift`) is the NAPL-generated `driftdetect_io` crate; the whole
+//! gen orchestration that composes them is the generated `cmd_gen_io` crate. The
+//! unit corpus below rides along as the regression net.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use driftdetect_replay::reconstruct_file_content;
-    use napl_core::schemas::{JournalFile, JournalMode};
+    use napl_core::schemas::{JournalEntry, JournalFile, JournalMode};
 
     fn entry(gen: i64, patch: &str) -> JournalEntry {
         JournalEntry {

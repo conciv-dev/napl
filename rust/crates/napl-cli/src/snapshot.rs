@@ -1,37 +1,21 @@
 //! Directory snapshots (hashes and contents) and their diff, mirroring
 //! `snapshot.ts`.
 //!
-//! Stage1: the pure snapshot comparison (`diff_snapshots`) is the NAPL-generated
+//! The pure snapshot comparison (`diff_snapshots`) is the NAPL-generated
 //! `snapshot_diff` crate, the pure exclusion filter (`SnapshotFilter`,
 //! `make_filter`) is the NAPL-generated `snapshot_filter` crate, and the
 //! filesystem walk (`snapshot_hashes`/`snapshot_contents`) is the NAPL-generated
-//! `snapshot_io` crate — all re-exported here behind the unchanged public
-//! surface. The unit corpus below rides along as the regression net.
-
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use crate::error::{CliError, CliResult};
-
-pub use snapshot_diff::diff_snapshots;
-pub use snapshot_filter::{make_filter, SnapshotFilter};
-
-/// Snapshot the content hashes of a tree, mirroring `snapshotHashes`.
-pub fn snapshot_hashes(dir: &Path, filter: &SnapshotFilter) -> CliResult<BTreeMap<String, String>> {
-    snapshot_io::snapshot_hashes(dir, filter).map_err(CliError::new)
-}
-
-/// Snapshot the contents of a tree, mirroring `snapshotContents`.
-pub fn snapshot_contents(
-    dir: &Path,
-    filter: &SnapshotFilter,
-) -> CliResult<BTreeMap<String, String>> {
-    snapshot_io::snapshot_contents(dir, filter).map_err(CliError::new)
-}
+//! `snapshot_io` crate; the whole gen orchestration that composes them is the
+//! generated `cmd_gen_io` crate. The unit corpus below rides along as the
+//! regression net.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
+    use snapshot_diff::diff_snapshots;
+    use snapshot_filter::make_filter;
+    use snapshot_io::snapshot_hashes;
 
     #[test]
     fn diff_reports_added_and_changed() {

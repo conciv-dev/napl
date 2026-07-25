@@ -1,9 +1,11 @@
-pub use fsutil_io::{set_mode, write, READONLY_MODE, WRITABLE_MODE};
+//! Filesystem writes and mode changes: the whole surface (`write`, `set_mode`,
+//! `read_opt`, `READONLY_MODE`, `WRITABLE_MODE`) is the NAPL-generated `fsutil_io`
+//! crate, composed by the generated command crates. The unit corpus below rides
+//! along as the regression net.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use fsutil_io::read_opt;
+    use fsutil_io::{read_opt, set_mode, write, READONLY_MODE, WRITABLE_MODE};
 
     #[test]
     fn read_opt_returns_none_for_missing() {
