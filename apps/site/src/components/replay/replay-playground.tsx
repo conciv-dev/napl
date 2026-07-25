@@ -1,12 +1,16 @@
-import {useCallback, useEffect, useMemo, useState, type ReactElement} from 'react'
+import {useCallback, useEffect, useMemo, useRef, useState, type ReactElement} from 'react'
 import {
   createReplayPlayer,
   PlaygroundShell,
   runChecks,
+  type AttributionSelection,
   type CheckInput,
   type CheckResult,
   type CommandArgs,
   type CommandOutcome,
+  type HighlightRange,
+  type HoverContext,
+  type HoverResult,
   type NoMatchNotice,
   type PlayedEdge,
   type PlaygroundFile,
@@ -16,16 +20,29 @@ import {
   type TutorialCheck,
 } from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
-import {Play, RotateCcw} from 'lucide-react'
+import {Play, RotateCcw, Trash2} from 'lucide-react'
 import {ensureNaplWasm, parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
 import {Button} from '@/components/ui/button'
 import {ObjectiveBar} from '@/components/tutorial/objective-bar'
+import {
+  regionAtGeneratedLine,
+  regionAtPromptLine,
+  regionsForNode,
+  selectionForRegion,
+  type ReplaySelectionRegion,
+} from '@/lib/replay-selection'
 import {cn} from '@/lib/utils'
 
 export interface ReplayPlaygroundProps {
   fixture: ReplayFixture
   checks: TutorialCheck[]
   objective: string
+  regions?: ReplaySelectionRegion[]
+}
+
+interface HighlightTarget {
+  file: string
+  ranges: HighlightRange[]
 }
 
 interface CommandOption {
@@ -166,7 +183,7 @@ function PlayedTrail({played}: {played: PlayedEdge[]}): ReactElement | null {
   )
 }
 
-export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundProps): ReactElement {
+export function ReplayPlayground({fixture, checks, objective, regions = []}: ReplayPlaygroundProps): ReactElement {
   const player = useMemo(() => createReplayPlayer(fixture), [fixture])
   const options = useMemo(() => commandOptions(fixture), [fixture])
 
@@ -179,6 +196,8 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
     const names = Object.keys(player.files())
     return names.find(isPromptName) ?? names[0] ?? ''
   })
+  const [selection, setSelection] = useState<AttributionSelection | null>(null)
+  const [highlight, setHighlight] = useState<HighlightTarget | null>(null)
   const [wasmReady, setWasmReady] = useState(false)
 
   useEffect(() => {
@@ -191,14 +210,19 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
     }
   }, [])
 
+  const clearSelection = useCallback(() => {
+    setSelection(null)
+    setHighlight(null)
+  }, [])
+
   const sync = useCallback(() => {
     setFiles(player.files())
     setPlayed(player.played())
     setCurrentNodeId(player.currentNodeId())
   }, [player])
 
-  const results = useMemo<CheckResult[]>(() => {
-    const input: CheckInput = {
+  const input = useMemo<CheckInput>(
+    () => ({
       files,
       diagnostics: [],
       frontmatter: null,
@@ -206,10 +230,26 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
       lastRun: played.length > 0 ? {engine: 'replay', completed: true} : null,
       editedSinceSolve: true,
       replay: {startNodeId: player.startNodeId, currentNodeId, played},
-      selection: null,
+      selection,
+      attributions: fixture.attributions,
+    }),
+    [files, played, currentNodeId, player.startNodeId, selection, fixture.attributions],
+  )
+
+  const results = useMemo<CheckResult[]>(() => runChecks(checks, input), [checks, input])
+
+  const traceResult = useMemo<CheckResult | null>(() => {
+    if (!selection) return null
+    const traceCheck: TutorialCheck = {
+      kind: 'attribution-selected',
+      id: 'replay-trace',
+      label: 'Selected generated range traces to its prompt sentence',
+      generatedRangeId: selection.generatedRangeId,
+      promptSentenceId: selection.promptSentenceId,
+      genId: selection.genId,
     }
-    return runChecks(checks, input)
-  }, [files, played, currentNodeId, checks, player.startNodeId])
+    return runChecks([traceCheck], input)[0] ?? null
+  }, [selection, input])
 
   const complete = results.length > 0 && results.every((result) => result.pass)
 
@@ -219,27 +259,41 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
       const next = player.runCommand(option.commandId, option.args)
       setOutcome(next)
       setGenerated(next.matched ? changedPaths(before, player.files()) : [])
+      clearSelection()
       sync()
     },
-    [player, sync],
+    [player, sync, clearSelection],
   )
 
   const handleFileChange = useCallback(
     (name: string, content: string) => {
       player.mutate({[name]: content})
+      clearSelection()
       sync()
     },
-    [player, sync],
+    [player, sync, clearSelection],
+  )
+
+  const handleDelete = useCallback(
+    (name: string) => {
+      player.mutate({[name]: null})
+      setOutcome(null)
+      setGenerated([])
+      clearSelection()
+      sync()
+    },
+    [player, sync, clearSelection],
   )
 
   const handleReset = useCallback(() => {
     player.reset()
     setOutcome(null)
     setGenerated([])
+    clearSelection()
     const names = Object.keys(player.files())
     setActiveFile(names.find(isPromptName) ?? names[0] ?? '')
     sync()
-  }, [player, sync])
+  }, [player, sync, clearSelection])
 
   const playgroundFiles = useMemo<PlaygroundFile[]>(() => toPlaygroundFiles(files), [files])
 
@@ -250,6 +304,68 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
 
   const activeExists = playgroundFiles.some((file) => file.name === activeFile)
   const resolvedActive = activeExists ? activeFile : (playgroundFiles[0]?.name ?? '')
+  const promptFile = useMemo(
+    () => playgroundFiles.find((file) => isPromptName(file.name))?.name ?? '',
+    [playgroundFiles],
+  )
+  const generatedFiles = useMemo(() => playgroundFiles.filter((file) => !isPromptName(file.name)), [playgroundFiles])
+  const nodeRegions = useMemo(() => regionsForNode(regions, currentNodeId), [regions, currentNodeId])
+
+  const activeFileRef = useRef(resolvedActive)
+  activeFileRef.current = resolvedActive
+  const promptFileRef = useRef(promptFile)
+  promptFileRef.current = promptFile
+  const nodeRegionsRef = useRef(nodeRegions)
+  nodeRegionsRef.current = nodeRegions
+
+  const applySelection = useCallback((region: ReplaySelectionRegion, focus: 'prompt' | 'generated') => {
+    setSelection(selectionForRegion(region))
+    if (focus === 'prompt') {
+      setActiveFile(promptFileRef.current)
+      setHighlight({file: promptFileRef.current, ranges: [region.promptLines]})
+    } else {
+      setActiveFile(region.file)
+      setHighlight({file: region.file, ranges: [region.genLines]})
+    }
+  }, [])
+
+  const hover = useCallback(
+    (context: HoverContext): HoverResult => {
+      const active = activeFileRef.current
+      const prompt = promptFileRef.current
+      const docLine = context.line + 1
+      if (active === prompt) {
+        const region = regionAtPromptLine(nodeRegionsRef.current, docLine)
+        if (!region) return null
+        return {
+          kind: 'card',
+          heading: 'Traced to generated code',
+          quote: region.sentence,
+          meta: `${region.file} · lines ${region.genLines[0]}–${region.genLines[1]} · ${region.note}`,
+          jump: {
+            label: `Go to ${region.file}:${region.genLines[0]} ↵`,
+            onJump: () => applySelection(region, 'generated'),
+          },
+        }
+      }
+      const region = regionAtGeneratedLine(nodeRegionsRef.current, active, docLine)
+      if (!region) return null
+      return {
+        kind: 'card',
+        heading: 'Comes from the prompt',
+        quote: region.sentence,
+        meta: `${prompt} · lines ${region.promptLines[0]}–${region.promptLines[1]} · ${region.note}`,
+        jump: {
+          label: `Go to ${prompt}:${region.promptLines[0]} ↵`,
+          onJump: () => applySelection(region, 'prompt'),
+        },
+      }
+    },
+    [applySelection],
+  )
+
+  const selectionEnabled = regions.length > 0
+  const highlightRanges = highlight && highlight.file === resolvedActive ? highlight.ranges : []
 
   return (
     <div className="flex flex-col gap-3">
@@ -268,6 +384,19 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
             {option.label}
           </Button>
         ))}
+        {generatedFiles.map((file) => (
+          <Button
+            key={`delete-${file.name}`}
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={`Delete ${file.name}`}
+            onClick={() => handleDelete(file.name)}
+          >
+            <Trash2 />
+            Delete {file.name}
+          </Button>
+        ))}
         <Button type="button" variant="ghost" size="sm" aria-label="Reset workspace" onClick={handleReset}>
           <RotateCcw />
           Reset workspace
@@ -281,6 +410,8 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
         onActiveFileChange={setActiveFile}
         onFileChange={handleFileChange}
         diagnostics={diagnostics}
+        hover={selectionEnabled ? hover : undefined}
+        highlightRanges={highlightRanges}
         output={
           outcome ? (
             <ResultView outcome={outcome} generated={generated} />
@@ -291,6 +422,16 @@ export function ReplayPlayground({fixture, checks, objective}: ReplayPlaygroundP
           )
         }
       />
+      {selection ? (
+        <div
+          role="status"
+          className="rounded-md border border-fd-border bg-fd-card px-3 py-2 text-sm text-fd-muted-foreground"
+        >
+          {traceResult?.pass
+            ? 'This generated range traces to the prompt sentence you selected.'
+            : 'This selection no longer matches a recorded trace.'}
+        </div>
+      ) : null}
       <PlayedTrail played={played} />
     </div>
   )

@@ -18,6 +18,7 @@ import {
   type TutorialCheck,
   type WorkflowActionId,
 } from '@napl-lang/editor/replay'
+import type {ReplaySelectionRegion} from '../src/lib/replay-selection.ts'
 import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
 
 const PROMPT_START = '---\nmodule: greeting\ntargets: [typescript]\n---\n# Greeting\n\nSay hi.\n'
@@ -177,10 +178,62 @@ const mkEdge = (spec: EdgeSpec): FixtureEdge => {
   return edge
 }
 
-export const attributions: AttributionRecord[] = [
-  {genId: 'gen-1', generatedRangeId: 'range-1', promptSentenceId: 'sentence-1', nodeId: nid('flagged')},
-  {genId: 'gen-1', generatedRangeId: 'range-3', promptSentenceId: 'sentence-2', nodeId: nid('clean')},
-]
+interface RegionSpec {
+  genId: string
+  generatedRangeId: string
+  promptSentenceId: string
+  node: TreeKey
+  file: string
+  genLines: [number, number]
+  promptLines: [number, number]
+  sentence: string
+  note: string
+}
+
+const regionSpecs = [
+  {
+    genId: 'gen-1',
+    generatedRangeId: 'range-1',
+    promptSentenceId: 'sentence-1',
+    node: 'flagged',
+    file: 'src/greeting.ts',
+    genLines: [1, 1],
+    promptLines: [7, 7],
+    sentence: 'Say hi.',
+    note: 'The agent answered this sentence with a fixed greeting.',
+  },
+  {
+    genId: 'gen-1',
+    generatedRangeId: 'range-3',
+    promptSentenceId: 'sentence-2',
+    node: 'clean',
+    file: 'src/greeting.ts',
+    genLines: [1, 1],
+    promptLines: [7, 7],
+    sentence: 'Return Hello, <name>!',
+    note: 'The sharpened sentence produced the parameterized greeting.',
+  },
+] satisfies RegionSpec[]
+
+export const attributions: AttributionRecord[] = regionSpecs.map((spec) => ({
+  genId: spec.genId,
+  generatedRangeId: spec.generatedRangeId,
+  promptSentenceId: spec.promptSentenceId,
+  nodeId: nid(spec.node),
+}))
+
+export const previewRegions = (): ReplaySelectionRegion[] =>
+  regionSpecs.map((spec) => ({
+    genId: spec.genId,
+    generatedRangeId: spec.generatedRangeId,
+    promptSentenceId: spec.promptSentenceId,
+    nodeId: nid(spec.node),
+    file: spec.file,
+    genLines: spec.genLines,
+    promptLines: spec.promptLines,
+    sentence: spec.sentence,
+    note: spec.note,
+  }))
 
 export const buildReplayGraph = (): ReplayFixture => {
   const nodeByKey = new Map<string, FixtureNode>()

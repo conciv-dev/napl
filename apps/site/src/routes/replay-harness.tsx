@@ -26,6 +26,7 @@ function ReplayHarness() {
         <ReplayPlayground
           fixture={replayPreview.fixture}
           checks={replayPreview.checks}
+          regions={replayPreview.regions}
           objective="Run the flagged gen, fix the prompt, then run the clean gen"
         />
       </main>
