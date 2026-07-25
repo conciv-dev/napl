@@ -369,7 +369,7 @@ Pure transforms (L1 targets):
 | `context`            | 133 | convert           | body / span / order / blame labels | **generated** (`lsp_context`, batch L1b)   |
 | `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   | **generated** (`lsp_diagnostics_render`, batch L1b) |
 | `navigation_render`  |  77 | convert           | CodeLens + definition assembly     | **generated** (`lsp_navigation_render`, batch L1b) |
-| `hover_render`       | 164 | convert, context  | reverse / module / attribution md  | pending (batch L1c)                        |
+| `hover_render`       | 164 | convert, context  | reverse / module / attribution md  | **generated** (`lsp_hover_render`, batch L1c) |
 
 Read shells (filesystem; stay hand-written into L2):
 

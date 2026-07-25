@@ -10,7 +10,7 @@ pub use lsp_convert as convert;
 mod diagnostics;
 pub use lsp_diagnostics_render as diagnostics_render;
 mod hover;
-pub mod hover_render;
+pub use lsp_hover_render as hover_render;
 pub use lsp_ml as ml;
 mod navigation;
 pub use lsp_navigation_render as navigation_render;

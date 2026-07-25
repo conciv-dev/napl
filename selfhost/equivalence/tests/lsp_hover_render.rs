@@ -1,4 +1,4 @@
-use napl_lsp::hover_render::{
+use lsp_hover_render::{
     attribution_markdown, markdown_contents, module_markdown, reverse_hover_block,
 };
 
