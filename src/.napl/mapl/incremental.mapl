@@ -5,59 +5,50 @@ entries:
       - 1
       - 79
     kind: no-op
-    message: No changes — existing `incremental` crate already satisfies whole prompt body.
-    reasoning: Agent reported prompt diff empty and existing crate already implements `BodyLineDiff`, `diff_body_lines` (LCS, deletion-preferred tie-break, `\r` strip, 3-line-context unified hunks), `select_intersecting_entries`, and `incremental_unlock_list`. `cargo test` reported 11/11 passing in the crate and green workspace. Nothing to emit.
+    message: "No changes: prompt diff was punctuation-only (em-dashes → commas), code already matched."
+    reasoning: "Agent reported the only prompt delta since last compile was three em-dashes replaced by commas on lines 11, 19, and 69 — no requirement text changed. Existing incremental/src/lib.rs already implements the stated behavior (inclusive start..=end as usize, membership against changed_old_lines, cloned entries preserving input order). cargo test -p incremental: 11 passed, 0 failed."
   - promptLines:
-      - 39
-      - 40
+      - 10
+      - 11
     kind: ambiguity
-    message: Trailing-empty-line splitting rule produces a phantom line that participates in diff and line numbering.
-    reasoning: Splitting `"a\nb\n"` into `["a", "b", ""]` means a trailing empty string is a real line with a 1-based number, so it can appear as a changed line, be counted in hunk counts, and intersect an attribution range. The prompt never says whether that phantom line should be excluded from `changed_old_lines`/`changed_new_lines` or from unified hunk counts. Existing implementation was accepted as-is.
-    suggestion: "State explicitly: the trailing empty element is treated as an ordinary line for numbering, diffing, and hunk counts."
+    message: '"owned by the toolchain, leave it alone" is a comma splice — reads as two spliced clauses.'
+    reasoning: 'The comma joins two independent clauses, obscuring whether "leave it alone" applies to the root manifest only or the whole workspace root. Interpreted as: do not edit the root Cargo.toml.'
+    suggestion: The workspace root manifest is written and owned by the toolchain; do not edit it.
+  - promptLines:
+      - 19
+      - 19
+    kind: ambiguity
+    message: '"do not depend on any hand-written crate" — "hand-written" is undefined.'
+    reasoning: "No rule is given for distinguishing generated sibling crates from hand-written ones. Assumed it means: depend only on schemas_line_range and schemas_attribution, plus std."
+    suggestion: Depend only on the two sibling crates named below (and std); add no other workspace or external dependencies.
   - promptLines:
       - 45
       - 47
-    kind: ambiguity
-    message: '"When the choice ... is free (neither extends the common subsequence further), prefer the deletion" is under-specified as an LCS tie-break rule.'
-    reasoning: LCS backtracking ties are a property of the specific DP traversal, not a well-defined global property. "Neither extends the common subsequence further" does not uniquely pin an algorithm; different standard implementations yield different (equally optimal) op orders. Verified only by existing tests, not by a stated canonical algorithm.
-    suggestion: Specify the concrete DP/backtrack rule (e.g. "standard LCS DP; on equal-cost cells emit the deletion before the insertion") rather than describing the tie abstractly.
-  - promptLines:
-      - 53
-      - 57
-    kind: ambiguity
-    message: Hunk header uses `0` for start when a side has no lines, but `,count` format for count 0 is unspecified.
-    reasoning: Real unified-diff convention emits `@@ -0,0 +1,3 @@` for pure insertions and sometimes omits `,1` for single-line ranges. Prompt mandates always emitting `oldStart,oldCount` but never says whether the `,1` abbreviation is forbidden. Assumed always-explicit `start,count`.
-    suggestion: 'Add: "always emit `start,count` explicitly, never the single-line `@@ -N @@` abbreviation."'
+    kind: assumption
+    message: '"prefer the deletion" tie-break constrains LCS backtracking order, not a named algorithm.'
+    reasoning: The prompt specifies a tie-break rule but not the LCS implementation. Assumed a standard DP LCS with backtracking that emits deletions before insertions when the DP table offers a free choice — which fixes the operation order and therefore the unified output deterministically.
   - promptLines:
       - 50
       - 52
     kind: ambiguity
-    message: '"a hunk covers every operation within 3 of a change" — distance metric (op index vs line number) unstated.'
-    reasoning: With deletions and insertions interleaved, "within 3" could mean 3 operations away or 3 old/new line numbers away; these diverge around adjacent edits. Prompt gives no disambiguation; existing implementation's choice was accepted unverified against the alternative.
-    suggestion: Say "within 3 operations in the ordered op list" (or the line-number variant) explicitly.
+    message: '"a hunk covers every operation within 3 of a change" — distance metric unstated.'
+    reasoning: Unclear whether "within 3" counts operations, old-body lines, or new-body lines. Assumed operation-index distance in the aligned op list, the conventional unified-diff reading; combined with "a purely-equal run wider than the context splits hunks" this means runs of >6 equal ops split, which is standard behavior.
+    suggestion: A hunk includes every operation whose index in the operation list is within 3 of a deletion or insertion; a run of more than 6 consecutive equal operations splits hunks.
   - promptLines:
-      - 68
-      - 70
+      - 56
+      - 57
     kind: ambiguity
-    message: Intersection defined by membership in `changed_old_lines` only — entries touched purely by insertions never unlock.
-    reasoning: A pure insertion into the new body produces no `changed_old_lines`, so no attribution entry intersects and the unlock list stays at just `owned_files`. For a regeneration tool this may be intended (nothing old changed) or a real gap. Prompt does not address it.
-    suggestion: State whether pure-insertion edits are intentionally expected to unlock no attributed files.
+    message: Header start of `0` when a hunk has no old (or new) lines — count value unspecified.
+    reasoning: The prompt says oldStart/newStart is 0 if the hunk has no such lines, but does not say what oldCount/newCount is in that case. Assumed 0, matching real unified-diff output (`@@ -0,0 +1,3 @@`).
   - promptLines:
       - 74
       - 77
     kind: assumption
-    message: Path join is naive string concat with `/`; no normalization of empty or trailing-slash `target_rel_to_root`.
-    reasoning: If `target_rel_to_root` is `""` or ends in `/`, the produced string is `"/file"` or `"dir//file"`. Prompt specifies literal `"{target_rel_to_root}/{file}"` formatting, so literal concatenation was assumed correct and no normalization added.
-    suggestion: Note whether `target_rel_to_root` is guaranteed non-empty and slash-free, or specify normalization.
+    message: String join `"{target}/{file}"` done literally — no path normalization.
+    reasoning: The prompt says to join with a `/` but is silent on trailing slashes in target_rel_to_root, leading `./`, or an empty target. Assumed literal concatenation with exactly one `/`, no normalization or de-duplication of separators.
   - promptLines:
-      - 77
+      - 78
       - 78
     kind: assumption
-    message: Sort is plain byte-wise `String` ordering; dedup assumed exact-string.
-    reasoning: "\"Sort the resulting list and remove duplicates\" does not name a collation. Assumed Rust's default lexicographic `Ord` on `String` (byte order) with exact-string dedup — the natural reading and what the existing code does."
-  - promptLines:
-      - 14
-      - 15
-    kind: note
-    message: Verification claim (`cargo test` 11/11, workspace green) is the agent's report, not independently re-derived here.
-    reasoning: The prompt requires `cargo test` to pass from workspace root before finishing. The agent asserts this; since no changes were made, the requirement is satisfied by the pre-existing state.
+    message: Sort is plain byte-wise `String` ordering, not path-component-aware.
+    reasoning: "\"Sort the resulting list\" does not specify a collation. Assumed Rust's default lexicographic byte ordering on String, with dedup after sort."

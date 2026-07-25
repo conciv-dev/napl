@@ -5,39 +5,38 @@ entries:
       - 1
       - 49
     kind: no-op
-    message: No changes — agent reports existing crate already satisfies whole prompt body.
-    reasoning: Coding agent made zero edits, claiming schemas_line_range/Cargo.toml and src/lib.rs already implement LineRange, the lenient Deserialize, and all rejection rules, verified by `cargo test -p schemas_line_range` (15 passed). Nothing in the prompt was acted on this compile, so correctness rests entirely on pre-existing code that was not re-shown here.
+    message: No source change — prompt diff was punctuation-only, code already satisfied contract.
+    reasoning: Agent reported the only prompt delta was three em-dashes replaced by commas in prose (lines ~11, 40, 42). All semantic rules already implemented in schemas_line_range/src/lib.rs with 15 passing tests. Nothing to compile.
   - promptLines:
-      - 10
-      - 15
-    kind: note
-    message: "Verification narrower than prompt asked: `-p schemas_line_range`, not workspace-root `cargo test`."
-    reasoning: Line 15 requires `cargo test` to pass from the workspace root, which also compiles sibling members. Agent only ran `cargo test -p schemas_line_range`. A broken sibling crate or a missing workspace `members` entry for schemas_line_range would go undetected.
-    suggestion: Ensure a bare `cargo test` (all workspace members) passes from the workspace root before finishing.
-  - promptLines:
-      - 10
-      - 11
-    kind: ambiguity
-    message: '"written and owned by the toolchain" leaves unclear whether root manifest already lists this member.'
-    reasoning: 'The prompt forbids touching the root manifest (line 14: "Touch nothing outside schemas_line_range/") but a new member crate normally needs a `members` entry there. Assumed the toolchain-owned root manifest uses a glob or auto-adds the member; no root edit was attempted.'
-    suggestion: The root manifest already includes this crate as a workspace member via a glob — do not edit it.
-  - promptLines:
-      - 38
+      - 39
       - 40
-    kind: assumption
-    message: Fractional-part check for floats assumed to use exact f64 fract()==0 with u32 range check.
-    reasoning: Prompt says a zero fractional part is accepted (`2.0` → `2..=2`) but does not state behavior for values exceeding u32 range, NaN, or infinity. Assumed those are rejected as errors along with nonzero fractions.
-    suggestion: Also reject NaN, infinities, and numbers outside the u32 range.
+    kind: ambiguity
+    message: Float-with-zero-fraction accepted, but no bound stated for floats above u32 range or non-finite values.
+    reasoning: Prompt says any number with zero fractional part is accepted as that integer, and must be >= 1. It never says what happens to 5e9, NaN, or infinity — all have "zero or undefined fractional part" but do not fit u32. Existing code must pick a behavior (reject as out of range) that prompt does not specify.
+    suggestion: "Add: numbers that are not finite, or whose integer value exceeds the range of an unsigned 32-bit integer, are also rejected."
+  - promptLines:
+      - 31
+      - 31
+    kind: ambiguity
+    message: Two-element array `[a, b]` has no stated requirement that a <= b.
+    reasoning: For an inclusive range, a reversed pair like [5, 2] is degenerate, but the prompt only constrains each number to be an integer >= 1. Unclear whether [5, 2] must be accepted verbatim, swapped, or rejected. Deserializer keeps it as-is by default.
+    suggestion: State explicitly whether `[a, b]` with `a > b` is accepted verbatim, normalized by swapping, or rejected.
   - promptLines:
       - 21
       - 22
     kind: assumption
-    message: "No ordering constraint stated: `[5, 2]` (start > end) assumed accepted."
-    reasoning: The prompt enforces >= 1 and integrality but never says start must be <= end. Assumed inverted ranges deserialize as-is rather than erroring.
-    suggestion: State explicitly whether start > end (e.g. `[5, 2]`) is accepted or rejected.
+    message: '"cloning/copying" read as deriving both Clone and Copy; no Debug/Hash/Ord specified.'
+    reasoning: Prompt asks for equality plus cloning/copying without naming traits. Assumed derive(Clone, Copy, PartialEq, Eq) and — for test ergonomics and assert output — Debug, which the prompt never mentions.
   - promptLines:
-      - 26
-      - 27
+      - 15
+      - 15
     kind: note
-    message: Only Deserialize is required; no Serialize round-trip is specified.
-    reasoning: The prompt asks for `serde::Deserialize` only. Any Serialize impl would have no defined output shape (bare number vs array), so none is assumed required.
+    message: "`cargo test` at workspace root requires the root manifest to already list this member crate."
+    reasoning: Prompt forbids touching anything outside schemas_line_range/ (line 14) while also demanding root-level `cargo test` pass (line 15). This only works if the toolchain-owned root manifest uses globbed members or already includes the crate. Agent verified with `cargo test -p schemas_line_range` (15 passed), which is package-scoped, not the root-wide run the prompt asked for.
+    suggestion: Note that the root manifest already globs workspace members, so adding the crate directory is sufficient; verify with `cargo test` from the workspace root.
+  - promptLines:
+      - 46
+      - 46
+    kind: note
+    message: '"not a panic" is untestable as written by ordinary assertions.'
+    reasoning: Error-vs-panic distinction is only observable via catch_unwind or by the test process surviving. Tests assert Result::is_err(), which covers the accept/reject contract but does not itself prove absence of panics on other inputs.

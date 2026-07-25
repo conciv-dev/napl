@@ -8,7 +8,7 @@ but the Rust standard library.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `build_notice/`: `build_notice/Cargo.toml` (package
 name `build_notice`) and `build_notice/src/lib.rs`. Touch nothing outside
 `build_notice/`. Ensure `cargo test` passes from the workspace root before
@@ -28,5 +28,5 @@ Include a `#[cfg(test)]` test asserting `notice()` equals that exact string.
 
 `run() -> i32`: print the `notice()` string followed by a newline to standard
 output (a single `println!` of the notice), and return the exit code `0`. This is
-the whole behavior of the deprecated command — no filesystem access, no
+the whole behavior of the deprecated command, no filesystem access, no
 arguments.

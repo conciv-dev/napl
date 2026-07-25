@@ -9,7 +9,7 @@ on other project modules.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `targets/`: `targets/Cargo.toml` (package name
 `targets`) and `targets/src/lib.rs`. Touch nothing outside `targets/`. Ensure
 `cargo test` passes from the workspace root before finishing.
@@ -32,7 +32,7 @@ crate in a subdirectory named `targets/`: `targets/Cargo.toml` (package name
   - `attribution_exclude_suffixes`: a `Vec<String>`, file suffixes excluded.
   - `test_command_label`: a `&'static str`, the human-facing test-command label.
   - `test_run`: a `TestRunCommand`, the test invocation gating generation.
-  - `workspace_layout`: a `bool` — true when the target dir is a workspace of
+  - `workspace_layout`: a `bool`, true when the target dir is a workspace of
     per-module member crates, false for a single package rooted at the target dir.
 
   Give `TargetAdapter` a method `test_command(&self, target_dir: &str)` returning
@@ -44,7 +44,7 @@ crate in a subdirectory named `targets/`: `targets/Cargo.toml` (package name
 - `list_targets()` returns the registered target names, in registry order, as
   `["typescript", "react", "rust"]`.
 - `starter_targets()` returns the targets whose guard directory `napl init`
-  pre-creates: `["typescript", "react"]` (a subset of the registered set — the
+  pre-creates: `["typescript", "react"]` (a subset of the registered set, the
   third target, `rust`, is fully usable but not scaffolded up front).
 - `get_adapter(name)` looks up an adapter by name, returning it on success or, for
   an unregistered name, an error string of the form
@@ -74,7 +74,7 @@ crate in a subdirectory named `targets/`: `targets/Cargo.toml` (package name
   tested with `cargo test` and must mention that the working directory is a Cargo
   WORKSPACE (include the words "Cargo WORKSPACE").
 
-## The workspace manifest — `workspace_manifest_toml(members)`
+## The workspace manifest, `workspace_manifest_toml(members)`
 
 Render the workspace root `Cargo.toml` for a Cargo-workspace target. Given a
 slice of member crate directory names (already sorted by the caller), return a

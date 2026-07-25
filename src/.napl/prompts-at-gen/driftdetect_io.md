@@ -4,7 +4,7 @@ This module is the CLI's generation-drift detector: for a given target it walks 
 recorded module map, reconstructs each attributed generated file's baseline from
 the journal, reads the current file off disk, and reports every file that has
 drifted (been edited or deleted) from what the prompt last generated. It is an
-**I/O shell**, not a pure module — it reads generated files to compare them — so it
+**I/O shell**, not a pure module, it reads generated files to compare them, so it
 declares no given/expect corpus; its behavior is pinned by the conformance suite
 (the drift scenarios) and the report formatting lives elsewhere. The pure
 journal-patch replay lives in a separate crate and is not part of this module.
@@ -16,7 +16,7 @@ type unchanged.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `driftdetect_io/`: `driftdetect_io/Cargo.toml`
 (package name `driftdetect_io`) and `driftdetect_io/src/lib.rs`. Touch nothing
 outside `driftdetect_io/`. Ensure `cargo test` passes from the workspace root
@@ -24,7 +24,7 @@ before finishing.
 
 ## Builds on six modules of this workspace
 
-Use each module's public API — do not reimplement its types or logic, and do not
+Use each module's public API, do not reimplement its types or logic, and do not
 depend on any hand-written crate.
 
 - **`drift`** (`../drift`): the drift report types. `DriftedFile` has public fields

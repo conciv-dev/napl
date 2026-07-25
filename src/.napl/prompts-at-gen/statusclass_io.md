@@ -2,9 +2,9 @@
 
 This module is the CLI's status classifier: given one prompt's frontmatter
 identity and the recorded module map, it reads that prompt's generated files off
-disk and decides the prompt's status — clean, drifted, unattributed, or
-prompt-stale. It is an **I/O shell**, not a pure module — it reads generated files
-to compare their hashes — so it declares no given/expect corpus; its behavior is
+disk and decides the prompt's status, clean, drifted, unattributed, or
+prompt-stale. It is an **I/O shell**, not a pure module, it reads generated files
+to compare their hashes, so it declares no given/expect corpus; its behavior is
 pinned by the conformance suite (the status scenarios) and by its own tests. The
 pure status enum and one-line rendering live in a separate crate and are not part
 of this module. The frontmatter parse (and its error text) stays in the caller;
@@ -17,7 +17,7 @@ own error type unchanged.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`
 (package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing
 outside `statusclass_io/`. Ensure `cargo test` passes from the workspace root
@@ -31,7 +31,7 @@ how or why the code works is omitted rather than written as a comment.
 
 ## Builds on three modules of this workspace
 
-Use each module's public API — do not reimplement its types or logic, and do not
+Use each module's public API, do not reimplement its types or logic, and do not
 depend on any hand-written crate.
 
 - **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used

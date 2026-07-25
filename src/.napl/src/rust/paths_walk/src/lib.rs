@@ -2,8 +2,8 @@
 //!
 //! The CLI's prompt-discovery seam: it walks a project directory tree and
 //! collects every prompt file, skipping the state and dependency directories
-//! that must never be treated as source. This is an I/O shell — it reads the
-//! real filesystem — so it declares no given/expect corpus; its behavior is
+//! that must never be treated as source. This is an I/O shell, it reads the
+//! real filesystem, so it declares no given/expect corpus; its behavior is
 //! pinned by the conformance suite and by its own filesystem walk test. The
 //! pure path algebra (`resolve_paths`, `NaplPaths`, `rel_to`) lives in a
 //! separate crate and is not part of this module.

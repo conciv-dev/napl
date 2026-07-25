@@ -1,6 +1,7 @@
 //! Pure derivation core for the reconcile command: given already-detected
 //! drifted files, decides which are eligible to fold back into the prompt and
-//! builds the per-file inputs the reconcile task needs.
+//! builds the per-file inputs the reconcile task needs. It is pure, no
+//! filesystem access, no process spawning.
 
 use drift::{DriftReason, DriftedFile};
 use prompts::ReconcileFile;

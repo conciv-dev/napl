@@ -1,9 +1,9 @@
 //! Per-prompt status classification: reading generated files off disk.
 //!
 //! Given one prompt's frontmatter identity and the recorded module map, this
-//! reads the prompt's generated files off disk and decides the prompt's status
-//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it
-//! reads generated files to compare their hashes — so it declares no
+//! reads the prompt's generated files off disk and decides the prompt's status,
+//! clean, drifted, unattributed, or prompt-stale. This is an I/O shell, it
+//! reads generated files to compare their hashes, so it declares no
 //! given/expect corpus; its behavior is pinned by the conformance suite (the
 //! status scenarios) and by its own tests. The status enum and its one-line
 //! rendering live in `statusclass_render`; the frontmatter parse stays in the

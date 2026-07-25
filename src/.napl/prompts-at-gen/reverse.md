@@ -8,7 +8,7 @@ function is side-effect-free; there is no I/O. It ports the TypeScript LSP
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name
 `reverse`) and `reverse/src/lib.rs`. Touch nothing outside `reverse/`. Ensure
 `cargo test` passes from the workspace root before finishing.
@@ -22,7 +22,7 @@ crate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name
 - **`schemas_attribution`** (`../schemas_attribution`): exposes
   `AttributionEntry`, a mapping entry with public fields `prompt_lines: LineRange`
   (JSON key `promptLines`), `file: String`, `lines: LineRange`, and
-  `note: String`. Use this exact type for attribution entries — do not define your
+  `note: String`. Use this exact type for attribution entries, do not define your
   own. (That crate already depends on `schemas_line_range` for its `LineRange`, so
   the `LineRange` you use is the same type.)
 - **`body_lines`** (`../body_lines`): exposes `PromptBody`, a prompt split into
@@ -33,7 +33,7 @@ crate in a subdirectory named `reverse/`: `reverse/Cargo.toml` (package name
 
 Expose two public string constants:
 
-- `GENERATED_PREFIX: &str` equal to `".napl/src/"` — the prefix every generated
+- `GENERATED_PREFIX: &str` equal to `".napl/src/"`, the prefix every generated
   file path carries.
 - `DRIFT_LENS_PREFIX: &str` equal to
   `"DRIFT — edits here are not reflected in any prompt"`.
@@ -56,11 +56,11 @@ be empty (a leading `/`), or if the target-relative path would be empty. So
 
 - `AttributionSource` is a public struct (comparable, cloneable) with public
   fields `module: String`, `target: String`, `entries: Vec<AttributionEntry>`,
-  and `prompt_files: Vec<String>` — one module's attribution together with the
+  and `prompt_files: Vec<String>`, one module's attribution together with the
   prompt files contributing to it.
 - `ReverseMatch` is a public struct (comparable, cloneable) with public fields
   `module: String`, `target: String`, `prompt_file: String`, `note: String`,
-  `prompt_lines: LineRange`, and `code_lines: LineRange` — one code range and the
+  `prompt_lines: LineRange`, and `code_lines: LineRange`, one code range and the
   prompt span behind it.
 
 `reverse_matches(sources: &[AttributionSource], target: &str, target_rel_path: &str, code_line: Option<u32>) -> Vec<ReverseMatch>`:
@@ -75,7 +75,7 @@ follows sources, then entries, then prompt files.
 ## Line-range conversions
 
 - `prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)`:
-  convert body-relative 1-based prompt lines to absolute 0-based document lines —
+  convert body-relative 1-based prompt lines to absolute 0-based document lines,
   `(body_start_line + start - 1, body_start_line + end - 1)`. So
   `(12, [7,7]) -> (18, 18)`, `(12, [3,4]) -> (14, 15)`, `(3, [1,1]) -> (3, 3)`.
 - `match_prompt_lines(body: &PromptBody, prompt_lines: LineRange) -> (usize, usize)`:

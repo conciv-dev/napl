@@ -4,64 +4,64 @@ deps:
   - blame
 types:
   - name: JournalFile
-    description: 'One file touched by a generation. Fields: path (string), patch (string), hash_before (optional string, serialized as "hashBefore"), hash_after (string, serialized as "hashAfter"). Serializable and deserializable, comparable for equality, cloneable.'
+    description: 'One file touched by a generation. Fields: path (string), patch (string), hash_before (optional string, serialized as "hashBefore"), hash_after (string, serialized as "hashAfter"). Serializable/deserializable, comparable for equality, cloneable.'
   - name: JournalMode
-    description: "Enumeration of generation modes with variants Full, Incremental, Reconcile, Move, serialized in lowercase as \"full\", \"incremental\", \"reconcile\", \"move\". Move records a location-heal: a generated file relocated to a new path when its content was found unchanged or drifted under a different filename, with the file entry's patch describing the move. Value-copyable, comparable for equality."
+    description: "Enumeration of generation modes with variants Full, Incremental, Reconcile, Move, serialized in lowercase as \"full\", \"incremental\", \"reconcile\", \"move\". Move records a location-heal: a generated file relocated to a new path when its content was found unchanged or drifted under a different filename, with the file entry's patch describing the move. Copyable value type, comparable for equality."
   - name: JournalEntry
-    description: 'One generation of a module against a target. Fields: gen (64-bit integer), timestamp (string), module (string), target (string), prompt_hash (string, serialized as "promptHash"), prompt_diff (string, serialized as "promptDiff"), mode (JournalMode), files (list of JournalFile, defaults to empty when absent from the JSON). Serializable and deserializable, comparable for equality, cloneable.'
+    description: 'One generation of a module against a target. Fields: gen (64-bit integer), timestamp (string), module (string), target (string), prompt_hash (string, serialized as "promptHash"), prompt_diff (string, serialized as "promptDiff"), mode (JournalMode), files (list of JournalFile, defaulting to empty when omitted from the serialized form). Serializable/deserializable, comparable for equality, cloneable.'
 functions:
   - name: file_patch
     signature: "file_patch(before: optional string, after: string) -> string"
-    behavior: Returns the unified diff between before and after, delegating to text_diff.unified_diff. When before is absent (a created file), the empty string is passed as the before text. No I/O.
+    behavior: Returns the unified diff between before and after by delegating to text_diff.unified_diff. When before is absent it is treated as the empty string, yielding the creation diff for a new file. Pure; no I/O.
   - name: read_journal_str
     signature: "read_journal_str(raw: string) -> (list of JournalEntry, list of string)"
-    behavior: 'Parses raw JSONL text into valid entries plus one warning per skipped line. Splits on newline, strips a trailing carriage return from each line, and tracks a 1-based line number. A line that is empty after trimming is skipped silently with no entry and no warning. Otherwise the line is first checked as arbitrary JSON: if it is not syntactically valid JSON, the warning "journal: skipping corrupt line {n} (invalid JSON)" is emitted byte-exactly and no entry is produced. If it is valid JSON, it is deserialized as a JournalEntry and validated; on deserialize or validation failure the warning uses the same prefix "journal: skipping corrupt line {n} " followed by the failure reason in parentheses, and no entry is produced. The two phases are distinct: a non-JSON line never surfaces a deserialize message. Valid entries are appended in input order. Entries and warnings are returned together.'
+    behavior: "Parses raw JSONL journal text and returns the valid entries in input order plus one warning string per skipped line. Lines are obtained by splitting on newline with any trailing carriage return stripped, numbered from 1. A line that is empty after trimming is skipped silently with no entry and no warning. Otherwise the line is first parsed as arbitrary JSON: if it is not syntactically valid JSON, the warning is exactly \"journal: skipping corrupt line {n} (invalid JSON)\" (byte-exact, load-bearing for downstream display) and no entry is produced. If the line is syntactically valid JSON, it is deserialized as a JournalEntry and validated; on deserialize or validation failure the warning has the form \"journal: skipping corrupt line {n} ({reason})\" with the same prefix and parenthesized reason, and no entry is produced. The two phases must not be collapsed: a non-JSON line never surfaces a deserialize message. Validation rejects an entry when gen is less than 1, module is empty, target is empty, or any file's path is empty. Rejected entries never appear in the returned entries. Pure; no I/O."
   - name: next_gen_number
-    signature: "next_gen_number(entries: list of JournalEntry) -> integer"
-    behavior: Returns one past the highest gen among the entries; returns 1 for an empty list. Does not mutate the input.
+    signature: "next_gen_number(entries: list of JournalEntry) -> 64-bit integer"
+    behavior: Returns one past the highest gen among entries; returns 1 when entries is empty. Order of entries is irrelevant.
   - name: file_history
     signature: "file_history(entries: list of JournalEntry, file_path: string) -> list of BlameSourceEntry"
-    behavior: In entry order, for each entry containing a file whose path equals file_path, emits a BlameSourceEntry carrying that entry's gen, timestamp, module, the matching file's patch, and the entry's prompt_diff. Entries that do not touch the file are omitted, so the result is empty when no entry touches file_path.
+    behavior: In entry order, for each entry containing a file whose path equals file_path, emits one BlameSourceEntry carrying that entry's gen, timestamp, module, the matching file's patch, and the entry's prompt_diff. Entries not touching the file are omitted, so the result is empty when no entry touches file_path.
 tests:
   - name: journal_file_serde_field_names
-    given: A JournalFile with path "a.rs", patch "diff", hash_before present as "h1", hash_after "h2", serialized to JSON and then deserialized back.
-    expect: The JSON has key "hashBefore" equal to "h1" and key "hashAfter" equal to "h2"; the round-tripped value equals the original.
+    given: A JournalFile with path "a.rs", patch "diff", hash_before present as "h1", hash_after "h2", serialized then deserialized.
+    expect: Serialized form has key "hashBefore" equal to "h1" and key "hashAfter" equal to "h2"; the round-tripped value equals the original.
   - name: journal_mode_serializes_lowercase
-    given: Each JournalMode variant serialized to JSON.
-    expect: Full serializes to "full", Incremental to "incremental", Reconcile to "reconcile", and Move to "move".
+    given: Each JournalMode variant serialized.
+    expect: Full yields "full", Incremental yields "incremental", Reconcile yields "reconcile", Move yields "move".
   - name: journal_entry_field_names_and_default_files
-    given: A JSON object with gen 1, timestamp "t", module "m", target "rust", promptHash "ph", promptDiff "pd", mode "incremental", and no files key, deserialized as a JournalEntry.
+    given: JSON object with gen 1, timestamp "t", module "m", target "rust", promptHash "ph", promptDiff "pd", mode "incremental", and no files key, deserialized as a JournalEntry.
     expect: prompt_hash is "ph", prompt_diff is "pd", mode is Incremental, and files is empty.
   - name: file_patch_treats_none_as_empty_before
-    given: file_patch called with no before and after "line one\n", and separately with before "old\n" and after "new\n".
+    given: file_patch with before absent and after "line one\n"; and file_patch with before "old\n" and after "new\n".
     expect: The first equals unified_diff("", "line one\n"); the second equals unified_diff("old\n", "new\n").
   - name: read_journal_str_skips_blank_lines_silently
-    given: Raw text "\n\n   \n" consisting only of empty and whitespace lines.
+    given: Raw text "\n\n   \n" (only blank and whitespace-only lines).
     expect: No entries and no warnings.
   - name: read_journal_str_warns_on_invalid_json
     given: Raw text "not json at all".
-    expect: 'No entries, exactly one warning, equal to "journal: skipping corrupt line 1 (invalid JSON)".'
+    expect: 'No entries; exactly one warning equal to "journal: skipping corrupt line 1 (invalid JSON)".'
   - name: read_journal_str_warns_on_failed_validation
-    given: A single line of syntactically valid JSON entry with gen 0 and otherwise valid fields.
-    expect: 'No entries, exactly one warning, starting with "journal: skipping corrupt line 1 (".'
+    given: A single line of valid JSON describing an entry with gen 0, timestamp "t", module "m", target "rust", promptHash "ph", promptDiff "pd", mode "full", empty files.
+    expect: 'No entries; exactly one warning starting with "journal: skipping corrupt line 1 (".'
   - name: read_journal_str_rejects_empty_module_target_or_file_path
-    given: Three separate single-line valid JSON entries, one with empty module, one with empty target, one with a file whose path is empty.
-    expect: Each yields no entries and exactly one warning.
+    given: "Three separate single-line journals, each valid JSON with gen 1 and one file, differing only in one empty field: empty module; empty target; empty file path."
+    expect: Each case yields no entries and exactly one warning.
   - name: read_journal_str_accepts_valid_entries_and_strips_cr
-    given: A valid serialized entry followed by "\r\n\r\n" (carriage returns and blank lines).
+    given: A valid serialized entry with gen 1 followed by "\r\n\r\n" (carriage-return line endings and a blank line).
     expect: Exactly one entry with gen 1 and no warnings.
   - name: read_journal_str_line_numbers_are_one_based_and_mixed
-    given: Raw text of a valid entry, then a line "not json", then the valid entry again.
+    given: Raw text of a valid entry, then the line "not json", then the same valid entry again, newline-separated.
     expect: 'Two entries and exactly one warning equal to "journal: skipping corrupt line 2 (invalid JSON)".'
   - name: next_gen_number_empty_is_one
-    given: An empty entry list.
+    given: An empty entry slice.
     expect: Returns 1.
   - name: next_gen_number_is_one_past_max
-    given: Entries with gen values 1, 3, and 2 in that order.
+    given: Entries with gens 1, 3, 2 in that order.
     expect: Returns 4.
   - name: file_history_collects_matching_files_in_order
     given: 'Three entries: gen 1 touching "hash/src/lib.rs" with patch "patch-one", gen 2 touching "other/src/lib.rs", gen 3 touching "hash/src/lib.rs" with patch "patch-three"; queried for "hash/src/lib.rs".'
-    expect: 'Two results in entry order: first with gen 1 and patch "patch-one", second with gen 3 and patch "patch-three".'
+    expect: 'Two results in order: gen 1 with patch "patch-one", then gen 3 with patch "patch-three".'
   - name: file_history_empty_when_no_entry_touches_file
     given: One entry touching "hash/src/lib.rs", queried for "nonexistent.rs".
-    expect: An empty result.
+    expect: Empty result.

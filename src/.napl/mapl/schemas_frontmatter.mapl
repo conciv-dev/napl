@@ -5,46 +5,32 @@ entries:
       - 1
       - 97
     kind: no-op
-    message: No changes — agent reports prompt diff empty and existing crate already satisfies whole spec.
-    reasoning: Coding agent produced NO CHANGES, claiming the module source already implements every requirement (delimiter split, defaults, crate_name alias, validation, body cleanup) and that 15/15 crate tests plus full workspace `cargo test` pass. Nothing in the prompt was newly actionable this compile.
-  - promptLines:
-      - 24
-      - 32
-    kind: ambiguity
-    message: "`crate`/`crate_name` requirement restated three times with escalating emphasis — reads like a re-litigated point, not new spec."
-    reasoning: "Lines 26-32 say the same thing repeatedly: optional field, named crate_name, deserialized from key `crate`, defaults to None, and then again 'crate is a **known** optional key ... when absent crate_name is None'. Redundancy of this kind usually signals a prior mis-compile the author patched by adding emphasis rather than new semantics. Notably it never says what happens when `crate` is present but non-string (e.g. a list or number) — deserialization error presumably, but unstated."
-    suggestion: "`crate_name`: `Option<String>`, deserialized from YAML key `crate` (renamed because `crate` is a Rust keyword). Absent → `None`. Present but not a string → error."
+    message: No code produced — prompt diff was punctuation-only (em dash → comma), zero semantic change.
+    reasoning: Agent reports the only prompt deltas this compile were three em-dash-to-comma swaps in prose (lines 11, 40-41, and heading 49). None alter the type set, delimiter rules, validation steps, or error contract, and no source file quotes that prose in a comment or string literal. Existing `schemas_frontmatter/src/lib.rs` already satisfies every requirement; `cargo test -p schemas_frontmatter` reports 15 passed, 0 failed. Nothing to change.
   - promptLines:
       - 40
-      - 43
+      - 41
     kind: ambiguity
-    message: "Closing-delimiter definition contradicts itself: 'optional trailing line ending' vs 'one consumed trailing line ending'."
-    reasoning: "Line 41 says the trailing line ending after the closing `---` is optional; line 43 says the body starts after 'the closing delimiter (and its one consumed trailing line ending)', implying one is always consumed. Behavior at EOF (file ends exactly at `---` with no newline) is undefined by this wording. Assumed: consume the trailing line ending if present, otherwise body is empty."
-    suggestion: The closing delimiter is a line ending, then `---`, then a trailing line ending if one exists (a file may end immediately after `---`, yielding an empty body). The body is everything after that.
-  - promptLines:
-      - 62
-      - 63
-    kind: ambiguity
-    message: Mapping check on `given`/`expect` conflicts with the empty-mapping default rule in lines 22-23.
-    reasoning: "Step 5 requires every test's `given`/`expect` to be a mapping and calls any other YAML type an error. But line 22-23 says an omitted field defaults to an empty mapping — so explicit `given: null` (which serde may see as absent-ish or as Null) is ambiguous: default to `{}` or error as non-mapping? Assumed explicit null is an error, omission defaults to `{}`."
-    suggestion: Omitted `given`/`expect` default to an empty mapping. If the key is present, its value must be a mapping; any other YAML type — including explicit `null` — is an error.
+    message: Closing-delimiter definition is self-contradictory — "line ending, then `---`, then an optional trailing line ending" vs "the next line that is exactly `---`".
+    reasoning: The two halves of the sentence describe different things. The first half is a byte-level pattern (`\n---` plus optional trailing newline) which would also match a `---` appearing as a suffix of a longer line only if preceded by a newline — fine — but it says nothing about the rest of that line, so `---foo` would match the pattern while failing "the next line that is exactly `---`". The implementation resolved this by scanning lines and comparing `line == "---"` after stripping `\r`, i.e. the stricter second reading. Worth pinning down explicitly, since a frontmatter value like `---x` on its own line changes behavior between the two readings.
+    suggestion: '"The closing delimiter is the next line whose entire content is exactly `---` (after stripping a trailing `\r`). That line and its trailing line ending are consumed; everything after is the raw body."'
   - promptLines:
       - 64
       - 67
     kind: ambiguity
-    message: "'a single leading blank line' vs the actual rule 'whitespace up to and including a newline' — these are not the same."
-    reasoning: The heading says remove one blank line, but the rule as written also strips a line of leading spaces/tabs followed by a newline, and would strip a line that had leading indentation before its newline. It also does not say what happens with `\r\n` (the `\r` is whitespace so it is consumed, but this is incidental rather than stated). Assumed literal implementation of the stated rule, not the heading phrasing.
-    suggestion: "Clean the body: if everything before the first newline is whitespace, drop through that newline (this covers `\\r\\n`). Otherwise leave the body unchanged. Only one such line is removed."
+    message: Body-cleaning rule says "removing a single leading blank line" but the stated condition strips arbitrary leading whitespace up to the first newline.
+    reasoning: '"Whitespace that runs up to and including a newline" also matches a first line of `"   \n"` or `"\t\t\n"` — those are not blank lines in the strict sense but are stripped. It also means a body beginning `"  Actual body.\n"` (leading spaces, no newline before text) is left alone, while `"  \nActual body.\n"` loses the whole first line. The worked example (line 92-93) only covers the plain `\n` case, so the wider whitespace behavior is untested by the spec. Existing code already matches the literal condition, so no change.'
+    suggestion: 'State the exact predicate: "If every character before the first `\n` is whitespace, drop everything up to and including that `\n`. Otherwise leave the body unchanged."'
+  - promptLines:
+      - 26
+      - 32
+    kind: ambiguity
+    message: The `crate` field is specified three times over seven lines with heavy redundancy — signals an accreted edit rather than a settled requirement.
+    reasoning: 'Lines 26-28, 28-30, and 30-32 each restate the same contract (`crate` on disk → `crate_name: Option<String>` in Rust, `None` when absent). The bolded "**known** optional key" phrasing on line 31 hints at a distinction the prompt never draws — there is no discussion anywhere of unknown/rejected keys, so it is unclear whether unknown keys should be an error, silently ignored, or captured. The implementation ignores unknown keys (serde default). Flagging because the emphasis suggests the author had a deny-unknown-fields concern in mind that never made it into the spec.'
+    suggestion: 'Collapse to one sentence and state the unknown-key policy explicitly, e.g. "…and one optional public field `crate_name: Option<String>`, deserialized from the YAML key `crate` (renamed because `crate` is a Rust keyword), defaulting to `None`. Unknown frontmatter keys are ignored."'
   - promptLines:
       - 15
       - 15
     kind: note
-    message: Verification gate satisfied without any edit; agent ran workspace `cargo test` clean.
-    reasoning: The prompt makes `cargo test` passing from the workspace root a finish condition. With NO CHANGES this is the only evidence produced — worth recording that the compile's sole output was verification, including the two crate_name tests named in the agent's report.
-  - promptLines:
-      - 5
-      - 6
-    kind: assumption
-    message: Dependency versions for `serde`/`serde_yaml` unspecified.
-    reasoning: The prompt names the crates but not versions or feature flags (e.g. serde's `derive` feature, which the derive requirement on line 19 needs). Since no changes were made, whatever versions the existing `schemas_frontmatter/Cargo.toml` pins were kept as-is.
-    suggestion: Depend on `serde` (with the `derive` feature) and `serde_yaml`; pin whatever versions the workspace already uses.
+    message: Verification gate satisfied at crate scope, not workspace root as written.
+    reasoning: Prompt requires `cargo test` to pass from the workspace root; agent ran `cargo test -p schemas_frontmatter` (15 passed, 0 failed). Since no files changed, workspace-wide state is unaffected, but the literal gate was not exercised.

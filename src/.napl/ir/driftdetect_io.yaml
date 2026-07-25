@@ -7,52 +7,45 @@ deps:
   - schemas_map
   - text_diff
   - schemas_ordered_map
-types:
-  - name: DriftedFile
-    description: "Re-used from the drift module (not defined here). One drifted generated file: file path, drift reason, optional expected hash, optional actual hash, optional baseline content, optional current content, optional unified diff."
-  - name: DriftReason
-    description: "Re-used from the drift module. Enumerated cause of drift: Edited (content on disk differs from the recorded hash) or Missing (file no longer exists on disk)."
-  - name: ModuleDrift
-    description: "Re-used from the drift module. Per-module drift report for one target: module name, prompt file path, target name, and the ordered list of drifted files."
-  - name: NaplMap
-    description: "Re-used from schemas_map. The module map: an ordered map of prompt records (each with a module name and an ordered map of per-target records carrying an ordered file list and an unattributed flag) and an ordered map of file records carrying the recorded content hash."
-  - name: JournalEntry
-    description: Re-used from schemas_journal. One journal record; a slice of these is the replay input from which a file's last-generated baseline is rebuilt.
+types: []
 functions:
   - name: detect_gen_drift
-    signature: "detect_gen_drift(root: Path, target: string, map: NaplMap, journal: list<JournalEntry>, module_scope: optional<string>, prompt_paths: ordered map<string, string>) -> Result<list<ModuleDrift>, string>"
-    behavior: "Walks the map's prompt records in map order and reports, per module, the drifted attributed files of `target`. Skipping rules: a record is skipped when `module_scope` is present and the record's module differs from it; when the record has no entry for `target`; or when that target record's `unattributed` flag is exactly true (an explicit false, or absence, is walked). Per file, in the target record's declared order: the expected hash is the hash recorded for that path in the map's files map (absent when the path is not recorded), and the baseline is the journal replay of that path (absent when the journal has no history for it). If the path resolved against `root` does not exist, the file is drifted with reason Missing, carrying the expected hash and baseline, with no actual hash, no current content and no diff. Otherwise the current content is read off disk and hashed; if the expected hash equals the actual hash the file is clean and omitted. Otherwise the file is drifted with reason Edited, carrying the expected hash, baseline, the actual hash, the current content, and the unified diff of baseline against current when a baseline exists (no diff otherwise). A module contributes a ModuleDrift only when at least one of its files drifted; its prompt_file is the prompt_paths value keyed by the module name, falling back to the module name itself. Results are returned in map order; the per-module file list preserves the declared file order. Any I/O error while reading a file aborts the walk and is returned as the error's bare display string, unchanged."
+    signature: "detect_gen_drift(root: Path, target: string, map: NaplMap, journal: list<JournalEntry>, module_scope: optional<string>, prompt_paths: ordered-map<string, string>) -> Result<list<ModuleDrift>, string>"
+    behavior: "I/O shell. Walks map.prompts in map order. For each prompt record: skips it when module_scope is present and the record's module differs from the scope; skips it when target is absent from the record's targets; skips it when that target record's unattributed flag is exactly true. Otherwise classifies each of the target record's files, in declared order, against `root`.\nClassification of one file_path: expected_hash is the hash recorded for that path in map.files (absent when the path is not in the files map); baseline is reconstruct_file_content(journal, file_path) (absent when the journal has no history for the path). If root/file_path does not exist on disk, the file is drifted with reason Missing, carrying expected_hash and baseline, and no actual_hash, current, or diff. Otherwise the current content is read off disk — any read error aborts the whole call and is returned as the error's display string — and hashed as actual_hash. When expected_hash equals Some(actual_hash) the file is clean and omitted. Otherwise the file is drifted with reason Edited, carrying expected_hash, baseline, actual_hash, current content, and diff = unified_diff(baseline, current) when a baseline exists (absent otherwise).\nA ModuleDrift is emitted for a prompt record only when at least one of its files drifted; its module is the record's module, its target is the requested target, its files are the drifted files in declared order, and its prompt_file is the value for that module in prompt_paths when present, falling back to the module name itself. Returns the collected ModuleDrifts in map order.\n"
 tests:
   - name: clean_file_matching_recorded_hash_is_not_drifted
-    given: A file on disk whose content hashes to exactly the hash recorded for it in the map's files map, attributed to target "rust".
-    expect: An empty list of module drifts.
+    given: A file on disk whose content hashes to the hash recorded for it in the map's files map; empty journal.
+    expect: No ModuleDrift is reported.
   - name: edited_file_reports_diff_against_journal_baseline
-    given: A file on disk edited away from its recorded content, with a journal entry whose replay rebuilds the recorded baseline, and no prompt_paths entry.
-    expect: One ModuleDrift for the module with target "rust" and prompt_file falling back to the module name, containing one file with reason Edited, the recorded hash as expected_hash, the hash of the on-disk content as actual_hash, the replayed baseline, the current content, and the unified diff of baseline against current.
+    given: A map recording hash of "one\ntwo" for src/a.rs, a journal whose replay rebuilds "one\ntwo", and on-disk content "one\ntwo edited".
+    expect: 'One ModuleDrift with module "alpha", target "rust", prompt_file "alpha" (no prompt_paths entry, falls back to module name), and one DriftedFile for src/a.rs with reason Edited, expected_hash = hash("one\ntwo"), actual_hash = hash("one\ntwo edited"), baseline "one\ntwo", current "one\ntwo edited", diff = unified_diff of the two.
+'
   - name: edited_file_without_journal_history_has_no_diff_or_baseline
-    given: An edited file on disk with an empty journal.
-    expect: A drifted file with reason Edited, no baseline, no diff, and the current on-disk content.
+    given: An empty journal and on-disk content differing from the recorded hash.
+    expect: One DriftedFile with reason Edited, no baseline, no diff, and current set to the on-disk content.
   - name: deleted_file_is_missing_with_baseline_but_no_current
-    given: A map and journal recording a file that does not exist on disk.
-    expect: A drifted file with reason Missing, the recorded expected hash, no actual hash, the replayed baseline, no current content, and no diff.
+    given: A file recorded in the map and present in the journal but absent from disk.
+    expect: One DriftedFile with reason Missing, expected_hash set, baseline set from the journal, and no actual_hash, current, or diff.
   - name: file_absent_from_the_files_map_has_no_expected_hash
-    given: An attributed file present on disk but with no entry in the map's files map, and an empty journal.
-    expect: A drifted file with reason Edited and no expected hash.
+    given: A target file present on disk but with its entry removed from the map's files map.
+    expect: One DriftedFile with reason Edited and no expected_hash.
   - name: unattributed_targets_are_skipped
-    given: An edited file whose prompt record's "rust" target has unattributed set to true.
-    expect: An empty list of module drifts.
+    given: A prompt record whose target record has unattributed = true, with an edited file on disk.
+    expect: No ModuleDrift is reported.
   - name: explicitly_attributed_targets_are_walked
-    given: An edited file whose prompt record's "rust" target has unattributed set to false.
-    expect: One ModuleDrift.
+    given: A prompt record whose target record has unattributed = false, with an edited file on disk.
+    expect: One ModuleDrift is reported.
   - name: records_without_the_requested_target_are_skipped
-    given: An edited file whose prompt record declares only a "ts" target, while detection asks for "rust".
-    expect: An empty list of module drifts.
+    given: A prompt record declaring only a "ts" target while "rust" is requested, with an edited file on disk.
+    expect: No ModuleDrift is reported.
   - name: module_scope_limits_the_walk_and_prompt_paths_name_the_prompt
-    given: Two prompt records, "alpha" then "beta", each with one edited file for target "rust", and prompt_paths mapping only "beta" to a prompt path.
-    expect: With no scope, two ModuleDrifts in map order ["alpha", "beta"], the first with prompt_file falling back to "alpha" and the second with the mapped "beta" prompt path; with scope "beta", exactly one ModuleDrift for "beta".
+    given: 'A map with prompts "alpha" then "beta", each with one edited file for target "rust", and prompt_paths mapping only "beta" to ".napl/beta.napl".
+'
+    expect: 'With no module_scope, two ModuleDrifts in map order ["alpha", "beta"], with prompt_file "alpha" (fallback) and ".napl/beta.napl" respectively. With module_scope "beta", exactly one ModuleDrift for module "beta".
+'
   - name: files_are_classified_in_declared_order
-    given: One target record declaring two edited files in the order ["src/z.rs", "src/a.rs"].
-    expect: The drifted files reported in the same declared order, not sorted.
+    given: A target record declaring files ["src/z.rs", "src/a.rs"], both edited on disk.
+    expect: The ModuleDrift's files appear in declared order ["src/z.rs", "src/a.rs"].
   - name: unreadable_file_propagates_the_io_error_message
-    given: An attributed path that exists on disk as a directory rather than a file, making the read fail.
-    expect: An error result carrying a non-empty I/O error message.
+    given: A directory created at the path where an attributed file is expected, so reading it as text fails.
+    expect: The call returns an error whose string is the non-empty I/O error display message.

@@ -7,13 +7,13 @@ dependencies on other project modules.
 ## Where this code lives
 
 The working directory already contains a generated `body_lines` crate at its
-root — leave it completely untouched. Create this module as a **new, separate
+root, leave it completely untouched. Create this module as a **new, separate
 Rust library crate in a subdirectory named `text_diff/`**: `text_diff/Cargo.toml`
 (package name `text_diff`) and `text_diff/src/lib.rs`. Do not add a workspace
 manifest and do not modify anything outside `text_diff/`. Ensure `cargo test`
 passes from inside `text_diff/`.
 
-## Splitting text into lines — `to_lines(text)`
+## Splitting text into lines, `to_lines(text)`
 
 Return the lines of `text` as owned strings. Empty text has **no** lines (an
 empty vector). Otherwise, a single trailing line terminator (`\n`, or `\r\n`) is
@@ -52,16 +52,16 @@ Consequences to preserve exactly: diffing `""` into `a\nb\n` yields
 `@@ -0,0 +1,2 @@` then `+a` then `+b`; diffing `a\nb\n` into `""` yields
 `@@ -1,2 +0,0 @@` then `-a` then `-b`; identical inputs yield `""`.
 
-## Parsing a unified diff — `parse_hunks(diff)`
+## Parsing a unified diff, `parse_hunks(diff)`
 
 Return the hunks contained in a unified-diff string. A diff that is empty or only
 whitespace yields no hunks. Split the diff into lines the same CRLF-aware way used
 elsewhere. A line matching the header shape `@@ -A,B +C,D @@` (A, B, C, D being
 non-negative integers) starts a new hunk carrying those four numbers and, so far,
 no lines. Any other line, when a hunk is open, is one of the hunk's lines: its
-first character selects the kind — a space means **context**, `-` means a
+first character selects the kind, a space means **context**, `-` means a
 **deletion**, `+` means an **insertion**, and any other first character is ignored
-— and the remainder of the line after that first character is the line's text.
+, and the remainder of the line after that first character is the line's text.
 
 Model the result as: a `Hunk` with public fields `old_start`, `old_count`,
 `new_start`, `new_count` (unsigned integers) and `lines` (a vector of
@@ -71,7 +71,7 @@ with the three variants `Context`, `Del`, and `Ins`. So parsing
 `old_start = 1`, `old_count = 3`, `new_start = 1`, `new_count = 3`, and line
 kinds context, deletion, insertion, context, carrying texts `a`, `b`, `B`, `c`.
 
-## Re-applying hunks — `apply_hunks(before, hunks)`
+## Re-applying hunks, `apply_hunks(before, hunks)`
 
 Reconstruct the diff's target from the original text and parsed hunks. Take the
 `before` lines (via `to_lines`); walk the hunks in order, first copying any

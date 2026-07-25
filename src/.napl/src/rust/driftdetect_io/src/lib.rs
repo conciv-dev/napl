@@ -4,7 +4,7 @@
 //! The I/O shell of the generation-drift detector. Walks the recorded module
 //! map, reconstructs each attributed generated file's baseline from the
 //! journal, reads the current file off disk, and reports every file that has
-//! drifted — been edited or deleted — from what the prompt last generated.
+//! drifted, been edited or deleted, from what the prompt last generated.
 //! The pure patch replay lives in `driftdetect_replay`; the report formatting
 //! lives in `drift`.
 

@@ -6,58 +6,103 @@ deps:
   - targets
 types:
   - name: DepSummary
-    description: "Value object naming another module and a one-line summary of it. Fields: module (string), summary (string). Comparable and cloneable."
+    description: Value record describing a sibling module for context, with public string fields "module" and "summary". Comparable and clonable.
   - name: IncrementalTaskInput
-    description: "Inputs for an incremental update task. Fields: module (string), diff (string, unified diff of the prompt change), intersecting_entries (list of AttributionEntry describing owned code regions overlapping the changed prompt lines), owned_files (list of file path strings owned by the module)."
+    description: 'Input bundle for an incremental update task: "module" (string), "diff" (string unified diff of the prompt change), "intersecting_entries" (list of AttributionEntry from schemas_attribution), and "owned_files" (list of file path strings). Clonable.'
   - name: ReconcileFile
-    description: "One file's recorded-to-current source diff for reconciliation. Fields: file (string path), diff (string). Comparable and cloneable."
+    description: One observed source-edit diff, with public string fields "file" and "diff". Comparable and clonable.
 functions:
   - name: last_chars
-    signature: "last_chars(text: string, count: integer) -> string"
-    behavior: "Returns the last count characters of text measured in Unicode scalar values, not bytes. If text has count or fewer characters, returns text unchanged. Postcondition: result character count is min(count, len(text))."
+    signature: "(text: string, count: unsigned integer) -> string"
+    behavior: Returns the last "count" Unicode scalar values of "text"; returns the whole text unchanged when the text has "count" or fewer characters. Counting is by character, never by byte.
   - name: build_agent_task
-    signature: "build_agent_task(adapter: TargetAdapter, frontmatter: Frontmatter, body: string, deps: list<DepSummary>, failure: optional<string>) -> string"
-    behavior: "Assembles the full-generation coding-agent prompt as newline-joined lines. Includes the module name, the adapter's idiom guidance, and the trimmed body between triple-quote fences. Emits a 'Declared dependencies' line only when frontmatter.deps is non-empty. Emits an 'Other modules in this project' block listing each DepSummary only when deps is non-empty. Uses the adapter's test_command_label in the requirements. When failure is present, appends the failure block whose captured output is the failure text trimmed then capped to its last 6000 characters. Pure: no I/O."
+    signature: "(adapter: TargetAdapter, frontmatter: Frontmatter, body: string, deps: list of DepSummary, failure: optional string) -> string"
+    behavior: 'Assembles the full-generation coding-agent prompt as newline-joined lines: a three-line preamble naming frontmatter.module, a blank line, "Target idiom guidance:" plus adapter.idiom_guidance, blank, "Module: {module}", then "Declared dependencies: {deps joined by comma-space}" only when frontmatter.deps is non-empty, then (only when deps is non-empty) a blank line, the header "Other modules in this project (for context, do not reimplement them):" and one "- {module}: {summary}" line per DepSummary. Then blank, "Specification to implement (implement exactly this behavior):", a triple-quote fence, the trimmed body, closing triple-quote fence, blank, "Requirements:" and four requirement bullets, the first embedding adapter.test_command_label in double quotes. When failure is present, appends the shared failure block: blank line, two fixed sentences, a triple-backtick line, the trimmed failure output capped to its last 6000 characters, and a closing triple-backtick line. Pure: no I/O; exact literal text is load-bearing.'
   - name: build_incremental_task
-    signature: "build_incremental_task(adapter: TargetAdapter, frontmatter: Frontmatter, body: string, input: IncrementalTaskInput, failure: optional<string>) -> string"
-    behavior: "Assembles the incremental-update coding-agent prompt as newline-joined lines. Includes the module name, idiom guidance, a fenced diff block containing input.diff trimmed, the trimmed body between triple-quote fences, and requirements using the adapter's test_command_label. Emits an owned-code-regions block only when input.intersecting_entries is non-empty, one line per entry formatted '- {file} lines {start}-{end}' with an optional ' — {note}' suffix when the entry note is non-empty. Emits an owned-files block only when input.owned_files is non-empty. When failure is present, appends the same failure block as build_agent_task. Pure: no I/O."
+    signature: "(adapter: TargetAdapter, frontmatter: Frontmatter, body: string, input: IncrementalTaskInput, failure: optional string) -> string"
+    behavior: 'Assembles the incremental-update prompt as newline-joined lines: four-line preamble naming frontmatter.module and demanding minimal edits, blank, "Target idiom guidance:" plus adapter.idiom_guidance, blank, "Unified diff of the prompt change (old vs new prompt body):", a diff-tagged fence opener, the trimmed input.diff, a closing fence. When input.intersecting_entries is non-empty, adds a blank line, two header lines about owned code regions, and one line per entry "- {file} lines {start}-{end}" with " — {note}" appended only when the note is non-empty. When input.owned_files is non-empty, adds a blank line, an owned-files header, and one "- {file}" per file. Then blank, "Full current prompt body (the target behavior after the change):", triple-quote fence, trimmed body, closing fence, blank, "Requirements:" and four bullets (first embedding adapter.test_command_label, second instructing tests be updated not deleted). Appends the same failure block as the full-generation task when failure is present.'
   - name: build_reconcile_task
-    signature: "build_reconcile_task(module: string, prompt_file: string, body: string, files: list<ReconcileFile>) -> string"
-    behavior: "Assembles the reconcile prompt as newline-joined lines instructing amendment of the named prompt file only. Names the module and prompt_file, includes the trimmed body between triple-quote fences, and for each ReconcileFile emits a '=== FILE: {file} ===' header followed by a fenced diff block containing the file diff trimmed. Ends with a fixed requirements block. Pure: no I/O."
+    signature: "(module: string, prompt_file: string, body: string, files: list of ReconcileFile) -> string"
+    behavior: 'Assembles the reconcile prompt: four fixed instruction lines naming the module and forbidding edits under .napl/src, blank, "Prompt file to amend: {prompt_file}", blank, "Current prompt body:" wrapped in triple-quote fences around the trimmed body, blank, "Observed source edits (recorded baseline -> current), per file:", then for each file a "=== FILE: {file} ===" header, a diff-tagged fence, the trimmed diff, and a closing fence; then blank, "Requirements:" and four requirement bullets. Empty file list simply emits no per-file blocks.'
   - name: build_change_required_retry
-    signature: "build_change_required_retry(base_task: string) -> string"
-    behavior: "Returns base_task followed by an empty line and a fixed CRITICAL escalation paragraph stating that a prior attempt made no source changes though the prompt requires one, and demanding real edits or a clear justification. Pure: no I/O."
+    signature: "(base_task: string) -> string"
+    behavior: Returns the base task verbatim, then a blank line, then a five-line CRITICAL escalation stating that a previous attempt made no source changes and demanding either real edits or an explicit stated reason no change is required.
   - name: build_ir_derivation_user
-    signature: "build_ir_derivation_user(module: string, body: string, files: string) -> string"
-    behavior: "Returns the IR-derivation user prompt: the module name, the trimmed body between triple-quote fences, and the files string appended verbatim (not trimmed) after an 'Implementing source files:' heading."
+    signature: "(module: string, body: string, files: string) -> string"
+    behavior: 'Returns "Module name: {module}", blank, "Prompt (the contract, in prose):", triple-quote fence, trimmed body, closing fence, blank, "Implementing source files:", then files verbatim (not trimmed).'
   - name: build_attribution_user
-    signature: "build_attribution_user(module: string, numbered_body: string, files: string) -> string"
-    behavior: "Returns the attribution user prompt: the module name, the numbered_body verbatim under a '1-based line numbers' heading, and the files verbatim under an 'Implementing source files (1-based line numbers):' heading."
+    signature: "(module: string, numbered_body: string, files: string) -> string"
+    behavior: 'Returns "Module: {module}", blank, "Prompt body (1-based line numbers):", the numbered body verbatim, blank, "Implementing source files (1-based line numbers):", the files verbatim. Neither input is trimmed.'
   - name: build_attribution_repair
-    signature: "build_attribution_repair(previous_output: string, error_message: string) -> string"
-    behavior: Returns a repair prompt rejecting the previous response. The quoted previous response is previous_output trimmed, then capped to its first 4000 characters, then trimmed again. Includes a fixed instruction demanding a single fenced yaml code block, echoes the trimmed-and-capped previous response between fences, and appends the validation error_message verbatim.
+    signature: "(previous_output: string, error_message: string) -> string"
+    behavior: Trims the previous output, keeps its first 4000 characters, trims again, then returns a message that begins with a blank line, states the previous response was REJECTED and must be corrected, requires a single fenced yaml code block with a non-empty list whose every item references a file labelled exactly as given, requires strict YAML with double-quoted values, then blank, "Your previous invalid response was:" with the truncated previous output inside triple-quote fences, then blank, "The validation error was:" followed by the error message.
   - name: build_ml_derivation_user
-    signature: "build_ml_derivation_user(module: string, numbered_body: string, change_summary: string, agent_output: string) -> string"
-    behavior: "Returns the machine-layer derivation user prompt: the module name, the numbered_body, the change_summary (or 'NO CHANGES'), and the agent's final message between triple-quote fences. The final message is agent_output trimmed then capped to its last 4000 characters via last_chars; when that result is empty the literal '(no output captured)' is used instead."
+    signature: "(module: string, numbered_body: string, change_summary: string, agent_output: string) -> string"
+    behavior: "Trims the agent output and keeps its last 4000 characters; substitutes the literal \"(no output captured)\" when that result is empty. Returns \"Module: {module}\", blank, the numbered-prompt-body header naming the durable source of truth, the numbered body, blank, the change-summary header mentioning the literal \"NO CHANGES\" alternative, the change summary, blank, \"The coding agent's final message:\", and the final message wrapped in triple-quote fences."
+  - name: IR_DERIVATION_SYSTEM
+    signature: constant string
+    behavior: System prompt instructing derivation of a contract-level IR YAML document with module, deps, types, functions and tests keys. Must contain the routing marker phrase "intermediate representation".
+  - name: ATTRIBUTION_SYSTEM
+    signature: constant string
+    behavior: System prompt instructing line-level mapping from prompt lines to generated source lines, emitting a YAML list of items with promptLines, file, lines and note. Must contain neither "intermediate representation" nor "MACHINE LAYER".
+  - name: ML_DERIVATION_SYSTEM
+    signature: constant string
+    behavior: 'System prompt for the machine layer: record ambiguities, assumptions, notes and no-ops as a YAML list, with kind-selection rules and the requirement that "NO CHANGES" input yields at least one "no-op" entry. Must contain the routing marker "MACHINE LAYER".'
+  - name: YAML_STRICTNESS
+    signature: constant string
+    behavior: Two newline characters followed by one line demanding strictly valid YAML with double-quoted string values and escaped inner quotes; no trailing newline.
 tests:
   - name: last_chars_returns_whole_text_when_shorter_than_count
-    given: Text no longer than count characters, e.g. last_chars("hello", 10) and last_chars("hello", 5).
-    expect: Returns the whole text "hello" unchanged.
+    given: text "hello" with counts 10 and 5
+    expect: returns "hello" in both cases
   - name: last_chars_returns_suffix_by_character_not_byte
-    given: Multi-byte Unicode text, e.g. last_chars("héllo world", 5) and last_chars("日本語のテキスト", 3).
-    expect: 'Returns the last count characters by scalar value: "world" and "キスト".'
+    given: '"héllo world" with count 5, and "日本語のテキスト" with count 3'
+    expect: returns "world" and "キスト" — suffix measured in characters, not bytes
   - name: build_agent_task_minimal_shape
-    given: A rust adapter, frontmatter module "auth/session" with no deps, body "Do the thing.\n", empty deps, and no failure.
-    expect: "Produces exactly the minimal task: intro lines, idiom guidance, 'Module: auth/session', the trimmed body fenced by triple quotes, and the requirements block using \"cargo test\", with no dependency or failure sections."
+    given: rust adapter, frontmatter module "auth/session" with no deps, body "Do the thing.\n", no dep summaries, no failure
+    expect: 'output equals the exact expected line sequence: preamble, idiom guidance, "Module: auth/session", spec fences with trimmed body, and the four requirement bullets including "- Ensure \"cargo test\" passes from this directory before you finish."'
   - name: build_agent_task_includes_declared_deps_and_context_deps
-    given: 'Frontmatter with deps ["dep-a", "dep-b"] and DepSummary list [dep-a: "does a", dep-b: "does b"].'
-    expect: "Output contains 'Declared dependencies: dep-a, dep-b', the 'Other modules in this project (for context, do not reimplement them):' heading, and lines '- dep-a: does a' and '- dep-b: does b'."
+    given: frontmatter deps [dep-a, dep-b] and dep summaries for both
+    expect: 'contains "Declared dependencies: dep-a, dep-b", the other-modules header, "- dep-a: does a" and "- dep-b: does b"'
   - name: build_agent_task_appends_failure_block
-    given: A failure argument "  boom\nstack trace  ".
-    expect: Output ends with the failure block whose fenced captured output is the trimmed failure text "boom\nstack trace".
+    given: failure text "  boom\nstack trace  "
+    expect: output ends with the failure block containing the trimmed failure output inside triple-backtick fences
   - name: build_agent_task_truncates_long_failure_to_6000_chars
-    given: A failure string of 7000 'x' characters.
-    expect: Output contains a fenced block of exactly 6000 'x' characters and does not contain 6001 consecutive 'x' characters.
+    given: failure of 7000 repeated characters
+    expect: fenced block contains exactly the last 6000 characters and never 6001
   - name: build_incremental_task_minimal_shape
-    given: A rust adapter, frontmatter module "m", body "New body.", input with diff "-old\n+new" and no intersecting entries or owned files, and no failure.
-    expect: Output starts with 'You are a coding agent making an INCREMENTAL update to the existing module "m"'.
+    given: diff "-old\n+new", no intersecting entries, no owned files
+    expect: starts with the INCREMENTAL preamble naming the module, contains the diff-fenced diff and the full-current-body header, and omits both the owned-regions and owned-files sections
+  - name: build_incremental_task_includes_intersecting_entries_and_owned_files
+    given: intersecting entries for src/lib.rs lines 10-20 with note "trims whitespace" and src/other.rs lines 1-1 with an empty note, plus owned file src/lib.rs
+    expect: contains the owned-regions headers, "- src/lib.rs lines 10-20 — trims whitespace", "- src/other.rs lines 1-1" with no trailing em dash, the owned-files header, and "- src/lib.rs"
+  - name: build_incremental_task_appends_failure_block
+    given: an incremental task with failure output supplied
+    expect: contains "A previous attempt FAILED its tests." and the failure output text
+  - name: build_reconcile_task_shape
+    given: module name, prompt file "m.prompt.md", a body, and one ReconcileFile for src/lib.rs with diff "-old\n+new"
+    expect: 'contains the reconciling opening line naming the module, "Prompt file to amend: m.prompt.md", "=== FILE: src/lib.rs ===", the diff-fenced diff, and the .napl/src prohibition bullet'
+  - name: build_change_required_retry_appends_escalation
+    given: base task "base task text"
+    expect: starts with the base task followed by a blank line and the CRITICAL escalation, and contains "Do not finish silently without doing one of these."
+  - name: build_ir_derivation_user_shape
+    given: a module name, body, and files string
+    expect: output equals the exact expected joined lines with the trimmed body fenced and files appended verbatim
+  - name: build_attribution_user_shape
+    given: a module name, numbered body, and numbered files string
+    expect: output equals the exact expected joined lines with both inputs verbatim
+  - name: build_attribution_repair_truncates_and_trims_previous_output
+    given: a previous output longer than 4000 characters and error message "bad yaml"
+    expect: contains 4000 repeated characters but not 4001; starts with a newline then the REJECTED sentence; contains the fenced-yaml instruction line and "The validation error was:\nbad yaml"
+  - name: build_ml_derivation_user_uses_placeholder_for_empty_output
+    given: an empty or whitespace-only agent output
+    expect: contains the final-message section wrapping the literal "(no output captured)" in triple-quote fences
+  - name: build_ml_derivation_user_truncates_agent_output_to_4000_chars
+    given: an agent output longer than 4000 characters
+    expect: the fenced final message holds exactly the last 4000 characters
+  - name: system_prompt_routing_markers
+    given: the four system-prompt constants
+    expect: IR_DERIVATION_SYSTEM contains "intermediate representation", ML_DERIVATION_SYSTEM contains "MACHINE LAYER", ATTRIBUTION_SYSTEM contains neither
+  - name: yaml_strictness_shape
+    given: the YAML_STRICTNESS constant
+    expect: starts with two newlines then "Emit STRICTLY valid YAML." and does not end with a newline

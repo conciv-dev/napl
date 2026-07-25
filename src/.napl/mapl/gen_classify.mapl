@@ -5,47 +5,32 @@ entries:
       - 1
       - 63
     kind: no-op
-    message: No changes — agent reports existing gen_classify code already satisfies every requirement in the prompt.
-    reasoning: "The coding agent produced NO CHANGES. Its final message states the prompt diff was empty and the existing crate already matches the full body: the extensions constant and its order, the four config-suffix rejections, base-name splitting, the `#`-strip + trim + 120-char cap + `(no description)` fallback, and the CRLF-aware split. It reports `cargo test -p gen_classify` passing with 14 tests. So the module was already compiled from this same prompt on an earlier run and nothing was left to emit."
+    message: No changes — prompt diff was punctuation-only (em-dash → comma), zero semantic delta.
+    reasoning: "Agent reports the only prompt edits vs. the prior compile were three em-dash → comma swaps in prose (\"is pure, no filesystem\", \"toolchain, leave it alone\", \"base name, the substring\"). No spec value, string literal, ordering, or rule changed, so the existing `gen_classify` crate already satisfies the contract. Verified via `cargo test -p gen_classify`: 14 passed, 0 failed. Note: this means the compile was validated only against the agent's own claim that the source already matched — no re-derivation of every rule from the prompt was performed."
   - promptLines:
-      - 15
-      - 16
-    kind: note
-    message: Prompt asks for `cargo test` from workspace root; agent verified only `cargo test -p gen_classify`.
-    reasoning: Line 15 requires `cargo test` to pass from the workspace root before finishing. The agent ran the package-scoped `cargo test -p gen_classify` instead, which does not prove other workspace members still build and test. With no source changes this is low risk, but the stated verification gate was not literally executed.
-    suggestion: Ensure `cargo test` passes from the workspace root (not just `cargo test -p gen_classify`) before finishing.
-  - promptLines:
-      - 46
-      - 50
+      - 3
+      - 7
     kind: ambiguity
-    message: '"strip all leading `#`" then trim — order means `#\t# x` keeps an inner `#`; also unclear whether `#` stripping happens before whitespace trim only once.'
-    reasoning: "The prompt fixes a strict order: strip `\\r`, strip all leading `#`, then trim. For a line like `# # Title` the leading-`#` strip removes only the first `#` run, leaving ` # Title`, which trims to `# Title` — a result that still contains a heading marker. Whether the author wants a single pass (as literally specified) or repeated strip/trim until stable is not stated. The worked decisions (lines 52-55) only cover single-marker cases, so they do not disambiguate."
-    suggestion: '"…strip a single trailing `\r`, then strip all leading `#` characters, then trim whitespace. Do this in exactly one pass — a line like `# # Title` yields `# Title`, not `Title`."'
+    message: Comma splices from em-dash removal make three sentences read as list items, not appositives.
+    reasoning: '"Every function is pure, no filesystem access, no process spawning, no dependencies" now reads as a flat comma list where the original em-dash marked an explanatory expansion. Same for "owned by the toolchain, leave it alone" (line 12) and "the **base name**, the substring after the last `/`" (line 29). Meaning survives here, but line 29 is the risky one: "base name, the substring after the last `/`" could be misread as two separate things rather than a definition. The agent read them all as appositives.'
+    suggestion: 'Restore the definitional colon on line 29: "Take the **base name**: the substring after the last `/`, or the whole string when there is no `/`."'
   - promptLines:
       - 49
       - 49
-    kind: ambiguity
-    message: '"first 120 Unicode characters" — Unicode scalar values vs grapheme clusters left open.'
-    reasoning: '"Unicode characters" in Rust most naturally maps to `char` (scalar values), but a user-visible "character" is a grapheme cluster. The two differ for combining marks and emoji sequences, and the worked example (200 ASCII `x`) cannot distinguish them. The implementation presumably takes `chars().take(120)`.'
-    suggestion: …capped to at most the first 120 `char`s (Unicode scalar values, not grapheme clusters).
+    kind: assumption
+    message: '"first 120 Unicode characters" assumed to mean `chars()` (scalar values), not grapheme clusters.'
+    reasoning: "Rust has three plausible readings of \"Unicode characters\": bytes, `char` (scalar values), or grapheme clusters. Prompt's only worked example uses ASCII `x`, which cannot distinguish them. Existing code assumed `chars().take(120)`. Emoji with modifiers or combining accents would split mid-grapheme under this reading."
+    suggestion: Say "at most the first 120 `char`s (Unicode scalar values)" and add a non-ASCII worked example.
   - promptLines:
       - 31
       - 33
     kind: ambiguity
-    message: "Config-suffix check ordering vs case: `.CONFIG.TS` / `App.Config.ts` handling unspecified."
-    reasoning: Neither the config-suffix test nor the extension match states whether comparison is case-sensitive. `vite.Config.ts` and `main.TSX` fall on opposite sides depending on the choice. The implementation presumably uses exact case-sensitive `ends_with`, matching the literal reading, but the prompt never says so.
-    suggestion: "All suffix and extension comparisons are exact and case-sensitive: `main.TSX` → `false`, `vite.Config.ts` → `true`."
+    message: Config-suffix check runs before extension check, so `.config.rs` / `.config.html` are unspecified.
+    reasoning: Only four config suffixes are listed, all TS/JS. A file named `app.config.rs` hits step 2 (no match), then step 3-4 finds `.rs` and returns `true`. That is what the literal steps say, but the intent ("config files are not source") may not match. Flagged, not changed — steps are unambiguous as written even if the intent is not.
+    suggestion: State explicitly whether the config exclusion is intentionally TS/JS-only.
   - promptLines:
-      - 20
-      - 22
-    kind: ambiguity
-    message: Constant's name and exact type (`[&str; 7]` vs slice) not specified.
-    reasoning: 'The prompt says "public constant array" with a fixed order and contents, but never names it or pins the type. Downstream callers depend on the identifier. The implementation had to pick both (likely `pub const SOURCE_EXTENSIONS: [&str; 7]` or `&[&str]`).'
-    suggestion: "Expose `pub const SOURCE_EXTENSIONS: [&str; 7]` containing, in exactly this order: …"
-  - promptLines:
-      - 29
-      - 30
-    kind: ambiguity
-    message: Base name rule is `/`-only — Windows `\` separators and trailing `/` unaddressed.
-    reasoning: Splitting only on `/` means `src\lib.rs` is treated as one base name (still `.rs`, so `true` by luck), and a path ending in `/` yields an empty base name → `false`. The prompt is CRLF-aware elsewhere (lines 47, 59-63), so being POSIX-only here reads as possibly unintentional rather than a deliberate narrowing.
-    suggestion: Take the base name — the substring after the last `/`. Backslashes are not treated as separators; a path ending in `/` yields an empty base name and returns `false`.
+      - 15
+      - 16
+    kind: note
+    message: Verification narrowed to `cargo test -p gen_classify`, not `cargo test` from workspace root.
+    reasoning: Prompt requires "`cargo test` passes from the workspace root". Agent ran the package-scoped variant instead. For a no-op change that is likely sufficient, but the stated gate — whole-workspace green — was not actually exercised this compile.

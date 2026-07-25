@@ -4,52 +4,52 @@ deps:
   - schemas_attribution
 types:
   - name: BodyLineDiff
-    description: 'Result of a line-level diff between two prompt bodies. Fields: "unified" (string, unified diff text with 3 lines of context, hunks joined by newline, no trailing newline, empty when there are no changes), "changed_old_lines" (list of 1-based old-body line numbers that were deleted, in diff order), "changed_new_lines" (list of 1-based new-body line numbers that were inserted, in diff order). Comparable for equality and cloneable; renders for debugging.'
-  - name: AttributionEntry (consumed from schemas_attribution)
-    description: 'External type read by this module: has "prompt_lines" (inclusive 1-based LineRange over prompt lines), "file" (string path relative to the target directory), plus "lines" and "note". This module reads "prompt_lines" and "file" and returns cloned values unchanged.'
-  - name: LineRange (consumed from schemas_line_range)
-    description: 'External type: inclusive 1-based range with unsigned integer "start" and "end" fields, constructed by "new(start, end)".'
+    description: 'Result of a line-level diff between two prompt bodies. Value type with equality and cloning. Fields: "unified" (string) a unified diff text with 3 lines of context and no trailing newline, empty when there are no changes; "changed_old_lines" (list of 1-based old-body line numbers that were deleted, in diff order); "changed_new_lines" (list of 1-based new-body line numbers that were inserted, in diff order).'
+  - name: LineRange
+    description: 'Consumed from dependency "schemas_line_range": inclusive 1-based range with public unsigned 32-bit "start" and "end" fields and a "new(start, end)" constructor. Not redefined here.'
+  - name: AttributionEntry
+    description: 'Consumed from dependency "schemas_attribution": cloneable mapping from prompt lines to code lines with fields "prompt_lines" (LineRange), "file" (string), "lines" (LineRange), "note" (string). This module reads "prompt_lines" and "file" and returns cloned values.'
 functions:
   - name: diff_body_lines
     signature: "diff_body_lines(old_body: string, new_body: string) -> BodyLineDiff"
-    behavior: 'Pure, no I/O. Splits each body on newline and strips one trailing carriage return per line, so a body ending in a newline yields a final empty line. Aligns the two line sequences by longest common subsequence into an ordered sequence of equal / deletion / insertion operations; deletions carry 1-based old-body line numbers, insertions carry 1-based new-body line numbers, equals carry both. When deletion and insertion are equally optimal, deletion is emitted first. Postconditions: "changed_old_lines" lists deletion old-line numbers in order; "changed_new_lines" lists insertion new-line numbers in order; "unified" is a unified diff with 3 lines of context, where operations within 3 positions of a change form a hunk and overlapping or adjacent windows merge into one hunk, while an equal run wider than the context splits hunks. Each hunk starts with a header "@@ -oldStart,oldCount +newStart,newCount @@" where old counts cover equals plus deletions, new counts cover equals plus insertions, and each start is the first such line number in the hunk or 0 if none. Body lines are prefixed with a space (equal), "-" (deletion, old text), or "+" (insertion, new text). All hunk lines are joined with newline with no trailing newline; identical bodies produce an empty unified string and empty change lists.'
+    behavior: "Pure, no I/O. Splits each body on newline and strips one trailing carriage return per line, so \"a\\nb\\n\" yields the three lines [\"a\", \"b\", \"\"]. Computes a longest-common-subsequence alignment of the two line sequences into an ordered sequence of equal / deletion / insertion operations; deletions carry a 1-based old-body line number, insertions a 1-based new-body line number, equals both. When a deletion and an insertion are equally good (neither extends the common subsequence), the deletion is emitted first. Postconditions: \"changed_old_lines\" lists the deletions' old line numbers in order; \"changed_new_lines\" lists the insertions' new line numbers in order; both are empty and \"unified\" is the empty string when the bodies are identical. \"unified\" groups operations into hunks covering every operation within 3 of a change, merging hunks whose context windows touch or overlap and splitting when a purely-equal run exceeds the context width. Each hunk starts with header \"@@ -oldStart,oldCount +newStart,newCount @@\" where old counts cover equals plus deletions and new counts cover equals plus insertions, and the starts are the first such line number in the hunk or 0 if none. Each operation renders as one line: leading space plus text for equal, leading \"-\" plus old text for deletion, leading \"+\" plus new text for insertion. All hunk lines are joined with newline with no trailing newline."
   - name: select_intersecting_entries
-    signature: "select_intersecting_entries(entries: list<AttributionEntry>, changed_old_lines: list<integer>) -> list<AttributionEntry>"
-    behavior: Pure. Returns cloned copies of every entry whose inclusive prompt range "prompt_lines.start ..= prompt_lines.end" contains at least one line number present in "changed_old_lines". Input order is preserved. Empty changed lines or empty entries yield an empty result.
+    signature: "select_intersecting_entries(entries: list<AttributionEntry>, changed_old_lines: list<unsigned integer>) -> list<AttributionEntry>"
+    behavior: Pure. Returns cloned copies of every entry whose inclusive prompt range "prompt_lines.start ..= prompt_lines.end" (compared as unsigned integers) contains at least one line number present in "changed_old_lines". Input order is preserved. Empty changed lines or empty entries yield an empty result. Non-intersecting entries are dropped; no entry is modified.
   - name: incremental_unlock_list
     signature: "incremental_unlock_list(owned_files: list<string>, intersecting_entries: list<AttributionEntry>, target_rel_to_root: string) -> list<string>"
-    behavior: Pure. Starts from the owned file paths, then appends "{target_rel_to_root}/{entry.file}" for each intersecting entry. Returns the combined list sorted ascending with adjacent duplicates removed. Empty inputs yield an empty list.
+    behavior: Pure. Starts from the owned files, then appends for each intersecting entry the string "{target_rel_to_root}/{file}" formed by joining the entry's "file" under the target-relative directory with a "/" separator. Sorts the combined list and removes duplicates, returning the sorted deduplicated vector. Empty owned files and empty entries yield an empty list. Owned files are used verbatim and are not prefixed.
 tests:
   - name: splits_lines_and_strips_cr
     given: Both bodies are "a\r\nb\r\n".
-    expect: No changed old lines, no changed new lines, and an empty unified diff — the trailing carriage returns are stripped so the bodies compare equal.
+    expect: changed_old_lines and changed_new_lines are empty and unified is the empty string, showing the trailing carriage return is stripped before comparison.
   - name: identical_bodies_produce_no_changes
     given: Both bodies are "Greet a person by name.".
-    expect: Empty changed_old_lines, empty changed_new_lines, and empty unified string.
+    expect: changed_old_lines and changed_new_lines are empty lists and unified is the empty string.
   - name: single_line_change_reports_delete_and_insert
     given: Old body "Greet a person by name." and new body "Greet a person by name, loudly.".
-    expect: changed_old_lines is [1], changed_new_lines is [1], the unified diff contains "-Greet a person by name." and "+Greet a person by name, loudly.", and starts with the header "@@ -1,1 +1,1 @@".
+    expect: changed_old_lines is [1], changed_new_lines is [1], unified starts with "@@ -1,1 +1,1 @@" and contains the lines "-Greet a person by name." and "+Greet a person by name, loudly.".
   - name: context_lines_are_included_in_hunk
-    given: Old body lines one/two/three/four/five and new body with the third line replaced by "CHANGED".
+    given: Old body lines ["one", "two", "three", "four", "five"] and new body with the third line replaced by "CHANGED".
     expect: changed_old_lines is [3], changed_new_lines is [3], and unified equals "@@ -1,5 +1,5 @@\n one\n two\n-three\n+CHANGED\n four\n five".
   - name: distant_changes_split_into_separate_hunks
-    given: Twenty lines "line1".."line20" with the first and last lines changed in the new body.
+    given: 20 lines "line1".."line20"; the new body changes line 1 to "CHANGED1" and line 20 to "CHANGED20".
     expect: The unified diff contains exactly two hunk headers.
   - name: adjacent_changes_merge_into_one_hunk
-    given: Eight lines "line1".."line8" with the first and last lines changed, leaving six equal lines between the changes.
-    expect: The unified diff contains exactly one hunk header — the context windows merge.
+    given: 8 lines "line1".."line8"; the new body changes line 1 to "CHANGED1" and line 8 to "CHANGED8", leaving a gap of six equal lines.
+    expect: The unified diff contains exactly one hunk header.
   - name: prefers_deletion_on_free_choice
-    given: Old body "a\nx" and new body "a\ny", where deleting or inserting first is equally optimal.
-    expect: changed_old_lines is [2] and changed_new_lines is [2] — the deletion is emitted before the insertion.
+    given: Old body "a\nx" and new body "a\ny", so the second line is a free choice between deletion and insertion.
+    expect: changed_old_lines is [2] and changed_new_lines is [2], the deletion being emitted before the insertion.
   - name: select_intersecting_entries_keeps_only_overlapping_ranges
-    given: Entries covering prompt lines 1-2 (a.rs), 3-3 (b.rs), 5-6 (c.rs) and changed old lines [3, 7].
+    given: Entries with prompt ranges 1-2 for "a.rs", 3-3 for "b.rs", 5-6 for "c.rs", and changed old lines [3, 7].
     expect: Exactly one entry is returned, the one whose file is "b.rs".
   - name: select_intersecting_entries_preserves_order
-    given: Entries in input order 5-5 (z.rs) then 1-1 (a.rs), with changed old lines [1, 5].
-    expect: 'Both entries returned in input order: "z.rs" first, then "a.rs".'
+    given: Entries with prompt range 5-5 for "z.rs" then 1-1 for "a.rs", and changed old lines [1, 5].
+    expect: 'Two entries returned in input order: "z.rs" first, then "a.rs".'
   - name: unlock_list_merges_owned_and_intersecting_sorted_deduped
     given: Owned files ["b.rs", "a.rs"], entries for files "a.rs" and "c.rs", and target_rel_to_root "target/rust".
-    expect: '["a.rs", "b.rs", "target/rust/a.rs", "target/rust/c.rs"].'
+    expect: The result is ["a.rs", "b.rs", "target/rust/a.rs", "target/rust/c.rs"].
   - name: unlock_list_is_empty_when_no_input
-    given: Empty owned files, empty entries, target_rel_to_root "target/rust".
-    expect: An empty list.
+    given: Empty owned files, empty intersecting entries, target_rel_to_root "target/rust".
+    expect: The returned list is empty.

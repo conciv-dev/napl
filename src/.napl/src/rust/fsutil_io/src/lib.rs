@@ -2,8 +2,8 @@
 //!
 //! The thin filesystem seam shared across the CLI's commands: read a file that
 //! may be absent, create parent directories, write a file, set unix mode bits,
-//! and test existence. This is an I/O shell — every function touches the real
-//! filesystem — so it declares no given/expect corpus; its behavior is pinned
+//! and test existence. This is an I/O shell, every function touches the real
+//! filesystem, so it declares no given/expect corpus; its behavior is pinned
 //! by filesystem round-trip tests. It depends on nothing but the standard
 //! library.
 

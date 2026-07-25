@@ -5,59 +5,37 @@ entries:
       - 1
       - 166
     kind: no-op
-    message: No source changes — prompt diff empty, scanner crate already implements full spec.
-    reasoning: The coding agent reported "Prompt diff empty — no behavior change requested" and made zero edits. Verification was `cargo test -p scanner` (15 pass) plus full workspace `cargo test` (clean). So the entire prompt body is treated as already satisfied by existing code in `scanner/`. Nothing in the prompt was re-derived or re-checked line by line this compile; only the test suite was run.
-  - promptLines:
-      - 11
-      - 15
-    kind: note
-    message: Agent flagged tree as NAPL-generated, so manual edits would register as drift.
-    reasoning: Final message notes a `CLAUDE.md` in `rust/` marking this tree as NAPL-generated, meaning hand edits here would be reported as drift against the prompt. This is context about the compile environment, not about prompt content, but it affects how any future non-prompt-driven edit to `scanner/` would be interpreted.
+    message: Prompt edits were em-dash → comma only; scanner already implemented, no code change.
+    reasoning: Agent reports every prompt hunk swapped an em-dash for a comma (lines 12, 17, 35, 50, 62, 87, 123). No semantic delta to types, regex, span math, precedence, or reference-doc spans. Existing scanner/src/lib.rs already satisfies the contract; cargo test -p scanner 15 passed, workspace green.
   - promptLines:
       - 33
       - 34
     kind: ambiguity
-    message: "`an inclusive-in-spirit span` is vague — not a checkable property."
-    reasoning: '"inclusive-in-spirit" gives no precise semantics for `Span`. The only operative inclusivity rule appears later at lines 127-128 for containment. Everything else (end columns = start + length) is exclusive-style arithmetic. A careful reader cannot tell from this phrase whether `end` is inclusive or exclusive.'
-    suggestion: "`Span { start, end }` where `end` is the exclusive end column computed as start + length; containment tests treat both ends as inclusive (see resolution rules)."
+    message: '"an inclusive-in-spirit span" is vague.'
+    reasoning: '"inclusive-in-spirit" states no rule. Only line 128 makes containment inclusive on both ends concrete. Span end semantics (e.g. module value end (1,20) = start + len, i.e. exclusive-style end column) actually read half-open, contradicting the "inclusive" wording.'
+    suggestion: "`Span { start, end }` where `end` is the column just past the last character; position containment (see below) treats both ends as inclusive."
   - promptLines:
       - 86
       - 88
     kind: ambiguity
-    message: Inline-list item splitting rule conflicts with "split on commas".
-    reasoning: Line 87 says split on commas, but then redefines an item as "a maximal run of characters that are none of `,`, `[`, `]`" — which is a different operation whenever nested brackets appear. The two descriptions only coincide for flat lists. Also, items are trailing-trimmed only (line 88), so leading whitespace stays part of the offset but the value is not left-trimmed, which is asymmetric with the scalar rule at line 71.
-    suggestion: Extract items as maximal runs of characters other than `,`, `[`, `]`; trim trailing whitespace only (leading whitespace shifts the start column and is excluded from the value).
+    message: Inline-list items trim trailing whitespace only, not leading — offset math depends on this.
+    reasoning: Line 88 says "trim each item's trailing whitespace". Leading whitespace must stay untrimmed for the item's UTF-16 offset within the inner text to land on the value start (`auth/users` at (2,20) in the worked example relies on the space after the comma being part of the offset, not the value). Prompt never states this explicitly; assumed leading space is skipped for offset purposes but item text is trailing-trimmed only.
+    suggestion: Trim each item's leading and trailing whitespace, advancing the item's start offset by the leading whitespace consumed.
   - promptLines:
       - 96
       - 101
-    kind: ambiguity
-    message: Block-list value start column formula assumes single-space-only indentation and ASCII dash spacing.
-    reasoning: "`<indent UTF-16 units> + 1 + <number of spaces after the dash>` assumes the `\\s*` indent contains no tabs (a tab is 1 UTF-16 unit but visually wider) and that `\\s+` after the dash is composed of literal spaces. Tabs in either position give a column that disagrees with any editor's rendering. The prompt never says whether tabs are in scope."
-    suggestion: Indentation and post-dash whitespace are counted as UTF-16 units regardless of character (tabs count as 1). Document that tabs are not expanded.
+    kind: assumption
+    message: Block-list state termination unspecified beyond key lines.
+    reasoning: "Line 66 says key lines clear block-list state; nothing says what a non-key, non-list-item line does. Assumed such lines leave the block list open (only a key line closes it), matching the reference doc where `extends: base` follows the `deps:` block."
   - promptLines:
-      - 117
-      - 117
-    kind: ambiguity
-    message: Ref charset includes `/` and `-`, so a trailing `/` or `-` is silently part of the module name.
-    reasoning: "`@auth/tokens.` stops at the `.`, but `@auth/` or `@auth-` yields module `auth/` or `auth-`. The prompt gives no trimming rule for trailing separators, so malformed refs become tokens with odd module strings. No worked example covers this."
-    suggestion: "Add: trailing `/` and `-` characters are included in the module verbatim (no trimming), or specify that they are stripped."
+      - 48
+      - 51
+    kind: assumption
+    message: Unclosed frontmatter treated as no frontmatter.
+    reasoning: Prompt defines frontmatter only when a closing `---` exists; behavior for `---` opener with no closer is unstated. Assumed no frontmatter block, so body spans from (0,0) and refs scan from line 0.
   - promptLines:
       - 125
-      - 129
-    kind: ambiguity
-    message: Overlapping spans resolved by fixed precedence, but overlap should be impossible — precedence hides bugs.
-    reasoning: Module value, deps and refs occupy disjoint regions by construction (frontmatter vs body, distinct lines). Specifying a precedence order therefore either is dead logic or silently masks a scanning bug that produced overlapping spans. Worth confirming the ordering is intentional documentation rather than a real disambiguation need.
-  - promptLines:
-      - 145
-      - 152
-    kind: note
-    message: Worked spans for the main document use asymmetric phrasing ("spans X–Y" vs "starting at X") — some end columns unspecified.
-    reasoning: The second dep gets both ends `(2,20)`–`(2,30)`, but the second and third body refs get no spans at all, and the frontmatter region "ends on line 3" with no column. These gaps mean the reference document under-constrains the expected output; a reimplementation could differ on the unstated values and still satisfy the prose.
-    suggestion: Give full start–end spans for every listed token in the worked example, including the frontmatter region end column.
-  - promptLines:
-      - 154
-      - 157
-    kind: ambiguity
-    message: Block-list doc embeds a line break mid-token (`extends:\nbase`) in the prose — reads as accidental wrapping.
-    reasoning: "The literal is written as `...\\nextends: base\\n---\\nbody\\n` but wraps across prompt lines 154-155 as `extends:` / `base`, so it is unclear whether the intended source line is `extends: base` (a scalar) or `extends:` followed by a block list. The stated expected span `(5,9)` for `base` implies `extends: base` on line 5 at column 9, confirming the scalar reading — but the prompt should not rely on the reader back-solving from the span."
-    suggestion: Present multi-line example documents as fenced code blocks rather than escaped one-line literals that wrap.
+      - 127
+    kind: assumption
+    message: Precedence ties resolved by first match, not innermost span.
+    reasoning: "\"testing in this precedence\" implies first hit wins; assumed the scan returns immediately on the first containing token even if a later token's span also contains the position."

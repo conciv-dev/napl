@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 ///
 /// A path is kept when `before` has no entry for it (newly added) or has a
 /// different hash for it (changed). A path present in `before` but absent
-/// from `after` is not reported — this diff is after-relative.
+/// from `after` is not reported, this diff is after-relative.
 pub fn diff_snapshots(
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,

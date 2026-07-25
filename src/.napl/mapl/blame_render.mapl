@@ -5,45 +5,53 @@ entries:
       - 1
       - 96
     kind: no-op
-    message: No changes — agent reports existing blame_render crate already satisfies whole prompt body.
-    reasoning: "Coding agent produced NO CHANGES, claiming the prompt diff was empty and existing code already matched every requirement (exhaustive mode_str including Move, two-space separators, trim-based empty prompt_diff check, (none) files block, no trailing newline). Reports `cargo test -p blame_render`: 10 passed. Nothing verified independently here; if the module did not previously exist, this no-op would be wrong — but the passing package-scoped test run implies the crate exists."
+    message: No source change — prompt diff was punctuation-only (em-dashes → commas) in prose.
+    reasoning: "The only differences from the previously-compiled prompt were four or five em-dashes replaced by commas in prose sentences (lines 5, 12, 37, 65, 72-73). None of these sit inside a spec string, format template, or asserted output literal, so no behavior, format, or test expectation changed. Existing `blame_render` crate already implements `mode_str`, `format_blame_row`, `why_line`, and `render_blame_gen` exactly as specified; `cargo test -p blame_render` reports 10 passed, 0 failed.\n"
+  - promptLines:
+      - 5
+      - 5
+    kind: ambiguity
+    message: '"It is pure, no filesystem access, no process spawning" is a comma splice after the em-dash removal.'
+    reasoning: 'Replacing the em-dash with a comma makes this a run-on. Harmless in prose, but it weakens whether "no filesystem access, no process spawning" is a normative constraint or a restatement. Treated as normative (unchanged from prior compile).
+'
+    suggestion: "It is pure: no filesystem access and no process spawning."
+  - promptLines:
+      - 12
+      - 12
+    kind: ambiguity
+    message: '"owned by the toolchain, leave it alone" — comma splice mixes a fact with a command.'
+    reasoning: "Same em-dash→comma change. This line is an instruction to the compiling agent, not a spec of module behavior. Read as: do not edit the workspace root manifest, but do add `blame_render` as a member. Note the tension — a new member crate normally requires a `members` entry in the root manifest; assumed the toolchain manages that entry (and it already exists, since tests pass).\n"
+    suggestion: The workspace root manifest is written and owned by the toolchain; do not edit it. The toolchain adds the `members` entry for this crate.
   - promptLines:
       - 15
       - 16
     kind: note
-    message: Prompt asks for `cargo test` from workspace root; agent ran only `cargo test -p blame_render`.
-    reasoning: The prompt's finishing condition is a workspace-root `cargo test`. The agent's evidence is package-scoped (`-p blame_render`), which does not prove other workspace members still build/test. On a no-op this is low risk, but the stated gate was not literally exercised.
-    suggestion: Ensure `cargo test` passes from the workspace root before finishing (run it at the root, not just `-p blame_render`).
+    message: '"Ensure `cargo test` passes from the workspace root" was verified only for this package.'
+    reasoning: "The agent ran `cargo test -p blame_render` (10 passed), not a bare workspace-root `cargo test`. Since no files changed, a full workspace run could not regress, but the prompt's literal instruction was not executed as written.\n"
   - promptLines:
       - 34
       - 37
     kind: ambiguity
-    message: Line 34-37 re-states `Move` → "move" and stresses exhaustiveness — redundant with the mapping table above it.
-    reasoning: The mapping in line 33-34 already fully specifies all four variants. The follow-on sentence restates `Move` and adds an exhaustiveness demand that is automatic in Rust (non-exhaustive match is a compile error). Reads like leftover emphasis from a prior bug about a missing Move arm; it carries no new requirement and invites the reader to hunt for a distinction that is not there.
-    suggestion: 'Map a journal mode to its lowercase label: `Full` → "full", `Incremental` → "incremental", `Reconcile` → "reconcile", `Move` → "move" (a location-heal: a generated file moved to track a renamed prompt).'
+    message: The `Move` variant gets a whole explanatory sentence the other three variants don't — reads as leftover emphasis.
+    reasoning: "Line 33-34 already fully specifies all four mappings including `Move` → `\"move\"`. Lines 34-37 then re-state the `Move` mapping plus a semantic gloss (location-heal) and an exhaustiveness requirement. The exhaustiveness demand is redundant in Rust (a non- exhaustive match over a non-`#[non_exhaustive]` enum won't compile). Implemented as a plain exhaustive match with no catch-all arm; the redundancy is noise.\n"
+    suggestion: 'Map a journal mode to its lowercase label: `Full` → `"full"`, `Incremental` → `"incremental"`, `Reconcile` → `"reconcile"`, `Move` → `"move"` (a location-heal: a generated file moved to track a renamed prompt). Match exhaustively, with no catch-all arm.'
   - promptLines:
       - 77
       - 81
     kind: ambiguity
-    message: Empty check trims whitespace but the emitted diff lines are NOT trimmed — asymmetric, and whitespace-only diffs are silently dropped.
-    reasoning: A `prompt_diff` of `"\n"` is empty after trimming, so it renders `  initial generation` rather than two-space lines; but a non-blank diff is split on the untrimmed original, so a leading/trailing newline produces a stray `  ` line (the prompt calls this out for the trailing case only). The leading-newline case is unstated. Behavior is implementable as written, but the trim/no-trim asymmetry is the kind of thing a careful reader would query.
-    suggestion: If `entry.prompt_diff.trim()` is empty, emit `  initial generation`; otherwise split the ORIGINAL (untrimmed) `prompt_diff` on `\n` and prefix each piece with two spaces — so leading or trailing newlines yield blank `  ` lines.
+    message: Emptiness of `prompt_diff` is tested after trimming, but the non-empty branch splits the untrimmed string.
+    reasoning: 'Line 77-78 says trim before the emptiness check; line 79-80 says split `entry.prompt_diff` (not the trimmed value). A diff of `"\n  a\n"` is therefore non-empty-after-trim and emits `"  "`, `"    a"`, `"  "`. Implemented exactly as written — trim only for the predicate, split the original. The parenthetical on line 80-81 confirms this is intended, but the asymmetry is easy to misread.
+'
+    suggestion: if `entry.prompt_diff.trim()` is empty, emit a single line `  initial generation`; otherwise split the **untrimmed** `entry.prompt_diff` on `\n` and prefix each piece with two spaces (so a trailing newline yields a final two-space line).
   - promptLines:
-      - 50
+      - 48
       - 54
-    kind: ambiguity
-    message: "`why_line` emptiness test is untrimmed, unlike `render_blame_gen`'s trimmed test — two different empty rules in one module."
-    reasoning: 'Line 51-52 says "if the result is the empty string" (exact), while line 77-78 says empty "after trimming surrounding whitespace". Assumed literal reading: `why_line` uses `is_empty()`, `render_blame_gen` uses `trim().is_empty()`. If `first_prompt_diff_line` can return whitespace, the two functions disagree on the same input.'
-    suggestion: State explicitly whether `why_line` compares the raw result to "" or trims first, and note if the difference from `render_blame_gen` is intentional.
-  - promptLines:
-      - 56
-      - 62
     kind: assumption
-    message: "`render_blame_gen` derives/traits, and whether BlameGenRender is constructed elsewhere, left unspecified."
-    reasoning: Prompt fixes only field names, types, and visibility. Assumed a plain public struct with whatever derives the existing code carries (likely Debug/PartialEq for tests). Also assumed "first entry whose gen equals" means source order of the slice with no sorting.
+    message: "`why_line` is specified and implemented but is not used by `render_blame_gen`."
+    reasoning: "`render_blame_gen` step 4 duplicates the empty→`initial generation` logic inline with a trim-based check, while `why_line` uses `first_prompt_diff_line` and no trim. These are deliberately different functions with different rules; assumed `why_line` is a separate public API for the shell (e.g. per-line `--why` output) and did not refactor `render_blame_gen` to call it.\n"
   - promptLines:
       - 39
       - 46
     kind: note
-    message: "`format_blame_row` ignores `BlameLine.line`; no function in the module consumes it."
-    reasoning: "`BlameLine` is documented with a `line: usize` field (line 20-21) but no rendering function uses it. Either the row format intentionally omits the line number, or a `line`-prefixed variant was expected and is missing. Worth confirming the omission is deliberate."
+    message: "`format_blame_row` is public and tested but no caller in this module uses it."
+    reasoning: Like `why_line`, it is exported for the I/O shell. Assumed intentional; flagged so the prompt author knows this module exposes three independent entry points, not one pipeline.

@@ -1,14 +1,14 @@
 # The attribution schema: prompt-line to file-line mappings
 
 This module defines the serde types and validators for a NAPL **attribution
-document** — the record mapping ranges of a prompt's body lines to the ranges of
+document**, the record mapping ranges of a prompt's body lines to the ranges of
 generated file lines they produced. It is pure: no I/O. Bring in `serde`,
 `serde_json`.
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `schemas_attribution/`:
 `schemas_attribution/Cargo.toml` (package name `schemas_attribution`) and
 `schemas_attribution/src/lib.rs`. Touch nothing outside `schemas_attribution/`.
@@ -19,15 +19,15 @@ Ensure `cargo test` passes from the workspace root before finishing.
 Every line range in this schema is an inclusive 1-based line range that accepts
 several JSON spellings (a bare number `n` meaning `n..=n`, a one-element array
 `[n]` meaning `n..=n`, or a two-element array `[a, b]`), with each endpoint
-required to be an integer at least 1. That value type — and its lenient
-deserializer — is the **`schemas_line_range`** module of this same workspace,
+required to be an integer at least 1. That value type, and its lenient
+deserializer, is the **`schemas_line_range`** module of this same workspace,
 generated as a sibling member crate in the `schemas_line_range/` directory (so
 `../schemas_line_range` relative to this crate). It exposes a public type
 `LineRange` with public `start` and `end` fields (`u32`), a
 `new(start, end)` constructor, equality, copy, and a serde `Deserialize` that
 performs exactly the normalization above.
 
-Use that generated sibling crate's `LineRange` for every line range below — do not reimplement line-range parsing here, and do not depend on any hand-written crate.
+Use that generated sibling crate's `LineRange` for every line range below, do not reimplement line-range parsing here, and do not depend on any hand-written crate.
 
 ## The types
 

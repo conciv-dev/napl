@@ -4,20 +4,20 @@ This module builds the exact prompt strings the toolchain feeds to coding agents
 and to the IR / attribution / machine-layer derivation LLMs. **The exact text is
 load-bearing**: the conformance corpus asserts substrings of these strings, and a
 fake backend routes on markers inside the system prompts, so reproduce every
-literal byte, line break, and constant precisely. It is pure: no I/O — every
+literal byte, line break, and constant precisely. It is pure: no I/O, every
 function assembles and returns a `String` (or is a `&'static str` constant).
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `prompts/`: `prompts/Cargo.toml` (package name
 `prompts`) and `prompts/src/lib.rs`. Touch nothing outside `prompts/`. Ensure
 `cargo test` passes from the workspace root before finishing.
 
 ## Builds on four modules of this workspace
 
-Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.
+Use each generated sibling crate's public API, do not reimplement its types or logic here, and do not depend on any hand-written crate.
 
 - **`schemas_frontmatter`** (`../schemas_frontmatter`): `Frontmatter` with public
   fields `module: String`, `deps: Vec<String>`, `targets: Vec<String>`, `tests`.
@@ -185,7 +185,7 @@ let `output` be `last_chars(agent_output.trim(), 4000)`. Join with `\n`:
 ## The system-prompt constants
 
 Expose four public `&'static str` constants whose values are **exactly** the text
-between the four-backtick fences below (each fence's content is literal — it
+between the four-backtick fences below (each fence's content is literal, it
 contains real triple-backtick sequences and real line breaks; reproduce them
 byte-for-byte, with no leading or trailing newline unless shown).
 
@@ -259,7 +259,7 @@ An empty list is valid ONLY when the prompt is entirely clear AND real changes w
 Output ONLY a single fenced ```yaml code block containing the list, and nothing else.
 ````
 
-`YAML_STRICTNESS` begins with two newline characters and then one line of text —
+`YAML_STRICTNESS` begins with two newline characters and then one line of text,
 its exact value is two `\n` characters followed by:
 `Emit STRICTLY valid YAML. Quote every string value with double quotes and escape any inner double quotes, especially values containing a colon, quote, or bracket.`
 (no trailing newline).

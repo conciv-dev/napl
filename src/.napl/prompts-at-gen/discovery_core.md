@@ -6,13 +6,13 @@ over the prompt files it has already read from disk: reading a prompt's declared
 member crate, rejecting two prompts that declare the same module, and building the
 `module -> current path` index. The filesystem walk and the reads stay in the
 hand-written shell; this module receives the already-read `(raw_contents,
-relative_path)` pairs and decides. It is otherwise pure — no filesystem, no
+relative_path)` pairs and decides. It is otherwise pure, no filesystem, no
 environment.
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `discovery_core/`: `discovery_core/Cargo.toml`
 (package name `discovery_core`) and `discovery_core/src/lib.rs`. Touch nothing
 outside `discovery_core/`. Ensure `cargo test` passes from the workspace root
@@ -23,7 +23,7 @@ before finishing.
 - **`schemas_frontmatter`** (`../schemas_frontmatter`): exposes
   `parse_frontmatter(raw: &str) -> Result<ParsedPrompt, _>` where `ParsedPrompt`
   has a public `frontmatter: Frontmatter` field, and `Frontmatter` has public
-  fields `module: String` and `crate_name: Option<String>`. Use its public API —
+  fields `module: String` and `crate_name: Option<String>`. Use its public API,
   do not reimplement its types or logic, and do not depend on any hand-written
   crate. A prompt whose frontmatter fails to parse is treated as carrying no
   usable identity (see each function below).
@@ -49,7 +49,7 @@ return the error message (and stop):
 where `{module}` is the repeated module name, `{existing}` is the relative path
 first recorded for it, and `{new}` is the relative path of the current (second)
 prompt. If no module repeats, return `None`. Identity is the module, so a copied
-prompt must be renamed in the copy — two prompts sharing a module is a hard error,
+prompt must be renamed in the copy, two prompts sharing a module is a hard error,
 never a silent fork.
 
 ## `module_paths_from(files)`

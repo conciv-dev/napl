@@ -2,27 +2,27 @@
 
 This module is the thin filesystem seam shared across the CLI's commands: read a
 file that may be absent, create parent directories, write a file, set unix mode
-bits, and test existence. It is an **I/O shell**, not a pure module — every
-function touches the real filesystem — so it declares no given/expect corpus; its
+bits, and test existence. It is an **I/O shell**, not a pure module, every
+function touches the real filesystem, so it declares no given/expect corpus; its
 behavior is pinned end-to-end by the conformance suite and by its own filesystem
 round-trip tests. It depends on nothing but the Rust standard library.
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `fsutil_io/`: `fsutil_io/Cargo.toml` (package name
 `fsutil_io`) and `fsutil_io/src/lib.rs`. Touch nothing outside `fsutil_io/`.
 Ensure `cargo test` passes from the workspace root before finishing. Add no
-external dependencies — the standard library is sufficient.
+external dependencies, the standard library is sufficient.
 
 ## The mode constants
 
 Three public `u32` constants naming unix permission bit patterns:
 
-- `READONLY_MODE = 0o444` — the read-only mode for locked, generated source.
-- `WRITABLE_MODE = 0o644` — the writable mode for unlocked source.
-- `EXEC_MODE = 0o755` — the executable mode for the installed pre-commit hook.
+- `READONLY_MODE = 0o444`, the read-only mode for locked, generated source.
+- `WRITABLE_MODE = 0o644`, the writable mode for unlocked source.
+- `EXEC_MODE = 0o755`, the executable mode for the installed pre-commit hook.
 
 ## `read_opt(path)`
 

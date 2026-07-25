@@ -2,14 +2,14 @@
 
 This module is a small set of **pure** helpers the code-generation command uses to
 classify files and derive one-line descriptions from prompt bodies. Every function
-is pure — no filesystem access, no process spawning, no dependencies on other
+is pure, no filesystem access, no process spawning, no dependencies on other
 project modules. The I/O shell reads files and prompt text off disk, then calls
 these helpers over the already-read strings.
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `gen_classify/`: `gen_classify/Cargo.toml` (package
 name `gen_classify`) and `gen_classify/src/lib.rs`. Touch nothing outside
 `gen_classify/`. Ensure `cargo test` passes from the workspace root before
@@ -26,7 +26,7 @@ exactly this order, each including its leading dot: `.ts`, `.tsx`, `.js`, `.jsx`
 Decide whether a path (relative to the generation target directory) names a source
 file that should be numbered for attribution. Steps:
 
-1. Take the **base name** — the substring after the last `/`, or the whole string
+1. Take the **base name**, the substring after the last `/`, or the whole string
    when there is no `/`.
 2. If the base name ends with any of these four config suffixes, it is **not** a
    source file (return `false`): `.config.ts`, `.config.tsx`, `.config.js`,

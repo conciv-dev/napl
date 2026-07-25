@@ -4,45 +4,45 @@ deps:
 types: []
 functions:
   - name: declared_crate
-    signature: "(raw: string) -> optional string"
-    behavior: "Parses the prompt's frontmatter from raw contents and returns the declared member crate name. Returns the crate name when a `crate` key is present. Returns nothing when the key is absent, or when the frontmatter fails to parse (unparseable frontmatter carries no usable identity). Pure: no filesystem or environment access.\n"
+    signature: "declared_crate(raw: string) -> optional<string>"
+    behavior: "Parses the prompt's frontmatter from raw text and returns the declared member crate name. Returns absent when the frontmatter fails to parse (including when a required `module` key is missing) or when no `crate` key is present. Pure: no filesystem or environment access.\n"
   - name: find_duplicate_module
-    signature: "(files: list of (raw_contents: string, relative_path: string)) -> optional string"
-    behavior: "Given prompt files in discovery order, detects the first module name declared by two prompts. Each entry's frontmatter is parsed; entries whose frontmatter fails to parse are skipped entirely and do not reserve any module name (their parse errors are reported elsewhere). The first relative path recorded for each module is retained. On the first repeat, returns the message \"duplicate module '{module}' is declared by two prompts: {existing} and {new}. Copied a prompt? Rename the module in the copy.\" where {module} is the repeated module name, {existing} is the first recorded path, and {new} is the current entry's path; scanning stops there so later duplicates are not reported. Returns nothing when no module repeats, including for empty input. Pure.\n"
+    signature: "find_duplicate_module(files: list<(raw_contents: string, relative_path: string)>) -> optional<string>"
+    behavior: "Walks the pairs in the given discovery order, parsing each prompt's frontmatter. Entries whose frontmatter fails to parse are skipped entirely and reserve no module name. The first relative path seen for each module name is recorded. On the first module name encountered a second time, returns the message \"duplicate module '{module}' is declared by two prompts: {existing} and {new}. Copied a prompt? Rename the module in the copy.\" where {existing} is the first recorded path and {new} is the current path, and stops walking (later duplicates are never reported). Returns absent when no module repeats, including for empty input.\n"
   - name: module_paths_from
-    signature: "(files: list of (raw_contents: string, relative_path: string)) -> ordered map from string to string"
-    behavior: "Builds the derived module -> relative_path index. Parses each entry's frontmatter, skipping entries that fail to parse (they are omitted from the index), and associates each declared module with that entry's relative path. Later entries overwrite earlier ones for the same module (callers are expected to have already rejected duplicates via find_duplicate_module). The result is ordered by module name. Empty input yields an empty index. Pure; the path always reflects what was found on disk this run.\n"
+    signature: "module_paths_from(files: list<(raw_contents: string, relative_path: string)>) -> ordered_map<string, string>"
+    behavior: "Builds the derived module -> relative_path index by parsing each prompt's frontmatter and inserting module -> relative_path, skipping entries whose frontmatter fails to parse. Keys are ordered by module name. If the same module appears more than once (a case the caller is expected to have rejected via find_duplicate_module), the later entry overwrites the earlier. Empty input yields an empty index.\n"
 tests:
   - name: declared_crate_returns_the_crate_key
-    given: raw prompt with frontmatter declaring module "alpha" and crate "shared"
-    expect: result is the crate name "shared"
+    given: "raw frontmatter with module: alpha and crate: shared"
+    expect: returns "shared"
   - name: declared_crate_is_none_when_key_absent
-    given: raw prompt with frontmatter declaring only module "alpha"
-    expect: result is absent
+    given: "raw frontmatter with module: alpha and no crate key"
+    expect: returns absent
   - name: declared_crate_is_none_when_frontmatter_unparseable
     given: raw text "no frontmatter here"
-    expect: result is absent
+    expect: returns absent
   - name: declared_crate_is_none_when_module_missing
-    given: raw prompt whose frontmatter has crate "shared" but no module key (so it fails to parse)
-    expect: result is absent
+    given: "frontmatter with crate: shared but no module key (fails to parse)"
+    expect: returns absent
   - name: no_duplicate_returns_none
-    given: three prompts declaring modules alpha, beta, gamma at paths a.napl, b.napl, c.napl
-    expect: no duplicate reported
+    given: three prompts declaring alpha, beta, gamma at a.napl, b.napl, c.napl
+    expect: returns absent
   - name: duplicate_reports_first_and_second_path
-    given: prompts alpha at src/a.napl, beta at src/b.napl, alpha again at copy/a.napl
-    expect: "message \"duplicate module 'alpha' is declared by two prompts: src/a.napl and copy/a.napl. Copied a prompt? Rename the module in the copy.\"\n"
+    given: prompts alpha at src/a.napl, beta at src/b.napl, alpha at copy/a.napl
+    expect: "returns \"duplicate module 'alpha' is declared by two prompts: src/a.napl and copy/a.napl. Copied a prompt? Rename the module in the copy.\""
   - name: duplicate_stops_at_first_repeat
     given: prompts alpha at first.napl, beta at b1.napl, alpha at second.napl, beta at b2.napl
-    expect: message names module alpha and the pair first.napl and second.napl; the later beta repeat is never reported
+    expect: returns a message naming module alpha with paths first.napl and second.napl; the later beta repeat is never reported
   - name: unparseable_prompts_are_skipped_not_matched
-    given: two unparseable entries at x.napl and y.napl, then alpha at a.napl
-    expect: no duplicate reported (unparseable entries are not treated as sharing an empty module)
+    given: two unparseable entries at x.napl and y.napl followed by alpha at a.napl
+    expect: returns absent — unparseable entries do not collide as a shared empty module
   - name: unparseable_does_not_reserve_a_module_name
-    given: alpha at a.napl, an unparseable entry at bad.napl, alpha at dup.napl
-    expect: duplicate message naming the pair a.napl and dup.napl
+    given: alpha at a.napl, unparseable at bad.napl, alpha at dup.napl
+    expect: returns a message naming paths a.napl and dup.napl
   - name: empty_input_has_no_duplicate
-    given: empty list of files
-    expect: no duplicate reported
+    given: empty file list
+    expect: returns absent
   - name: builds_module_to_path_index
     given: alpha at a.napl and beta at b.napl
     expect: index of size 2 mapping alpha -> a.napl and beta -> b.napl
@@ -50,8 +50,8 @@ tests:
     given: alpha at old.napl followed by alpha at new.napl
     expect: index of size 1 mapping alpha -> new.napl
   - name: unparseable_prompts_are_omitted_from_index
-    given: alpha at a.napl and an unparseable entry at bad.napl
+    given: alpha at a.napl and unparseable content at bad.napl
     expect: index of size 1 mapping alpha -> a.napl
   - name: empty_input_yields_empty_index
-    given: empty list of files
+    given: empty file list
     expect: empty index

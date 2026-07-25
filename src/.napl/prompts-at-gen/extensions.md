@@ -8,7 +8,7 @@ I/O, no dependencies.
 ## Where this code lives
 
 The working directory already contains a generated `body_lines` crate at its
-root — leave it completely untouched. Create this module as a **new, separate
+root, leave it completely untouched. Create this module as a **new, separate
 Rust library crate in a subdirectory named `extensions/`**: `extensions/Cargo.toml`
 (package name `extensions`) and `extensions/src/lib.rs`. Do not add a workspace
 manifest and do not modify anything outside `extensions/`. Ensure `cargo test`
@@ -55,7 +55,7 @@ end with any of them. Likewise the robot-emoji spelling is a machine file, never
 prompt file.
 
 When an explicit alias override is supplied, only the canonical `.napl` and the
-override entries match — the curated aliases no longer apply.
+override entries match, the curated aliases no longer apply.
 
 ## Mirroring the spelling of a compiled file
 

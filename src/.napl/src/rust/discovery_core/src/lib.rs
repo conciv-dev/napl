@@ -32,7 +32,7 @@ pub fn declared_crate(raw: &str) -> Option<String> {
 /// the moment a module name is seen a second time, the error message below is
 /// returned and the walk stops. If no module repeats, returns `None`.
 ///
-/// Identity is the module, so a copied prompt must be renamed in the copy — two
+/// Identity is the module, so a copied prompt must be renamed in the copy, two
 /// prompts sharing a module is a hard error, never a silent fork.
 pub fn find_duplicate_module(files: &[(String, String)]) -> Option<String> {
     let mut first_path_by_module: BTreeMap<String, &str> = BTreeMap::new();

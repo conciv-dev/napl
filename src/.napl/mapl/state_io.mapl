@@ -2,62 +2,53 @@ module: state_io
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 134
-    kind: no-op
-    message: No changes — agent reports existing state_io crate already satisfies whole prompt.
-    reasoning: Prompt diff was empty and the coding agent found all 8 functions with the specified signatures, bare-message error strings, the hard-coded missing-lock message, and all 4 required round-trip tests already present; `cargo test` passes (8/8 in state_io). Nothing was written. Note this is the agent's self-report, not an independently verified audit of each clause.
-  - promptLines:
       - 7
       - 9
     kind: ambiguity
-    message: '"declares no given/expect corpus" is jargon with no defined effect on output.'
-    reasoning: The phrase refers to some corpus/spec mechanism outside this prompt. It is unclear whether it forbids emitting such a corpus file, or is purely descriptive prose. Treated as descriptive; no artifact was produced or removed for it.
-    suggestion: 'State plainly: "This module is an I/O shell; do not emit a given/expect test corpus for it."'
+    message: Comma-spliced sentence mixes three claims; "declares no given/expect corpus" is unexplained jargon.
+    reasoning: "\"so it is an **I/O shell**, not a pure module, it declares no given/expect corpus\" runs three assertions together with commas. The corpus concept is never defined in this prompt, so it was carried into the module doc-comment verbatim rather than acted on. The coding agent's final message says the only prompt diff this round was an em-dash turned into a comma in prose — that punctuation change is what produced this splice, so the wording is likely accidental."
+    suggestion: Every function touches the real filesystem, so this is an **I/O shell**, not a pure module. It therefore declares no given/expect corpus; its behavior is pinned by the conformance suite and by its own filesystem round-trip tests.
   - promptLines:
       - 27
       - 29
     kind: ambiguity
-    message: '"add the serde_json crate (a standard serialization dependency)" — no version pinned.'
-    reasoning: The prompt requires serde_json but gives no version constraint or workspace-dependency preference, while also forbidding edits to the root manifest (which is where a workspace dependency would normally be declared). Existing code already carries some choice; a fresh compile would have to guess.
-    suggestion: Add `serde_json = "1"` as a direct dependency in `state_io/Cargo.toml` (do not add it to the workspace root manifest).
-  - promptLines:
-      - 86
-      - 89
-    kind: ambiguity
-    message: Append implemented as read-whole-file-then-rewrite, not an O(1) append.
-    reasoning: The prompt explicitly prescribes reading existing contents and writing the whole thing back. That is quadratic in journal size and non-atomic under concurrency, yet it is what the prompt demands, so it was followed literally. Flagging in case the read-modify-write was incidental rather than intended.
-    suggestion: If append-mode file I/O is acceptable, say so; otherwise state explicitly that read-modify-write is required for compatibility with `fsutil_io`'s API.
-  - promptLines:
-      - 88
-      - 89
-    kind: assumption
-    message: No requirement that pre-existing journal content end with a newline before appending.
-    reasoning: If the existing file's last line lacks a trailing `\n`, concatenating the new line merges two JSON objects onto one line. The prompt says only "append the serialized line followed by a single `\n`", so no separator normalization was assumed — literal concatenation.
-    suggestion: 'Specify: "If the existing content is non-empty and does not end in a newline, insert one before the appended line."'
-  - promptLines:
-      - 99
-      - 99
-    kind: note
-    message: Missing-lock message uses U+2014 em dash; must be byte-identical in code and test.
-    reasoning: The literal `missing .napl/lock.json — run 'napl init' first` contains a non-ASCII em dash and a hard-coded relative path that ignores the actual `lock_path` argument. Both are intentional per lines 13-14 (byte-identical to CLI output), but the em dash is easy to corrupt into `--` or a hyphen on re-compile.
+    message: '"(a standard serialization dependency)" is an unmotivated parenthetical.'
+    reasoning: The parenthetical adds no constraint — no version, no feature flags, no vendoring rule. It reads like a leftover justification. Assumed it means "add serde_json as an ordinary crates.io dependency" and did exactly that.
+    suggestion: For compact and pretty JSON of journal entries and the lock document, depend on `serde_json`.
   - promptLines:
       - 112
       - 114
-    kind: ambiguity
-    message: '"it carries no prompt aliases" — empty vec vs. None not distinguished.'
-    reasoning: Whether `HlLock`'s alias field is `Vec<String>` (→ empty vec) or `Option<Vec<String>>` (→ `None`) determines the serialized default lock's JSON, which `write_lock` then persists. The prompt does not say; the existing code's choice was kept.
-    suggestion: State the exact field value, e.g. "its prompt-aliases field is empty (`Vec::new()` / `None`, per `HlLock`'s type)".
+    kind: assumption
+    message: '"carries no prompt aliases" and "its agent is default_agent_config()" assumed to be Option fields.'
+    reasoning: "The prompt says to read `HlLock`'s public fields but does not say their types. Built `prompt_aliases: None` and `agent: Some(default_agent_config())`, i.e. absent-alias-list represented as `None` rather than `Some(vec![])`. If `prompt_aliases` is a plain `Vec<String>` or `agent` is non-Option, this construction is wrong."
+    suggestion: Its model is `DEFAULT_MODEL`, its backend is `ClaudeCli`, its `prompt_aliases` field is absent (`None`), and its `agent` field is `Some(default_agent_config())`.
   - promptLines:
-      - 118
-      - 121
+      - 85
+      - 90
     kind: note
-    message: "`load_prompt_aliases` silently swallows all errors including unreadable-but-present files."
-    reasoning: Deliberate per the prompt ("never failing"), but it means a corrupt lock file yields defaults with no diagnostic anywhere. Worth confirming the CLI does not need to distinguish absent from malformed.
+    message: '"Append" is specified as read-whole-file-then-rewrite, which is O(journal size) per entry.'
+    reasoning: Lines 88-89 explicitly prescribe reading existing contents, concatenating, and writing the whole thing back — implemented as written using `fsutil_io::read_opt` + `fsutil_io::write`. This is not an O(1) append and rewrites the entire journal on every entry. Called out in case the intent was a real append and `fsutil_io` simply lacks one.
   - promptLines:
       - 125
       - 125
     kind: assumption
-    message: '"unique temporary directory" — no temp-dir crate specified.'
-    reasoning: The prompt requires uniqueness but names no dependency (`tempfile` is the obvious choice, yet line 26 says touch nothing outside `state_io/` and line 28 only authorizes `serde_json`). Assumed the existing implementation's approach — a std::env::temp_dir()-based unique path — is acceptable rather than adding an unlisted dev-dependency.
-    suggestion: Either authorize `tempfile` as a dev-dependency explicitly, or say "derive a unique path under `std::env::temp_dir()` without extra dependencies".
+    message: '"unique temporary directory" implemented as pid + per-test tag, not a true unique-name allocator.'
+    reasoning: No temp-dir crate was authorized (line 26 says touch nothing outside `state_io/`, line 28 authorizes only `serde_json`), so a hand-rolled `TmpDir` under `std::env::temp_dir()` named `state_io-<pid>-<tag>` with a `Drop` cleanup was used. Unique across concurrent test binaries and across tests in one binary, but two runs of the same binary reusing a pid could collide with leftover state.
+  - promptLines:
+      - 131
+      - 132
+    kind: assumption
+    message: "Round-trip test asserts equality of the parsed lock against default_lock(), requiring HlLock: PartialEq + Debug."
+    reasoning: "The prompt only requires `read_lock(path)` to return `Ok`. The stronger `assert_eq!(read_lock(&path).unwrap(), default_lock())` was written instead, which compiles only if `HlLock` derives `PartialEq` and `Debug`. It does compile (`cargo test -p state_io`: 8 passed), but it is a tighter check than specified."
+  - promptLines:
+      - 99
+      - 99
+    kind: note
+    message: Missing-lock message contains a U+2014 em dash; byte-identity with the CLI depends on it.
+    reasoning: Lines 11-14 demand byte-identical error text. The hard-coded constant reproduces the em dash exactly as written. Worth confirming the CLI's existing string uses the same character and not a hyphen or en dash — the agent reports this round's prompt edit was an em-dash-to-comma swap elsewhere in prose, so dash characters in this file are actively being edited.
+  - promptLines:
+      - 123
+      - 133
+    kind: note
+    message: Four tests were specified; eight were written.
+    reasoning: Beyond the four listed round-trips, tests were added for map parse-error propagation, empty-journal defaults, two-line append behavior, and `load_prompt_aliases` fallback/resolve. The prompt says "tests to include", read as a floor rather than an exhaustive list. The alias test uses the literal `".🧑"` as a custom alias — an arbitrary sentinel not drawn from the prompt; flagging in case a realistic alias string is preferred.

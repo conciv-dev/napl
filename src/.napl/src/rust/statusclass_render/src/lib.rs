@@ -1,7 +1,7 @@
 //! The pure rendering core of the CLI's status command.
 //!
 //! Holds the status enum and the one-line rendering of a classified prompt.
-//! Pure — no filesystem access, no hashing, no dependencies on other modules.
+//! Pure, no filesystem access, no hashing, no dependencies on other modules.
 
 /// The classification of a prompt relative to its generated files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

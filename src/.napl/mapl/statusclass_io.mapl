@@ -2,59 +2,73 @@ module: statusclass_io
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 91
-    kind: no-op
-    message: "No changes: agent reports existing statusclass_io crate already matches full prompt body."
-    reasoning: Changes were "NO CHANGES". Agent says prompt diff was empty and existing code already satisfies every requirement — classify signature, the five-step ordering (drift → unattributed → never-generated → prompt-stale → clean), zero `//` comments, and the required `never generated` test. It reports `cargo test` green (10/10 in statusclass_io, workspace green). Nothing verifiable was produced this compile, so no source-level evidence backs the claim beyond the test run.
-  - promptLines:
       - 59
-      - 84
+      - 77
     kind: ambiguity
-    message: 'Step numbering is not a real sequence: step 3 (record missing) can never be reached after steps 1-2 guard on "record exists".'
-    reasoning: Steps say "in this exact order" but steps 1 and 2 are conditioned on the record existing while step 3 handles the record not existing, and step 4 begins with "Otherwise". A literal in-order read means the missing-record case is checked third, after two no-op branches — harmless but the ordering is fiction. Implementation almost certainly branches on record presence first, then drift → unattributed → staleness → clean.
-    suggestion: "Restructure as: if no record → PromptStale `never generated`. Otherwise, in order: (a) drift check, (b) attribution check, (c) prompt-staleness against declared targets, (d) Clean."
+    message: 'Step order contradicts itself: the "record does not exist" case is listed third but must run first.'
+    reasoning: 'The prompt says "in this exact order" and puts the missing-record check at step 3, yet steps 1 and 2 both begin "if the record exists" and cannot run without a record. The only executable reading is: look up the record, return PromptStale/"never generated" immediately if absent, then drift, then attribution, then staleness. The code implements that reordering (lib.rs:33-35 before the drift loop).'
+    suggestion: "Reorder as: 1. If the record does not exist, return PromptStale with detail `never generated`. 2. Check drift. 3. Check attribution. 4. Check prompt-staleness. 5. Clean."
   - promptLines:
-      - 78
+      - 26
+      - 30
+    kind: ambiguity
+    message: '"no // comments … /// on a public item only" leaves `//!` inner doc-comments unspecified; the agent used them.'
+    reasoning: The ban is on `//` and `/* */`; the allowance is `///` on public items. A crate-level `//!` module doc is neither banned nor allowed by the letter of the rule. lib.rs:1-10 is a 10-line `//!` block restating the prompt narrative, and it is not on a public item. If module-level docs were intended to be excluded, the code violates the rule; if intended to be allowed, the prompt should say so.
+    suggestion: State explicitly whether crate/module-level `//!` doc-comments are permitted, e.g. "`///` on public items and a `//!` crate-level doc are allowed; all other comments are omitted."
+  - promptLines:
+      - 86
+      - 90
+    kind: note
+    message: Prompt asks for one test; the crate ships ten, including a temp-dir harness the prompt never mentions.
+    reasoning: "\"Write the crate's own #[cfg(test)] test\" names exactly one case (unknown module → never generated). The agent added nine more (clean, missing, edited, unrecorded, unattributed, stale, undeclared target, drift precedence, I/O error) plus a hand-rolled `TmpDir` struct with a Drop impl. The extra coverage is useful and exercises the disk-reading paths, but it is scope the prompt did not authorize, and the `TmpDir` struct plus its `impl` blocks sit against the user's \"always use functions instead of classes\" preference."
+    suggestion: "If broader coverage is wanted, say so: \"Write the crate's own #[cfg(test)] tests covering at minimum: … . Filesystem fixtures may use a temp directory helper.\""
+  - promptLines:
+      - 81
       - 83
     kind: ambiguity
-    message: "Two PromptStale details in step 4 are inconsistent in shape: one is `{target}: not generated`, the other is bare `prompt changed since gen` with no target prefix."
-    reasoning: Within the same loop over declared targets, the missing-target message is target-prefixed but the stale-hash message is not. Asymmetric by the letter of the prompt; could be intentional (matching some fixture) or a drafting slip. Implemented literally as written.
-    suggestion: "State explicitly whether the stale-hash detail is bare `prompt changed since gen` or `{target}: prompt changed since gen`."
+    message: Only one of the two prompt-stale details carries a `{target}:` prefix; the other is bare.
+    reasoning: "`{target}: not generated` is prefixed but `prompt changed since gen` is not, even though both are produced inside the same per-declared-target loop and both identify a specific target. This asymmetry looks accidental. It was implemented literally (lib.rs:84), so the CLI cannot tell which target's hash went stale."
+    suggestion: "Confirm the bare form is intended, or make it `{target}: prompt changed since gen` for symmetry."
   - promptLines:
-      - 61
-      - 62
+      - 82
+      - 82
+    kind: assumption
+    message: '`prompt_hash_at_gen` is an Option in the real type; "not exactly the current hash" was read to include None.'
+    reasoning: The prompt calls prompt_hash_at_gen "the prompt hash recorded at generation" as if it were a plain String, but schemas_map declares it Option<String>. The code compares `as_deref() != Some(prompt_hash)` (lib.rs:80), so a target with no recorded hash is treated as stale. The alternative reading — treat a missing hash as "nothing to compare, not stale" — was rejected as the less safe default.
+  - promptLines:
+      - 70
+      - 71
     kind: ambiguity
-    message: '"unattributed flag is not exactly `true`" — "exactly" left undefined for an Option<bool>.'
-    reasoning: '`unattributed` is an optional flag, so states are None / Some(false) / Some(true). "not exactly true" and "exactly true" presumably mean `== Some(true)`, treating None and Some(false) alike as attributed. The word "exactly" is repeated three times (lines 62, 73, 82) without ever defining what inexact would be.'
-    suggestion: Say `unattributed == Some(true)`; None and Some(false) both count as attributed.
-  - promptLines:
-      - 66
-      - 69
-    kind: assumption
-    message: Missing-file drift and edited-file drift both return on first hit; no accumulation across targets.
-    reasoning: Prompt says "return a Drift entry" per condition, implying early return on the first offending file in target-then-file iteration order. Assumed no collection of all drifted files — the first one wins and its target/path go into the detail.
-  - promptLines:
-      - 66
-      - 68
-    kind: assumption
-    message: Missing map record for a file path treated as drift ("was edited"), not as a distinct error.
-    reasoning: Line 68-70 says differing hashes — "including when the map has no record for that path" — yield the `was edited` detail. Assumed that phrasing means an absent FileRecord reuses the same `was edited` wording rather than getting a separate message, even though "edited" is a semantically odd label for "never recorded".
+    message: '"not exactly true" / "exactly true" implies a tri-state flag that the prompt never spells out.'
+    reasoning: The repeated word "exactly" only means something if `unattributed` can be Some(false) or None as well as Some(true). schemas_map confirms it is Option<bool>. The code uses `== Some(true)` (lib.rs:38, 63), so both None and Some(false) participate in the drift check and neither triggers Unattributed. Worth stating outright rather than encoding in the word "exactly".
+    suggestion: '"`unattributed` is an `Option<bool>`; only `Some(true)` counts as unattributed — `None` and `Some(false)` are treated identically."'
   - promptLines:
       - 74
       - 75
     kind: note
-    message: Unattributed detail contains a literal em dash and a `napl gen {target} --force` command; exact spacing/dash is load-bearing for conformance.
-    reasoning: The detail string spans a line break in the prompt (`prompt\nattribution — run napl gen {target} --force`), so whether the break is a single space and whether the dash is U+2014 must be inferred. Assumed single space and em dash. Conformance status scenarios pin this, so a mismatch would surface there rather than in the crate's own test.
+    message: The Unattributed detail string wraps mid-sentence in the prompt and contains an em-dash the rest of the prompt was scrubbed of.
+    reasoning: The literal `generated files lack prompt attribution — run napl gen {target} --force` spans two prompt lines with a newline inside the backticks, so the exact intended whitespace is inferred, not stated. It was emitted as a single space-joined line (lib.rs:67). Separately, the agent's final message reports it rewrote em-dashes to commas in the prose but deliberately kept the em-dash here — meaning the punctuation convention differs between narrative and required output strings. That distinction is real but implicit.
   - promptLines:
-      - 6
-      - 8
-    kind: note
-    message: Module declares no given/expect corpus; correctness rests on the external conformance suite plus one in-crate test.
-    reasoning: Only one behavior (unknown module → `never generated`) is pinned by the crate's own required test. Drift detection, attribution, and hash-staleness paths have no prompt-specified tests, so regressions there are only caught by the separate conformance status scenarios. The agent reports 10 tests present, so the implementer added coverage beyond the prompt's one requirement.
+      - 13
+      - 15
+    kind: assumption
+    message: '"the String is the bare I/O error message" — read as `std::io::Error::to_string()` with no path context.'
+    reasoning: '"Bare" was taken to forbid wrapping the message with the file path or target name, so the code is `map_err(|err| err.to_string())` (lib.rs:50). The resulting error therefore does not say which file failed to read, which the test at lib.rs:309-326 only asserts is non-empty. If the caller needs the path, this must be stated.'
   - promptLines:
-      - 23
+      - 64
+      - 64
+    kind: assumption
+    message: Missing-file check uses `Path::exists()`, which reports false for unreadable-but-present paths.
+    reasoning: The prompt distinguishes "does not exist on disk" (Drift/missing) from a read failure (propagated I/O error), which requires an existence probe separate from the read. `absolute.exists()` (lib.rs:43) swallows permission errors and returns false, so an existing-but-unstattable file is reported as missing rather than erroring. Using the read's own NotFound kind would be the alternative.
+  - promptLines:
+      - 19
       - 24
     kind: note
-    message: "\"Ensure cargo test passes from workspace root\" was verified only by the agent's own report; no diff to inspect."
-    reasoning: With NO CHANGES, the sole evidence this compile is the agent's assertion that the workspace is green. Worth an independent `cargo test` run if this compile's result is being trusted downstream.
+    message: The workspace root manifest must list the new member, but the prompt forbids touching anything outside `statusclass_io/`.
+    reasoning: Line 20 says the root manifest is toolchain-owned and must be left alone; line 22 says touch nothing outside `statusclass_io/`; line 23 says `cargo test` must pass from the workspace root. Those can only all hold if the root manifest already globs members (or the toolchain adds it). The diff shows only `statusclass_io/src/lib.rs`, and the agent reports 10/10 passing, so the glob assumption held — but the prompt should say it rather than leave the reader to deduce it.
+  - promptLines:
+      - 1
+      - 91
+    kind: note
+    message: This compile changed only a doc-comment's punctuation; the module already existed and matched the spec.
+    reasoning: The agent reports the prompt edit was prose-only (em-dashes → commas in the narrative) and that the single source edit was punctuation in the `//!` block at lib.rs:4-6. No behavior, ordering, signature, or detail string moved. Every entry above therefore describes pre-existing interpretation decisions baked into the crate, not fresh choices made this round.

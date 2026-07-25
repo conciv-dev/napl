@@ -2,14 +2,14 @@
 
 This module is the **pure** path-algebra core of the CLI's path module: it
 computes where the `.napl` layout lives under a project root and renders POSIX
-relative paths. It is pure — no filesystem access, no reading directories, no
+relative paths. It is pure, no filesystem access, no reading directories, no
 dependencies on other project modules. (The I/O shell that walks the tree to find
 prompt files stays hand-written and calls into this module.)
 
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `paths_core/`: `paths_core/Cargo.toml` (package name
 `paths_core`) and `paths_core/src/lib.rs`. Touch nothing outside `paths_core/`.
 Ensure `cargo test` passes from the workspace root before finishing.

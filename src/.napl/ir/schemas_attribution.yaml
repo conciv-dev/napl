@@ -2,61 +2,61 @@ module: schemas_attribution
 deps:
   - schemas_line_range
 types:
-  - name: LineRange
-    description: Imported from the schemas_line_range dependency. An inclusive 1-based line range with public integer fields "start" and "end", a "new(start, end)" constructor, equality and copy semantics, and a lenient deserializer accepting a bare number "n" (meaning n..=n), a one-element array "[n]", or a two-element array "[a, b]"; each endpoint must be an integer of at least 1.
   - name: AttributionEntry
-    description: 'One mapping entry from a range of prompt body lines to a range of generated file lines. Deserializable, comparable, cloneable. Public fields: "prompt_lines" of type LineRange serialized under the JSON key "promptLines"; "file" a string; "lines" of type LineRange; "note" a string that defaults to the empty string when the key is absent.'
+    description: 'One prompt-to-file mapping entry. Deserializable, cloneable, comparable by equality. Public fields: "prompt_lines" (LineRange, JSON key "promptLines"), "file" (string), "lines" (LineRange), "note" (string, defaults to empty string when the JSON key is absent). Line-range fields accept the lenient spellings of LineRange: a bare integer n meaning n..=n, a one-element array [n] meaning n..=n, or a two-element array [a, b]; each endpoint must be an integer at least 1.'
   - name: Attribution
-    description: 'A whole attribution document. Deserializable, comparable, cloneable. Public fields: "module" a string; "target" a string; "entries" a list of AttributionEntry defaulting to the empty list when the key is absent.'
+    description: 'A whole attribution document. Deserializable, cloneable, comparable by equality. Public fields: "module" (string), "target" (string), "entries" (list of AttributionEntry, defaults to empty when the JSON key is absent).'
   - name: AttributionError
-    description: "Error value returned by the validators. Variants: a parse failure carrying the underlying deserialization message; empty module; empty target; empty entry file. Comparable and displayable as a human-readable message; behaves as a standard error value rather than a panic."
+    description: "Error value returned by validation. Distinguishes a deserialization/structural failure (carrying a message) from semantic rejections: empty module, empty target, and empty entry file. Displayable as a human-readable message and usable as a standard error; comparable by equality."
+  - name: LineRange
+    description: Imported from the schemas_line_range dependency; an inclusive 1-based line range with public "start" and "end" integer fields and a lenient deserializer. Not redefined here.
 functions:
   - name: validate_attribution
-    signature: "validate_attribution(value: JsonValue) -> Result<Attribution, AttributionError>"
-    behavior: Deserializes the JSON value into an Attribution, then validates it. A structurally malformed value (for example a line range spelled as a non-integer such as 1.5, or an entry missing its required "file" key) yields a parse error. After deserialization, returns an empty-module error if "module" is empty, an empty-target error if "target" is empty, and an empty-file error if any entry's "file" is empty. Missing "entries" yields an empty entry list; missing "note" yields the empty string; line ranges are normalized by the lenient LineRange deserializer. Never panics on rejection.
+    signature: "(value: JsonValue) -> Result<Attribution, AttributionError>"
+    behavior: Deserializes the JSON value into an Attribution, then validates it. Returns an error (never panics) if the value is structurally malformed (for example a line range that is not an integer such as 1.5, or an entry missing its "file"), if "module" is empty, if "target" is empty, or if any entry's "file" is empty. Missing "entries" yields an empty list; missing "note" yields the empty string; single-line spellings normalize through LineRange. On success returns the fully deserialized document.
   - name: parse_attribution_entries
-    signature: "parse_attribution_entries(value: JsonValue) -> Result<Vec<AttributionEntry>, AttributionError>"
-    behavior: If the value is not a JSON array, returns an empty list without error. Otherwise deserializes it as a list of AttributionEntry; a malformed list (for example an entry whose "promptLines" is a string) yields a parse error. Then returns an empty-file error if any entry's "file" is empty; otherwise returns the entries in document order.
+    signature: "(value: JsonValue) -> Result<List<AttributionEntry>, AttributionError>"
+    behavior: If the value is not a JSON array, returns an empty list with no error. Otherwise deserializes it as a list of AttributionEntry and validates that each entry's "file" is non-empty, returning an error for a malformed list (for example an entry whose "promptLines" is a string) or for any empty "file".
   - name: entries_at_body_line
-    signature: "entries_at_body_line(attribution: &Attribution, body_line: u32) -> Vec<&AttributionEntry>"
-    behavior: Returns references to every entry whose "promptLines" range contains body_line, inclusive on both endpoints, preserving document order. Returns an empty list when no range contains the line. Pure; does not modify the document.
+    signature: "(attribution: &Attribution, body_line: integer) -> List<&AttributionEntry>"
+    behavior: Returns references to every entry whose "promptLines" range contains body_line, inclusive on both endpoints, preserving document order. Returns an empty list when no entry's range contains the line. Does not mutate the document.
 tests:
   - name: validates_a_well_formed_document
-    given: A document with module "m", target "rust", and three entries.
+    given: A document with module "m", target "rust", and three entries each with promptLines, file "a.rs", lines, and a note.
     expect: Validation succeeds; module is "m", target is "rust", and there are 3 entries.
   - name: entry_field_normalization
-    given: 'A valid document whose single entry has "promptLines": [8], "lines": 3, and no "note" key.'
+    given: 'A valid document with one entry spelled "promptLines": [8], "lines": 3, and no "note" key.'
     expect: prompt_lines equals the range 8..=8, lines equals the range 3..=3, and note is the empty string.
   - name: entries_default_to_empty_when_absent
-    given: A document with only "module" and "target" and no "entries" key.
+    given: A document with only module "m" and target "rust" and no "entries" key.
     expect: Validation succeeds and entries is empty.
   - name: rejects_empty_module
-    given: A document with an empty "module", target "rust", and no entries.
-    expect: An empty-module error.
+    given: A document with module "", target "rust", and empty entries.
+    expect: Validation fails with the empty-module error.
   - name: rejects_empty_target
-    given: A document with module "m", an empty "target", and no entries.
-    expect: An empty-target error.
+    given: A document with module "m", target "", and empty entries.
+    expect: Validation fails with the empty-target error.
   - name: rejects_entry_with_empty_file
-    given: A valid document whose single entry has an empty "file".
-    expect: An empty-file error.
+    given: A document with one entry whose "file" is the empty string.
+    expect: Validation fails with the empty-file error.
   - name: rejects_entry_missing_file
-    given: A valid document whose single entry omits the "file" key.
-    expect: A parse error.
+    given: A document with one entry that omits the "file" key.
+    expect: Validation fails with a parse/deserialization error.
   - name: rejects_malformed_line_range
-    given: 'A valid document whose single entry has "promptLines": 1.5.'
-    expect: A parse error.
+    given: A document with one entry whose "promptLines" is 1.5.
+    expect: Validation fails with a parse/deserialization error.
   - name: parse_entries_returns_empty_for_non_array
-    given: 'A JSON object rather than an array, such as {"not": "an array"}.'
-    expect: Success with an empty entry list and no error.
+    given: 'A JSON object (not an array), such as {"not": "an array"}.'
+    expect: Returns an empty entry list and no error.
   - name: parse_entries_parses_a_valid_list
-    given: A JSON array with one well-formed entry whose "file" is "a.rs".
-    expect: Success with one entry whose file is "a.rs".
+    given: 'A JSON array with one entry: promptLines [2, 2], file "a.rs", lines 1.'
+    expect: Returns a list of 1 entry whose file is "a.rs".
   - name: parse_entries_rejects_entry_with_empty_file
-    given: A JSON array with one entry whose "file" is empty.
-    expect: An empty-file error.
+    given: A JSON array with one entry whose "file" is the empty string.
+    expect: Returns the empty-file error.
   - name: parse_entries_errors_on_malformed_list
     given: A JSON array with one entry whose "promptLines" is the string "nope".
-    expect: A parse error.
+    expect: Returns a parse/deserialization error.
   - name: entries_at_body_line_finds_all_containing_entries
-    given: A document whose entries are promptLines [2,2] noted "builds the greeting", promptLines [3,4] noted "trims whitespace", and promptLines [3,3] noted "covers trimming".
-    expect: Body line 3 yields 2 entries in document order ("trims whitespace" then "covers trimming"); body line 2 yields only "builds the greeting"; body line 9 yields none.
+    given: The sample document whose entries have promptLines [2,2] note "builds the greeting", [3,4] note "trims whitespace", and [3,3] note "covers trimming".
+    expect: Body line 3 yields 2 entries in document order — "trims whitespace" then "covers trimming"; body line 2 yields only "builds the greeting"; body line 9 yields none.

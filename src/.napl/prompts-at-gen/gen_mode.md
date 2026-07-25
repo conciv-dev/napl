@@ -2,7 +2,7 @@
 
 This module is the **pure** decision core the code-generation command uses to
 choose between a from-scratch (full) regeneration and an incremental update, and
-to render the one-line `mode:` status it prints for each module. It is pure — no
+to render the one-line `mode:` status it prints for each module. It is pure, no
 filesystem access, no process spawning, no dependencies on other project modules.
 The I/O shell reads the map record off disk, computes the primitive facts below,
 consults this predicate, and prints the rendered message line verbatim.
@@ -10,7 +10,7 @@ consults this predicate, and prints the rendered message line verbatim.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `gen_mode/`: `gen_mode/Cargo.toml` (package name
 `gen_mode`) and `gen_mode/src/lib.rs`. Touch nothing outside `gen_mode/`. Ensure
 `cargo test` passes from the workspace root before finishing.

@@ -120,7 +120,7 @@ pub fn list_targets() -> Vec<&'static str> {
     registry().into_iter().map(|adapter| adapter.name).collect()
 }
 
-/// Targets whose guard directory `napl init` pre-creates — a subset of the
+/// Targets whose guard directory `napl init` pre-creates, a subset of the
 /// registered set.
 pub fn starter_targets() -> Vec<&'static str> {
     vec!["typescript", "react"]

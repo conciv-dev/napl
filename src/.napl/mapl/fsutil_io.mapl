@@ -2,54 +2,52 @@ module: fsutil_io
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 69
-    kind: no-op
-    message: No changes — existing fsutil_io crate already satisfies whole prompt body.
-    reasoning: "Agent reported prompt diff empty and verified existing crate matches every requirement: three mode constants at 0o444/0o644/0o755, read_opt mapping NotFound to Ok(None) while propagating other errors, mkdir_parent empty-parent no-op, write, unix set_mode via PermissionsExt, exists, and the round-trip/mode tests. `cargo test -p fsutil_io` passed 5 tests. Nothing to emit."
+      - 5
+      - 6
+    kind: note
+    message: "Only real change this compile: em-dash → comma in module doc lines 5-6; no code behavior touched."
+    reasoning: Agent reports prompt delta was cosmetic punctuation only. Source doc comment reworded to match; signatures, logic, tests unchanged. `cargo test -p fsutil_io` = 5 passed.
   - promptLines:
       - 5
+      - 6
+    kind: ambiguity
+    message: '"It is an I/O shell, not a pure module, every function touches the real filesystem" is a comma splice joining three clauses.'
+    reasoning: Punctuation makes the sentence parse ambiguously — is "every function touches the real filesystem" a reason for the shell claim or a separate requirement? Same splice pattern recurs at lines 13 and 17 ("leave it alone", "the standard library is sufficient"). Agent copied the prose shape into the doc comment; harmless here, but if these commas were meant as em-dashes or semicolons the intent is unclear.
+    suggestion: "It is an **I/O shell**, not a pure module: every function touches the real filesystem, so it declares no given/expect corpus."
+  - promptLines:
+      - 6
       - 8
-    kind: note
-    message: Module declares no given/expect corpus; correctness rests on conformance suite plus in-crate tests.
-    reasoning: "As an I/O shell there is no pure-function corpus to pin behavior. Only the crate's own #[cfg(test)] filesystem tests and the external conformance suite verify it, so regressions in error-kind mapping (e.g. NotFound vs PermissionDenied) can only be caught by those tests."
+    kind: ambiguity
+    message: Prompt cites a "conformance suite" that pins this module end-to-end, but nothing in the module or workspace scope defines it.
+    reasoning: Line 15 says "Touch nothing outside `fsutil_io/`", so the conformance suite cannot be created or verified from here. Treated as context about an external harness, not an actionable requirement. Agent's doc comment silently dropped the conformance-suite mention and kept only "filesystem round-trip tests" — a quiet divergence from the prompt.
   - promptLines:
       - 63
       - 63
     kind: assumption
-    message: '"unique temporary path" left unspecified — no scheme mandated for uniqueness or cleanup.'
-    reasoning: Prompt asks for tests against a unique temporary path but forbids external dependencies, so no tempfile crate is available. The uniqueness scheme (pid, nanos timestamp, atomic counter under std::env::temp_dir()) and whether tests must clean up after themselves were left to the implementation. Existing tests were accepted as-is.
-    suggestion: Write the crate's own `#[cfg(test)]` tests against a path under `std::env::temp_dir()` made unique per test (e.g. process id plus a per-test suffix); remove created files at the end of each test.
+    message: '"unique temporary path" left the uniqueness mechanism open; chose pid + per-test tag with a Drop cleanup.'
+    reasoning: "No external crates allowed (line 17), so `tempfile` is out. Implemented a `TmpDir` struct with `fsutil_io-{pid}-{tag}` naming under `std::env::temp_dir()`, removed on drop. Note: pid+tag is unique across concurrent processes and across tests in one binary, but NOT across repeated runs where a stale dir survived a crash — `create_dir_all` tolerates that, so tests still pass. Also note this uses a struct with `impl` blocks; global instruction prefers functions over classes, but `Drop`-based cleanup requires a type."
   - promptLines:
-      - 16
-      - 16
+      - 67
+      - 68
+    kind: assumption
+    message: '"low nine mode bits" implemented as `mode & 0o777`.'
+    reasoning: Low nine bits of a unix mode are the rwx triples; masking with `0o777` isolates them and discards file-type and setuid/setgid/sticky bits. Asserted `== 0o444` then `== 0o644` per prompt.
+  - promptLines:
+      - 61
+      - 68
     kind: note
-    message: "`cargo test` from workspace root exercises all members, but agent only ran `cargo test -p fsutil_io`."
-    reasoning: Prompt requires `cargo test` to pass from the workspace root before finishing. The agent verified only the fsutil_io package. Since no files changed, other members cannot have been broken by this compile, so the narrower check is sufficient here — but it is not literally the check the prompt names.
+    message: Agent wrote three tests beyond the two the prompt listed.
+    reasoning: Prompt listed exactly two round-trip cases. Source also has `write_creates_missing_parents`, `mkdir_parent_without_parent_is_ok`, and `exists_reflects_disk` — covering `mkdir_parent`, `write`'s parent creation, and `exists`, which the two listed tests leave unexercised. Additive and consistent with the spec, but not requested; flagging as scope beyond the prompt.
   - promptLines:
-      - 39
-      - 41
+      - 50
+      - 55
     kind: ambiguity
-    message: '"parent is the empty path" case is a Rust-specific quirk stated without motivation.'
-    reasoning: For a relative path like `foo.txt`, `Path::parent()` returns `Some("")` rather than `None`, which is why the prompt calls out the empty-parent case. The phrasing ("a parent component that is non-empty" / "the parent is the empty path") reads as an implementation detail leaking into the contract, and does not say what should happen for a path that is exactly the root (`/`), whose parent is `None`.
-    suggestion: Create the parent directory and all missing ancestors. If `path.parent()` is `None` or the empty path (as for a bare relative filename), do nothing and return `Ok(())`. Creating an existing tree is not an error.
+    message: "`set_mode` declared unix-specific with no stated behavior on non-unix targets."
+    reasoning: Using `std::os::unix::fs::PermissionsExt` makes the whole crate fail to compile on Windows — there is no `#[cfg(unix)]` gate. Prompt says "this is unix-specific" without saying whether that means unix-only compilation or a cfg-gated fallback. Assumed unix-only; the crate is not portable as written.
+    suggestion: 'State explicitly: "This crate targets unix only; no non-unix fallback or `#[cfg]` gating is required."'
   - promptLines:
-      - 46
+      - 44
       - 48
     kind: ambiguity
-    message: "`write` mode/permission behavior on an existing read-only file is unspecified."
-    reasoning: The constants exist so callers can lock generated source to 0o444, yet `write` is only specified as "truncating any existing file". Whether writing over a file previously set to READONLY_MODE should fail with a permission error, or whether write should chmod first, is not stated. Existing behavior (plain std::fs::write, which errors on a 0o444 file) was left unchanged.
-    suggestion: …then write `content` to `path`, truncating any existing file. `write` does not change permission bits; writing to a file whose mode is `READONLY_MODE` fails with a permission error — callers must call `set_mode(path, WRITABLE_MODE)` first.
-  - promptLines:
-      - 59
-      - 59
-    kind: ambiguity
-    message: "`exists` returns plain `bool`, swallowing the permission-vs-absence distinction the prompt insists on for `read_opt`."
-    reasoning: Lines 32-34 explicitly demand that a permission failure not look like absence, but `exists` collapses every I/O error into `false` — the same conflation, in a different function. This inconsistency is either deliberate (callers of `exists` genuinely don't care) or an oversight, and the prompt does not say which.
-    suggestion: "`exists(path: &std::path::Path) -> bool`: return whether `path` exists on disk. Unlike `read_opt`, this deliberately collapses I/O errors into `false`; callers needing the absence-vs-error distinction must use `read_opt`."
-  - promptLines:
-      - 25
-      - 25
-    kind: note
-    message: "`EXEC_MODE` has no consumer inside this module — justified only by an external pre-commit hook."
-    reasoning: READONLY_MODE and WRITABLE_MODE are both exercised by the required round-trip tests (lines 66-68); EXEC_MODE is not tested and is used by no function here. It is exported purely for a caller described in prose ("the installed pre-commit hook"), so a wrong value would go undetected by this crate's own tests.
+    message: "`write` duplicates `mkdir_parent`'s behavior; \"via the same recursive parent creation\" left unclear whether to call it or reimplement."
+    reasoning: 'Read as "call `mkdir_parent`", which is what the source does (`mkdir_parent(path)?` then `fs::write`). Alternate reading — inline the logic — would have duplicated code. Also unspecified: the mode of newly created files (left to `fs::write` default, i.e. umask-derived), and whether `write` should set any of the mode constants. It does not.'

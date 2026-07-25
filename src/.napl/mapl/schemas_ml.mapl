@@ -5,44 +5,46 @@ entries:
       - 1
       - 75
     kind: no-op
-    message: No changes made — existing schemas_ml crate already satisfies every requirement in the prompt.
-    reasoning: 'Agent reported the prompt diff was empty and the source already implements kebab-case MlKind (including the "no-op" spelling), the camelCase promptLines key, serde defaults for reasoning/suggestion/entries, LineRange from the sibling schemas_line_range crate, validate_ml/parse_ml_entries, and ml_entries_at_body_line. Verification was `cargo test -p schemas_ml`: 18 passed, 0 failed.'
+    message: No changes — prompt edit was punctuation-only (em-dashes to commas), existing schemas_ml crate already satisfies every requirement.
+    reasoning: The agent compared the prompt against the already-generated `schemas_ml/src/lib.rs` and found zero semantic delta; the only differences were four or five em-dash clauses rewritten as comma clauses (lines 11, 22, 29, 37-38, 57-58). All behavioral clauses — kebab-case `MlKind` spellings including the literal `"no-op"`, the sibling `schemas_line_range::LineRange` dependency, error-not-panic via an `MlError` type, unknown-`kind` and string-`promptLines` as deserialization errors, defaults for `reasoning`/`suggestion`/`entries`, `parse_ml_entries` non-array-to-empty behavior, and `ml_entries_at_body_line` ordering — were already implemented and covered by tests. `cargo test -p schemas_ml` reported 18 passed, 0 failed.
+  - promptLines:
+      - 11
+      - 11
+    kind: note
+    message: '"leave it alone" now reads as a comma splice after the punctuation change.'
+    reasoning: The rewrite from "toolchain — leave it alone" to "toolchain, leave it alone" makes two independent clauses share a comma. Meaning is unaffected (the workspace root manifest must not be touched), but the sentence is grammatically weaker than the original. Same pattern on line 29 ("field below, do not reimplement").
+    suggestion: The working directory is a Cargo workspace whose root manifest is written and owned by the toolchain; leave it alone.
   - promptLines:
       - 54
       - 54
-    kind: ambiguity
-    message: Error type of validate_ml left as `_` — concrete error type unspecified.
-    reasoning: The signature is written `Result<Ml, _>`, which is not a real Rust type. The prompt never says whether the error should be `serde_json::Error`, a custom error enum, or a String, nor how deserialization errors and validation errors (empty module/target/message) should be represented in one type. Existing code's choice was kept.
-    suggestion: "`validate_ml(value: serde_json::Value) -> Result<Ml, String>` (or name the concrete error type and how deser vs. validation failures are distinguished)."
+    kind: assumption
+    message: Error type left as `_` in both function signatures; the existing crate uses a concrete `MlError`.
+    reasoning: "`validate_ml(value) -> Result<Ml, _>` and `parse_ml_entries(value) -> Result<Vec<MlEntry>, _>` (line 61) both elide the error type with an underscore, which is not valid Rust in a signature. The prompt states only that rejection must be an error rather than a panic, and does not say whether deserialization failures and validation failures should share one error type, nor whether that type must be public, implement `std::error::Error`, or carry a message. The existing implementation resolves this with a single public `MlError` covering both cases; no change was needed, but the prompt does not pin this down."
+    suggestion: "`validate_ml(value: serde_json::Value) -> Result<Ml, MlError>`: … Define a public error enum `MlError` implementing `std::error::Error` with variants for deserialization failure and validation failure (carrying which field was empty). Both `validate_ml` and `parse_ml_entries` return `MlError`."
   - promptLines:
       - 61
       - 64
     kind: ambiguity
-    message: parse_ml_entries silently returns empty for non-arrays but errors on malformed arrays — asymmetry unexplained.
-    reasoning: A JSON string or object yields Ok(vec![]) while an array with a bad element is an error. This is a surprising asymmetry a careful reader would question; it also means callers cannot distinguish "no entries" from "wrong shape". Implemented as literally stated.
-    suggestion: State the intent explicitly, e.g. "non-array input is treated as 'no annotations present' and returns Ok(empty); only a well-formed-array-with-bad-element is an error."
+    message: "`parse_ml_entries` silently returns an empty list for non-array input but errors on a malformed array — the asymmetry is unexplained."
+    reasoning: A JSON object, string, or `null` yields `Ok(vec![])` with no signal, while an array containing one bad entry is a hard error. This is presumably lenient handling of a missing/absent sidecar value, but the prompt never says so, and the boundary is surprising enough that a reader cannot tell whether it is intentional or an oversight. It also leaves open whether an empty array and a non-array should be distinguishable to callers.
+    suggestion: "`parse_ml_entries(value)`: treat any non-array value (including `null` and objects) as \"no entries present\" and return `Ok(vec![])` — this is deliberate leniency for absent sidecar data. If the value IS an array, deserialize strictly: any malformed element is an error, and every entry's `message` must be non-empty."
   - promptLines:
-      - 46
-      - 50
+      - 52
+      - 60
     kind: ambiguity
-    message: "`module` and `target` are both required non-empty strings with no stated distinction."
-    reasoning: The prompt gives no semantics for either field (what a target is relative to a module, expected format, path vs. name). Both are plain non-empty Strings, so nothing distinguishes them structurally; validation cannot catch a swap.
-    suggestion: 'Describe what `module` and `target` hold (e.g. "`module`: the NAPL module name; `target`: the generated source path the module compiles to").'
+    message: Validation checks non-empty but does not say whether whitespace-only strings count as empty.
+    reasoning: "`module`, `target`, and each entry's `message` \"must not be empty\". A value of `\" \"` is not the empty string but is equally useless. The prompt does not state whether to trim before the check, so `\" \"` currently passes."
+    suggestion: "`module`, `target`, and every entry's `message` must be non-empty after trimming ASCII whitespace (so `\" \"` is rejected)."
   - promptLines:
-      - 17
+      - 19
       - 29
-    kind: assumption
-    message: Sibling crate dependency assumed as a path dependency `../schemas_line_range`.
-    reasoning: The prompt says the crate is generated as a sibling member and gives the relative path, but never states the Cargo dependency form. Assumed `schemas_line_range = { path = "../schemas_line_range" }` in schemas_ml/Cargo.toml, with no version pin.
+    kind: ambiguity
+    message: Prompt says "do not depend on any hand-written crate" without defining hand-written.
+    reasoning: The instruction rules out something, but the distinguishing property (hand-written vs. generated) is not visible from a `Cargo.toml`. The intent appears to be "depend only on the generated sibling `schemas_line_range` crate, plus `serde`/`serde_json`," which is what the existing crate does — but as written the constraint is not mechanically checkable by whoever compiles this module next.
+    suggestion: This crate's only dependencies are `serde`, `serde_json`, and the generated sibling crate at `../schemas_line_range`. Add no other dependencies.
   - promptLines:
-      - 10
-      - 15
-    kind: note
-    message: Prompt forbids touching the root manifest, but a new member crate normally requires a workspace `members` entry.
-    reasoning: '"leave it alone" / "Touch nothing outside `schemas_ml/`" conflicts with the usual need to register a new member in the root Cargo.toml. This works only if the root uses a glob members pattern or the toolchain registers members itself. Worth confirming.'
-  - promptLines:
-      - 68
+      - 66
       - 74
-    kind: note
-    message: Lookup behavior for a document with zero entries or out-of-range line is unstated but falls out as empty Vec.
-    reasoning: The worked example covers hit and miss cases within populated documents; empty-document and below-first-line cases are implied to return an empty Vec. No special casing added.
+    kind: assumption
+    message: Lookup return type and empty-result behavior assumed; no `Ml`-level ordering or dedup specified.
+    reasoning: '`ml_entries_at_body_line` returns `Vec<&MlEntry>` "in document order" — assumed to mean the order of `ml.entries`, with an empty `Vec` (not `Option`) when nothing matches, as the line-4 example implies. The prompt does not address overlapping ranges producing multiple hits (allowed, so all matches are returned) or whether `body_line` of 0 is meaningful given ranges start at 1 (it simply matches nothing).'

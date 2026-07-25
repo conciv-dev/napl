@@ -5,65 +5,31 @@ entries:
       - 1
       - 221
     kind: no-op
-    message: Prompt diff empty; existing process_run crate already matched full body, so no edits.
-    reasoning: "Agent reported no behavior delta between prompt and current source: all functions (RunOutput, run_command, program_available, run_agent, run_codex, run_custom, llm_complete, GenLock, is_alive, acquire_gen_lock_with, acquire_gen_lock), all verbatim message strings, the stdin-write-failure folding into launch errors, and all 7 required tests were present. `cargo test -p process_run` reported 12 passed, 0 failed. Nothing to produce."
+    message: Prompt diff was punctuation-only (em-dash → comma in prose), so no source change was produced.
+    reasoning: "Every hunk in this compile replaced an em-dash with a comma inside explanatory prose (doc intro, where-it-lives, is_alive aside, contention-error sentence, race-test bullet). None of the changed text is load-bearing message bytes or behavior. Agent verified process_run/src/lib.rs contains zero em-dash characters, so there was nothing to mirror, and confirmed all named regions already implement the described contracts. cargo test -p process_run: 12 passed."
   - promptLines:
-      - 17
-      - 22
+      - 7
+      - 7
     kind: ambiguity
-    message: '"Every function that feeds stdin" never lists which functions those are.'
-    reasoning: The rule is stated abstractly and the per-function sections (run_agent, run_codex, llm_complete) never restate it, while run_custom/run_command use stdin null. Whether run_custom is in scope is left to inference. Implementation folded write errors into the launch error for the piped-stdin paths only.
-    suggestion: "Name the functions explicitly: \"run_agent, run_codex and llm_complete write to child stdin; a write failure returns that function's spawn-failure error string with the write error's display in the {e} slot.\""
+    message: '"not a pure module, it declares no given/expect corpus" is now a comma splice, hiding whether the clause is a consequence or a separate fact.'
+    reasoning: "The em-dash previously marked this as an aside. As a comma splice it reads as if being an I/O shell is the same statement as declaring no corpus. Interpreted as: because it is an I/O shell, no given/expect corpus is declared. No code impact either way."
+    suggestion: '"...so it is an **I/O shell**, not a pure module. Because of that it declares no given/expect corpus."'
   - promptLines:
-      - 104
-      - 106
-    kind: ambiguity
-    message: run_custom spawn error uses `{error}` while run_agent/run_codex use `{e}` for the same slot.
-    reasoning: Two different placeholder names for the same concept (the io::Error display) across sibling sections. Also inconsistent with lines 179-181 which use `{error}`. Read as purely cosmetic, but a careful reader must stop and check whether a different value is meant.
-    suggestion: Use one placeholder name (`{e}` or `{error}`) consistently for the underlying I/O error display in all message templates.
-  - promptLines:
-      - 93
-      - 96
-    kind: ambiguity
-    message: Temp filename `napl-agent-task-{pid}-{nanos}.txt` is not collision-proof and clock-before-epoch fallback of 0 is arbitrary.
-    reasoning: Two concurrent run_custom calls in the same process within the same nanosecond, or any run with a pre-epoch clock (all such runs collapse to nanos=0), can collide on the same path. The prompt mandates "a fresh temporary file" but the naming scheme does not guarantee freshness. Implemented literally as specified.
-    suggestion: 'State whether collision is acceptable, or require create-new semantics: "create the file exclusively; on an already-exists collision, retry with a new {nanos}."'
-  - promptLines:
-      - 136
+      - 141
       - 144
-    kind: ambiguity
-    message: is_alive shells out to `kill -0`, which is Unix-only and unspecified on Windows.
-    reasoning: The parenthetical explicitly forbids inventing a different liveness mechanism, so the resulting crate silently reports every pid as dead on platforms without `kill` — meaning every lock is treated as stale and stealable. The prompt does not say whether non-Unix is out of scope.
-    suggestion: 'Add: "This crate targets Unix only; on platforms without `kill`, is_alive returning false (and therefore always stealing the lock) is accepted."'
+    kind: note
+    message: is_alive contract is admittedly unobservable; prompt orders the exact `kill -0` mechanism anyway.
+    reasoning: Lines 141-144 concede no scenario pins this function directly and instruct reproducing `kill -0 {pid}` with output discarded rather than any equivalent liveness check. Existing code already does exactly that (status().map(success).unwrap_or(false)), so nothing changed. Flagging that this is a mechanism mandate, not a behavioral one — a future portability change (e.g. Windows) would violate the prompt, not the tests.
   - promptLines:
+      - 160
       - 166
-      - 178
-    kind: ambiguity
-    message: Stale-lock steal path is not atomic — two acquirers can both steal the same stale lock.
-    reasoning: Line 206-211 demands a concurrency test proving no two threads both hold the lock, but that guarantee only comes from the exclusive-create branch. The overwrite branch (line 176) is a plain write with no exclusion, so two processes that both observe the same dead holder can both succeed. The test's liveness closure reports every recorded holder as alive, which sidesteps this path rather than covering it.
-    suggestion: 'State the intended weakening explicitly: "the steal path is deliberately racy — mutual exclusion is only guaranteed among acquirers that reach the exclusive create."'
+    kind: note
+    message: Existing code satisfies the never-observably-empty invariant via a retry loop in the reader, not only via write-through-handle.
+    reasoning: The prompt mandates writing the pid through the handle returned by the exclusive create. Existing lib.rs does that, but also carries a bounded 100×1ms retry in read_holder so a competing acquirer that catches the file mid-create does not read it as unheld. That retry is not described anywhere in the prompt — it is extra machinery the prompt neither requires nor forbids. Worth recording in case the author wants it named or removed.
   - promptLines:
-      - 168
-      - 169
-    kind: assumption
-    message: '"Treat an unreadable or unparseable file as no held pid" means such a lock is silently stolen.'
-    reasoning: A corrupt or truncated lock file yields no held pid, which falls into the "otherwise" stale branch and is overwritten — even if a live process actually holds it. Assumed this is intended (it is the only way to recover from a crash mid-write), not an oversight.
-  - promptLines:
-      - 215
+      - 213
       - 220
     kind: assumption
-    message: Stdin-write-failure test drives an internal helper, exercising run_agent/run_codex/llm_complete only indirectly.
-    reasoning: The prompt says "the crate's internal stdin-feeding path" and suggests "a shell invoked to exit immediately", but the public functions hardcode `claude`/`codex`. Assumed the shared internal helper (run_piped) is the correct test target and that testing it once covers all public callers.
-  - promptLines:
-      - 206
-      - 211
-    kind: note
-    message: Concurrency test is inherently timing-dependent and may pass without exercising the create/write race.
-    reasoning: Threads racing on a fresh path will usually serialize such that the winner completes its write before losers open the file, so the "never an empty or unparseable lock file" assertion can hold trivially without the invariant actually being stressed. The test is a smoke check, not a proof.
-  - promptLines:
-      - 50
-      - 55
-    kind: note
-    message: run_command spawn failure yields output `"\n{error}"` — a leading newline with no stdout before it.
-    reasoning: Unlike run_agent/run_codex where `{stdout}\n{stderr}` explains the newline, here the newline is a bare artifact of the same format with an empty stdout. Reproduced verbatim as specified, but the leading newline reads as accidental rather than designed.
-    suggestion: If the leading newline is deliberate mimicry of the merged-stream format, say so; otherwise consider `format!("{error}")`.
+    message: Stdin-write-failure test targets an internal helper via a shell child; prompt does not name which public function to drive.
+    reasoning: Line 216 says "the crate's internal stdin-feeding path" and line 217 offers a shell-exits-immediately child only as an example. The test already in the crate picks one such path and one such child; no change was made. If a specific public entry point (run_agent vs run_codex vs llm_complete) was intended, the prompt should name it.
+    suggestion: Name the function under test and the child command, e.g. "drive `run_agent`'s stdin-feeding helper against `sh -c 'exit 0'` with an input of at least 1 MiB."

@@ -4,7 +4,7 @@
 //! The CLI's persistent-state seam. The pure parsing, serialization, and
 //! validation live in the generated schema crates; this module adds the
 //! filesystem I/O around them. Every function touches the real filesystem, so
-//! this is an I/O shell — it declares no given/expect corpus and is pinned by
+//! this is an I/O shell, it declares no given/expect corpus and is pinned by
 //! filesystem round-trip tests.
 //!
 //! Every error string is the bare underlying message: a parse failure is the

@@ -5,41 +5,38 @@ entries:
       - 1
       - 98
     kind: no-op
-    message: No changes — agent reports prompt diff empty and existing schemas_lock crate already satisfies whole body.
-    reasoning: "Coding agent made zero edits. Claim: crate already exists with kebab-case Backend, lowercase AgentPreset, deny_unknown_fields AgentConfig, camelCase promptAliases, alias/agent validation, and both resolvers; `cargo test -p schemas_lock` reported 20 passed / 0 failed. So the prompt was satisfied by prior state rather than unactionable. Note the agent verified only the package-level test run, not `cargo test` from the workspace root as line 14-15 requires."
-    suggestion: Ensure `cargo test` passes from the workspace root before finishing (run it at the root, not just `-p schemas_lock`).
+    message: No code emitted — prompt diff was punctuation-only, existing crate already satisfies every requirement.
+    reasoning: Agent reports the only prompt delta versus the prior compile was em-dash → comma on six lines (intro, "Where this code lives", extensions-dependency line, AgentConfig deny-unknown-fields line, empty-model validation line, alias code-point-count line, error-wording line). Zero semantic change. Existing `schemas_lock/src/lib.rs` already carries `deny_unknown_fields` (l.27), the `EmptyModel` check (l.116-118), and the `1..=2` code-point check (l.87-90). `cargo test -p schemas_lock` reported 20 passed / 0 failed. Nothing to write.
   - promptLines:
       - 25
       - 25
     kind: ambiguity
-    message: '"do not depend on any hand-written crate" is unverifiable as stated.'
-    reasoning: "Nothing in a Cargo manifest marks a crate as generated vs hand-written, so this constraint cannot be mechanically checked. It was read as: the only path dependency permitted is `../extensions`. If the intent is broader (e.g. no third-party crates beyond serde/serde_json), the prompt should say so explicitly."
-    suggestion: Depend only on `serde`, `serde_json`, and the sibling `extensions` crate at `../extensions`. Add no other dependencies.
-  - promptLines:
-      - 57
-      - 57
-    kind: ambiguity
-    message: "`Result<HlLock, _>` leaves the error type unspecified."
-    reasoning: The `_` placeholder is not valid in a public signature; some concrete error type must be chosen. Line 77 says wording does not matter, but the type still shapes the public API (`serde_json::Error` cannot represent validation failures, so a custom error enum or `String`/`Box<dyn Error>` is needed). Existing code's choice was accepted unreviewed since no edits were made.
-    suggestion: "Expose `parse_lock(raw: &str) -> Result<HlLock, LockError>` where `LockError` covers both deserialization failures and validation failures; exact error wording does not matter."
-  - promptLines:
-      - 71
-      - 72
-    kind: ambiguity
-    message: "\"Unicode code points\" count conflicts with the ZWJ rule's framing of grapheme clusters."
-    reasoning: Counting code points means a non-ZWJ multi-code-point grapheme (e.g. an emoji with a variation selector U+FE0F, or a flag made of two regional indicators) counts as 2 and passes, while a single visual glyph joined by ZWJ is rejected by the separate rule at line 73. That mix is surprising; if the real intent is "1-2 user-perceived glyphs", code-point counting is the wrong measure. Implemented as literal `chars().count()` per the text.
-    suggestion: After the leading dot the alias must have 1 or 2 Unicode scalar values (Rust `char`s) — count code points, not grapheme clusters — and must contain no ZWJ (U+200D).
+    message: '"do not depend on any hand-written crate" is unverifiable from inside this module. reasoning: The prompt forbids depending on a hand-written crate, but this module cannot tell whether `../extensions` is generated or hand-written — it only sees a path dependency. The instruction is enforceable only by the toolchain that scaffolds sibling crates, so the compile treated it as a no-op constraint (the sole dependency is the sibling `extensions` crate the prompt itself names).'
+    reasoning: ""
+    suggestion: Depend only on the sibling `extensions` crate at `../extensions` (a path dependency); add no other local-crate dependencies.
   - promptLines:
       - 77
       - 78
-    kind: ambiguity
-    message: '"A valid override list is kept verbatim" sits oddly under alias validation.'
-    reasoning: "This sentence describes resolver behavior (line 93-95: the override is returned unchanged — no dedup, sort, or normalization), not validation. Placed at the end of the validation section it reads as an accidental insertion. Treated as a constraint on `resolve_prompt_aliases`: return the override list as-is, order and duplicates preserved."
-    suggestion: 'Move to the resolver section: "`resolve_prompt_aliases` returns the override list verbatim — no deduplication, sorting, or normalization."'
-  - promptLines:
-      - 42
-      - 46
     kind: assumption
-    message: Empty-string aliases and an empty `promptAliases` array left unspecified.
-    reasoning: 'Line 63 says "every alias must be valid" — an empty array vacuously passes validation and then, being `Some(vec![])`, suppresses the curated default at resolve time. Whether an explicit empty override should mean "no aliases" or "fall back to defaults" is not stated. Assumed the literal reading: `Some(vec![])` is valid and resolves to an empty vec.'
-    suggestion: 'State explicitly whether `"promptAliases": []` is a valid override meaning "no aliases" or should be rejected / treated as absent.'
+    message: '"A valid override list is kept verbatim" read as no normalization of aliases.'
+    reasoning: The sentence sits under error-wording guidance and is terse. Read as - when `promptAliases` passes validation, `resolve_prompt_aliases` returns the list unchanged (no dedup, no sort, no trimming, no NFC normalization). Existing code returns the clone as-is, matching that reading.
+    suggestion: When `promptAliases` validates, `resolve_prompt_aliases` returns it exactly as parsed — no deduplication, sorting, trimming, or Unicode normalization.
+  - promptLines:
+      - 57
+      - 57
+    kind: assumption
+    message: Error type left as `_` in the signature; concrete type chosen by the compile.
+    reasoning: "`Result<HlLock, _>` names no error type, and line 77 says wording does not matter. Assumed a crate-local error enum covering both deserialization failures and the validation cases (empty model, bad alias, bad agent config) rather than surfacing `serde_json::Error` directly. Tests assert accept/reject only, never wording."
+    suggestion: Return `Result<HlLock, LockError>` where `LockError` is a crate-local enum covering deserialization and validation failures; exact variants and wording are unconstrained.
+  - promptLines:
+      - 71
+      - 72
+    kind: assumption
+    message: Code-point count applies to chars after the dot, counting the dot itself excluded.
+    reasoning: '"After the leading dot it must have 1 or 2 Unicode code points" — counted `chars()` of the remainder after stripping the leading `.`, so `".a"` and `".ab"` pass, `"."` and `".abc"` fail. Note code points, not grapheme clusters - a non-ZWJ multi-code-point emoji (e.g. flag or skin-tone sequence) counts as 2+ code points and can be rejected while looking like one glyph.'
+  - promptLines:
+      - 14
+      - 15
+    kind: note
+    message: "`cargo test` gate was run scoped to the package, not from workspace root."
+    reasoning: Prompt asks that `cargo test` pass from the workspace root. Agent reports running `cargo test -p schemas_lock` (20 passed). Since no files changed, the distinction is inert here, but the stated gate and the executed command differ.

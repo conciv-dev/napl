@@ -11,7 +11,7 @@ dependencies on other project modules. Bring in `serde` (and, for the tests,
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `schemas_ordered_map/`:
 `schemas_ordered_map/Cargo.toml` (package name `schemas_ordered_map`) and
 `schemas_ordered_map/src/lib.rs`. Touch nothing outside `schemas_ordered_map/`.
@@ -19,7 +19,7 @@ Ensure `cargo test` passes from the workspace root before finishing.
 
 ## The type
 
-Expose a public generic type `OrderedMap<V>` — a map from owned `String` keys to
+Expose a public generic type `OrderedMap<V>`, a map from owned `String` keys to
 values of type `V`. It preserves **first-insertion order**: iterating the map,
 its keys, or its values always visits entries in the order their keys were first
 inserted. Provide a `Default` implementation (an empty map) and a `new()`
@@ -27,24 +27,24 @@ constructor that returns the same empty map.
 
 ## Query and mutation methods
 
-- `len()` — the number of entries.
-- `is_empty()` — whether there are no entries.
-- `contains_key(key: &str)` — whether the key is present.
-- `get(key: &str)` — a shared reference to the value for a key, or nothing.
-- `get_mut(key: &str)` — a mutable reference to the value for a key, or nothing.
-- `insert(key: String, value: V)` — set the value for a key. If the key is
+- `len()`, the number of entries.
+- `is_empty()`, whether there are no entries.
+- `contains_key(key: &str)`, whether the key is present.
+- `get(key: &str)`, a shared reference to the value for a key, or nothing.
+- `get_mut(key: &str)`, a mutable reference to the value for a key, or nothing.
+- `insert(key: String, value: V)`, set the value for a key. If the key is
   already present, replace its value **in place**, keeping the key at its
   existing position; otherwise append it at the end (a new last entry).
-- `remove(key: &str)` — remove a key, returning its value if it was present
+- `remove(key: &str)`, remove a key, returning its value if it was present
   (otherwise nothing), and closing the gap so the remaining keys keep their
   relative order.
-- `iter()` — visit `(&String, &V)` pairs in insertion order.
-- `keys()` — visit `&String` keys in insertion order.
-- `values()` — visit `&V` values in insertion order.
+- `iter()`, visit `(&String, &V)` pairs in insertion order.
+- `keys()`, visit `&String` keys in insertion order.
+- `values()`, visit `&V` values in insertion order.
 
 ## Worked behavior to reproduce exactly
 
-- Insert `z`, then `a`, then `m`; the keys iterate as `z`, `a`, `m` — insertion
+- Insert `z`, then `a`, then `m`; the keys iterate as `z`, `a`, `m`, insertion
   order, not sorted order.
 - Insert `a` = 1, `b` = 2, then `a` = 9; `get("a")` is `9` and the keys are still
   `a`, `b` (re-inserting `a` did not move it to the end).

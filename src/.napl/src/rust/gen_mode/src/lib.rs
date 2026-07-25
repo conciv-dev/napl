@@ -1,7 +1,8 @@
 //! Full-vs-incremental mode selection: the pure decision core the
 //! code-generation command uses to choose between a from-scratch (full)
 //! regeneration and an incremental update, and to render the one-line
-//! `mode:` status it prints for each module.
+//! `mode:` status it prints for each module. It is pure, no filesystem access,
+//! no process spawning, no dependencies on other project modules.
 
 /// Reasons a full (non-incremental) generation was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

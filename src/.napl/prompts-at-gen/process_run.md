@@ -4,7 +4,7 @@ This module is the CLI's subprocess seam: it spawns the coding agent and the LLM
 client, runs the target's test command, probes that a program exists on `PATH`,
 and holds the single-writer gen lock file. Every function shells out to a real
 binary or touches the real filesystem, so it is an **I/O shell**, not a pure
-module — it declares no given/expect corpus. Its behavior is pinned end-to-end by
+module, it declares no given/expect corpus. Its behavior is pinned end-to-end by
 the conformance suite (which puts deterministic stub binaries on `PATH`) and by
 its own lock-file round-trip tests. It depends on nothing but the Rust standard
 library.
@@ -24,11 +24,11 @@ filling the same `{e}` slot as a spawn error would.
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `process_run/`: `process_run/Cargo.toml` (package
 name `process_run`) and `process_run/src/lib.rs`. Touch nothing outside
 `process_run/`. Ensure `cargo test` passes from the workspace root before
-finishing. Add no external dependencies — the standard library is sufficient.
+finishing. Add no external dependencies, the standard library is sufficient.
 
 The generated Rust carries zero ordinary code comments: no `//` line comments and
 no `/* */` block comments anywhere, in runtime code or tests. The code must be
@@ -139,8 +139,8 @@ still exists (ignoring any error).
 alive, by running `kill -0 {pid}` with output discarded and reporting whether that
 command launched and exited successfully. This is the liveness probe used to
 decide whether a lock held by another pid is stale. (There is no observable
-scenario that spawns `kill` against a chosen live/dead pid directly — its contract
-is pinned only transitively through lock contention — so reproduce this exact
+scenario that spawns `kill` against a chosen live/dead pid directly, its contract
+is pinned only transitively through lock contention, so reproduce this exact
 `kill -0` probe rather than inventing a different liveness mechanism.)
 
 ### `acquire_gen_lock_with(lock_path, pid, is_alive)`
@@ -167,7 +167,7 @@ exists):
 - If the create fails because the file already exists, read the currently held pid
   from the file (its trimmed contents parsed as an `i32`; treat an unreadable or
   unparseable file as no held pid). If a held pid was read, it differs from `pid`,
-  **and** `is_alive(held)` is true, the lock is held by a live other process —
+  **and** `is_alive(held)` is true, the lock is held by a live other process,
   return the error string:
 
       another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.
@@ -207,7 +207,7 @@ using an injected liveness closure:
   race to acquire the same fresh `lock_path`, each with a distinct pid and a
   liveness closure that reports every already-recorded holder as alive. Exactly
   one thread acquires the lock; every other thread observes a fully written holder
-  pid — never an empty or unparseable lock file — and fails with the live-holder
+  pid, never an empty or unparseable lock file, and fails with the live-holder
   contention error. No two threads may both come away holding the lock.
 
 ## Subprocess stdin-write failure test to include

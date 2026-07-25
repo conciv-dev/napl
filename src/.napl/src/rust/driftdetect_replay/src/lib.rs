@@ -3,7 +3,7 @@
 //! Pure baseline-reconstruction core of the generation-time drift detector:
 //! given journal entries and a file path, replay that file's recorded patches
 //! in gen order to rebuild the content the toolchain last wrote. No filesystem
-//! access — the I/O shell reads the current file and diffs it against this
+//! access, the I/O shell reads the current file and diffs it against this
 //! baseline.
 
 use schemas_journal::JournalEntry;

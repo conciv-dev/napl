@@ -8,7 +8,7 @@ in `serde` (and, for the tests, `serde_json`).
 ## Where this code lives
 
 The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain — leave it alone. Create this module as its own member
+owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `schemas_line_range/`:
 `schemas_line_range/Cargo.toml` (package name `schemas_line_range`) and
 `schemas_line_range/src/lib.rs`. Touch nothing outside `schemas_line_range/`.
@@ -37,9 +37,9 @@ this strictly:
   (`0`) or inside an array (`[0, 2]`).
 - A number with a nonzero fractional part is rejected, whether bare (`1.5`) or in
   an array (`[1.5, 2]`). A number whose fractional part is zero is accepted and
-  treated as that integer — so `2.0` deserializes to the range `2..=2`.
+  treated as that integer, so `2.0` deserializes to the range `2..=2`.
 - An array with three or more elements is rejected, and an array with zero
-  elements is rejected — only one- and two-element arrays are valid.
+  elements is rejected, only one- and two-element arrays are valid.
 - A value of any other type (a string such as `"nope"`, a boolean, an object) is
   rejected.
 
