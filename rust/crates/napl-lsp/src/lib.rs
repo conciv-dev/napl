@@ -4,16 +4,16 @@
 //! machine-layer state the CLI reads, so the two surfaces never diverge.
 
 mod backend;
-mod classify;
-mod context;
-mod convert;
+pub mod classify;
+pub mod context;
+pub mod convert;
 mod diagnostics;
-mod diagnostics_render;
+pub mod diagnostics_render;
 mod hover;
-mod hover_render;
-mod ml;
+pub mod hover_render;
+pub mod ml;
 mod navigation;
-mod navigation_render;
+pub mod navigation_render;
 mod state;
 
 #[cfg(test)]
