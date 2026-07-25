@@ -346,15 +346,44 @@ and the top-level `run_gen_locked` orchestrator.
 
 ## Phase 3 — `napl-lsp` (JSON-RPC server; later)
 
-Gated by the LSP `integration` suite (12 tests). `classify`, `ml`, `convert`,
-`context` are pure enough to be pulled forward; `backend`/`navigation`/`hover`/
-`diagnostics` are server plumbing.
+Gated by the LSP `integration` suite (12 tests) plus the four `ml` unit tests.
+L0 (2026-07-25) split every mixed module into a pure transform and a thin read
+path, no behavior change, existing tests unmodified. Survey correction: the rev-2
+plan claimed `diagnostics` was already pure, but its `compute` reads the map, runs
+drift detection, and loads the machine layer, so it split like the rest. Only
+`convert` and `ml` were pure before L0. Post-extraction there are seven pure
+transforms (the L1 targets) over four read shells that keep all filesystem access
+in the `state` load family. The read shells own the public entries `backend`
+calls (`hover::hover`, `navigation::definition/references/code_lens`,
+`diagnostics::compute`), so `backend.rs` needed zero edits.
 
-| Module                                                                                                                |   LOC | Unit/integration tests | Character                  |
-| --------------------------------------------------------------------------------------------------------------------- | ----: | ---------------------: | -------------------------- |
-| `integration`                                                                                                         |   154 |                     12 | end-to-end LSP corpus      |
-| `ml`                                                                                                                  |   144 |                      4 | pure machine-layer parsing |
-| `hover` / `navigation` / `diagnostics` / `backend` / `context` / `classify` / `convert` / `state` / `testkit` / `lib` | ~1500 |                      0 | server plumbing            |
+The order below is leaves first, verified against the actual `use crate::` edges.
+
+Pure transforms (L1 targets):
+
+| Module               | LOC | Internal deps     | Character                          |
+| -------------------- | --: | ----------------- | ---------------------------------- |
+| `convert`            |  61 | (none)            | position / URI / text conversions  |
+| `classify`           | 114 | (none)            | prompt status; staged prepare/finish |
+| `ml`                 | 144 | convert           | machine-layer diagnostics + hover  |
+| `context`            | 133 | convert           | body / span / order / blame labels |
+| `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   |
+| `navigation_render`  |  77 | convert           | CodeLens + definition assembly     |
+| `hover_render`       | 164 | convert, context  | reverse / module / attribution md  |
+
+Read shells (filesystem; stay hand-written into L2):
+
+| Module        | LOC | Internal deps                                   | Character                      |
+| ------------- | --: | ----------------------------------------------- | ------------------------------ |
+| `state`       | 210 | classify, context                               | `.napl/` load family + drift   |
+| `diagnostics` |  69 | state, context, convert, ml, diagnostics_render | diagnostics read path          |
+| `navigation`  | 216 | state, context, convert, navigation_render      | definition / references / lens |
+| `hover`       | 177 | state, context, convert, ml, hover_render       | hover read path                |
+| `backend`     | 226 | diagnostics, hover, navigation                  | `LanguageServer` impl          |
+| `lib` / `testkit` / `integration` | 262 | (entry / harness / corpus) | run(), fixtures, 12+4 tests |
+
+L1 batch order (pure only, leaves first): (a) `convert`, `classify`; (b) `ml`,
+`context`, `diagnostics_render`, `navigation_render`; (c) `hover_render`.
 
 ## Fixpoint definition
 

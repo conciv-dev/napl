@@ -1,30 +1,28 @@
-//! Definition, references, and CodeLens. Definition and references work both
-//! directions: a prompt line resolves to its generated source location(s), and a
-//! generated line resolves back to the prompt sentence(s) that own it. CodeLens
-//! annotates generated files with the owning prompt, matching the TS LSP.
+//! Navigation read path: definition, references, and CodeLens. Definition and
+//! references work both directions - a prompt line resolves to its generated
+//! source location(s), and a generated line resolves back to the prompt
+//! sentence(s) that own it. This layer resolves the workspace and reads the map,
+//! attribution, and prompt/generated source; the pure assembly lives in
+//! `navigation_render`.
 
 use std::path::Path;
 
-use tower_lsp_server::ls_types::{
-    CodeLens, Command, GotoDefinitionResponse, Location, Position,
-};
+use tower_lsp_server::ls_types::{CodeLens, GotoDefinitionResponse, Location, Position};
 
 use napl_core::hash::content_hash;
 use napl_core::reverse::{
-    code_lens_title, dedupe_matches, is_file_drifted, reverse_matches, ReverseMatch,
-    DRIFT_LENS_PREFIX,
+    dedupe_matches, is_file_drifted, reverse_matches, ReverseMatch,
 };
-use napl_core::schemas::{
-    entries_at_body_line, files_for_module, has_module, ModuleFile,
-};
+use napl_core::schemas::{entries_at_body_line, files_for_module, has_module, ModuleFile};
 use napl_core::scanner::{find_target_at_position, scan_document, Target};
 
-use crate::context::{
-    mechanical_label, ordered_files, prompt_location, resolve_body_context,
-    resolve_generated_context, GeneratedContext,
+use crate::context::{mechanical_label, ordered_files, resolve_body_context, GeneratedContext};
+use crate::convert::{range, uri_for_path};
+use crate::navigation_render::{code_lenses, entry_location, LensInput};
+use crate::state::{
+    find_workspace_root, load_attribution, load_mechanical, prompt_location, read_map,
+    resolve_generated_context,
 };
-use crate::convert::{range, split_lines, uri_for_path, utf16_len};
-use crate::state::{find_workspace_root, load_attribution, load_mechanical, read_map};
 
 /// Resolve the definition(s) at a position.
 #[must_use]
@@ -88,20 +86,14 @@ pub fn definition(
         let Ok(code) = std::fs::read_to_string(&abs) else {
             continue;
         };
-        let code_lines = split_lines(&code);
-        let end_index = (entry.lines.end as usize).min(code_lines.len()).max(1) - 1;
-        let end_char = code_lines.get(end_index).map_or(0, |line| utf16_len(line));
-        if let Some(uri) = uri_for_path(&abs) {
-            locations.push(Location {
-                uri,
-                range: range(entry.lines.start as usize - 1, 0, end_index, end_char),
-            });
+        if let Some(location) = entry_location(&abs, entry, &code) {
+            locations.push(location);
         }
     }
     Some(GotoDefinitionResponse::Array(locations))
 }
 
-/// Resolve references — only the generated→prompt direction, matching the TS LSP.
+/// Resolve references - only the generated→prompt direction, matching the TS LSP.
 #[must_use]
 pub fn references(doc_path: &Path, position: Position) -> Option<Vec<Location>> {
     let root = find_workspace_root(doc_path)?;
@@ -199,48 +191,24 @@ fn reverse_code_lenses(root: &Path, ctx: &GeneratedContext, current_text: &str) 
     let mut sorted: Vec<ReverseMatch> = matches;
     sorted.sort_by_key(|m| m.code_lines.start);
 
-    let mut lenses = Vec::new();
-    let mut drift_applied = false;
-    for m in &sorted {
-        let Some(location) = prompt_location(root, m) else {
-            continue;
-        };
-        let semantic = code_lens_title(
-            basename(&m.prompt_file),
-            location.range.start.line as usize + 1,
-            &m.note,
-        );
-        let mech_label = mechanical
-            .as_ref()
-            .and_then(|mech| mechanical_label(mech, m.code_lines.start as usize));
-        let base = match mech_label {
-            Some(label) => format!("{label}   {semantic}"),
-            None => semantic,
-        };
-        let title = if drifted && !drift_applied {
-            format!("{DRIFT_LENS_PREFIX}   {base}")
-        } else {
-            base
-        };
-        if drifted {
-            drift_applied = true;
-        }
-        let anchor = m.code_lines.start as usize - 1;
-        let arguments = vec![
-            serde_json::Value::String(location.uri.as_str().to_string()),
-            serde_json::to_value(location.range).unwrap_or(serde_json::Value::Null),
-        ];
-        lenses.push(CodeLens {
-            range: range(anchor, 0, anchor, 0),
-            command: Some(Command {
-                title,
-                command: "napl.revealLocation".to_string(),
-                arguments: Some(arguments),
-            }),
-            data: None,
-        });
-    }
-    lenses
+    let inputs: Vec<LensInput> = sorted
+        .iter()
+        .filter_map(|m| {
+            let location = prompt_location(root, m)?;
+            let mech_label = mechanical
+                .as_ref()
+                .and_then(|mech| mechanical_label(mech, m.code_lines.start as usize));
+            Some(LensInput {
+                prompt_basename: basename(&m.prompt_file).to_string(),
+                code_lines_start: m.code_lines.start as usize,
+                note: m.note.clone(),
+                location,
+                mech_label,
+            })
+        })
+        .collect();
+
+    code_lenses(&inputs, drifted)
 }
 
 fn basename(path: &str) -> &str {

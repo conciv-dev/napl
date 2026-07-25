@@ -1,9 +1,8 @@
 //! Read-only prompt status classification for diagnostics. This mirrors the
 //! CLI's `status` classifier but returns a value instead of printing, so the
 //! server can turn DRIFT / prompt-stale into squiggles without depending on the
-//! CLI crate.
-
-use std::path::Path;
+//! CLI crate. The drift check is precomputed by the read path and passed in, so
+//! this module performs no filesystem access.
 
 use napl_core::hash::content_hash;
 use napl_core::schemas::{parse_frontmatter, NaplMap, PromptRecord, SchemaError};
@@ -14,32 +13,6 @@ pub enum PromptStatus {
     PromptStale { detail: String },
     Drift { target: String, file: String },
     Unattributed,
-}
-
-fn detect_drift(root: &Path, record: &PromptRecord, map: &NaplMap) -> Option<PromptStatus> {
-    for (target, target_record) in record.targets.iter() {
-        if target_record.unattributed == Some(true) {
-            continue;
-        }
-        for file_path in &target_record.files {
-            let abs = root.join(file_path);
-            if !abs.exists() {
-                return Some(PromptStatus::Drift {
-                    target: target.clone(),
-                    file: file_path.clone(),
-                });
-            }
-            let actual = content_hash(&std::fs::read_to_string(&abs).unwrap_or_default());
-            let expected = map.files.get(file_path).map(|f| &f.hash);
-            if expected != Some(&actual) {
-                return Some(PromptStatus::Drift {
-                    target: target.clone(),
-                    file: file_path.clone(),
-                });
-            }
-        }
-    }
-    None
 }
 
 fn detect_unattributed(record: &PromptRecord) -> Option<PromptStatus> {
@@ -75,37 +48,67 @@ fn detect_prompt_stale(
     None
 }
 
-/// Classify one prompt, or return the frontmatter error message on `Err`.
-pub fn classify_prompt(
-    root: &Path,
-    rel_path: &str,
-    raw: &str,
-    map: &NaplMap,
-) -> Result<PromptStatus, String> {
+/// Stage-one classification state: the parsed prompt hash and declared targets,
+/// plus whether the map holds a record for this prompt (and thus whether the read
+/// path must sample drift).
+pub struct Prepared {
+    prompt_hash: String,
+    declared_targets: Vec<String>,
+    has_record: bool,
+}
+
+impl Prepared {
+    #[must_use]
+    pub fn needs_drift(&self) -> bool {
+        self.has_record
+    }
+}
+
+/// Stage one: parse and validate the frontmatter, then decide whether drift must
+/// be sampled. Returns the frontmatter error message on `Err`, exactly as the
+/// original classifier did before any generated file was read.
+pub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {
     let parsed = parse_frontmatter(raw).map_err(|error| match error {
         SchemaError::Deserialize(message) | SchemaError::Validation(message) => message,
     })?;
-    let prompt_hash = content_hash(raw);
+    Ok(Prepared {
+        prompt_hash: content_hash(raw),
+        declared_targets: parsed.frontmatter.targets,
+        has_record: map.prompts.get(rel_path).is_some(),
+    })
+}
+
+/// Stage two: complete classification given the stage-one state and the drift hit
+/// (target, file) the read path sampled, or `None` when no drift or no record.
+#[must_use]
+pub fn finish(
+    prepared: &Prepared,
+    rel_path: &str,
+    map: &NaplMap,
+    drift: Option<(String, String)>,
+) -> PromptStatus {
     let record = map.prompts.get(rel_path);
 
     if let Some(record) = record {
-        if let Some(drift) = detect_drift(root, record, map) {
-            return Ok(drift);
+        if let Some((target, file)) = drift {
+            return PromptStatus::Drift { target, file };
         }
         if let Some(unattributed) = detect_unattributed(record) {
-            return Ok(unattributed);
+            return unattributed;
         }
     }
 
     let Some(record) = record else {
-        return Ok(PromptStatus::PromptStale {
+        return PromptStatus::PromptStale {
             detail: "never generated".to_string(),
-        });
+        };
     };
 
-    if let Some(stale) = detect_prompt_stale(record, &parsed.frontmatter.targets, &prompt_hash) {
-        return Ok(stale);
+    if let Some(stale) =
+        detect_prompt_stale(record, &prepared.declared_targets, &prepared.prompt_hash)
+    {
+        return stale;
     }
 
-    Ok(PromptStatus::Clean)
+    PromptStatus::Clean
 }

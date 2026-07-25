@@ -1,20 +1,20 @@
-//! Shared resolution helpers used by the hover, navigation, and diagnostics
-//! layers: workspace-relative paths, prompt/generated context, prompt-span
-//! locations, and the mechanical (blame) label.
+//! Pure resolution helpers shared by the hover, navigation, and diagnostics
+//! layers: workspace-relative paths, prompt body context, prompt-span locations,
+//! file ordering, and the mechanical (blame) label. No filesystem access.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use tower_lsp_server::ls_types::Location;
 
-use napl_core::blame::first_prompt_diff_line;
+use napl_core::blame::{first_prompt_diff_line, BlameLine};
 use napl_core::body_lines::{body_line_for_doc_line, prompt_body_lines};
 use napl_core::reverse::{
-    match_prompt_lines, parse_generated_path, AttributionSource, GeneratedPathInfo, ReverseMatch,
+    match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch,
 };
 use napl_core::schemas::{parse_frontmatter, NaplMap};
 
 use crate::convert::{range, split_lines, uri_for_path, utf16_len};
-use crate::state::{load_attribution_sources, read_map, Mechanical};
 
 /// A generated file resolved against its workspace.
 pub struct GeneratedContext {
@@ -30,28 +30,18 @@ pub struct BodyContext {
     pub body_line: u32,
 }
 
+/// The blame result and prompt-diff-by-gen table for a generated file.
+pub struct Mechanical {
+    pub blamed: Vec<BlameLine>,
+    pub prompt_diff_by_gen: HashMap<i64, String>,
+}
+
 /// The POSIX-style path of `path` relative to `root`.
 #[must_use]
 pub fn rel_to(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Resolve a document path into generated-file context, or `None` when it is not
-/// a generated source file under `.napl/src/`.
-#[must_use]
-pub fn resolve_generated_context(root: &Path, doc_path: &Path) -> Option<GeneratedContext> {
-    let rel_full = rel_to(root, doc_path);
-    let info = parse_generated_path(&rel_full)?;
-    let map = read_map(root);
-    let sources = load_attribution_sources(root, &map);
-    Some(GeneratedContext {
-        rel_full,
-        info,
-        map,
-        sources,
-    })
 }
 
 /// The prompt module and body-relative line at `line`, or `None` when the
@@ -67,18 +57,16 @@ pub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {
     })
 }
 
-/// The prompt-file [`Location`] a reverse match points to, or `None` when the
-/// prompt file is missing.
+/// The prompt-file [`Location`] a reverse match points to within `text`, or
+/// `None` when the path cannot be encoded. `abs` is used only to build the URI.
 #[must_use]
-pub fn prompt_location(root: &Path, m: &ReverseMatch) -> Option<Location> {
-    let abs = root.join(&m.prompt_file);
-    let text = std::fs::read_to_string(&abs).ok()?;
-    let body = prompt_body_lines(&text);
+pub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {
+    let body = prompt_body_lines(text);
     let (start_line, end_line) = match_prompt_lines(&body, m.prompt_lines);
-    let doc_lines = split_lines(&text);
+    let doc_lines = split_lines(text);
     let end_char = doc_lines.get(end_line).map_or(0, |line| utf16_len(line));
     Some(Location {
-        uri: uri_for_path(&abs)?,
+        uri: uri_for_path(abs)?,
         range: range(start_line, 0, end_line, end_char),
     })
 }

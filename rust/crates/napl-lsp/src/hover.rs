@@ -1,27 +1,29 @@
-//! Hover: reverse hover on generated files (which prompt sentence produced this
-//! line, and the gen that caused it), module/dep/ref hover on prompt tokens, and
-//! attribution + machine-layer hover on prompt body lines.
+//! Hover read path: resolves the workspace and loads the map, attribution,
+//! machine-layer, IR, and generated/prompt source needed for a hover, then
+//! delegates the Markdown assembly to the pure `hover_render` layer.
 
 use std::path::Path;
 
-use tower_lsp_server::ls_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
+use tower_lsp_server::ls_types::{Hover, Position};
 
-use napl_core::reverse::{dedupe_matches, prompt_absolute_lines, reverse_matches};
+use napl_core::body_lines::prompt_body_lines;
+use napl_core::reverse::{dedupe_matches, reverse_matches};
 use napl_core::schemas::{
-    declared_targets_for_module, entries_at_body_line, files_for_module, has_module,
-    ml_entries_at_body_line, Attribution, AttributionEntry, ModuleFile,
+    entries_at_body_line, files_for_module, has_module, ml_entries_at_body_line, Attribution,
+    AttributionEntry, ModuleFile,
 };
 use napl_core::scanner::{find_target_at_position, scan_document, Target};
 
-use crate::context::{
-    fence_lang, mechanical_label, ordered_files, resolve_body_context, resolve_generated_context,
-    GeneratedContext,
+use crate::context::{mechanical_label, ordered_files, resolve_body_context, GeneratedContext};
+use crate::convert::{range, scan_span};
+use crate::hover_render::{
+    attribution_markdown, markdown_contents, module_markdown, reverse_hover_block,
 };
-use crate::convert::{range, scan_span, split_lines};
 use crate::ml::ml_hover_markdown;
-use crate::state::{find_workspace_root, load_attribution, load_ir, load_ml, load_mechanical};
-
-const HOVER_CODE_LINES: usize = 40;
+use crate::state::{
+    find_workspace_root, load_attribution, load_ir, load_ml, load_mechanical, read_map,
+    resolve_generated_context,
+};
 
 /// Compute the hover for a position in a NAPL-related document.
 #[must_use]
@@ -29,7 +31,7 @@ pub fn hover(doc_path: &Path, doc_text: &str, position: Position) -> Option<Hove
     let root = find_workspace_root(doc_path)?;
 
     if let Some(ctx) = resolve_generated_context(&root, doc_path) {
-        return reverse_hover(&root, &ctx, position.line as usize);
+        return reverse_hover_at(&root, &ctx, position.line as usize);
     }
 
     let scan = scan_document(doc_text);
@@ -76,7 +78,7 @@ pub fn hover(doc_path: &Path, doc_text: &str, position: Position) -> Option<Hove
         return None;
     }
 
-    let body_start = napl_core::body_lines::prompt_body_lines(doc_text).body_start_line;
+    let body_start = prompt_body_lines(doc_text).body_start_line;
     let min_start = attr_entries
         .iter()
         .map(|e| e.prompt_lines.start)
@@ -105,14 +107,7 @@ fn target_parts(target: &Target) -> (&str, napl_core::scanner::Span) {
     }
 }
 
-fn markdown_contents(value: String) -> HoverContents {
-    HoverContents::Markup(MarkupContent {
-        kind: MarkupKind::Markdown,
-        value,
-    })
-}
-
-fn reverse_hover(root: &Path, ctx: &GeneratedContext, line: usize) -> Option<Hover> {
+fn reverse_hover_at(root: &Path, ctx: &GeneratedContext, line: usize) -> Option<Hover> {
     let matches = reverse_matches(
         &ctx.sources,
         &ctx.info.target,
@@ -133,28 +128,10 @@ fn reverse_hover(root: &Path, ctx: &GeneratedContext, line: usize) -> Option<Hov
         blocks.push(String::new());
     }
     for m in dedupe_matches(&matches) {
-        let abs = root.join(&m.prompt_file);
-        let Ok(text) = std::fs::read_to_string(&abs) else {
+        let Ok(text) = std::fs::read_to_string(root.join(&m.prompt_file)) else {
             continue;
         };
-        let body = napl_core::body_lines::prompt_body_lines(&text);
-        let (start_line, end_line) = prompt_absolute_lines(body.body_start_line, m.prompt_lines);
-        let doc_lines = split_lines(&text);
-        let sentence = doc_lines
-            .get(start_line..=end_line.min(doc_lines.len().saturating_sub(1)))
-            .unwrap_or(&[])
-            .join("\n");
-        let base = basename(&m.prompt_file);
-        let note = if m.note.is_empty() { "prompt" } else { &m.note };
-        blocks.push(format!("**⇠ {base}:{}** — {note}", start_line + 1));
-        blocks.push(
-            sentence
-                .split('\n')
-                .map(|s| format!("> {s}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        blocks.push(String::new());
+        blocks.extend(reverse_hover_block(&m, &text));
     }
     if blocks.is_empty() {
         return None;
@@ -166,70 +143,18 @@ fn reverse_hover(root: &Path, ctx: &GeneratedContext, line: usize) -> Option<Hov
 }
 
 fn build_hover_markdown(root: &Path, module: &str) -> String {
-    let map = crate::state::read_map(root);
+    let map = read_map(root);
     if !has_module(&map, module) {
-        return format!("**module `{module}`** — not generated yet — run `napl gen`.");
+        return module_markdown(module, &map, None, None, None);
     }
-
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("### module `{module}`"));
-    let declared = declared_targets_for_module(&map, module);
-    let targets = if declared.is_empty() {
-        "(none)".to_string()
-    } else {
-        declared.join(", ")
-    };
-    lines.push(format!("**targets:** {targets}"));
-
-    if let Some(ir) = load_ir(root, module) {
-        if !ir.functions.is_empty() {
-            lines.push(String::new());
-            lines.push("**signatures (IR)**".to_string());
-            for function in &ir.functions {
-                lines.push(format!("- `{}`", function.signature));
-            }
-        }
-    }
-
+    let ir = load_ir(root, module);
     let files = ordered_files(files_for_module(&map, module), |f: &ModuleFile| {
         f.file_path.as_str()
     });
-    let Some(implementation) = files.first() else {
-        lines.push(String::new());
-        lines.push("_no generated code yet — run `napl gen`._".to_string());
-        return lines.join("\n");
-    };
-
-    let abs = root.join(&implementation.file_path);
-    let Ok(code) = std::fs::read_to_string(&abs) else {
-        lines.push(String::new());
-        lines.push(format!(
-            "_generated file missing: `{}` — run `napl gen`._",
-            implementation.file_path
-        ));
-        return lines.join("\n");
-    };
-    let code_lines = split_lines(&code);
-    let snippet = code_lines
-        .iter()
-        .take(HOVER_CODE_LINES)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let truncated = if code_lines.len() > HOVER_CODE_LINES {
-        "\n…"
-    } else {
-        ""
-    };
-    lines.push(String::new());
-    lines.push(format!(
-        "**generated ({}) — `{}`**",
-        implementation.target, implementation.file_path
-    ));
-    lines.push(format!("```{}", fence_lang(&implementation.file_path)));
-    lines.push(format!("{snippet}{truncated}"));
-    lines.push("```".to_string());
-    lines.join("\n")
+    let implementation = files.first();
+    let code = implementation
+        .and_then(|impl_file| std::fs::read_to_string(root.join(&impl_file.file_path)).ok());
+    module_markdown(module, &map, ir.as_ref(), implementation, code.as_deref())
 }
 
 fn build_attribution_hover(
@@ -237,41 +162,16 @@ fn build_attribution_hover(
     attribution: &Attribution,
     entries: &[&AttributionEntry],
 ) -> Option<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for entry in entries {
-        let abs = root
-            .join(".napl")
-            .join("src")
-            .join(&attribution.target)
-            .join(&entry.file);
-        let heading = if entry.note.is_empty() {
-            "implemented by"
-        } else {
-            &entry.note
-        };
-        lines.push(format!(
-            "**{heading}** — `{}` lines {}–{}",
-            entry.file, entry.lines.start, entry.lines.end
-        ));
-        if let Ok(code) = std::fs::read_to_string(&abs) {
-            let code_lines = split_lines(&code);
-            let start = entry.lines.start as usize - 1;
-            let end = (entry.lines.end as usize).min(code_lines.len());
-            if start < end {
-                let snippet = code_lines[start..end].join("\n");
-                lines.push(format!("```{}", fence_lang(&entry.file)));
-                lines.push(snippet);
-                lines.push("```".to_string());
-            }
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
-}
-
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    let codes: Vec<Option<String>> = entries
+        .iter()
+        .map(|entry| {
+            let abs = root
+                .join(".napl")
+                .join("src")
+                .join(&attribution.target)
+                .join(&entry.file);
+            std::fs::read_to_string(abs).ok()
+        })
+        .collect();
+    attribution_markdown(entries, &codes)
 }
