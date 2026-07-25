@@ -5,12 +5,39 @@ entries:
       - 1
       - 55
     kind: no-op
-    message: No changes — agent says gen_mode crate already exists and matches prompt exactly, 11 tests pass.
-    reasoning: "Changes were \"NO CHANGES\". Agent reports the gen_mode member crate (Cargo.toml + src/lib.rs), the can_incremental predicate, the three-variant full-mode enum, and both message renderers already exist and match the prompt byte-for-byte, with 11 tests green and an empty prompt diff. So the compile is idempotent — spec already satisfied by existing source, nothing to emit. No way to independently confirm the crate really exists from this input; taking the agent's report at face value.\n"
+    message: No changes — agent reports existing gen_mode code already matches prompt exactly.
+    reasoning: 'Changes were "NO CHANGES". Agent said prompt diff was empty and the existing crate already satisfies every requirement (can_incremental, three-variant enum, both message renderers), verified by `cargo test -p gen_mode`: 11 passed. Nothing new produced because the contract was already implemented.'
   - promptLines:
-      - 28
+      - 30
       - 34
+    kind: ambiguity
+    message: Enum variant names given only "for example" — exact public API names left open.
+    reasoning: The prompt says "Name the variants clearly (for example NoPriorOnDisk, ForcedFull, NoPriorGen)", which makes the public identifiers advisory rather than binding. For a public enum this is a real API contract detail; a future regeneration could legitimately pick different names and break callers. Existing code presumably uses the example names.
+    suggestion: Expose a public enum with exactly three variants, named `NoPriorOnDisk`, `ForcedFull`, and `NoPriorGen`.
+  - promptLines:
+      - 36
+      - 36
+    kind: ambiguity
+    message: "`full_mode_message(reason)` signature omits parameter type and ownership."
+    reasoning: Unlike the other two functions, this signature gives no type for `reason` — by value, by reference, generic? Also no return-type-affecting detail on whether the enum derives Copy/Clone. Had to assume the enum is taken by value (or by reference) consistent with existing code.
+    suggestion: "## `full_mode_message(reason: FullModeReason) -> String` — takes the reason by value; the enum derives `Debug, Clone, Copy, PartialEq, Eq`."
+  - promptLines:
+      - 3
+      - 8
     kind: note
-    message: Four can_incremental failure conditions but only three full-mode reasons — unattributed case has no dedicated variant.
-    reasoning: "can_incremental fails on any of four conditions (full, !has_target_record, unattributed_is_true, !has_prompt_hash_at_gen), but the enum names only three reasons. Mapping is plausible — ForcedFull←full, NoPriorGen←!has_target_record, NoPriorOnDisk←!has_prompt_hash_at_gen — leaving unattributed_is_true with no dedicated reason. This module is pure and does not wire facts to reasons, so no defect here, but the I/O shell must pick a reason when unattributed is the cause. Author should confirm unattributed folds into NoPriorOnDisk (no prior attribution to diff against) rather than needing a fourth variant.\n"
-    suggestion: State explicitly which full-mode reason the shell reports when the target is flagged unattributed (e.g. "unattributed maps to NoPriorOnDisk").
+    message: Module described as pure, but no test/lint enforces the no-dependency constraint.
+    reasoning: Purity (no filesystem, no spawning, no project-module deps) is stated as a hard property. Nothing in the prompt asks for a check that enforces it — it rests on review only. Worth stating explicitly if it should be guarded (e.g. empty `[dependencies]` in `gen_mode/Cargo.toml`).
+    suggestion: 'Add: "`gen_mode/Cargo.toml` must declare no dependencies; the crate uses only `core`/`std`."'
+  - promptLines:
+      - 46
+      - 54
+    kind: assumption
+    message: Pluralization is literal — "line(s)"/"region(s)" never inflected, even at count 1.
+    reasoning: The template uses `line(s)` and `region(s)` literally and the only worked example uses 3 and 2. Assumed no special-casing for 0 or 1, so `incremental_mode_message(1, 1)` renders "1 changed prompt line(s), 1 owned region(s) affected".
+  - promptLines:
+      - 12
+      - 16
+    kind: assumption
+    message: Workspace root manifest declared off-limits, yet a new member crate must be registered somewhere.
+    reasoning: The prompt says the root manifest is toolchain-owned — "leave it alone" — and "Touch nothing outside gen_mode/", while also requiring `cargo test` to pass from the workspace root. That only works if the root uses a glob members pattern or the toolchain already registered `gen_mode`. Assumed the existing workspace already picks the crate up; no root edits made.
+    suggestion: Note that the workspace root manifest already globs member crates, so adding `gen_mode/` requires no root edit.

@@ -2,21 +2,54 @@ module: fsutil_io
 target: rust
 entries:
   - promptLines:
-      - 12
-      - 15
-    kind: assumption
-    message: New workspace member usually needs a root manifest edit, but prompt forbids touching it.
-    reasoning: Adding a crate under fsutil_io/ makes it a workspace member, which normally requires listing it in the root Cargo.toml `[workspace] members`. The prompt says the root manifest is toolchain-owned and must be left alone, and to touch nothing outside fsutil_io/. The compile assumed the root manifest already discovers members via a glob (e.g. `members = ["*"]`) so the new crate is picked up without editing root, and that `cargo test` passes on that basis. If the root instead lists members explicitly, the new crate would not be seen and this constraint would be unsatisfiable without editing root.
-    suggestion: State that the workspace root already globs members (e.g. `members = ["*"]`), so a new subdirectory crate is auto-included without editing the root manifest.
+      - 1
+      - 69
+    kind: no-op
+    message: No changes — existing fsutil_io crate already satisfies whole prompt body.
+    reasoning: "Agent reported prompt diff empty and verified existing crate matches every requirement: three mode constants at 0o444/0o644/0o755, read_opt mapping NotFound to Ok(None) while propagating other errors, mkdir_parent empty-parent no-op, write, unix set_mode via PermissionsExt, exists, and the round-trip/mode tests. `cargo test -p fsutil_io` passed 5 tests. Nothing to emit."
   - promptLines:
-      - 14
+      - 5
+      - 8
+    kind: note
+    message: Module declares no given/expect corpus; correctness rests on conformance suite plus in-crate tests.
+    reasoning: "As an I/O shell there is no pure-function corpus to pin behavior. Only the crate's own #[cfg(test)] filesystem tests and the external conformance suite verify it, so regressions in error-kind mapping (e.g. NotFound vs PermissionDenied) can only be caught by those tests."
+  - promptLines:
+      - 63
+      - 63
+    kind: assumption
+    message: '"unique temporary path" left unspecified — no scheme mandated for uniqueness or cleanup.'
+    reasoning: Prompt asks for tests against a unique temporary path but forbids external dependencies, so no tempfile crate is available. The uniqueness scheme (pid, nanos timestamp, atomic counter under std::env::temp_dir()) and whether tests must clean up after themselves were left to the implementation. Existing tests were accepted as-is.
+    suggestion: Write the crate's own `#[cfg(test)]` tests against a path under `std::env::temp_dir()` made unique per test (e.g. process id plus a per-test suffix); remove created files at the end of each test.
+  - promptLines:
+      - 16
       - 16
     kind: note
-    message: Cargo.toml required by prompt but not shown in the diff; agent claims it was created.
-    reasoning: The prompt requires both fsutil_io/Cargo.toml and fsutil_io/src/lib.rs. The recorded source changes show only src/lib.rs; the Cargo.toml does not appear in the diff. The agent's final message asserts it created Cargo.toml (pkg `fsutil_io`, no deps). Surfacing so the human can confirm the manifest exists and matches (package name, no external deps).
+    message: "`cargo test` from workspace root exercises all members, but agent only ran `cargo test -p fsutil_io`."
+    reasoning: Prompt requires `cargo test` to pass from the workspace root before finishing. The agent verified only the fsutil_io package. Since no files changed, other members cannot have been broken by this compile, so the narrower check is sufficient here — but it is not literally the check the prompt names.
   - promptLines:
-      - 63
-      - 63
-    kind: assumption
-    message: '"unique temporary path" implemented via temp_dir + PID + per-test tag, not a random name.'
-    reasoning: The prompt asks for a "unique temporary path" but does not define the uniqueness scheme. Random-name generators (Math.random equivalent) aren't used; the compile used std::env::temp_dir() plus process id plus a per-test tag, cleaned on Drop. This is unique across concurrent tests within one run, but the same PID+tag reused across runs would reuse the path (mitigated by remove_dir_all on drop and create_dir_all being idempotent).
+      - 39
+      - 41
+    kind: ambiguity
+    message: '"parent is the empty path" case is a Rust-specific quirk stated without motivation.'
+    reasoning: For a relative path like `foo.txt`, `Path::parent()` returns `Some("")` rather than `None`, which is why the prompt calls out the empty-parent case. The phrasing ("a parent component that is non-empty" / "the parent is the empty path") reads as an implementation detail leaking into the contract, and does not say what should happen for a path that is exactly the root (`/`), whose parent is `None`.
+    suggestion: Create the parent directory and all missing ancestors. If `path.parent()` is `None` or the empty path (as for a bare relative filename), do nothing and return `Ok(())`. Creating an existing tree is not an error.
+  - promptLines:
+      - 46
+      - 48
+    kind: ambiguity
+    message: "`write` mode/permission behavior on an existing read-only file is unspecified."
+    reasoning: The constants exist so callers can lock generated source to 0o444, yet `write` is only specified as "truncating any existing file". Whether writing over a file previously set to READONLY_MODE should fail with a permission error, or whether write should chmod first, is not stated. Existing behavior (plain std::fs::write, which errors on a 0o444 file) was left unchanged.
+    suggestion: …then write `content` to `path`, truncating any existing file. `write` does not change permission bits; writing to a file whose mode is `READONLY_MODE` fails with a permission error — callers must call `set_mode(path, WRITABLE_MODE)` first.
+  - promptLines:
+      - 59
+      - 59
+    kind: ambiguity
+    message: "`exists` returns plain `bool`, swallowing the permission-vs-absence distinction the prompt insists on for `read_opt`."
+    reasoning: Lines 32-34 explicitly demand that a permission failure not look like absence, but `exists` collapses every I/O error into `false` — the same conflation, in a different function. This inconsistency is either deliberate (callers of `exists` genuinely don't care) or an oversight, and the prompt does not say which.
+    suggestion: "`exists(path: &std::path::Path) -> bool`: return whether `path` exists on disk. Unlike `read_opt`, this deliberately collapses I/O errors into `false`; callers needing the absence-vs-error distinction must use `read_opt`."
+  - promptLines:
+      - 25
+      - 25
+    kind: note
+    message: "`EXEC_MODE` has no consumer inside this module — justified only by an external pre-commit hook."
+    reasoning: READONLY_MODE and WRITABLE_MODE are both exercised by the required round-trip tests (lines 66-68); EXEC_MODE is not tested and is used by no function here. It is exported purely for a caller described in prose ("the installed pre-commit hook"), so a wrong value would go undetected by this crate's own tests.

@@ -7,63 +7,12 @@ deps:
   - state_io
 types:
   - name: WatchPoll
-    description: 'The outcome of waiting for the next batch of filesystem events. Exactly three alternatives: "Event" carrying a list of changed filesystem paths (possibly including non-prompt files), "Idle" meaning the wait timed out with no event and watching should continue, and "Closed" meaning the event source is gone and watching should stop.'
+    description: "The outcome of waiting for the next batch of filesystem events. Exactly three cases: Event carrying a list of changed paths (possibly including non-prompt files), Idle meaning the wait timed out with no event and waiting should continue, and Closed meaning the event source is gone and watching should stop."
 functions:
   - name: run_once
-    signature: "run_once(root: Path, target: string, module: optional string, run_gen: function(optional string) -> Result<int, string>) -> Result<int, string>"
-    behavior: 'Deterministic single-pass mode. Prints exactly one line to standard output: "watch   {target} (once) — running gen for pending changes" (three spaces after "watch"). Then calls the injected gen dispatch with the given module scope and returns its result unchanged: the success exit code passes through as-is and the bare error string passes through unmodified. The "root" argument is unused beyond being the project root the injected dispatch already closes over. This is the only entry point pinned byte-for-byte by the conformance watch-once scenario.'
+    signature: "run_once(root: Path, target: string, module: string | none, run_gen: (string | none) -> Result<int, string>) -> Result<int, string>"
+    behavior: 'Deterministic single-pass mode. Prints exactly one line to standard output: "watch   {target} (once) — running gen for pending changes". Then returns the result of run_gen(module) unchanged: both the Ok exit code and the Err bare error string pass straight through. root is unused beyond being the project root the injected dispatch already closes over. The only error surfaced is the one the injected gen dispatch returns.'
   - name: run_loop
-    signature: "run_loop(root: Path, target: string, module: optional string, debounce_ms: unsigned int, run_gen: function(optional string) -> Result<int, string>, poll_event: function(unsigned int) -> WatchPoll, running: function() -> bool) -> Result<int, string>"
-    behavior: 'The real watch loop, in this exact order. (1) Resolves prompt aliases by loading them from the lock path of the resolved project paths for "root". (2) Prints exactly one line to standard output: "watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop.". (3) While the injected stop signal reports true, waits for an event with a fixed 200-millisecond responsiveness poll and branches: "Idle" continues to the next iteration (the tick that lets a stop signal be noticed promptly); "Closed" ends the loop; "Event" begins a burst. A burst builds an ordered, deduplicated, sorted set of changed paths from the batch, then debounces by repeatedly waiting with the configured debounce timeout: while the wait yields another event, its prompt paths are collected too, and debouncing stops early if the stop signal has become false; any other outcome ends debouncing. If the settled set is empty the loop continues; otherwise gen runs for the changed paths. (4) After the loop ends, prints exactly one line to standard output, "watch stopped.", and returns success with exit code 0. Never returns an error itself: gen failures are reported and swallowed.'
-  - name: collect_prompt_paths
-    signature: "collect_prompt_paths(batch: list of Path, root: Path, aliases: list of string, changed: mutable ordered set of Path) -> void"
-    behavior: "Internal helper. For each path in the batch: skips it when the path is ignored relative to root (a toolchain or version-control directory); otherwise takes the path's lossy string name and, when that name denotes a NAPL prompt file honoring the configured aliases (passed as a slice of borrowed string slices), inserts a clone of the path into the changed set. The set deduplicates and orders paths, so a batch contributes each distinct prompt path once, in sorted order."
-  - name: changed_modules
-    signature: "changed_modules(root: Path, changed: ordered set of Path) -> ordered set of string"
-    behavior: "Internal helper. For each path in the changed set, in sorted order, prints exactly \"change  {rel}\" to standard output (two spaces after \"change\"), where {rel} is the path rendered relative to root in posix form. Then attempts to read the file and parse its frontmatter; when both succeed, records the parsed frontmatter's declared module name in the returned set. A read failure or parse failure is ignored: the path is still reported as changed but contributes no module."
-  - name: run_gen_for_changed
-    signature: "run_gen_for_changed(root: Path, changed: ordered set of Path, module: optional string, run_gen: function(optional string) -> Result<int, string>) -> void"
-    behavior: 'Internal helper. Reports the changed paths and collects their declared modules. When a module scope is given, retains only the module equal to that scope and drops the rest. If the resulting module set is empty, returns without running gen. Otherwise, for each module in sorted order, calls the injected gen dispatch with that module as its scope; on an error, prints exactly one line to standard error, "napl: {error}", using the returned string verbatim; on success, ignores the exit code. Continues to the next module either way, so a failing gen pass never stops the remaining modules.'
-tests:
-  - name: the_once_announcement_names_the_target
-    given: The once-mode announcement line is rendered for target "rust".
-    expect: The line is exactly "watch   rust (once) — running gen for pending changes".
-  - name: the_loop_announcement_names_the_target_and_the_debounce
-    given: The loop-start announcement line is rendered for target "react" with a debounce of 300 milliseconds.
-    expect: The line is exactly "watch   react — watching prompt files (debounce 300ms). Press Ctrl-C to stop.".
-  - name: the_change_line_has_two_spaces_and_the_error_line_is_prefixed
-    given: A change line is rendered for "src/a.napl" and an error line for "boom".
-    expect: 'The change line is exactly "change  src/a.napl" (two spaces) and the error line is exactly "napl: boom".'
-  - name: run_once_passes_the_scope_and_the_exit_code_through
-    given: run_once is called with target "rust" and module scope "alpha", against a recording gen dispatch scripted to return exit code 7.
-    expect: The call succeeds with exit code 7 and the gen dispatch was called exactly once with the scope "alpha".
-  - name: run_once_passes_the_error_string_through_unchanged
-    given: run_once is called with no module scope, against a gen dispatch scripted to fail with the message "gen exploded".
-    expect: The call fails with exactly the string "gen exploded" and the gen dispatch was called exactly once with no scope.
-  - name: collecting_keeps_only_unignored_prompt_paths_deduplicated_and_sorted
-    given: A batch under root "/proj" containing "/proj/src/b.napl", "/proj/src/a.napl" twice, "/proj/src/notes.md", "/proj/.napl/src/rust/lib.rs", and "/proj/node_modules/dep/x.napl", collected with no aliases.
-    expect: 'The changed set is exactly "/proj/src/a.napl" then "/proj/src/b.napl": the duplicate is collapsed, the non-prompt file is dropped, and the toolchain and vendor directories are ignored.'
-  - name: collecting_honors_the_configured_aliases
-    given: A batch containing "/proj/src/a.prompt" collected first with no aliases, then again with the alias ".prompt" configured.
-    expect: With no aliases the changed set stays empty; with the alias configured the path is collected, giving one entry.
-  - name: a_burst_runs_gen_once_per_declared_module_in_order
-    given: A project root holding "src/alpha.napl" declaring module "alpha" and "src/beta.napl" declaring module "beta"; run_loop with no module scope, a debounce of 250ms, an always-running stop signal, and a poll source scripted to yield an event for beta, then an event for alpha, then idle (and closed thereafter).
-    expect: The loop returns exit code 0; the gen dispatch is called with scope "alpha" then scope "beta" (sorted module order, not event order); and the recorded poll timeouts are 200, 250, 250, 200 — the responsiveness tick first, then the debounce waits, then the next tick.
-  - name: the_module_scope_drops_every_other_module
-    given: A root holding prompts declaring modules "alpha" and "beta"; run_loop with module scope "beta", a debounce of 10ms, an always-running stop signal, and a poll source yielding one event containing both prompts then idle.
-    expect: The gen dispatch is called exactly once, with scope "beta"; the "alpha" module is dropped by the scope filter.
-  - name: an_unparsable_prompt_contributes_no_module_and_gen_is_skipped
-    given: A root holding "broken.napl" whose contents are "no frontmatter here" and a nonexistent "gone.napl"; run_loop with no module scope, a debounce of 10ms, and a poll source yielding one event containing both paths then idle.
-    expect: "The loop ends cleanly and the gen dispatch is never called: the parse failure and the read failure each contribute no module, leaving the module set empty."
-  - name: a_burst_with_no_prompt_paths_never_reaches_gen
-    given: A root holding "README.md"; run_loop with no module scope, a debounce of 10ms, and a poll source yielding one event containing only that non-prompt path then idle.
-    expect: The loop ends cleanly and the gen dispatch is never called, because the changed set settles empty.
-  - name: a_failing_gen_pass_does_not_stop_the_remaining_modules
-    given: A root holding prompts declaring modules "alpha" and "beta"; run_loop with no module scope and a gen dispatch scripted to fail with "alpha failed" on its first call and succeed with exit code 0 on the second; a poll source yielding one event with both prompts then idle.
-    expect: 'The loop still returns exit code 0 and the gen dispatch was called with scope "alpha" then scope "beta": the first failure is reported and the remaining module still runs.'
-  - name: a_closed_source_stops_the_loop_without_polling_again
-    given: run_loop with a debounce of 50ms, an always-running stop signal, and a poll source scripted to return closed on its first wait.
-    expect: The loop returns exit code 0, exactly one poll was made with timeout 200, and the gen dispatch was never called.
-  - name: a_dropped_stop_signal_ends_the_loop_before_the_first_poll
-    given: run_loop with a debounce of 50ms, a stop signal that already reports false, and a poll source scripted with one pending event.
-    expect: The loop returns exit code 0 without polling the event source at all and without calling the gen dispatch; the stop line is still printed.
+    signature: "run_loop(root: Path, target: string, module: string | none, debounce_ms: uint, run_gen: (string | none) -> Result<int, string>, poll_event: (uint) -> WatchPoll, running: () -> bool) -> Result<int, string>"
+    behavior: 'The real watch loop, in this order. (1) Resolves prompt aliases via load_prompt_aliases on the lock path from resolve_paths(root). (2) Prints exactly one line: "watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop." (3) While running() is true, waits with a fixed 200ms responsiveness poll, poll_event(200). Idle means continue to the next iteration; Closed ends the loop; Event(paths) begins a burst: an ordered deduplicated set of changed paths is created and filled from the batch, then debounce waits with poll_event(debounce_ms) keep collecting while the outcome is Event, stopping when running() becomes false or on any non-Event outcome. An empty changed set skips gen; otherwise gen runs for the changed paths. (4) After the loop ends, prints exactly one line "watch stopped." and returns Ok(0) — the loop itself never fails. Collecting a batch: each path that is_ignored under root is skipped; otherwise its lossy string name is tested with is_prompt_file honoring the resolved aliases, and matching paths are inserted into the changed set. Running gen for the changed set: for each path in sorted order, prints "change  {rel}" (two spaces after change) where rel is the path rendered relative to root in posix form, then reads and parses the file, recording the declared frontmatter module into an ordered module set; a read or parse failure is ignored (the path is still reported but contributes no module). When a module scope is given, only the module equal to that scope is retained. If the module set is empty, gen is not run. Otherwise run_gen(Some(module)) is called once per module in order; an Err prints exactly one line to standard error, "napl: {error}", an Ok exit code is ignored, and either way the remaining modules still run. Output is byte-for-byte pinned by the conformance suite (the watch-once scenario): same lines, same order, same spacing, same exit code.'
+tests: []

@@ -2,21 +2,42 @@ module: discovery_core
 target: rust
 entries:
   - promptLines:
+      - 1
+      - 65
+    kind: no-op
+    message: "No changes: agent reports existing discovery_core already satisfies whole prompt."
+    reasoning: Coding agent produced zero diff, claiming declared_crate, find_duplicate_module, module_paths_from, and crate layout all already match the prompt, with `cargo test -p discovery_core` passing 14 tests. So this compile realized no behavior change; the prompt body describes already-implemented state.
+  - promptLines:
+      - 33
+      - 36
+    kind: ambiguity
+    message: Prompt mixes field name `crate_name` with frontmatter key `crate` without stating the mapping.
+    reasoning: "Line 26 declares the struct field `crate_name: Option<String>`, but line 34 says 'no `crate` key' and line 35 uses `crate: shared`. The prompt never states explicitly that YAML key `crate` maps to field `crate_name`; it is inferred. If schemas_frontmatter actually keyed on `crate_name`, the described behavior would differ."
+    suggestion: "`declared_crate(raw: &str) -> Option<String>`: parse the frontmatter and return `frontmatter.crate_name` (populated from the YAML key `crate`). Return `None` on parse failure or when the key is absent."
+  - promptLines:
+      - 40
+      - 47
+    kind: ambiguity
+    message: Function named find_duplicate_module returns a full human error message, not a module name.
+    reasoning: Return type is `Option<String>` and the name suggests the duplicated module name, but the body says return the whole error sentence including the 'Copied a prompt? Rename the module in the copy.' hint. A caller wanting just the module name gets prose. Assumed the literal message string is the return value as written.
+    suggestion: Rename to `duplicate_module_error(files) -> Option<String>` and state it returns the formatted error message, not the module name.
+  - promptLines:
+      - 47
+      - 47
+    kind: assumption
+    message: Error string treated as byte-exact, single line, no trailing punctuation/newline variance.
+    reasoning: The message is given as an indented block; the prompt does not say whether leading indentation, a trailing newline, or exact spacing are part of the contract. Assumed the string is exactly the text with no surrounding whitespace, compared verbatim in tests.
+  - promptLines:
+      - 60
+      - 64
+    kind: ambiguity
+    message: Overwrite-on-duplicate rule is unobservable given the caller must reject duplicates first.
+    reasoning: Line 61-62 says duplicates were already rejected by find_duplicate_module before this call, yet lines 62-63 specify last-wins overwrite semantics for a case that cannot occur through the documented call path. Implemented as plain BTreeMap insert (natural last-wins), but the requirement is untestable through the sanctioned flow and reads as defensive leftover.
+    suggestion: "State it as an implementation detail: 'Duplicates are rejected upstream; if one reaches here, plain `BTreeMap::insert` last-wins applies. No extra handling.'"
+  - promptLines:
       - 14
       - 19
     kind: note
-    message: Root-manifest tension — new crate must be a workspace member yet prompt says touch nothing outside discovery_core/.
-    reasoning: Prompt says the root manifest is toolchain-owned, "leave it alone," and to touch nothing outside discovery_core/. But `cargo test` from the workspace root only picks up the new crate if it is declared as a member in that root manifest. Agent reported the member was already declared, so no edit was needed and the constraint held. If it had NOT been declared, the two instructions would directly conflict.
-    suggestion: Note that the root manifest already lists discovery_core/ as a member (or state who adds it); otherwise clarify whether the agent may edit the root manifest's members list despite "touch nothing outside discovery_core/".
-  - promptLines:
-      - 23
-      - 26
-    kind: assumption
-    message: Cargo.toml depends on schemas_frontmatter via path ../schemas_frontmatter.
-    reasoning: Prompt gives the relative path `../schemas_frontmatter` and says use its public API, but does not specify the dependency declaration form. Agent added a path dependency `../schemas_frontmatter` in discovery_core/Cargo.toml, matching the given layout.
-  - promptLines:
-      - 28
-      - 29
-    kind: note
-    message: No-module frontmatter treated as parse-fail, driving skip/None behavior.
-    reasoning: "\"Fails to parse\" is defined by schemas_frontmatter. Tests assume frontmatter lacking a `module` key fails to parse (so declared_crate returns None and such files are skipped). Behavior is inherited from the dependency, not decided here — flagged so the author knows correctness hinges on that crate's parse semantics."
+    message: Layout/workspace constraints are structural, not behavioral — nothing to verify beyond existing files.
+    reasoning: Lines 14-19 constrain file location and require `cargo test` from workspace root. The agent verified with `cargo test -p discovery_core` (package-scoped), not from the workspace root as the prompt asks. Workspace-root-wide passing was not demonstrated.
+    suggestion: Ensure `cargo test` (from the workspace root, all members) passes before finishing — report that exact command's result.

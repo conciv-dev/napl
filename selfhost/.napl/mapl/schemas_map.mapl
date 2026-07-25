@@ -2,14 +2,48 @@ module: schemas_map
 target: rust
 entries:
   - promptLines:
-      - 30
-      - 30
+      - 1
+      - 135
     kind: no-op
-    message: New sentence restates an already-satisfied ordered-map constraint; no source change needed.
-    reasoning: Line 30 tightens the prose ("Use that generated sibling crate's OrderedMap<V> for every ordered-map field below — do not reimplement an ordered map here, and do not depend on any hand-written crate") but describes exactly what the existing code already does. lib.rs imports schemas_ordered_map::OrderedMap and uses it for all three ordered-map fields (PromptRecord.targets, NaplMap.prompts, NaplMap.files); no local OrderedMap type exists; Cargo.toml depends only on serde, serde_json, and the generated sibling crate. A minimal correct realization is zero edits. Agent verified cargo test -p schemas_map green (15 passed).
+    message: No source changes — existing schemas_map crate already satisfies the whole prompt.
+    reasoning: The coding agent reported an empty prompt diff and produced NO CHANGES. It verified schemas_map/src/lib.rs already matches the spec (types, serde attrs, query and mutation helpers) and that `cargo test -p schemas_map` passes 15 tests. Nothing in the prompt was unimplemented, so no edit was needed. Note the agent ran a package-scoped test command (`cargo test -p schemas_map`) rather than `cargo test` from the workspace root as line 15 requires, so the workspace-wide gate was not directly demonstrated.
   - promptLines:
-      - 23
-      - 24
+      - 73
+      - 75
+    kind: ambiguity
+    message: "`Result<NaplMap, _>` leaves the error type unspecified."
+    reasoning: The prompt writes a literal `_` for the error type and then names two distinct failure kinds ("validation error" vs "deserialization error") without saying whether they are one type or two, whether the message "unsupported map version" must be exact and reachable via Display, or whether serde_json::Error is reused. Any implementation must invent an error representation; a caller matching on failure kind has no contract to rely on.
+    suggestion: "`parse_map(raw: &str) -> Result<NaplMap, ParseMapError>` where `ParseMapError` is a public enum with `Deserialize(serde_json::Error)` and `UnsupportedVersion(u32)`, the latter Displaying exactly `unsupported map version`."
+  - promptLines:
+      - 30
+      - 30
+    kind: ambiguity
+    message: '"do not depend on any hand-written crate" is unmotivated and unenforceable.'
+    reasoning: Provenance (generated vs hand-written) is not visible in Cargo.toml, so this constraint cannot be checked mechanically and reads like leaked pipeline instruction rather than a code requirement. Presumably it just means "path-depend on ../schemas_ordered_map, add no other ordered-map dependency" — but as written it could also be read as forbidding all third-party crates, which would contradict line 7's instruction to bring in serde.
+    suggestion: '"Depend on the sibling `schemas_ordered_map` crate via a path dependency (`../schemas_ordered_map`) for every ordered-map field below; add no other ordered-map dependency and do not reimplement one here."'
+  - promptLines:
+      - 54
+      - 55
+    kind: ambiguity
+    message: "`version: u32` defaults to 2 when absent, yet any value but 2 is rejected at parse."
+    reasoning: The field is a free `u32` with serde default 2, but `parse_map` rejects everything except 2, so the type admits states the parser forbids and the "default" branch is unreachable through parse_map. Unclear whether a future v3 is meant to be representable in memory, or whether the version should be validated at construction. Left as a plain field with the stated default.
+    suggestion: 'State explicitly: "`version: u32`, serde default 2. The in-memory type may hold any u32; only `parse_map` enforces `== 2`."'
+  - promptLines:
+      - 101
+      - 114
+    kind: ambiguity
+    message: Detach-then-rebuild ordering under `record_attribution` is underspecified for self-overlap.
+    reasoning: "The spec says detach prior files not in the new set, then rewrite the sub-record, then ensure FileRecords for the new files. It does not say what happens to a file that is retained but whose `target` or `hash` changed (overwrite in place vs. leave stale), nor whether an existing FileRecord's `target` is updated when the same path is re-attributed under a different target. Assumed: retained files get `target` and `hash` overwritten to the new input values, with `prompts` preserved and `input.rel` appended once if missing."
+    suggestion: 'Add: "For each new file, upsert its FileRecord: overwrite `target` and `hash` with the input values, preserve the existing `prompts` list, and append `input.rel` only if not already present."'
+  - promptLines:
+      - 91
+      - 95
+    kind: assumption
+    message: "`is_prompt_gen_stale` takes `Option<&PromptRecord>`, not the map — caller does the lookup."
+    reasoning: Unlike every other query helper, this one takes a record rather than `(map, rel)`, and the types of `target`/`prompt_hash`/`force` are unstated. Assumed `&str`, `&str`, `bool` and a free function that never touches the map, matching the stated signature literally.
+  - promptLines:
+      - 11
+      - 16
     kind: note
-    message: Correctness of the no-op depends on the sibling schemas_ordered_map crate existing as described.
-    reasoning: The prompt assumes ../schemas_ordered_map is already generated and exposes the OrderedMap<V> API. The agent relied on this existing sibling crate rather than verifying its generation in this compile. If that sibling is absent or its API drifts, the unchanged schemas_map would fail to build despite the reported green tests.
+    message: Workspace-root manifest is owned externally; new member crate must still be registered there.
+    reasoning: Line 12 says leave the root manifest alone, but a new member crate normally requires a `members` entry (or a glob) in the root `[workspace]`. The prompt implies the toolchain handles registration. Worth confirming that `cargo test` from the root actually includes `schemas_map` — the agent only ran the package-scoped variant.

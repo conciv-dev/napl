@@ -7,54 +7,45 @@ deps:
   - blame_render
 types:
   - name: BlameArgs
-    description: "Arguments of the `napl blame` command, borrowing the file path. Fields: `file` (optional generated file path, relative or absolute), `line` (optional 1-based line to restrict output to), `gen` (optional gen number to print a summary for instead of blaming a file), `verbose` (boolean; also show the prompt edit that caused each line)."
+    description: 'Arguments of the blame command. Fields: "file" (optional borrowed string, the generated file path, relative or absolute), "line" (optional 1-based line number restricting output to a single line), "gen" (optional integer gen number; when present a single gen summary is printed instead of blaming a file), "verbose" (boolean; when set, also show the prompt edit that caused each line). Carries a lifetime for the borrowed file path.'
 functions:
   - name: run
-    signature: "run(root: Path, args: BlameArgs) -> Result<int32, String>"
-    behavior: "I/O shell for `napl blame`; prints every user-facing line to standard output and returns an exit code. Order is fixed: (1) resolve project paths from `root`, read the journal at `journal_path`; on failure return Err with the journal reader's error string unchanged; print each skip-warning on its own line, in order. (2) If there are no journal entries, print \"napl blame: no gen journal found — run `napl gen` to start recording line history.\" and return Ok(1). (3) If `gen` is present, render that gen's summary, print its text on its own line, and return Ok of the render's exit code. (4) If `file` is absent, print \"napl blame: provide a generated file path, or --gen <n>.\" and return Ok(1). (5) Normalize `file`: treat an absolute path as is, otherwise join onto `root`, then render relative to `root` in posix form. Compute the file history for that relative path; if empty, print \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\" and return Ok(1). (6) Join `root` with the relative path; if the result does not exist on disk, print \"napl blame: file not found on disk: {rel_path}\" and return Ok(1). (7) Read the file's contents; on failure return Err with the I/O error's display string, unprefixed and unwrapped. Blame the content against the history. (8) Select rows: when `line` is present keep only blamed lines whose line number equals it, else keep all. When `line` is present and nothing was selected, print \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\" where count is the total blamed line count, and return Ok(1). (9) For each selected row in order print its rendered blame row on its own line; when `verbose` and this row's gen has not been explained yet, mark the gen explained and print \"    why (gen #{gen}): {why_line}\" (four leading spaces), where why_line is rendered from the prompt_diff of the history record with that gen, or the empty string when no such record exists. (10) Return Ok(0). Output must match the hand-written command byte for byte: same lines, same order, same exit codes. Only journal-read and file-read failures produce Err; all diagnostics are printed."
+    signature: "run(root: Path, args: BlameArgs) -> Result<int, String>"
+    behavior: "Runs `napl blame` against the project rooted at \"root\", printing every output line to standard output and returning an exit code. Order is fixed: (1) resolve paths from \"root\", read the journal at journal_path; on failure return Err with the journal reader's error string unchanged; print each skip-warning on its own line in order. (2) If there are no journal entries, print \"napl blame: no gen journal found — run `napl gen` to start recording line history.\" and return Ok(1). (3) If args.gen is present, render that gen's summary, print its text on its own line, and return Ok of its exit_code. (4) If args.file is absent, print \"napl blame: provide a generated file path, or --gen <n>.\" and return Ok(1). (5) Normalize the file argument: build a path from the string, use it as is when absolute, otherwise join it onto \"root\", then render it relative to \"root\" in posix form; compute the file history for that relative path; if empty, print \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\" and return Ok(1). (6) Join \"root\" with the relative path; if that path does not exist, print \"napl blame: file not found on disk: {rel_path}\" and return Ok(1). (7) Read the file contents; on I/O failure return Err with the error's display string, no prefix or wrapping. Blame the content against the history. (8) Select rows: when args.line is present keep only blamed lines whose line equals it, otherwise keep all; if args.line is present and the selection is empty, print \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\" with the total blamed line count and return Ok(1). (9) Print each selected row's formatted blame row on its own line, in order; when args.verbose is set and the row's gen has not been explained yet, mark it explained and print \"    why (gen #{gen}): {why_line}\" (four leading spaces) where why_line is rendered from the prompt_diff of the history record with that gen, or from the empty string when no such record exists. (10) Return Ok(0). All user-facing \"napl blame:\" diagnostics are printed, never returned as errors; only journal-read and file-read failures return Err."
 tests:
   - name: an_empty_journal_reports_no_history_and_exits_one
-    given: A root with no journal, blaming a generated file path.
-    expect: 'Exit code 1 and exactly one line: "napl blame: no gen journal found — run `napl gen` to start recording line history."'
+    given: A root with no journal file, blaming the generated file path.
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: no gen journal found — run `napl gen` to start recording line history."'
   - name: skip_warnings_print_before_the_empty_journal_notice
-    given: A journal file whose only line is invalid JSON ("not json").
-    expect: 'Exit code 1 and two lines: the skip-warning "journal: skipping corrupt line 1 (invalid JSON)" first, then the "napl blame: no gen journal found" notice.'
+    given: A root whose journal file contains a single non-JSON line, blaming the generated file path.
+    expect: 'Exit code 1 and two printed lines: first "journal: skipping corrupt line 1 (invalid JSON)", then a line starting with "napl blame: no gen journal found".'
   - name: a_gen_summary_is_rendered_and_carries_its_exit_code
-    given: A root with two gens of ".napl/src/rust/demo/src/lib.rs" (gen 1 full, gen 2 incremental), and args with gen = 2 and no file.
-    expect: 'Exit code 0 and one line beginning "gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental".'
+    given: A root with two gens of the generated file, args with file absent and gen = 2.
+    expect: 'Exit code 0 and exactly one printed line starting with "gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental".'
   - name: an_unknown_gen_reports_and_exits_one
-    given: The same two-gen root, with gen = 9.
-    expect: 'Exit code 1 and exactly one line: "napl blame: no journal entry for gen #9".'
+    given: A root with two gens, args with gen = 9.
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: no journal entry for gen #9".'
   - name: a_missing_file_argument_reports_the_usage_line
-    given: The two-gen root, with no file and no gen.
-    expect: 'Exit code 1 and exactly one line: "napl blame: provide a generated file path, or --gen <n>."'
+    given: A root with two gens, args with file absent and gen absent.
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: provide a generated file path, or --gen <n>."'
   - name: a_file_without_history_reports_and_exits_one
-    given: The two-gen root, blaming "src/other.rs" which has no journal history.
-    expect: 'Exit code 1 and exactly one line: "napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?"'
+    given: A root with two gens of ".napl/src/rust/demo/src/lib.rs", blaming "src/other.rs".
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?"'
   - name: an_absolute_file_argument_normalizes_to_the_relative_path
-    given: The two-gen root, with the file argument given as the absolute path of root joined with the generated file.
-    expect: Exit code 0 and three output lines (one per blamed line).
+    given: A root with two gens and the second version on disk, blaming the absolute path formed by joining root with the relative generated path.
+    expect: Exit code 0 and three printed lines (one per blamed line of the three-line file).
   - name: a_journaled_file_missing_from_disk_reports_and_exits_one
-    given: A root whose journal records one gen for the generated file, but the file was never written to disk.
-    expect: 'Exit code 1 and exactly one line: "napl blame: file not found on disk: .napl/src/rust/demo/src/lib.rs".'
+    given: A root whose journal records one gen of the generated file, but the file is not written to disk.
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: file not found on disk: .napl/src/rust/demo/src/lib.rs".'
   - name: every_line_is_blamed_to_the_gen_that_last_wrote_it
-    given: 'The two-gen root: gen 1 wrote "alpha\nbeta\n", gen 2 wrote "alpha\ngamma\ndelta\n", and the second version is on disk.'
-    expect: 'Exit code 0 and the lines:
-  "gen #1  2024-01-01T00:00:00Z  demo  alpha"
-  "gen #2  2024-01-02T00:00:00Z  demo  gamma"
-  "gen #2  2024-01-02T00:00:00Z  demo  delta"'
+    given: A root where gen 1 wrote "alpha\nbeta\n" and gen 2 wrote "alpha\ngamma\ndelta\n", with the gen-2 content on disk; blaming the file with no line filter and verbose off.
+    expect: 'Exit code 0 and printed lines: "gen #1  2024-01-01T00:00:00Z  demo  alpha", "gen #2  2024-01-02T00:00:00Z  demo  gamma", "gen #2  2024-01-02T00:00:00Z  demo  delta".'
   - name: a_line_filter_keeps_only_that_row
-    given: The two-gen root, blaming the file with line = 2.
-    expect: 'Exit code 0 and exactly one line: "gen #2  2024-01-02T00:00:00Z  demo  gamma".'
+    given: The same two-gen root, blaming the file with line = 2.
+    expect: 'Exit code 0 and exactly one printed line: "gen #2  2024-01-02T00:00:00Z  demo  gamma".'
   - name: an_out_of_range_line_reports_the_total_count_and_exits_one
-    given: The two-gen root (3 blamed lines), blaming the file with line = 99.
-    expect: 'Exit code 1 and exactly one line: "napl blame: line 99 is out of range for .napl/src/rust/demo/src/lib.rs (3 line(s))."'
+    given: The same two-gen root (3 blamed lines), blaming the file with line = 99.
+    expect: 'Exit code 1 and exactly one printed line: "napl blame: line 99 is out of range for .napl/src/rust/demo/src/lib.rs (3 line(s))."'
   - name: verbose_explains_each_gen_once_in_first_appearance_order
-    given: The two-gen root, blaming the file with verbose set; gen 1 has an empty prompt diff, gen 2's prompt diff adds "say gamma" and "say delta".
-    expect: 'Exit code 0 and the lines, in order:
-  "gen #1  2024-01-01T00:00:00Z  demo  alpha"
-  "    why (gen #1): initial generation"
-  "gen #2  2024-01-02T00:00:00Z  demo  gamma"
-  "    why (gen #2): say gamma"
-  "gen #2  2024-01-02T00:00:00Z  demo  delta"
-Each gen is explained only on its first appearance.'
+    given: The same two-gen root, blaming the file with verbose set and no line filter; gen 1 has an empty prompt diff and gen 2's prompt diff is "@@ -1,1 +1,2 @@\n+say gamma\n+say delta".
+    expect: 'Exit code 0 and printed lines: "gen #1  2024-01-01T00:00:00Z  demo  alpha", "    why (gen #1): initial generation", "gen #2  2024-01-02T00:00:00Z  demo  gamma", "    why (gen #2): say gamma", "gen #2  2024-01-02T00:00:00Z  demo  delta" — each gen explained only on its first appearance.'

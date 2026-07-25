@@ -2,14 +2,57 @@ module: blame
 target: rust
 entries:
   - promptLines:
-      - 35
-      - 35
+      - 1
+      - 94
     kind: no-op
-    message: New negative constraint already satisfied by existing code; nothing to change.
-    reasoning: 'Line 35 adds a constraint — use the generated text_diff sibling crate for all hunk parsing, line splitting, and diffing, and depend on no hand-written crate. Existing blame/Cargo.toml depends only on text_diff = { path = "../text_diff" }, and blame/src/lib.rs already imports parse_hunks/to_lines/HunkKind from text_diff and uses text_diff::unified_diff in tests. No hunk-parsing, line-splitting, or diff logic is reimplemented in the module. Constraint is a fixpoint; editing anything would only violate minimal-edit discipline. cargo test -p blame: 16 passed.'
+    message: Prompt diff empty; module already implemented, so no source changes produced.
+    reasoning: Agent reported the prompt body was unchanged from the prior compile and that blame/src/lib.rs plus blame/Cargo.toml already implement every named item (apply_patch_to_blame, blame_file, blame_line_at, first_prompt_diff_line, BlameSourceEntry, BlameLine). Verification was `cargo test -p blame` — 16 passed, 0 failed. Nothing in the prompt requested new behavior, so no edits were made.
   - promptLines:
-      - 35
-      - 35
+      - 14
+      - 15
     kind: note
-    message: Constraint is verifiable but not enforced by any test — regression could slip.
-    reasoning: The "do not reimplement / do not depend on any hand-written crate" rule is a structural constraint with no automated check. Current code complies, but nothing prevents a future regeneration from adding a hand-written dependency or inlining diff logic. Worth surfacing that compliance rests on review, not on a test gate.
+    message: Verification ran `cargo test -p blame`, not `cargo test` from workspace root.
+    reasoning: The prompt requires `cargo test` to pass from the workspace root before finishing. The agent only reported a package-scoped run, so sibling crates (notably text_diff) were not re-verified in this compile. Likely fine for a no-op, but the stated gate was not literally executed.
+    suggestion: Ensure `cargo test` (whole workspace, run from the workspace root) passes before finishing — a package-scoped run is not sufficient.
+  - promptLines:
+      - 41
+      - 44
+    kind: ambiguity
+    message: "`prompt_diff` field on BlameSourceEntry is never consumed by any described function."
+    reasoning: BlameSourceEntry carries `prompt_diff`, but blame_file/blame_line_at only use gen/timestamp/module/patch, and first_prompt_diff_line takes a bare `&str` rather than an entry. The field is dead weight in the described API; unclear whether a helper was intended to pull prompt_diff off an entry.
+    suggestion: State explicitly that `prompt_diff` is carried for callers only and is not read by this module, or add the function that consumes it.
+  - promptLines:
+      - 58
+      - 61
+    kind: ambiguity
+    message: '"saturating at 0" attaches to `hunk.old_start - 1` without saying what saturates.'
+    reasoning: old_start is usize and 1-based, so old_start - 1 underflows only if old_start is 0 (a malformed hunk). The parenthetical implies saturating_sub, but does not say whether old_start < old_idx (a hunk that starts before the cursor, e.g. overlapping or out-of-order hunks) is possible or how to handle it. Assumed saturating_sub on the subtraction and that the copy loop simply does not run when the cursor is already past the hunk start.
+    suggestion: Copy while `old_idx < hunk.old_start.saturating_sub(1)` and `old_idx < blame.len()`; if the cursor is already at or past the hunk start, copy nothing.
+  - promptLines:
+      - 62
+      - 65
+    kind: ambiguity
+    message: Context line past end of old vector pushes `gen` — malformed-patch fallback, not stated as such.
+    reasoning: A context line should always have a corresponding old line; pushing `gen` when `old_idx` is past the end is a defensive fallback for inconsistent patches. The prompt states the behavior but not the intent, so it reads as surprising. Implemented literally.
+    suggestion: …pushes `blame[old_idx]`, or `gen` as a fallback when the patch is inconsistent and `old_idx` is past the end of `blame`.
+  - promptLines:
+      - 75
+      - 78
+    kind: ambiguity
+    message: Fallback gen may not exist in the lookup map, and `blame[index]` may name an unknown gen.
+    reasoning: Lines 78-80 say to look up the entry for the chosen gen and use empty strings if none. That case is reachable both via the fallback `0` on empty history and via any blame gen not in the map. Assumed the resulting BlameLine keeps the numeric gen while timestamp and module are empty strings.
+    suggestion: Note explicitly that the gen is always reported even when no matching entry exists, in which case `timestamp` and `module` are empty strings.
+  - promptLines:
+      - 87
+      - 93
+    kind: ambiguity
+    message: '"everything after the first character" is unsafe on a 1-char or empty diff line.'
+    reasoning: A bare empty line, or a line consisting only of a marker, has nothing after the first character; byte-slicing also breaks on multi-byte first characters. Assumed a char-boundary-safe skip of one character yielding an empty string, which is then skipped by the empty-text rule.
+    suggestion: Take the text as everything after the first character (empty if the line has 0 or 1 characters), trimmed, skipping char boundaries safely; skip lines whose trimmed text is empty.
+  - promptLines:
+      - 88
+      - 89
+    kind: ambiguity
+    message: '"skip header lines themselves" — unclear whether only `@@` lines or all `---`/`+++`/`diff` headers.'
+    reasoning: "Since everything before the first `@@` is already ignored, `---`/`+++` file headers preceding it are excluded anyway; the only remaining reading is that each `@@` line encountered is skipped. Assumed: skip every line starting with `@@`, including later hunk headers."
+    suggestion: Ignore all lines before the first line starting with `@@`, and skip every `@@` line encountered thereafter.

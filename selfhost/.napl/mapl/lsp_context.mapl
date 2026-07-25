@@ -2,47 +2,47 @@ module: lsp_context
 target: rust
 entries:
   - promptLines:
-      - 94
-      - 98
-    kind: note
-    message: Only the timestamp-prefix rule and its test changed; rest of module already matched prompt.
-    reasoning: "Agent reported two edits: switching the date extraction to a checked byte-prefix (`timestamp.get(..10)` with fallback to whole timestamp) and adding a multibyte-boundary test. All other requirements were already satisfied by existing code, so the diff is narrow by design."
-  - promptLines:
-      - 95
-      - 98
-    kind: ambiguity
-    message: '"first ten bytes" plus "never panics" is a workaround-shaped spec, not a stated intent.'
-    reasoning: The prompt prescribes an implementation (checked byte-prefix of length ten, fall back on invalid boundary) rather than the meaning (the ISO date part of the timestamp). A caller reading only the contract cannot tell whether a timestamp like `2026-07-2\u{00E9}5` should surface whole or be rejected; the code now emits the entire timestamp inside the label, which reads oddly to a user. Implemented literally as written.
-    suggestion: The date is the timestamp's leading `YYYY-MM-DD` portion when the timestamp starts with ten ASCII date characters; otherwise the whole timestamp is used unchanged. Never panic on arbitrary timestamp bytes.
+      - 1
+      - 135
+    kind: no-op
+    message: No changes — agent reports existing lsp_context crate already satisfies whole prompt body.
+    reasoning: The prompt diff was empty and the agent found the module already implements all three structs, all six public functions, the comment ban, and the declared dependencies. It verified with `cargo test` from the workspace root (124 test targets ok, lsp_context 16/16) and made no edits. Nothing in the prompt could not be acted upon; the source was simply already in the compiled state.
   - promptLines:
       - 101
       - 105
     kind: ambiguity
-    message: "`MIDDLEDOT` placeholder token defined inline in the format string is unusual."
-    reasoning: Line 101 embeds a literal all-caps placeholder into what is otherwise an exact output string, then defines it on lines 102-103. Read fast, `MIDDLEDOT` could be mistaken for literal output text. Interpreted as " \u{00B7} " per the definition and the worked example on line 105.
-    suggestion: "Return exactly `caused by gen #{gen} · {date} · {edit}`, where each separator is space, U+00B7 MIDDLE DOT, space."
+    message: '`MIDDLEDOT` is a literal placeholder token inside a format string that is otherwise "exact".'
+    reasoning: 'Line 101 demands the label be returned "exactly" as `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`, but MIDDLEDOT is not a field like {gen}/{date}/{edit} — it is an unquoted all-caps word that must be substituted per line 102-103 with space + U+00B7 + space. A reader taking "exactly" at face value would emit the literal string MIDDLEDOT. The worked example on lines 104-105 disambiguates, but the placeholder convention itself is inconsistent with the braced fields around it.'
+    suggestion: "Return exactly `caused by gen #{gen} · {date} · {edit}` (the separator is space, U+00B7 MIDDLE DOT, space), where `{gen}` is the entry's gen number."
+  - promptLines:
+      - 94
+      - 98
+    kind: ambiguity
+    message: Date rule is stated twice — as a boundary condition and as a checked-prefix recipe — without saying which governs.
+    reasoning: Lines 94-96 describe the date as "the first ten bytes ... when byte offset ten falls on a valid character boundary, otherwise the entire timestamp", then lines 96-98 restate it as "take a checked byte-prefix of length ten and fall back to the whole timestamp". These agree for a Rust `get(..10)`, but the duplication plus the extra justification clause ("so this never panics, whatever bytes the timestamp holds") reads like leftover editing rather than a single requirement. A timestamp shorter than ten bytes is also unaddressed by the first phrasing — `get(..10)` returns None there, so the whole timestamp is used, which the second phrasing covers only by accident.
+    suggestion: The date is the timestamp's first ten bytes via a checked byte-prefix (`get(..10)`), falling back to the whole timestamp when that prefix is absent — i.e. when the timestamp is shorter than ten bytes or offset ten is not a character boundary.
+  - promptLines:
+      - 128
+      - 129
+    kind: ambiguity
+    message: '"where the workspace convention earns a note" gives no test for when a doc-comment is warranted.'
+    reasoning: The sentence permits `///` doc-comments on public items only "where the workspace convention earns a note", but names no convention and no criterion for earning one. Combined with the absolute bans that follow, it is unclear whether doc-comments are expected on every public item, on some, or on none. Since no changes were made, the existing crate's doc-comment density was accepted as-is.
+    suggestion: "Documentation appears only as `///` doc-comments on public items. Put a `///` on every public item (or: on no item — pick one) and nowhere else."
+  - promptLines:
+      - 17
+      - 18
+    kind: note
+    message: "Verification gate passed: `cargo test` green at workspace root."
+    reasoning: The prompt requires `cargo test` to pass from the workspace root before finishing. The agent ran it and reported 124 test targets ok with 0 failures, plus 16/16 in lsp_context specifically. The gate was satisfied against unmodified source.
   - promptLines:
       - 119
       - 122
-    kind: ambiguity
-    message: Test-path rule keys on the last `.test.` occurrence but says nothing about path separators.
-    reasoning: '"the portion after the last occurrence of `.test.`" is evaluated over the whole path, so `a.test.ts/b` (a directory named `a.test.ts`) has post-marker portion `ts/b`, which contains `/` and is therefore classified implementation. Implemented literally over the full lowercased path with no basename extraction; that is likely intended but was never stated.'
-    suggestion: "Add: the rule applies to the full path string, not just the basename; a post-`.test.` portion containing a path separator is not a test file."
+    kind: note
+    message: Test-file rule makes `foo.test.` (trailing empty) and `a.test.ts.bak` implementation files.
+    reasoning: The rule keys off the portion after the LAST `.test.` being non-empty and all-ASCII-alphabetic. Worth surfacing that this classifies `x.test.ts.bak` as implementation (post-segment `ts.bak` contains a dot, not alphabetic) and `x.test.` as implementation (empty). The prompt states these outcomes explicitly for the empty and digit cases, so they appear intentional, but the dot case is only implied.
   - promptLines:
       - 20
       - 23
     kind: assumption
-    message: Assumed `proposed` feature and pinned sibling crates already exist in the workspace lockfile.
-    reasoning: The prompt permits adding `tower-lsp-server` 0.23 with `proposed` and no other external dependency. Sibling crates (`blame`, `body_lines`, `lsp_convert`, `reverse`, `schemas_frontmatter`, `schemas_map`, `schemas_line_range`) were taken as declared workspace members; `schemas_line_range` is used in tests but is not named in the sibling list on lines 29-34.
-  - promptLines:
-      - 62
-      - 65
-    kind: assumption
-    message: Module read as `parsed.frontmatter.module`; `None` on any parse error via `.ok()?`.
-    reasoning: The prompt says "take the module from the successful parse" without naming the accessor. Resolved against the frontmatter sibling's real API as the nested `frontmatter.module` field, with `Result::ok()?` collapsing every parse failure to `None` as specified.
-  - promptLines:
-      - 128
-      - 134
-    kind: note
-    message: Comment ban is satisfied, but doc-comments on private helper `is_test_path` were omitted.
-    reasoning: Line 128 restricts documentation to `///` on public items. `is_test_path` is private and therefore carries no doc-comment; the file contains no `//`, `/* */`, or `//!` anywhere including tests.
+    message: Assumed `tower-lsp-server` 0.23 + `proposed` and the sibling crates are already wired in Cargo.toml.
+    reasoning: The prompt permits exactly one external dependency, at a pinned version with a specific feature, and forbids any other. With no changes made, the existing `lsp_context/Cargo.toml` was taken to already declare that dependency and feature and nothing extra beyond the declared siblings; the agent asserted deps match but did not enumerate them line by line in its report.

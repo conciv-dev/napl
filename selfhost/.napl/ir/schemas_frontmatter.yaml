@@ -2,114 +2,60 @@ module: schemas_frontmatter
 deps: []
 types:
   - name: PromptTest
-    description: "A single behavioral test case parsed from frontmatter. Supports equality comparison and deserialization. Fields: name (string); given (free-form YAML value, defaults to an empty mapping when omitted); expect (free-form YAML value, defaults to an empty mapping when omitted). After validation both given and expect are guaranteed to be YAML mappings.\n"
+    description: 'A behavioral test case declared in frontmatter. Fields: "name" (string), "given" (free-form YAML value, defaults to an empty mapping when omitted), "expect" (free-form YAML value, defaults to an empty mapping when omitted). Deserializable from YAML and comparable for equality.'
   - name: Frontmatter
-    description: "The validated YAML frontmatter block. Supports equality comparison and deserialization. Fields: module (non-empty string, required); deps (list of strings, defaults to empty); targets (list of strings, defaults to empty); tests (list of PromptTest, defaults to empty); crate_name (optional string, defaults to none, deserialized from the on-disk YAML key `crate` since `crate` is a reserved identifier).\n"
+    description: 'The validated frontmatter block. Fields: "module" (string, required), "deps" (list of strings, defaults to empty), "targets" (list of strings, defaults to empty), "tests" (list of PromptTest, defaults to empty), "crate_name" (optional string, read from the on-disk YAML key "crate", defaults to absent). Deserializable from YAML and comparable for equality.'
   - name: ParsedPrompt
-    description: "The result of parsing a prompt file. Supports equality comparison. Fields: frontmatter (a Frontmatter); body (the cleaned prose body string that follows the closing delimiter).\n"
+    description: 'Result of parsing a prompt file. Fields: "frontmatter" (Frontmatter) and "body" (string, the cleaned prose body). Comparable for equality.'
   - name: FrontmatterError
-    description: "The error value returned when parsing fails. Distinguishes: a missing or unclosed frontmatter block; invalid YAML that fails to parse or deserialize (including a missing module key); an empty module value; and a test whose given or expect field is not a mapping (carrying the offending test name and field name). Rendered as a human-readable message; never raised as a panic.\n"
+    description: 'Error value returned when parsing fails. Variants: missing or malformed frontmatter delimiters; invalid frontmatter YAML (including a missing "module" key); empty module value; a test whose "given" or "expect" field is not a YAML mapping (carries the test name and offending field name). Has a human-readable message and behaves as a standard error type.'
 functions:
   - name: parse_frontmatter
     signature: "parse_frontmatter(raw: string) -> Result<ParsedPrompt, FrontmatterError>"
-    behavior: "Precondition: raw is the full text of a prompt file. Splits the file into a YAML frontmatter block and a body. The opening delimiter is a literal `---` followed by a line ending (\\n or \\r\\n) at the very start of the file; the closing delimiter is the next line that is exactly `---`. Text between the delimiters is the YAML; text after the closing delimiter and its one consumed trailing line ending is the raw body. An absent opening delimiter or a missing closing `---` line returns an error. A completely empty or null YAML block is treated as an empty mapping. The mapping is deserialized into a Frontmatter applying all field defaults. Postconditions on success: module is a non-empty string (a missing module key or module set to \"\" is an error); every test's given and expect are YAML mappings (any other YAML type is an error); and the body has a single leading blank line removed — if the body begins with whitespace running up to and including a newline, everything up to and including that newline is dropped, otherwise the body is left unchanged. Returns a ParsedPrompt or a FrontmatterError; never panics.\n"
+    behavior: "Precondition: none; any input string is accepted and failure is reported as a returned error value, never a panic. Splits the raw text on a leading \"---\" delimiter line (terminated by \"\\n\" or \"\\r\\n\") at the very start and the next line that is exactly \"---\"; the text between is YAML, the text after the closing delimiter and its one consumed line ending is the raw body. Postconditions on success: the YAML is parsed (an empty or null block is treated as an empty mapping) and deserialized into a Frontmatter with the documented defaults; \"module\" is a non-empty string; every test's \"given\" and \"expect\" is a YAML mapping; the returned body has a single leading blank line removed (if the body starts with whitespace running up to and including a newline, everything through that newline is dropped; otherwise the body is unchanged). Errors: missing opening delimiter, missing closing \"---\" line, invalid YAML, missing \"module\" key, empty \"module\" string, or a non-mapping \"given\"/\"expect\"."
 tests:
   - name: parses full frontmatter with test case
-    given:
-      raw: "---\nmodule: auth/session\ndeps: [auth/tokens]\ntargets: [typescript]\ntests:\n  - name: expired token rejected\n    given: { token: expired }\n    expect: { error: SESSION_EXPIRED }\n---\nManage user sessions. Sessions expire after 30 minutes.\n"
-    expect:
-      module: auth/session
-      deps:
-        - auth/tokens
-      targets:
-        - typescript
-      tests_len: 1
-      test_name: expired token rejected
-      test_given:
-        token: expired
-      test_expect:
-        error: SESSION_EXPIRED
-      body_starts_with: Manage user sessions.
+    given: 'raw = "---\nmodule: auth/session\ndeps: [auth/tokens]\ntargets: [typescript]\ntests:\n  - name: expired token rejected\n    given: { token: expired }\n    expect: { error: SESSION_EXPIRED }\n---\nManage user sessions. Sessions expire after 30 minutes."'
+    expect: module is "auth/session", deps is ["auth/tokens"], targets is ["typescript"], exactly one test named "expired token rejected" whose given maps "token" to "expired" and whose expect maps "error" to "SESSION_EXPIRED", and the body starts with "Manage user sessions."
   - name: parses minimal frontmatter with defaults
-    given:
-      raw: "---\nmodule: solo\n---\nBody here.\n"
-    expect:
-      module: solo
-      deps: []
-      targets: []
-      tests: []
-      crate_name: null
-      body: "Body here.\n"
+    given: 'raw = "---\nmodule: solo\n---\nBody here.\n"'
+    expect: module is "solo"; deps, targets and tests are all empty; crate_name is absent; body is exactly "Body here.\n"
   - name: parses crate key into crate_name
-    given:
-      raw: "---\nmodule: alpha\ncrate: shared\n---\nBody.\n"
-    expect:
-      module: alpha
-      crate_name: shared
+    given: 'raw = "---\nmodule: alpha\ncrate: shared\n---\nBody.\n"'
+    expect: module is "alpha" and crate_name is present with value "shared"
   - name: crate_name defaults to none when absent
-    given:
-      raw: "---\nmodule: solo\n---\nBody here.\n"
-    expect:
-      crate_name: null
+    given: 'raw = "---\nmodule: solo\n---\nBody here.\n"'
+    expect: crate_name is absent
   - name: test given and expect default to empty mapping
-    given:
-      raw: "---\nmodule: m\ntests:\n  - name: bare test\n---\nBody\n"
-    expect:
-      test_given: {}
-      test_expect: {}
+    given: 'raw = "---\nmodule: m\ntests:\n  - name: bare test\n---\nBody\n"'
+    expect: the single test's given and expect are each an empty YAML mapping, not null
   - name: rejects missing frontmatter entirely
-    given:
-      raw: no frontmatter here
-    expect:
-      error: MissingFrontmatter
+    given: raw = "no frontmatter here"
+    expect: an error indicating a missing frontmatter block
   - name: rejects missing module key
-    given:
-      raw: "---\ndeps: []\n---\nbody"
-    expect:
-      error: InvalidYaml
+    given: 'raw = "---\ndeps: []\n---\nbody"'
+    expect: an error indicating the frontmatter YAML could not be deserialized (no "module" key)
   - name: rejects empty module value
-    given:
-      raw: '---
-module: ""
----
-body'
-    expect:
-      error: EmptyModule
+    given: 'raw = "---\nmodule: \"\"\n---\nbody"'
+    expect: an error indicating the module value is empty
   - name: rejects missing closing delimiter
-    given:
-      raw: "---\nmodule: m\nno closing delimiter here\n"
-    expect:
-      error: MissingFrontmatter
+    given: 'raw = "---\nmodule: m\nno closing delimiter here\n"'
+    expect: an error indicating a missing frontmatter block
   - name: rejects non-mapping given
-    given:
-      raw: "---\nmodule: m\ntests:\n  - name: t\n    given: [1, 2]\n---\nbody"
-    expect:
-      error: InvalidTestField
-      field: given
+    given: 'raw = "---\nmodule: m\ntests:\n  - name: t\n    given: [1, 2]\n---\nbody"'
+    expect: an error identifying the invalid test field "given"
   - name: rejects non-mapping expect
-    given:
-      raw: "---\nmodule: m\ntests:\n  - name: t\n    expect: 5\n---\nbody"
-    expect:
-      error: InvalidTestField
-      field: expect
+    given: 'raw = "---\nmodule: m\ntests:\n  - name: t\n    expect: 5\n---\nbody"'
+    expect: an error identifying the invalid test field "expect"
   - name: strips single leading blank line from body
-    given:
-      raw: "---\nmodule: m\n---\n\nActual body.\n"
-    expect:
-      body: "Actual body.\n"
+    given: 'raw = "---\nmodule: m\n---\n\nActual body.\n"'
+    expect: body is exactly "Actual body.\n"
   - name: does not strip body without leading blank line
-    given:
-      raw: "---\nmodule: m\n---\nFirst line.\nSecond line.\n"
-    expect:
-      body: "First line.\nSecond line.\n"
-  - name: handles crlf line endings
-    given:
-      raw: "---\r\nmodule: m\r\n---\r\nBody.\r\n"
-    expect:
-      module: m
-      body: "Body.\r\n"
+    given: 'raw = "---\nmodule: m\n---\nFirst line.\nSecond line.\n"'
+    expect: body is exactly "First line.\nSecond line.\n"
+  - name: handles CRLF line endings
+    given: 'raw = "---\r\nmodule: m\r\n---\r\nBody.\r\n"'
+    expect: module is "m" and body is exactly "Body.\r\n"
   - name: empty yaml block treated as empty mapping still requires module
-    given:
-      raw: "---\n---\nbody"
-    expect:
-      error: InvalidYaml
+    given: raw = "---\n---\nbody"
+    expect: an error indicating the frontmatter YAML could not be deserialized (no "module" key)

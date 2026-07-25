@@ -2,15 +2,40 @@ module: schemas_journal
 target: rust
 entries:
   - promptLines:
-      - 18
-      - 28
+      - 1
+      - 112
     kind: no-op
-    message: Reworded "Builds on two modules" section is prose-only; existing code already satisfies it.
-    reasoning: "Changes were \"NO CHANGES\". The prompt diff condensed the sibling-crate instruction from \"Add a path dependency on each in your Cargo.toml … use their public API, do not reimplement, no hand-written crate\" to \"Use each generated sibling crate's public API — do not reimplement its types or logic here, and do not depend on any hand-written crate.\" Both demand the same behavior: consume text_diff and blame via public API, no reimplementation, no hand-written-crate dep. Existing Cargo.toml already carries path deps on ../text_diff and ../blame plus serde/serde_json, and lib.rs uses text_diff::unified_diff and blame::BlameSourceEntry. Requirement already met, nothing to edit. Tests pass 14/14.\n"
+    message: No changes — existing schemas_journal crate already satisfies every clause of the prompt.
+    reasoning: The agent reports the prompt diff was empty and verified the existing `schemas_journal/src/lib.rs` clause by clause (types + serde renames, `JournalMode::Move`, `#[serde(default)]` on `files`, `file_patch` delegation, two-phase parse with byte-exact `(invalid JSON)` warning, validation rules, `next_gen_number`, `file_history`). `cargo test` passed from the workspace root. Nothing was left to implement, so zero edits were made.
   - promptLines:
-      - 20
-      - 20
+      - 40
+      - 45
+    kind: ambiguity
+    message: "`an enum (`Copy` as well)` is oddly phrased — parenthetical trait requirement reads like an accidental insertion."
+    reasoning: '`Copy` here means "also derive `std::marker::Copy`", but it sits inside a sentence about variants and is easy to misread as a variant named `Copy` (especially next to `Move`, which IS a variant). A reader could plausibly implement `JournalMode::Copy`. Existing code derives `Copy` and has no `Copy` variant, matching the intended reading.'
+    suggestion: "`JournalMode`: an enum with variants `Full`, `Incremental`, `Reconcile`, `Move`, serialized in lowercase (`full`, `incremental`, `reconcile`, `move`). Additionally derive `Copy`."
+  - promptLines:
+      - 85
+      - 88
+    kind: ambiguity
+    message: '`{reason}` text left unpinned — "the deserialize/validation message" names no concrete strings for the four validation rejections.'
+    reasoning: The prompt explicitly pins the `(invalid JSON)` bytes but says only the prefix and parentheses are fixed for the other branch. For serde failures the reason is naturally the serde error string, but for the four validation rejections (gen < 1, empty module/target/file path) there is no source message at all — the wording gives no guidance on what to put there. Any implementer must invent those strings, and downstream tests pinning them would be brittle. Existing code already chose some wording; it was not re-specified or verified against a spec.
+    suggestion: "…followed by the failure reason in parentheses. For deserialize failures use the serde error message verbatim. For validation failures use exactly: `gen must be >= 1`, `module is empty`, `target is empty`, `file path is empty`."
+  - promptLines:
+      - 96
+      - 99
+    kind: ambiguity
+    message: Validation rejects on the first failing rule only, or reports all failures? Unspecified.
+    reasoning: The list of four rejection conditions is joined by "or", implying any one triggers rejection, but the prompt never says whether the warning reason names the first violated rule or aggregates all of them. Since exactly one warning line is emitted per skipped line, this affects the `{reason}` text. Assumed first-failure-wins short-circuit ordering as written (gen, module, target, then file paths).
+  - promptLines:
+      - 66
+      - 67
     kind: note
-    message: New wording drops the explicit "add a path dependency" instruction, leaving the dependency mechanism implicit.
-    reasoning: "Old prompt named the path dependency directly; new prompt only says \"use the public API.\" Reaching a generated sibling crate's public API still requires a path dependency, so behavior is unchanged — but the mechanism is now inferred rather than stated. Fine here since the code already had the path deps, but a fresh compile could theoretically pick a different linkage.\n"
-    suggestion: Use each generated sibling crate's public API via a path dependency in this crate's Cargo.toml — do not reimplement its types or logic, and do not depend on any hand-written crate.
+    message: Splitting on `\n` yields a trailing empty element for a file ending in a newline; handled by the empty-line rule.
+    reasoning: A well-formed JSONL file ends with a newline, so `split('\n')` produces a final empty segment that would be counted as a line. Line 69's "empty after trimming → skip silently" rule absorbs this correctly, and the 1-based numbering of earlier lines is unaffected. Worth noting because the interaction is load-bearing for the byte-exact line numbers and is only implicit in the prompt.
+  - promptLines:
+      - 15
+      - 16
+    kind: note
+    message: "`cargo test` from workspace root ran 124 test-result groups, not just this crate's 14."
+    reasoning: The prompt scopes edits to `schemas_journal/` but scopes verification to the whole workspace. The agent ran the full workspace suite (all passing). This means a failure in an unrelated sibling crate would block finishing this module — likely intended given the sibling-crate dependencies on `text_diff` and `blame`, but it does couple this module's completion to the rest of the workspace.

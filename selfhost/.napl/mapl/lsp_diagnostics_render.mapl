@@ -2,62 +2,64 @@ module: lsp_diagnostics_render
 target: rust
 entries:
   - promptLines:
-      - 30
-      - 37
-    kind: assumption
-    message: Sibling crate names/APIs were inferred from workspace source, not named in the prompt.
-    reasoning: The prompt names no sibling crates, only their roles. The agent resolved them to `lsp_convert::{range, split_lines}`, `scanner::scan`, `schemas_frontmatter::parse_frontmatter`, and `lsp_classify::PromptStatus` by reading workspace source. If any role maps to a different crate, the imports are wrong.
-    suggestion: Name each sibling crate explicitly, e.g. "conversions from `lsp_convert` (`range`, `split_lines`), scanning from `scanner::scan`, frontmatter parse from `schemas_frontmatter::parse_frontmatter`, status from `lsp_classify::PromptStatus`".
+      - 1
+      - 114
+    kind: no-op
+    message: No changes — agent reports existing crate already satisfies whole prompt.
+    reasoning: 'Changes were "NO CHANGES". Agent states the prompt diff was empty (no behavior change requested) and that `cargo test -p lsp_diagnostics_render` passed with 12 tests. So the compile was a no-op re-verification of an already-conforming module: crate layout, `frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, `module_of`, and the comment-ban rules were presumably already in place. Nothing in the prompt was acted on anew, so none of its requirements were re-verified line by line — only the test suite was run.'
   - promptLines:
-      - 47
+      - 18
+      - 19
+    kind: note
+    message: Verification ran `cargo test -p lsp_diagnostics_render`, not `cargo test` from workspace root.
+    reasoning: "Prompt requires `cargo test` to pass from the workspace root, which covers sibling crates too. The agent ran only the single-package form. That is weaker evidence: a regression in a sibling crate, or a workspace-level build break caused by this crate's manifest, would not have been caught."
+    suggestion: Ensure `cargo test` (unfiltered, from the workspace root) passes before finishing; report its output.
+  - promptLines:
+      - 28
+      - 37
+    kind: ambiguity
+    message: Sibling crates are referenced but never named; "declared siblings" is undefined here.
+    reasoning: The section says the conversion helpers, document scanner, frontmatter parse, and `PromptStatus` "are all provided by declared siblings" without naming any crate. The declaration must live outside this prompt body (workspace manifest or module registry). A reader — human or agent — cannot resolve which crates to depend on from this text alone. Since no changes were made, the resolution was never re-derived.
+    suggestion: Name each sibling crate explicitly, e.g. `lsp_convert` (range helpers, line splitting), `prompt_scan` (document scanner), `frontmatter` (parse), `classify` (`PromptStatus`).
+  - promptLines:
+      - 50
       - 52
     kind: ambiguity
-    message: '"inner block" boundaries assume span start line already points at first inner line.'
-    reasoning: The prompt says inner start line IS the span's start line, but a frontmatter span could plausibly include the `---` delimiter lines. If the span starts at the delimiter, the parsed YAML would contain `---` and error line offsets would be off by one. The agent relied on the scanner's convention (span start already points at the first inner line) rather than the prompt.
-    suggestion: State whether the scanner's span covers the delimiters or only the inner body, and that no delimiter stripping is performed here.
+    message: '"treating an out-of-range slice as empty" conflicts with the clamping just described.'
+    reasoning: The inner end is already clamped to the last line index, so the only remaining out-of-range case is an inner start past the end of the document. The prompt does not say whether that yields an empty joined block that then parses as YAML null (returning `None`) or is treated as an error. Behavior for that edge is unspecified and untested by name.
+    suggestion: "State explicitly: when the inner start exceeds the last line index, the joined block is the empty string, which parses as YAML null and yields `None`."
   - promptLines:
       - 61
       - 62
     kind: ambiguity
-    message: Frontmatter "present but no span" returning None means unparsed frontmatter is treated as valid.
-    reasoning: Returning `None` for a present-but-spanless region tells the caller classification may proceed even though nothing was ever validated. This is a silent success path with no diagnostic; it may be intended (scanner never omits span in practice) or may mask a bug. Implemented literally via `let span = scan.frontmatter.span?;`.
-    suggestion: Clarify whether "present with no span" is unreachable, and if so state it, or specify the diagnostic to emit instead of silently returning None.
+    message: Frontmatter present but with no span silently returns `None` (treated as valid).
+    reasoning: A scan reporting a present frontmatter region while giving no span is a suspicious state — the prompt chooses to treat it as valid and let classification proceed, rather than as a scanner inconsistency worth diagnosing. Whether that is intentional leniency or an oversight is not stated.
+    suggestion: Clarify why a present-but-spanless frontmatter is treated as valid rather than diagnosed.
   - promptLines:
-      - 102
-      - 102
+      - 79
+      - 84
     kind: ambiguity
-    message: '"empty string when the frontmatter is invalid" leaves valid-but-module-less frontmatter unspecified.'
-    reasoning: "`module_of` is specified only for invalid frontmatter. Valid YAML with no `module` key is undefined by the prompt. The agent used `parse_frontmatter(text).map(|p| p.frontmatter.module).unwrap_or_default()`, so the outcome depends entirely on whether the sibling parse rejects a missing module — its test asserts `\"---\\ndeps: []\\n---\\nbody\\n\"` yields `\"\"`, but that behavior is the sibling's, not this module's contract."
-    suggestion: "Say: \"the module name from parsing `text`'s frontmatter, or the empty string when the parse fails or no module name is present\"."
+    message: Em-dash spelled out as `\u{2014}` twice — an odd instruction for a prose spec.
+    reasoning: Lines 80 and 88 instruct the em-dash "written as the single character `\u{2014}`". Spelling out the escape suggests either a past encoding bug or a demand that the Rust source use the escape literal rather than a literal `—`. Which one is meant changes the generated source text (though not the runtime string).
+    suggestion: Say whether the source must use the escape `\u{2014}` literally or may contain the em-dash character directly (the runtime string is identical either way).
   - promptLines:
       - 76
       - 84
-    kind: note
-    message: Long DRIFT message specified as prose fragments; rendered as one format! string.
-    reasoning: The message is described as a concatenation of ~10 literal fragments plus interpolations, including an em-dash spelled as `\u{2014}`. Fragment-boundary whitespace (`" was edited "` then em-dash) is easy to get off by one space. The agent's test pins the full expected string, so the rendering is at least self-consistent, but the prompt is the only authority on exact spacing and there is no independent check that it matches the real CLI output.
-    suggestion: Give the message as one verbatim block with `{file}`/`{module}`/`{target}` placeholders rather than as a list of prose-joined fragments.
+    kind: assumption
+    message: DRIFT message is a single unbroken line assembled from many fragments; exact spacing assumed.
+    reasoning: The message is specified as a chain of quoted fragments across nine wrapped prompt lines. Leading/trailing spaces inside each fragment are load-bearing and easy to lose to prompt reflow. Assumed the existing implementation's spacing is authoritative since no edit was made and tests pass.
+    suggestion: Give the DRIFT message as one fenced format string with `{file}` / `{module}` / `{target}` placeholders instead of prose-concatenated fragments.
   - promptLines:
-      - 85
-      - 88
+      - 99
+      - 102
     kind: ambiguity
-    message: Stale message spells the space before the em-dash separately from the DRIFT message's style.
-    reasoning: The prompt describes the stale message as `...(detail)`, then "a space", then the em-dash, then `" run napl gen"` — a different fragmentation style than the DRIFT bullet, where spacing is baked into the fragments. Result is `"prompt changed since last gen (d) \u{2014} run napl gen"`, which is likely intended, but the mixed description style makes an off-by-one-space error easy to introduce silently.
-    suggestion: Quote both status messages verbatim in a code block with placeholders, and drop the "a space" prose.
+    message: '`module_of` says "empty string when the frontmatter is invalid" but not when it is absent or lacks a module key.'
+    reasoning: Three distinct failure paths exist — no frontmatter region, unparseable YAML, and valid YAML with no `module` field. Only "invalid" is named. Assumed all three return the empty string.
+    suggestion: Return the empty string when the frontmatter is absent, unparseable, or carries no module name.
   - promptLines:
       - 104
       - 113
     kind: note
-    message: Zero-comment rule verified by grep; only `///` doc-comments on the four public items.
-    reasoning: Agent reports grep-verified zero `//` and `/* */` occurrences, no `//!` header, and doc-comments only on the four public functions. Requirement satisfied as written.
-  - promptLines:
-      - 13
-      - 19
-    kind: note
-    message: Root workspace manifest already listed this crate as a member from a prior wave.
-    reasoning: The prompt says the root manifest is toolchain-owned and must be left alone. The agent reports the root `Cargo.toml` already contained `lsp_diagnostics_render` as a member before this task, so `cargo test` from the root works without touching it. Nothing outside `lsp_diagnostics_render/` was modified. Worth surfacing because the instruction only works given that pre-existing membership.
-  - promptLines:
-      - 5
-      - 6
-    kind: note
-    message: '"machine-layer squiggles are built elsewhere" is scoping context with no code effect.'
-    reasoning: This clause exists to bound the module, not to require anything. Recorded so a later reader does not go looking for the squiggle code in this crate.
+    message: Zero-comment rule is unverifiable from a no-op run.
+    reasoning: The prompt bans all `//`, `/* */`, and `//!` comments in runtime code and tests. `cargo test` passing says nothing about comment presence. With no changes made and no lint reported, the rule was not re-checked this compile.
+    suggestion: Add a check (e.g. a grep over `src/lib.rs`) that proves zero comments, and report its result.

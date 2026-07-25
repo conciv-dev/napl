@@ -1,79 +1,79 @@
 module: schemas_ml
 deps:
   - schemas_line_range
-  - serde
-  - serde_json
 types:
   - name: MlKind
-    description: 'Enumeration of four machine-layer annotation kinds. Copyable and comparable for equality. Deserialized from kebab-case JSON strings: "ambiguity" -> Ambiguity, "assumption" -> Assumption, "note" -> Note, "no-op" -> NoOp. Any other string is a deserialization error.'
+    description: 'Enumeration of four annotation kinds: Ambiguity, Assumption, Note, NoOp. Deserializable from kebab-case JSON strings "ambiguity", "assumption", "note", "no-op". Comparable and copyable.'
   - name: MlEntry
-    description: 'One model-authored annotation keyed to a prompt line range. Comparable and cloneable. Fields: prompt_lines (a LineRange from schemas_line_range, JSON key "promptLines"), kind (MlKind), message (string), reasoning (string, defaults to empty when absent), suggestion (optional string, defaults to none when absent).'
+    description: 'One model-authored annotation. Public fields: prompt_lines (LineRange, JSON key "promptLines"), kind (MlKind), message (string), reasoning (string, defaults to empty string when absent), suggestion (optional string, defaults to none when absent). Deserializable, comparable, cloneable.'
   - name: Ml
-    description: "A whole machine-layer document. Comparable and cloneable. Fields: module (string), target (string), entries (list of MlEntry, defaults to empty when absent)."
+    description: "A whole machine-layer document. Public fields: module (string), target (string), entries (list of MlEntry, defaults to empty when absent). Deserializable, comparable, cloneable."
   - name: MlError
-    description: "Error kind returned by validators. Variants: Parse (deserialization failed, carries a message), EmptyModule, EmptyTarget, EmptyMessage. Comparable for equality; renders a human-readable message."
+    description: "Error value returned by validation. Variants: Parse (carries a deserialization error message), EmptyModule, EmptyTarget, EmptyMessage. Displayable as a human-readable message and usable as a standard error."
+  - name: LineRange
+    description: "Imported from the schemas_line_range dependency: an inclusive 1-based line range with public start and end integer fields, a new(start, end) constructor, equality, copy, and a lenient deserializer accepting a bare number, a one-element array, or a two-element array."
 functions:
   - name: validate_ml
-    signature: "validate_ml(value: Json) -> Result<Ml, MlError>"
-    behavior: 'Deserialize the JSON value into an Ml, then validate. Precondition: value must structurally deserialize (unknown kind such as "bogus", or a promptLines that is a string, yields a Parse error). Postconditions: on success returns the Ml with a scalar promptLines normalized (e.g. 18 -> 18..=18), absent suggestion as none, absent entries as empty. Rejects with EmptyModule if module is empty, EmptyTarget if target is empty, EmptyMessage if any entry message is empty. Never panics; rejection is a returned error.'
+    signature: "validate_ml(value: JsonValue) -> Result<Ml, MlError>"
+    behavior: "Deserializes the JSON value into an Ml, mapping any structural failure (unknown kind, string promptLines, missing required field) to a Parse error. Then validates: non-empty module (else EmptyModule), non-empty target (else EmptyTarget), and non-empty message on every entry (else EmptyMessage). Missing entries default to an empty list; scalar promptLines normalizes to a single-line range; absent suggestion is none. Never panics; rejection is returned as an error."
   - name: parse_ml_entries
-    signature: "parse_ml_entries(value: Json) -> Result<Vec<MlEntry>, MlError>"
-    behavior: "If value is not a JSON array, return an empty list with no error. Otherwise deserialize it as a list of MlEntry (a malformed element, e.g. unknown kind, yields a Parse error) and validate each entry: any empty message yields EmptyMessage. On success returns the parsed entries in order."
+    signature: "parse_ml_entries(value: JsonValue) -> Result<Vec<MlEntry>, MlError>"
+    behavior: If the value is not a JSON array, returns an empty list with no error. Otherwise deserializes it as a list of MlEntry, mapping malformed content to a Parse error, then requires every entry's message to be non-empty, returning EmptyMessage otherwise.
   - name: ml_entries_at_body_line
     signature: "ml_entries_at_body_line(ml: &Ml, body_line: u32) -> Vec<&MlEntry>"
-    behavior: Return references to every entry whose promptLines range inclusively covers body_line (start <= body_line <= end), preserving document order. Returns empty when no entry covers the line.
+    behavior: Returns references to every entry whose promptLines range covers body_line inclusively (start <= body_line <= end), preserving document order. Returns an empty list when no entry covers the line. Pure; does not mutate the document.
 tests:
   - name: kind_kebab_case_spellings
-    given: JSON strings "ambiguity", "assumption", "note", "no-op"
-    expect: Deserialize to MlKind Ambiguity, Assumption, Note, NoOp respectively.
+    given: The JSON strings "ambiguity", "assumption", "note", and "no-op" deserialized as MlKind.
+    expect: They yield Ambiguity, Assumption, Note, and NoOp respectively.
   - name: unknown_kind_is_error
-    given: JSON string "bogus" deserialized as MlKind
-    expect: Deserialization error.
+    given: The JSON string "bogus" deserialized as MlKind.
+    expect: A deserialization error.
   - name: entry_defaults_reasoning_and_suggestion
-    given: Entry JSON with promptLines 18, kind "note", message "hello", no reasoning or suggestion
-    expect: prompt_lines normalizes to 18..=18, kind Note, message "hello", reasoning empty string, suggestion none.
+    given: An entry object with promptLines 18, kind "note", message "hello" and no reasoning or suggestion.
+    expect: prompt_lines equals the range 18..=18, kind is Note, message is "hello", reasoning is the empty string, suggestion is none.
   - name: entry_with_reasoning_and_suggestion
-    given: Entry JSON with promptLines [3,5], kind "assumption", message "m", reasoning "r", suggestion "s"
-    expect: prompt_lines is 3..=5, reasoning "r", suggestion some "s".
+    given: An entry object with promptLines [3, 5], kind "assumption", message "m", reasoning "r", suggestion "s".
+    expect: prompt_lines equals the range 3..=5, reasoning is "r", suggestion is "s".
   - name: prompt_lines_string_is_deserialize_error
-    given: Entry JSON with promptLines "1-2"
-    expect: Deserialization error.
+    given: An entry object whose promptLines is the string "1-2".
+    expect: A deserialization error.
   - name: validate_ml_accepts_valid_document
-    given: Document with module "m", target "t", one entry {promptLines [1,2], kind "ambiguity", message "a"}
-    expect: Ok with module "m", target "t", and one entry.
+    given: A document with module "m", target "t", and one entry {promptLines [1,2], kind "ambiguity", message "a"}.
+    expect: Validation succeeds with module "m", target "t", and exactly one entry.
   - name: validate_ml_defaults_missing_entries_to_empty
-    given: Document with module "m", target "t", no entries key
-    expect: Ok with empty entries list.
+    given: A document with module "m" and target "t" and no entries key.
+    expect: Validation succeeds and entries is empty.
   - name: validate_ml_rejects_empty_module
-    given: Document with module "", target "t"
-    expect: Error EmptyModule.
+    given: A document with empty module and target "t".
+    expect: An EmptyModule error.
   - name: validate_ml_rejects_empty_target
-    given: Document with module "m", target ""
-    expect: Error EmptyTarget.
+    given: A document with module "m" and empty target.
+    expect: An EmptyTarget error.
   - name: validate_ml_rejects_empty_entry_message
-    given: Document with one entry whose message is ""
-    expect: Error EmptyMessage.
+    given: A valid document whose single entry has an empty message.
+    expect: An EmptyMessage error.
   - name: validate_ml_rejects_unknown_kind
-    given: Document with one entry whose kind is "bogus"
-    expect: Error Parse.
+    given: A document whose single entry has kind "bogus".
+    expect: A Parse error.
   - name: validate_ml_rejects_string_prompt_lines
-    given: Document with one entry whose promptLines is "1-2"
-    expect: Error Parse.
+    given: A document whose single entry has promptLines equal to the string "1-2".
+    expect: A Parse error.
   - name: parse_ml_entries_returns_empty_for_non_array
-    given: A JSON object, a JSON string, and a JSON number
-    expect: Ok with empty list for each (no error).
+    given: A JSON object, a JSON string, and a JSON number passed to parse_ml_entries.
+    expect: Each returns an empty list with no error.
   - name: parse_ml_entries_parses_valid_array
-    given: Array of two entries {promptLines [1,2], kind "note", message "a"} and {promptLines 5, kind "no-op", message "b"}
-    expect: Ok with two entries; first message "a", second kind NoOp.
+    given: 'An array of two entries: {promptLines [1,2], kind "note", message "a"} and {promptLines 5, kind "no-op", message "b"}.'
+    expect: Two entries parsed; the first message is "a" and the second kind is NoOp.
   - name: parse_ml_entries_rejects_empty_message
-    given: Array with one entry whose message is ""
-    expect: Error EmptyMessage.
+    given: An array with one entry whose message is empty.
+    expect: An EmptyMessage error.
   - name: parse_ml_entries_rejects_malformed_list
-    given: Array with one entry whose kind is "bogus"
-    expect: Error Parse.
+    given: An array with one entry whose kind is "bogus".
+    expect: A Parse error.
   - name: lookup_finds_covering_entries_in_order
-    given: Document with entries covering [1,2] ("a") and [5,7] ("b"); query body lines 1 and 6
-    expect: Line 1 yields only "a"; line 6 yields only "b".
+    given: A document with entries {promptLines [1,2], message "a"} and {promptLines [5,7], message "b"}, queried at body lines 1 and 6.
+    expect: Body line 1 yields only "a"; body line 6 yields only "b".
   - name: lookup_returns_empty_for_uncovered_line
-    given: Same document; query body line 4
-    expect: Empty result.
+    given: The same two-entry document queried at body line 4.
+    expect: An empty list.

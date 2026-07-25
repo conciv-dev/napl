@@ -4,48 +4,54 @@ deps:
   - schemas_journal
 types:
   - name: BlameGenRender
-    description: "Result of rendering a single-generation blame summary. Public struct with two public fields: text (String) the exact text to print, and exit_code (i32) the process exit status (0 on success, 1 when no matching entry)."
+    description: 'Result of rendering a single-generation blame summary. Public fields: "text" (string, the exact text to print, no trailing newline) and "exit_code" (32-bit integer, 0 on success, 1 when the requested generation is absent).'
+  - name: JournalMode
+    description: Reused from the "schemas_journal" dependency, not redefined here. Enumeration of journal modes with variants "Full", "Incremental", "Reconcile", "Move"; "Move" records a location-heal where a generated file moved to track a renamed prompt.
+  - name: JournalEntry
+    description: Reused from the "schemas_journal" dependency, not redefined here. One journal record with fields "gen" (integer), "timestamp" (string), "module" (string), "target" (string), "prompt_diff" (string), "mode" (JournalMode), and "files" (list of JournalFile, each having a "path" string).
+  - name: BlameLine
+    description: Reused from the "blame" dependency, not redefined here. One attributed source line with fields "line" (unsigned index), "gen" (integer), "timestamp" (string), "module" (string), "text" (string).
 functions:
   - name: mode_str
-    signature: "mode_str(mode: JournalMode) -> &'static str"
-    behavior: Maps a JournalMode to its lowercase label. Full -> "full", Incremental -> "incremental", Reconcile -> "reconcile", Move -> "move". Match is exhaustive over all variants including Move (the location-heal variant).
+    signature: "mode_str(mode: JournalMode) -> string (static/borrowed label)"
+    behavior: Total and exhaustive over every JournalMode variant. Maps "Full" to "full", "Incremental" to "incremental", "Reconcile" to "reconcile", "Move" to "move". No other output is possible; pure, no side effects.
   - name: format_blame_row
-    signature: "format_blame_row(entry: &BlameLine) -> String"
-    behavior: 'Renders one blame row as exactly "gen #{gen}  {timestamp}  {module}  {text}" using the corresponding BlameLine fields, with two spaces between each segment. No leading or trailing separators.'
+    signature: "format_blame_row(entry: reference to BlameLine) -> string"
+    behavior: "Returns exactly \"gen #{gen}  {timestamp}  {module}  {text}\" using the entry's fields, with two spaces between each segment. The \"line\" field is not rendered. No trailing newline. Pure."
   - name: why_line
-    signature: "why_line(prompt_diff: &str) -> String"
-    behavior: Explains why a line exists. Delegates to blame::first_prompt_diff_line on prompt_diff; if that result is the empty string, returns "initial generation", otherwise returns the result unchanged.
+    signature: "why_line(prompt_diff: string) -> string"
+    behavior: Delegates to the dependency function first_prompt_diff_line(prompt_diff); if that result is the empty string, returns "initial generation", otherwise returns the result unchanged. Does not reimplement diff parsing. Pure.
   - name: render_blame_gen
-    signature: "render_blame_gen(entries: &[JournalEntry], gen: i64) -> BlameGenRender"
-    behavior: 'Renders the single-generation summary for `napl blame --gen <n>`. Finds the first entry whose gen equals the requested gen. If none matches, returns text exactly "napl blame: no journal entry for gen #{gen}" and exit_code 1. If one matches, returns exit_code 0 and text built from lines joined by single newlines with no trailing newline, in order: (1) header "gen #{gen}  {timestamp}  {module} ({target})  mode: {mode_str(mode)}" with two-space separators and target in parentheses; (2) empty line; (3) "prompt edit:"; (4) prompt-diff block — if prompt_diff is empty after trimming surrounding whitespace, one line "  initial generation" (two leading spaces), otherwise prompt_diff split on newline with each piece prefixed by two spaces (a trailing newline yields a final two-space line); (5) empty line; (6) "files touched:"; (7) files block — if files empty, one line "  (none)", otherwise one "  {path}" line per file (two leading spaces).'
+    signature: "render_blame_gen(entries: list of JournalEntry, gen: integer) -> BlameGenRender"
+    behavior: "Selects the FIRST entry whose \"gen\" equals the requested gen. If none matches, returns text exactly \"napl blame: no journal entry for gen #{gen}\" with exit_code 1. Otherwise returns exit_code 0 and text built from these lines joined by single newlines with NO trailing newline: (1) \"gen #{gen}  {timestamp}  {module} ({target})  mode: {mode_str(mode)}\" with two spaces between segments and target in parentheses; (2) an empty line; (3) \"prompt edit:\"; (4) the prompt-diff block — if prompt_diff is empty after trimming surrounding whitespace, the single line \"  initial generation\", else prompt_diff split on newline with each piece prefixed by two spaces (a trailing newline in the diff therefore yields a final two-space line); (5) an empty line; (6) \"files touched:\"; (7) the files block — if files is empty, the single line \"  (none)\", else one line per file as two spaces followed by the file's path. Pure: no filesystem access, no process spawning. The caller prints text with one trailing newline and exits with exit_code."
 tests:
   - name: mode_str_maps_all_variants
-    given: Each JournalMode variant (Full, Incremental, Reconcile, Move)
-    expect: mode_str returns "full", "incremental", "reconcile", "move" respectively.
+    given: "Each JournalMode variant: Full, Incremental, Reconcile, Move."
+    expect: Labels "full", "incremental", "reconcile", "move" respectively.
   - name: format_blame_row_renders_expected_line
-    given: BlameLine with gen=7, timestamp="2026-07-24T00:00:00.000Z", module="greeting", text="export function greet() {".
-    expect: 'Returns "gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {".'
+    given: A BlameLine with line 1, gen 7, timestamp "2026-07-24T00:00:00.000Z", module "greeting", text "export function greet() {".
+    expect: '"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {".'
   - name: why_line_empty_diff_returns_initial_generation
-    given: An empty prompt diff string
-    expect: Returns "initial generation".
+    given: An empty prompt diff string.
+    expect: '"initial generation".'
   - name: why_line_non_empty_diff_returns_first_prompt_diff_line
-    given: A diff whose first added hunk line is "the new behavior line"
-    expect: Returns "the new behavior line".
+    given: A unified diff "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-old line\n+the new behavior line\n".
+    expect: '"the new behavior line".'
   - name: render_blame_gen_no_matching_entry
-    given: Entries containing only gen 1; requested gen 5
+    given: Entries containing only gen 1; requested gen 5.
     expect: 'exit_code 1 and text "napl blame: no journal entry for gen #5".'
   - name: render_blame_gen_empty_diff_no_files
-    given: Single entry gen=1, timestamp="2026-07-24T00:00:00.000Z", module="greeting", target="typescript", mode=Full, empty prompt_diff, no files; requested gen 1
+    given: A single entry with gen 1, timestamp "2026-07-24T00:00:00.000Z", module "greeting", target "typescript", mode Full, empty prompt_diff, no files; requested gen 1.
     expect: 'exit_code 0 and text exactly "gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\n\nprompt edit:\n  initial generation\n\nfiles touched:\n  (none)".'
   - name: render_blame_gen_whitespace_only_diff_treated_as_empty
-    given: An entry whose prompt_diff is whitespace only ("   \n  "); requested gen 1
-    expect: Text contains "prompt edit:\n  initial generation" (whitespace-only diff treated as empty after trimming).
+    given: An entry with gen 1 whose prompt_diff is whitespace only ("   \n  "); requested gen 1.
+    expect: Text contains "prompt edit:\n  initial generation" — whitespace-only diffs are treated as empty.
   - name: render_blame_gen_multiline_diff_and_files
-    given: Entry gen=2, mode=Incremental, prompt_diff="line one\nline two", files "src/a.ts" and "src/b.ts"; requested gen 2
+    given: An entry with gen 2, mode Incremental, prompt_diff "line one\nline two", files with paths "src/a.ts" and "src/b.ts"; requested gen 2.
     expect: 'exit_code 0 and text exactly "gen #2  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: incremental\n\nprompt edit:\n  line one\n  line two\n\nfiles touched:\n  src/a.ts\n  src/b.ts".'
   - name: render_blame_gen_diff_with_trailing_newline_yields_final_blank_prefixed_line
-    given: Entry gen=3, mode=Reconcile, prompt_diff="line one\n", no files; requested gen 3
+    given: An entry with gen 3, mode Reconcile, prompt_diff "line one\n", no files; requested gen 3.
     expect: Text contains "prompt edit:\n  line one\n  \n\nfiles touched:" — the trailing newline produces a final two-space line.
   - name: render_blame_gen_picks_first_matching_gen
-    given: Two entries with gens 1 and 2; requested gen 2
-    expect: exit_code 0 and text starts with "gen
+    given: Entries with gen 1 then gen 2; requested gen 2.
+    expect: 'exit_code 0 and text starting with "gen #2".'

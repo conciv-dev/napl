@@ -3,101 +3,98 @@ deps:
   - extensions
 types:
   - name: Backend
-    description: Enumeration of code-generation backends with two variants, claude-cli and anthropic-api, serialized in kebab-case ("claude-cli", "anthropic-api"). Copyable and comparable for equality.
+    description: "Enumeration of code-generation backends with two alternatives: claude-cli and anthropic-api. Serializes to/from those exact kebab-case JSON strings. Values are equatable and freely copyable. Unknown spellings fail deserialization."
   - name: AgentPreset
-    description: Enumeration of coding-agent engines with three variants, claude, codex, and custom, serialized in lowercase ("claude", "codex", "custom"). Copyable and comparable for equality.
+    description: "Enumeration of coding-agent engines with three alternatives: claude, codex, and custom. Serializes to/from those lowercase JSON strings. Equatable and copyable. Unknown spellings fail deserialization."
   - name: AgentConfig
-    description: "Structure describing the agent engine selection: a required preset (AgentPreset) and an optional command template (list of strings). The command is omitted from serialized output when absent and defaults to absent on deserialization. Unknown JSON fields are rejected."
+    description: "Record describing the coding-agent configuration. Fields: preset (an AgentPreset, required) and command (an optional list of strings forming a command template). command defaults to absent when the key is missing and is omitted entirely from serialized output when absent. Any key other than preset or command is a deserialization error."
   - name: HlLock
-    description: 'The lock document. Fields: model (string); backend (Backend, defaults to claude-cli when the key is absent); optional prompt_aliases (list of strings) whose serialized key is "promptAliases" and is omitted when absent; optional agent (AgentConfig) omitted when absent.'
+    description: 'The lock document. Fields: model (a required string); backend (a Backend that defaults to claude-cli when the key is absent); prompt_aliases (an optional list of alias strings whose JSON key is the camelCase "promptAliases", omitted from output when absent); agent (an optional AgentConfig, omitted from output when absent).'
   - name: LockError
-    description: "Error describing why parsing or validation failed: a structural parse failure, an empty model, an invalid prompt alias, a custom preset missing its command, or a non-custom preset carrying a command."
-functions:
+    description: The failure type returned by parsing and validation. Distinguishes a structural parse failure (carrying the underlying message), an empty model, an invalid prompt alias (carrying the offending alias), a custom preset missing a non-empty command, and a non-custom preset that carries a command. Renders a human-readable message and behaves as a standard error value. Exact wording is not part of the contract.
   - name: DEFAULT_MODEL
-    signature: 'constant: string = "claude-sonnet-5"'
-    behavior: The default model identifier string.
+    description: Constant string naming the default model, "claude-sonnet-5".
   - name: DEFAULT_BACKEND
-    signature: "constant: Backend = claude-cli"
-    behavior: The default backend, the claude-cli variant.
+    description: Constant Backend value equal to the claude-cli alternative.
   - name: DEFAULT_AGENT_PRESET
-    signature: "constant: AgentPreset = claude"
-    behavior: The default agent preset, the claude variant.
+    description: Constant AgentPreset value equal to the claude alternative.
+functions:
   - name: default_agent_config
     signature: () -> AgentConfig
-    behavior: Returns an AgentConfig with the claude preset and no command.
+    behavior: "Returns the default agent configuration: the claude preset with no command. Total; never fails."
   - name: is_valid_prompt_alias
-    signature: "(alias: string) -> bool"
-    behavior: True iff the alias starts with a dot, has exactly 1 or 2 Unicode code points after the dot, and contains no ZWJ (U+200D) anywhere; otherwise false.
+    signature: "(alias: string) -> boolean"
+    behavior: Reports whether a prompt alias is valid. True only when the alias begins with a dot, the portion after the dot contains exactly one or two Unicode code points, and it contains no zero-width joiner (U+200D). Aliases without a leading dot, with zero or three or more code points after the dot, or containing a ZWJ (including visually-single ZWJ emoji sequences) are invalid. Pure; never fails.
   - name: validate_agent_config
-    signature: "(agent: AgentConfig) -> Result<(), LockError>"
-    behavior: "Ok when the custom preset carries a non-empty command, or when the claude or codex preset carries no command. Error otherwise: custom with missing or empty command yields CustomAgentMissingCommand; claude or codex with a command yields NonCustomAgentHasCommand."
+    signature: "(agent: AgentConfig) -> Result<unit, LockError>"
+    behavior: Validates an agent configuration by preset. The custom preset requires a command that is present and non-empty; otherwise fails with the custom-missing-command error. The claude and codex presets must not carry a command; if one is present, fails with the non-custom-has-command error. Otherwise succeeds. Pure; does not mutate the input.
   - name: parse_lock
     signature: "(raw: string) -> Result<HlLock, LockError>"
-    behavior: "Deserializes a JSON string into an HlLock, then validates it. Corrupt JSON, unknown backend spelling, unknown preset, unknown agent field, or wrong types are Parse errors (never panics). Post-parse: empty model is EmptyModel; if promptAliases present, each alias must satisfy is_valid_prompt_alias else InvalidPromptAlias; if agent present it must pass validate_agent_config. Returns the valid lock on success."
+    behavior: "Deserializes a JSON string into a lock document and then validates it. Structural failures — malformed JSON, unknown backend spelling, unknown agent preset, unknown agent field, wrong value types — yield a parse error rather than a panic. After a successful structural parse: an empty model yields the empty-model error; if promptAliases is present, the first alias failing alias validation yields the invalid-alias error carrying that alias; if agent is present, agent validation is applied and its error propagated. On success returns the document verbatim, with backend defaulted to claude-cli when the key was absent. Pure; no I/O."
   - name: resolve_prompt_aliases
-    signature: "(lock: HlLock) -> list<string>"
-    behavior: Returns the lock's promptAliases override if present, otherwise the curated default from extensions::default_prompt_aliases().
+    signature: "(lock: HlLock) -> list of string"
+    behavior: "Returns the effective prompt-alias list: the lock's promptAliases override verbatim when present, otherwise the curated default obtained from the extensions module's default_prompt_aliases. Does not mutate the lock; never fails."
   - name: resolve_agent_config
     signature: "(lock: HlLock) -> AgentConfig"
-    behavior: Returns the lock's agent override if present, otherwise default_agent_config() (the claude preset).
+    behavior: "Returns the effective agent configuration: the lock's agent override when present, otherwise default_agent_config (the claude preset with no command). Does not mutate the lock; never fails."
 tests:
   - name: backend_kebab_case_round_trip
-    given: Backend variants serialized to and deserialized from JSON.
-    expect: ClaudeCli maps to "claude-cli" and AnthropicApi to "anthropic-api" in both directions.
+    given: The two Backend alternatives, and the JSON strings "claude-cli" and "anthropic-api".
+    expect: Serializing yields exactly those kebab-case strings, and deserializing those strings yields the corresponding alternatives.
   - name: agent_preset_lowercase_round_trip
-    given: AgentPreset variants serialized to JSON.
-    expect: Claude, Codex, Custom map to "claude", "codex", "custom".
+    given: The three AgentPreset alternatives.
+    expect: Serializing yields exactly "claude", "codex", and "custom".
   - name: agent_config_denies_unknown_fields
-    given: JSON {"preset":"claude","bogus":1} deserialized as AgentConfig.
+    given: 'JSON {"preset": "claude", "bogus": 1} deserialized as an AgentConfig.'
     expect: Deserialization fails.
   - name: agent_config_command_omitted_when_absent
-    given: An AgentConfig with claude preset and no command, serialized.
-    expect: Output is {"preset":"claude"} with no command key.
+    given: An AgentConfig with the claude preset and no command.
+    expect: Serialized output is exactly {"preset":"claude"} — no command key.
   - name: hl_lock_defaults_backend_when_absent
-    given: JSON {"model":"m"} deserialized as HlLock.
-    expect: backend defaults to claude-cli; prompt_aliases and agent are absent.
+    given: 'JSON {"model": "m"} deserialized as an HlLock.'
+    expect: backend is claude-cli, prompt_aliases is absent, and agent is absent.
   - name: hl_lock_prompt_aliases_use_camel_case_key
-    given: JSON {"model":"m","promptAliases":[".a"]} deserialized then reserialized.
-    expect: prompt_aliases reads [".a"] and serialized output contains "promptAliases".
+    given: 'JSON {"model": "m", "promptAliases": [".a"]} deserialized as an HlLock, then re-serialized.'
+    expect: prompt_aliases holds the single alias ".a", and the serialized output uses the camelCase key promptAliases with that list.
   - name: parse_lock_rejects_corrupt_json
-    given: parse_lock called with "not json".
-    expect: Error.
+    given: The non-JSON input "not json".
+    expect: parse_lock returns an error.
   - name: parse_lock_rejects_unknown_backend_spelling
-    given: A lock with backend "bogus".
-    expect: Error.
+    given: 'JSON {"model": "m", "backend": "bogus"}.'
+    expect: parse_lock returns an error.
   - name: parse_lock_rejects_unknown_preset
-    given: A lock with agent preset "bogus".
-    expect: Error.
+    given: 'JSON {"model": "m", "agent": {"preset": "bogus"}}.'
+    expect: parse_lock returns an error.
   - name: parse_lock_rejects_empty_model
-    given: A lock with model "".
-    expect: EmptyModel error.
+    given: 'JSON {"model": ""}.'
+    expect: parse_lock fails with the empty-model error.
   - name: parse_lock_accepts_valid_document
-    given: A full lock with model claude-sonnet-5, backend anthropic-api, promptAliases [".a",".ab"], and a custom agent with command ["run","me"].
-    expect: Parses successfully with all fields preserved.
+    given: JSON with model "claude-sonnet-5", backend "anthropic-api", promptAliases [".a", ".ab"], and agent {preset custom, command ["run", "me"]}.
+    expect: "parse_lock succeeds and the document round-trips those exact values: model, the anthropic-api backend, both aliases in order, and the custom agent with its two-element command."
   - name: prompt_alias_must_start_with_dot
-    given: Alias "abc".
-    expect: Rejected.
+    given: The alias "abc".
+    expect: is_valid_prompt_alias reports invalid.
   - name: prompt_alias_allows_one_or_two_code_points_after_dot
-    given: Aliases ".a", ".ab", and ".<one emoji>".
-    expect: All accepted.
+    given: The aliases ".a", ".ab", and "." followed by a single emoji code point (U+1F600).
+    expect: All are reported valid.
   - name: prompt_alias_rejects_too_many_code_points
-    given: Alias ".abc".
-    expect: Rejected.
+    given: The alias ".abc" — three code points after the dot.
+    expect: is_valid_prompt_alias reports invalid.
   - name: prompt_alias_rejects_zwj_sequences
-    given: Alias ".<man + ZWJ + laptop>" (three code points, contains U+200D).
-    expect: Rejected.
+    given: The alias "." followed by man (U+1F468), ZWJ (U+200D), laptop (U+1F4BB) — one visual glyph, three code points.
+    expect: is_valid_prompt_alias reports invalid.
   - name: parse_lock_rejects_invalid_prompt_alias
-    given: A lock with promptAliases ["abc"].
-    expect: InvalidPromptAlias error.
+    given: 'JSON {"model": "m", "promptAliases": ["abc"]}.'
+    expect: parse_lock fails with the invalid-prompt-alias error.
   - name: custom_preset_requires_non_empty_command
-    given: Custom AgentConfig with no command, with empty command, and with a non-empty command.
-    expect: First two yield CustomAgentMissingCommand; the non-empty one validates successfully.
+    given: Custom-preset agent configs with, in turn, no command, an empty command list, and a one-element command list.
+    expect: The first two fail with the custom-missing-command error; the third validates successfully.
   - name: claude_and_codex_presets_reject_command
-    given: Claude and Codex configs carrying a command, and a Claude config with no command.
-    expect: Both with-command cases yield NonCustomAgentHasCommand; the no-command Claude config validates.
+    given: Claude-preset and codex-preset agent configs each carrying a one-element command, plus a claude-preset config with no command.
+    expect: Both command-carrying configs fail with the non-custom-has-command error; the commandless claude config validates successfully.
   - name: resolve_prompt_aliases_uses_override_or_curated_default
-    given: A lock with a promptAliases override and one without.
-    expect: Override case returns the override list; absent case returns extensions::default_prompt_aliases().
+    given: A lock whose promptAliases is [".x"], and an otherwise identical lock with promptAliases absent.
+    expect: The first resolves to [".x"] verbatim; the second resolves to the extensions module's curated default alias list.
   - name: resolve_agent_config_uses_override_or_default
-    given: A lock with an agent override (codex, no command) and one without.
-    expect: Override case returns the override config; absent case returns default_agent_config().
+    given: A lock whose agent is the codex preset with no command, and an otherwise identical lock with agent absent.
+    expect: The first resolves to that codex config; the second resolves to default_agent_config.

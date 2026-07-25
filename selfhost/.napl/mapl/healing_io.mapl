@@ -2,54 +2,54 @@ module: healing_io
 target: rust
 entries:
   - promptLines:
-      - 12
+      - 1
+      - 180
+    kind: no-op
+    message: No source changes — agent reports prompt body unchanged and existing healing_io crate already matches contract.
+    reasoning: The agent received an empty prompt diff and concluded the already-generated `healing_io` crate satisfies every stage of the spec. It verified by running `cargo test -p healing_io` (10 tests) and a workspace-wide `cargo test` (124 binaries, no failures). No file was created or edited because none needed to change.
+  - promptLines:
+      - 11
       - 14
     kind: ambiguity
-    message: '"must match the hand-written `healing.rs` byte for byte" names a file not present in this crate or listed as a dep.'
-    reasoning: The prompt pins behavior against a hand-written `healing.rs` (same walk order, same journal bytes, same error text) but line 31 forbids depending on any hand-written crate, and no path to `healing.rs` is given. The agent could not diff against it; it satisfied the constraint indirectly by following the stage-by-stage spec and asserting exact journal/error bytes in its own tests. Byte-equivalence with the real reference file is therefore unverified.
-    suggestion: State the reference path explicitly (e.g. "behavior must match `<path>/healing.rs`; read it for walk order, journal bytes, and error text, but do not depend on its crate").
+    message: '"must match the hand-written `healing.rs` byte for byte" names a file this prompt never locates.'
+    reasoning: The contract pins behavior against an out-of-crate reference (`healing.rs`) that is neither in the dependency list nor given a path, and "byte for byte" is stated for walk order, journal bytes, and error text — three different notions of equality. Compiling this requires knowing where that file is; the agent could only assume the conformance suite is the real oracle.
+    suggestion: its behavior is pinned by the conformance suite (the healing scenarios). Walk order, journal entry bytes, and error text must match the reference implementation at `<path/to/healing.rs>`.
+  - promptLines:
+      - 130
+      - 133
+    kind: ambiguity
+    message: Candidate `content` falls back to the empty string when the contents map lacks the path — silently indistinguishable from a genuinely empty file.
+    reasoning: "`snapshot_hashes` and `snapshot_contents` are two separate walks, so a file created between them appears in one map and not the other. The prompt makes that a silent empty-content candidate, which then feeds line-similarity drift matching and can produce a wrong `Drifted` verdict rather than an error or a skip."
+    suggestion: …and `content` is the matching entry from the contents map; when the path is absent from the contents map, use the empty string (this is expected only for files that vanish between the two walks).
+  - promptLines:
+      - 159
+      - 162
+    kind: ambiguity
+    message: "\"module is that record's first prompt when it has one, otherwise the heal's `new_path`\" — a path used as a module name is surprising."
+    reasoning: '`module` elsewhere in the journal identifies a prompt/module, so defaulting it to a filesystem path is a type-level mismatch a careful engineer would question. Also, step 3 already skipped missing records, yet step 4 still handles "the record is gone" for hash-before — implying a case that cannot occur unless the map mutation of an earlier heal removed it.'
+    suggestion: State explicitly why `new_path` is an acceptable module fallback (e.g. \"untracked-by-prompt files journal under their path\"), and clarify whether the \"record is gone\" branch is reachable given step 3's skip.
+  - promptLines:
+      - 143
+      - 147
+    kind: assumption
+    message: "`Ambiguous` returns `Err` before any mutation — safe because all mutation happens in stage 4."
+    reasoning: The prompt says "do not mutate the map and do not write any journal entry", which holds only because deciding (stage 3) is fully separated from applying (stage 4). The implementation is assumed to buffer all heals before touching the map, so an ambiguity found on the last missing file still leaves the map pristine.
+  - promptLines:
+      - 163
+      - 177
+    kind: assumption
+    message: Partial-failure semantics on mid-loop I/O error are unspecified; earlier heals stay applied.
+    reasoning: Stage 4 mutates the map and appends journal entries per heal. If a read, `set_mode`, or `append_journal_entry` fails on heal N, the prompt says only "propagating any error" — so heals 1..N-1 remain applied to the in-memory map and written to the journal while the function returns `Err`. Assumed non-atomic behavior, matching the literal reading.
+    suggestion: Add a sentence stating whether stage-4 errors leave earlier heals applied (non-atomic) or must be rolled back.
   - promptLines:
       - 123
       - 124
-    kind: ambiguity
-    message: Target set said to be "the `target` of every tracked file record" — unclear whether only missing files' targets matter.
-    reasoning: Stage 2 collects candidate pools for every target named by ANY tracked record, even targets with no missing file, which costs a full snapshot walk per target. Stage 3 only ever consults pools for the targets of missing files. Implemented literally (all tracked records' targets), matching the prose, since narrowing could change walk order/error surfacing (a snapshot error in an irrelevant target currently propagates).
-    suggestion: "Clarify: \"The target set is the `target` of every tracked file record (not just the missing ones), in sorted order\" — or narrow to missing files' targets if the extra walks are unintended."
-  - promptLines:
-      - 130
-      - 131
     kind: assumption
-    message: Tracked-set membership test assumed to use the full sorted tracked set, including files that are missing.
-    reasoning: Step 2 says skip a candidate "if that relative path is in the tracked set". The tracked set from step 1 includes the missing files themselves, but those paths do not exist on disk so they cannot appear in a snapshot; the distinction is unobservable. Implemented with the full tracked set.
-  - promptLines:
-      - 160
-      - 168
-    kind: ambiguity
-    message: Ordering of read-record / read-disk / mutate is prescribed, but a mid-loop I/O failure leaves earlier heals already applied.
-    reasoning: Stage 4 propagates I/O errors from `read_to_string` and `set_mode` as `Err`, yet earlier heals in the loop have already mutated the map and appended journal entries. Unlike the `Ambiguous` case (line 146), no atomicity is required here, so the implementation leaves partial state on error. The caller "persists the mutated map" (line 111) — on `Err` it presumably does not, so map and journal can diverge.
-    suggestion: "State explicitly what happens on a stage-4 I/O error: whether partial heals stay applied, and whether the caller should still persist the map."
-  - promptLines:
-      - 160
-      - 162
-    kind: ambiguity
-    message: '"or `None` when the record is gone" — the record cannot be gone at this point in the described flow.'
-    reasoning: Heals are only recorded for files whose record was found in stage 3 (line 139), and stage 4 reads the record before any mutation, so the `None` branch is unreachable. Same for the module fallback to `new_path` when the record is absent. Implemented literally (`Option` handling with the stated fallbacks) since the fallbacks are cheap, but the dead branch suggests either a copied requirement or an intended flow where records can disappear between stages.
-    suggestion: Either drop the "record is gone" branches, or explain the case that makes them reachable.
-  - promptLines:
-      - 102
-      - 103
-    kind: note
-    message: '"matched by line similarity, not by an exact hash" describes `healing_core` internals this shell cannot observe.'
-    reasoning: This module only sees `MoveVerdict::Drifted`; the similarity mechanism is entirely inside `healing_core`. The parenthetical was treated as documentation (carried into the doc comment in spirit) with no behavioral consequence here.
+    message: Target set derives from tracked records only, so a target whose files all still exist is still snapshotted.
+    reasoning: The prompt builds the target set from every tracked file record, not only from missing files' targets. That means candidate pools are collected for targets with no missing files — wasted walks but deterministic. Assumed literal reading, since narrowing to missing files' targets could change walk order.
   - promptLines:
       - 86
       - 90
     kind: note
-    message: "`deps:` frontmatter is referenced but is not part of the prompt body supplied."
-    reasoning: Line 89-90 forbids any dependency not declared in the prompt's `deps:` frontmatter, which was not included in the numbered body. `healing_io/Cargo.toml` was written to list exactly the crates named in the "Builds on other modules" section, with `schemas_ordered_map` as a dev-dependency. If the actual frontmatter differs, the manifest should be re-checked against it.
-  - promptLines:
-      - 111
-      - 112
-    kind: assumption
-    message: "`now` invoked once per journaled entry, at entry-construction time inside the apply loop."
-    reasoning: '"invoked once per journaled entry" fixes the count but not the moment. Called while building each `JournalEntry`, so N heals produce N calls in heal order; a non-constant clock therefore yields increasing timestamps rather than one shared timestamp.'
+    message: "`no dependency may be introduced that is not declared in this prompt's `deps:` frontmatter` refers to frontmatter not present in the prompt body shown."
+    reasoning: The body is self-referential about a `deps:` block that lives outside the numbered lines, so the constraint cannot be checked against the text given here. Verification relies on the crate's `Cargo.toml` matching the module list in lines 33–88 plus the test-only `schemas_ordered_map`.

@@ -5,51 +5,56 @@ entries:
       - 1
       - 91
     kind: no-op
-    message: No changes — agent reports existing statusclass_io crate already satisfies whole prompt body.
-    reasoning: 'Changes were "NO CHANGES". Agent claims statusclass_io/Cargo.toml and statusclass_io/src/lib.rs already exist and implement classify() with the exact signature, the 5-step ordering, exact detail strings, String I/O errors, no `//` comments, and the required empty_map()/never-generated test; it cites `cargo test -p statusclass_io` = 10 passed. Nothing new was produced because the prompt was a re-statement of already-conformant generated code. Unverified from here: the prompt asks for `cargo test` from the workspace ROOT, but the agent only ran `-p statusclass_io`, so workspace-root green is not evidenced.'
+    message: "No changes: agent reports existing statusclass_io crate already matches full prompt body."
+    reasoning: Changes were "NO CHANGES". Agent says prompt diff was empty and existing code already satisfies every requirement — classify signature, the five-step ordering (drift → unattributed → never-generated → prompt-stale → clean), zero `//` comments, and the required `never generated` test. It reports `cargo test` green (10/10 in statusclass_io, workspace green). Nothing verifiable was produced this compile, so no source-level evidence backs the claim beyond the test run.
   - promptLines:
-      - 23
-      - 24
-    kind: note
-    message: Workspace-root `cargo test` gate not evidenced — agent only ran `-p statusclass_io`.
-    reasoning: Line 23-24 requires `cargo test` to pass from the workspace root before finishing. The final message reports only the package-scoped run. Other members could be red and this module would still report success.
-  - promptLines:
-      - 61
+      - 59
       - 84
     kind: ambiguity
-    message: Step numbering is not a clean sequence — step 4's "Otherwise" is unreachable after step 3 as written.
-    reasoning: 'Steps 1 and 2 are guarded by "if the record exists"; step 3 by "if the record does not exist"; step 4 opens with "Otherwise", which after an exhaustive exists/not-exists split reads as dead. The intended control flow is presumably: no record → PromptStale (step 3), record exists → drift check → attribution check → declared-target staleness → clean. The list order and the evaluation order therefore differ, which a careful reader would stop on.'
-    suggestion: 'Reorder as: (1) if no record → PromptStale "never generated"; (2) drift check; (3) attribution check; (4) declared-target staleness; (5) clean. Drop "Otherwise" in favour of explicit guards.'
+    message: 'Step numbering is not a real sequence: step 3 (record missing) can never be reached after steps 1-2 guard on "record exists".'
+    reasoning: Steps say "in this exact order" but steps 1 and 2 are conditioned on the record existing while step 3 handles the record not existing, and step 4 begins with "Otherwise". A literal in-order read means the missing-record case is checked third, after two no-op branches — harmless but the ordering is fiction. Implementation almost certainly branches on record presence first, then drift → unattributed → staleness → clean.
+    suggestion: "Restructure as: if no record → PromptStale `never generated`. Otherwise, in order: (a) drift check, (b) attribution check, (c) prompt-staleness against declared targets, (d) Clean."
   - promptLines:
-      - 81
+      - 78
       - 83
     kind: ambiguity
-    message: Two prompt-stale details are inconsistently formatted — one is target-prefixed, one is not.
-    reasoning: '"{target}: not generated" carries the target prefix; "prompt changed since gen" does not, even though it is also produced per declared target inside the same loop. Unclear whether the missing prefix is deliberate or an oversight. Taken literally (and as implemented), the bare string is emitted.'
-    suggestion: State explicitly whether the stale-hash detail is intentionally un-prefixed.
+    message: "Two PromptStale details in step 4 are inconsistent in shape: one is `{target}: not generated`, the other is bare `prompt changed since gen` with no target prefix."
+    reasoning: Within the same loop over declared targets, the missing-target message is target-prefixed but the stale-hash message is not. Asymmetric by the letter of the prompt; could be intentional (matching some fixture) or a drafting slip. Implemented literally as written.
+    suggestion: "State explicitly whether the stale-hash detail is bare `prompt changed since gen` or `{target}: prompt changed since gen`."
   - promptLines:
-      - 64
-      - 70
-    kind: ambiguity
-    message: "`{file_path}` in detail strings — unclear whether it is the map-relative path or the root-joined path."
-    reasoning: The path is joined against `root` for the disk read, but the detail string template reuses the same placeholder name. Assumed the recorded (relative) path is what goes in the message, since that is what the map keys on and what a user recognizes.
-    suggestion: 'Say "detail `{target}: {rel file path as recorded in the map} is missing`".'
-  - promptLines:
+      - 61
       - 62
-      - 63
     kind: ambiguity
-    message: '"`unattributed` flag is not exactly `true`" — "exactly" is doing unexplained work.'
-    reasoning: '`unattributed` is described as an optional flag. "Not exactly true" presumably means `Some(true)` is the only skip case, with `None` and `Some(false)` both drift-checked. The word "exactly" recurs at line 73 and line 82 (for hashes), suggesting the author is guarding against some looser comparison, but the looser alternative is never named.'
-    suggestion: 'Replace with: "for each target whose `unattributed` is not `Some(true)`".'
+    message: '"unattributed flag is not exactly `true`" — "exactly" left undefined for an Option<bool>.'
+    reasoning: '`unattributed` is an optional flag, so states are None / Some(false) / Some(true). "not exactly true" and "exactly true" presumably mean `== Some(true)`, treating None and Some(false) alike as attributed. The word "exactly" is repeated three times (lines 62, 73, 82) without ever defining what inexact would be.'
+    suggestion: Say `unattributed == Some(true)`; None and Some(false) both count as attributed.
+  - promptLines:
+      - 66
+      - 69
+    kind: assumption
+    message: Missing-file drift and edited-file drift both return on first hit; no accumulation across targets.
+    reasoning: Prompt says "return a Drift entry" per condition, implying early return on the first offending file in target-then-file iteration order. Assumed no collection of all drifted files — the first one wins and its target/path go into the detail.
+  - promptLines:
+      - 66
+      - 68
+    kind: assumption
+    message: Missing map record for a file path treated as drift ("was edited"), not as a distinct error.
+    reasoning: Line 68-70 says differing hashes — "including when the map has no record for that path" — yield the `was edited` detail. Assumed that phrasing means an absent FileRecord reuses the same `was edited` wording rather than getting a separate message, even though "edited" is a semantically odd label for "never recorded".
+  - promptLines:
+      - 74
+      - 75
+    kind: note
+    message: Unattributed detail contains a literal em dash and a `napl gen {target} --force` command; exact spacing/dash is load-bearing for conformance.
+    reasoning: The detail string spans a line break in the prompt (`prompt\nattribution — run napl gen {target} --force`), so whether the break is a single space and whether the dash is U+2014 must be inferred. Assumed single space and em dash. Conformance status scenarios pin this, so a mismatch would surface there rather than in the crate's own test.
   - promptLines:
       - 6
       - 8
     kind: note
-    message: Module self-declares "no given/expect corpus" and defers to an external conformance suite not visible here.
-    reasoning: Behaviour is stated to be pinned by "the status scenarios" in a conformance suite outside this module. Nothing in this compile verifies against that suite; only the crate's own tests were run. If the scenarios and this prose diverge, that divergence is undetectable from this module alone.
+    message: Module declares no given/expect corpus; correctness rests on the external conformance suite plus one in-crate test.
+    reasoning: Only one behavior (unknown module → `never generated`) is pinned by the crate's own required test. Drift detection, attribution, and hash-staleness paths have no prompt-specified tests, so regressions there are only caught by the separate conformance status scenarios. The agent reports 10 tests present, so the implementer added coverage beyond the prompt's one requirement.
   - promptLines:
-      - 88
-      - 90
-    kind: assumption
-    message: Only one test is mandated; agent reports 10 tests present.
-    reasoning: The prompt specifies exactly one required test (empty_map → PromptStale "never generated"). The existing file has 10. Assumed the extra tests are pre-existing and welcome rather than scope violations, so nothing was removed — consistent with the "touch nothing outside statusclass_io" and no-churn stance.
+      - 23
+      - 24
+    kind: note
+    message: "\"Ensure cargo test passes from workspace root\" was verified only by the agent's own report; no diff to inspect."
+    reasoning: With NO CHANGES, the sole evidence this compile is the agent's assertion that the workspace is green. Worth an independent `cargo test` run if this compile's result is being trusted downstream.

@@ -1,84 +1,105 @@
 module: schemas_map
 deps:
   - schemas_ordered_map
+  - serde
+  - serde_json
 types:
   - name: PromptTargetRecord
-    description: "Per-target record inside a prompt entry. Fields: prompt_hash_at_gen (optional string, JSON key promptHashAtGen, omitted when absent, defaults to none); files (list of strings, defaults to empty); unattributed (optional boolean, omitted when absent, defaults to none). Serializable, equatable, cloneable.\n"
+    description: 'Serializable, cloneable, equality-comparable per-target record inside a prompt entry. Fields: prompt_hash_at_gen (optional string, JSON key "promptHashAtGen", omitted when absent, defaults to absent); files (list of strings, defaults to empty); unattributed (optional boolean, omitted when absent, defaults to absent).'
   - name: PromptRecord
-    description: "A prompt entry. Fields: module (string); prompt_hash (string, JSON key promptHash); declared_targets (list of strings, JSON key declaredTargets, defaults to empty); targets (insertion-ordered map of string to PromptTargetRecord, defaults to empty). Serializable, equatable, cloneable.\n"
+    description: 'Serializable, cloneable, equality-comparable prompt entry. Fields: module (string); prompt_hash (string, JSON key "promptHash"); declared_targets (list of strings, JSON key "declaredTargets", defaults to empty); targets (insertion-ordered string-keyed map of PromptTargetRecord, defaults to empty).'
   - name: FileRecord
-    description: "A file entry recording reverse attribution. Fields: target (string); hash (string); prompts (list of strings, defaults to empty). Serializable, equatable, cloneable.\n"
+    description: "Serializable, cloneable, equality-comparable file entry. Fields: target (string); hash (string); prompts (list of prompt keys, defaults to empty)."
   - name: NaplMap
-    description: "The whole v2 map. Fields: version (unsigned integer, defaults to 2); prompts (insertion-ordered map of string to PromptRecord, defaults to empty); files (insertion-ordered map of string to FileRecord, defaults to empty). Serializes as JSON preserving key order. Serializable, equatable, cloneable.\n"
+    description: "Serializable, cloneable, equality-comparable whole v2 map. Fields: version (unsigned integer, defaults to 2); prompts (insertion-ordered map of PromptRecord, defaults to empty); files (insertion-ordered map of FileRecord, defaults to empty)."
   - name: ModuleFile
-    description: "Plain data pair. Fields: target (string), file_path (string). Equatable, cloneable; no serde.\n"
+    description: "Plain comparable/cloneable pair describing one generated file of a module: target (string) and file_path (string). No serialization."
   - name: FileInput
-    description: "Plain input describing a generated file. Fields: file_path (string), hash (string). Equatable, cloneable; no serde.\n"
+    description: "Plain comparable/cloneable input pair: file_path (string) and hash (string)."
   - name: AttributionInput
-    description: "Plain input for a successful generation. Fields: rel (string), module (string), prompt_hash (string), target (string), declared_targets (list of strings), files (list of FileInput). Equatable, cloneable; no serde.\n"
+    description: "Plain comparable/cloneable input for a successful generation: rel (prompt key), module, prompt_hash, target, declared_targets (list of strings), files (list of FileInput)."
   - name: UnattributedInput
-    description: "Plain input for an unattributable generation. Fields: rel (string), module (string), prompt_hash (string), target (string), declared_targets (list of strings), files (list of strings). Equatable, cloneable; no serde.\n"
+    description: "Plain comparable/cloneable input for an unattributed generation: rel (prompt key), module, prompt_hash, target, declared_targets (list of strings), files (list of file path strings)."
 functions:
   - name: empty_map
-    signature: empty_map() -> NaplMap
-    behavior: "Returns a fresh map with version 2, empty prompts, and empty files.\n"
+    signature: () -> NaplMap
+    behavior: Returns a fresh map with version 2 and empty prompts and files. Total; no inputs.
   - name: parse_map
-    signature: "parse_map(raw: string) -> Result<NaplMap, error>"
-    behavior: 'Deserializes a JSON string into a NaplMap. Corrupt JSON yields a deserialization error. If the parsed version is not 2, yields a validation error with message "unsupported map version". Absent fields fall back to their defaults. Never panics.
-'
+    signature: "(raw: string) -> Result<NaplMap, Error>"
+    behavior: Deserializes a JSON string into a NaplMap, applying field defaults for absent keys. Returns a deserialization error for malformed JSON. If the parsed version is not 2, returns a validation error whose message is "unsupported map version". Never panics.
   - name: map_to_json
-    signature: "map_to_json(map: &NaplMap) -> string"
-    behavior: "Pretty-prints the map as JSON and appends a single trailing newline. Round-trips: the result re-parses via parse_map into a map equal to the input.\n"
+    signature: "(map: NaplMap ref) -> string"
+    behavior: "Pretty-prints the map as JSON with exactly one trailing newline appended. Optional fields that are absent are omitted. Postcondition: parse_map(map_to_json(m)) equals m for any map with version 2."
   - name: prompts_for_module
-    signature: "prompts_for_module(map: &NaplMap, module: string) -> list<string>"
-    behavior: "Returns the relative prompt keys whose record's module equals the given module, in insertion order.\n"
+    signature: "(map: NaplMap ref, module: string) -> list<string>"
+    behavior: Returns the prompt keys whose record's module equals the given module, in the map's insertion order. Empty list when no match.
   - name: has_module
-    signature: "has_module(map: &NaplMap, module: string) -> bool"
-    behavior: "Returns whether any prompt record belongs to the given module.\n"
+    signature: "(map: NaplMap ref, module: string) -> bool"
+    behavior: True iff at least one prompt record has the given module.
   - name: declared_targets_for_module
-    signature: "declared_targets_for_module(map: &NaplMap, module: string) -> list<string>"
-    behavior: "Returns the union of declared_targets across the module's prompt records, deduplicated, in first-seen order.\n"
+    signature: "(map: NaplMap ref, module: string) -> list<string>"
+    behavior: Union of declared_targets across the module's prompt records, deduplicated, in first-seen order (prompt insertion order, then per-record list order).
   - name: files_for_module
-    signature: "files_for_module(map: &NaplMap, module: string) -> list<ModuleFile>"
-    behavior: "For each prompt of the module, for each (target, target_record) pair in insertion order, emits each file path in target_record.files as a ModuleFile, deduplicated by the (target, file_path) pair, in first-seen order.\n"
+    signature: "(map: NaplMap ref, module: string) -> list<ModuleFile>"
+    behavior: For each of the module's prompts in insertion order, for each (target, target record) pair in insertion order, for each file path in that record's files, yields a ModuleFile. Deduplicated by the (target, file_path) pair, first-seen order preserved.
   - name: is_prompt_gen_stale
-    signature: "is_prompt_gen_stale(record: Option<&PromptRecord>, target: string, prompt_hash: string, force: bool) -> bool"
-    behavior: "Returns true if force; else true if record is absent; else true if the record has no sub-record for target; else true if that sub-record's unattributed is true; else true if its prompt_hash_at_gen is absent or differs from prompt_hash; otherwise false.\n"
+    signature: "(record: optional PromptRecord ref, target: string, prompt_hash: string, force: bool) -> bool"
+    behavior: True if force. Otherwise true if the record is absent; true if the record has no sub-record for target; true if that sub-record's unattributed is true; true if its prompt_hash_at_gen is absent or differs from prompt_hash. Otherwise false.
   - name: record_attribution
-    signature: "record_attribution(map: &mut NaplMap, input: &AttributionInput) -> ()"
-    behavior: "Mutates map in place to record a successful generation. Detaches every prior file of the input.target sub-record that is not among the new file paths (detach: remove input.rel from the file's prompts, dropping the file entry when no prompts remain). Sets the input.target sub-record to prompt_hash_at_gen = some(input.prompt_hash), files = new file paths in order, unattributed = none, keeping other targets. Stores the prompt record under input.rel with module, prompt_hash, declared_targets, and the updated targets. For each new file, ensures a FileRecord under its path with target = input.target, hash = that file's hash, and prompts containing input.rel (appended once if absent, preserving existing prompts).\n"
+    signature: "(map: NaplMap mutable ref, input: AttributionInput ref) -> unit"
+    behavior: Mutates map in place. Starts from the existing prompt record's targets (empty if the prompt key is new). Every file previously listed by the input.target sub-record that is not among the new file paths is detached from prompt input.rel (removed from that FileRecord's prompts; the file entry is deleted when its prompts become empty). The input.target sub-record is then replaced with prompt_hash_at_gen = input.prompt_hash, files = new file paths in order, unattributed absent; other targets are preserved. The prompt record is stored under input.rel with module, prompt_hash, declared_targets and those targets. Finally, for each new file a FileRecord under its path is ensured with target = input.target and hash = that file's hash, and input.rel appended to its prompts only if not already present, preserving other prompts of a shared file.
   - name: record_unattributed
-    signature: "record_unattributed(map: &mut NaplMap, input: &UnattributedInput) -> ()"
-    behavior: "Mutates map in place to record an unattributable generation. Detaches every prior file of the input.target sub-record. Sets that sub-record to prompt_hash_at_gen = none, files = input.files, unattributed = some(true), keeping other targets, and stores the prompt record under input.rel with module, prompt_hash, declared_targets, and the updated targets. Does not create any FileRecord entries.\n"
+    signature: "(map: NaplMap mutable ref, input: UnattributedInput ref) -> unit"
+    behavior: Mutates map in place. Detaches every file previously listed by the input.target sub-record from prompt input.rel (same detach semantics as above). Replaces the input.target sub-record with prompt_hash_at_gen absent, files = input.files, unattributed = true, preserving other targets, and stores the prompt record under input.rel with module, prompt_hash and declared_targets. Creates no FileRecord entries for the listed files.
 tests:
   - name: empty_map_has_version_2_and_no_entries
     given: A map produced by empty_map.
-    expect: version equals 2, prompts is empty, and files is empty.
+    expect: version is 2; prompts is empty; files is empty.
   - name: map_round_trips_through_json
-    given: "An empty map with one attribution recorded (prompt a.napl, module m, target rust, one file src/a.rs).\n"
-    expect: "map_to_json output ends with a newline and parse_map of that output equals the original map.\n"
+    given: An empty map with one attribution recorded (prompt "a.napl", module "m", hash "h1", target "rust", one file "src/a.rs" with hash "fh1"), serialized via map_to_json.
+    expect: The JSON ends with a newline and parse_map of it yields a map equal to the original.
   - name: parse_map_rejects_unsupported_version
-    given: JSON with version 3 and empty prompts/files.
-    expect: parse_map errors with message "unsupported map version".
+    given: JSON with version 3 and empty prompts and files.
+    expect: An error whose message is exactly "unsupported map version".
   - name: parse_map_rejects_corrupt_json
-    given: The malformed string "{not json".
-    expect: parse_map returns an error.
+    given: The malformed input "{not json".
+    expect: An error result (no panic).
   - name: parse_map_defaults_absent_fields
     given: JSON containing only version 2.
-    expect: The parsed map has empty prompts and empty files.
+    expect: Parses successfully with empty prompts and empty files.
   - name: prompt_target_record_omits_none_fields_in_json
-    given: 'A PromptTargetRecord with prompt_hash_at_gen none, files ["a.rs"], unattributed none.
-'
-    expect: Serialized JSON is exactly {"files":["a.rs"]}.
+    given: A PromptTargetRecord with absent prompt_hash_at_gen, files ["a.rs"], absent unattributed.
+    expect: Serializes to {"files":["a.rs"]} — both absent optional fields omitted.
   - name: prompts_for_module_returns_matching_keys_in_order
-    given: "Attributions for a.napl (module m1), b.napl (module m2), c.napl (module m1) in that order.\n"
-    expect: "prompts_for_module(m1) equals [a.napl, c.napl]; has_module(m1) is true; has_module(nope) is false.\n"
+    given: Attributions recorded for "a.napl" (module m1), "b.napl" (module m2), "c.napl" (module m1) in that order.
+    expect: prompts_for_module for m1 is ["a.napl", "c.napl"]; has_module is true for m1 and false for an unknown module.
   - name: declared_targets_for_module_deduplicates_in_first_seen_order
-    given: "Module m with prompt a.napl declaring [rust, ts] and prompt b.napl declaring [ts, go].\n"
-    expect: declared_targets_for_module(m) equals [rust, ts, go].
+    given: Two prompts of module m with declared targets ["rust","ts"] and ["ts","go"].
+    expect: declared_targets_for_module returns ["rust", "ts", "go"].
   - name: files_for_module_dedupes_by_target_and_path
-    given: "Module m with prompt a.napl (target rust) generating src/a.rs and src/b.rs, and prompt b.napl (target rust) generating src/a.rs again.\n"
-    expect: "files_for_module(m) equals [(rust, src/a.rs), (rust, src/b.rs)], deduplicated by target and path.\n"
+    given: Prompt "a.napl" (module m, target rust) with files src/a.rs and src/b.rs, and prompt "b.napl" (module m, target rust) with file src/a.rs.
+    expect: files_for_module returns exactly [(rust, src/a.rs), (rust, src/b.rs)].
   - name: is_prompt_gen_stale_covers_all_cases
-    given: "Absent record with force true or false; a record with target rust, prompt_hash_at_gen h1, unattributed none; and a record with target rust, prompt_hash_at_gen none, unattributed some(true).\n"
-    expect: Absent record is stale regardless of force; matching hash h1 is not stale; differing hash h2 is stale; missing target ts is stale; the unattributed target is stale.
+    given: An absent record (with force true and false); a record with target "rust" whose prompt_hash_at_gen is "h1" and unattributed absent; and a record whose "rust" sub-record has absent prompt_hash_at_gen and unattributed true.
+    expect: Absent record is stale in both force modes; matching hash on the present target is not stale; a differing hash is stale; a missing target is stale; the unattributed sub-record is stale.
+  - name: record_attribution_creates_file_records_with_prompt_backreference
+    given: An empty map and an attribution with files and hashes.
+    expect: Each file path has a FileRecord with the input target, the file's hash, and prompts containing the prompt key.
+  - name: shared_file_accumulates_prompts_without_duplicates
+    given: Two different prompts attributed to the same file path, and one prompt re-attributed to it twice.
+    expect: The file's prompts list holds both prompt keys, in first-attribution order, each appearing once.
+  - name: re_attribution_to_smaller_file_set_drops_orphaned_file_entry
+    given: A prompt/target first attributed to two files, then re-attributed to only the first.
+    expect: The dropped file's entry is removed from files (its only prompt was detached); the retained file's entry survives; the target sub-record lists only the retained file.
+  - name: detach_keeps_file_entry_when_other_prompts_remain
+    given: A file attributed by two prompts, then one of those prompts re-attributed away from it.
+    expect: The file entry remains with the other prompt still listed in its prompts.
+  - name: record_unattributed_detaches_all_files_and_sets_flag
+    given: A prompt/target previously attributed to files, then recorded as unattributed with a file list.
+    expect: The target sub-record has absent prompt_hash_at_gen, files equal to the input list, and unattributed true; all previously attributed files are detached (orphans removed); no FileRecord entries are created for the unattributed files.
+  - name: attribution_after_unattributed_clears_flag_and_restores_hash
+    given: A prompt/target marked unattributed, then attributed successfully again.
+    expect: The sub-record has prompt_hash_at_gen set to the new prompt hash, unattributed absent, and the new files gain FileRecord entries; is_prompt_gen_stale for that target and hash becomes false.
+  - name: mutations_preserve_other_targets_of_the_prompt
+    given: A prompt with two target sub-records where only one is re-recorded (attributed or unattributed).
+    expect: The untouched target sub-record and its files remain unchanged, and target insertion order is preserved.

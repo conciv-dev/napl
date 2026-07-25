@@ -7,19 +7,18 @@ types: []
 functions:
   - name: run
     signature: "run(root: Path, target: string) -> Result<int, string>"
-    behavior: "Runs a target's test command without regenerating anything, streaming its output and passing through its exit code. Order of effects is contractual. (1) Resolves the target adapter by name; on failure returns Err carrying the resolver's message string unchanged (no prefix, no wrapping) and creates no directory. (2) Resolves project paths from root and forms the target directory by joining the resolved source root with the target name. (3) Creates that directory and all parents; on I/O failure returns Err carrying the I/O error's display string unchanged. (4) Asks the adapter for its test command, passing the target directory's lossy string form. (5) Prints exactly one line to standard output of the form \"running {command} {args joined by single space} (in {dir})\" — with empty args this yields two spaces before \"(in\". (6) Spawns the command with its arguments, using the target directory as working directory, capturing merged output and exit code. (7) If the captured output is non-empty after trimming surrounding whitespace, prints it as a single line with trailing whitespace removed; if the trimmed output is empty, prints nothing. (8) Returns Ok of the captured exit code, whatever it is (zero or non-zero). Printed lines, their ordering, and the exit code must match the hand-written command shell byte for byte. This is an I/O shell: every call touches the real filesystem or a subprocess.\n"
+    behavior: "Runs target's test command without regenerating anything; streams output and passes through exit code. Order: (1) resolve adapter via targets.get_adapter(target); on failure return Err carrying resolver's message unchanged (no prefix, no wrapping). (2) resolve project paths via paths_core.resolve_paths(root) and form target_dir = paths.src_dir joined with target. (3) create target_dir and all parents; on I/O failure return Err carrying the I/O error's display string unchanged. (4) obtain the test invocation via adapter.test_command(target_dir string form). (5) print exactly one line to stdout: \"running {command} {args joined by single space} (in {dir})\" where dir is target_dir's lossy string form; a command with zero args yields two spaces before \"(in\". (6) spawn via process_run.run_command(command, args, target_dir) with target_dir as the working directory. (7) if captured output is non-empty after trimming surrounding whitespace, print it as one line with trailing whitespace removed; if trimmed output is empty print nothing. (8) return Ok of the captured exit code. Output lines, ordering, and exit code must match the hand-written cmd_test reference byte for byte. Directory is not created when adapter resolution fails.\n"
 tests:
-  - name: unknown target returns the resolver's message
-    given: a fresh empty root directory and target name "cobol", which no adapter resolves
-    expect: "Err whose string equals the adapter resolver's own error message for \"cobol\", byte for byte; no target source directory is created under the root\n"
-  - name: a directory creation failure returns the I/O error display
-    given: 'a root where the generated-source root path is occupied by a regular file, so creating the target directory and its parents fails; target "rust"
+  - name: unknown_target_returns_the_resolvers_message
+    given: a fresh empty root directory and target "cobol", which no adapter supports
+    expect: "Err whose string equals get_adapter(\"cobol\")'s error message exactly, and no directory is created at root/.napl/src/cobol\n"
+  - name: a_directory_creation_failure_returns_the_io_error_display
+    given: 'a root where .napl exists and a regular file occupies .napl/src, so creating .napl/src/rust cannot succeed; target "rust"
 '
-    expect: "Err whose string equals the display (to_string) of the I/O error produced by the same directory-creation attempt, with no prefix or wrapping\n"
-  - name: the target directory is created and the exit code passes through
-    given: a fresh empty root and target "rust", whose test command fails there
-    expect: "Ok is returned, the target source directory exists as a directory, and the returned code equals the spawned command's exit code (non-zero here)\n"
-  - name: the announcement joins the arguments with one space
-    given: 'test commands with one argument (command "cargo", args ["test"], dir "/w"), several arguments (command "npx", args ["vitest", "run"], dir "/w/ts"), and no arguments (command "make", args [], dir "/w")
-'
-    expect: the announced line is "running cargo test (in /w)", "running npx vitest run (in /w/ts)", and "running make  (in /w)" respectively — arguments joined by a single space, with the empty-args case leaving a double space
+    expect: "Err whose string equals the display string of the I/O error produced by the same create-directory attempt\n"
+  - name: the_target_directory_is_created_and_the_exit_code_passes_through
+    given: an empty root and target "rust", whose test command fails in a manifest-less directory
+    expect: Ok with a non-zero exit code, and root/.napl/src/rust exists as a directory
+  - name: the_announcement_joins_the_arguments_with_one_space
+    given: "the rust adapter's test command for dir \"/w\"; a command \"npx\" with args [\"vitest\", \"run\"] for dir \"/w/ts\"; a command \"make\" with no args for dir \"/w\"\n"
+    expect: announcement lines "running cargo test (in /w)", "running npx vitest run (in /w/ts)", and "running make  (in /w)" (empty arg list leaves a doubled space)

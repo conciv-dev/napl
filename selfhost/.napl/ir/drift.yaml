@@ -2,49 +2,37 @@ module: drift
 deps: []
 types:
   - name: DriftReason
-    description: "Enumeration of why a generated file is considered drifted. Two variants: Edited (file was changed by hand) and Missing (locked file was deleted). Supports value equality and copy semantics.\n"
+    description: 'Enumeration of why a generated file is considered drifted. Two variants: "Edited" (file was edited by hand) and "Missing" (the locked file was deleted). Supports equality comparison and value-copy semantics.'
   - name: DriftedFile
-    description: "A single generated file that has drifted from the prompt. Public fields: file (string, path relative to project root); reason (DriftReason); expected_hash (optional string, hash recorded in the map); actual_hash (optional string, hash of current on-disk content); baseline (optional string, journal-reconstructed baseline content); current (optional string, current on-disk content); diff (optional string, baseline-to-current unified diff). Supports value equality.\n"
+    description: 'Record describing a single drifted generated file. Public fields: "file" (string, path relative to project root); "reason" (DriftReason); "expected_hash" (optional string, hash recorded in the map); "actual_hash" (optional string, hash of current on-disk content); "baseline" (optional string, journal-reconstructed baseline content); "current" (optional string, current on-disk content); "diff" (optional string, baseline-to-current unified diff). Supports equality comparison.'
   - name: ModuleDrift
-    description: "Drift found within a single module. Public fields: module (string), prompt_file (string), target (string), and files (list of DriftedFile). Supports value equality.\n"
+    description: 'Record grouping drift found within one module. Public fields: "module" (string), "prompt_file" (string), "target" (string), and "files" (list of DriftedFile). Supports equality comparison.'
 functions:
   - name: format_gen_drift_report
-    signature: "(drifts: list<ModuleDrift>, target: string) -> string"
-    behavior: "Pure formatter with no I/O. Produces the pinned guided drift report as a single string of lines joined by newlines. Opens with \"BLOCKED  drift detected — cannot run 'napl gen <target>' while generated files have hand edits that are not reflected in any prompt.\" (target substituted), followed by an empty line. For each ModuleDrift in order, emits a header line beginning with two spaces: \"  module <module> (<target>) — <count> file(s) drifted (from <prompt_file>):\" where count is the number of drifted files. Then one block per drifted file, then an empty line, then a resolutions block: \"  Resolve it one of three ways:\" (two-space indent) and three numbered lines (four-space indent): \"1) napl reconcile <module>  — fold this edit back into your prompt\", \"2) napl gen <target> --module <module> --force — discard the edit, the prompt wins\", \"3) edit the prompt to describe the change, then napl gen <target>\" (note two spaces before each em dash), then an empty line. Per drifted file block: for reason Missing, emit \"    <file> (missing — the locked file was deleted)\" (four-space indent), and only when expected_hash is present a following line \"      recorded hash: <hash>\" (six-space indent). For reason Edited, emit \"    <file> (edited by hand)\" (four-space indent); then when diff is present and not blank (not empty or whitespace-only), emit \"      recorded baseline -> current:\" (six-space indent) followed by the diff with every line indented six spaces; otherwise emit three six-space-indented lines: \"baseline content is not recoverable from the journal (pre-journal state); comparing hashes only:\", \"recorded: <hash>\" (one space after colon), and \"current:  <hash>\" (two spaces after colon so values align), where a missing expected_hash/actual_hash renders as the literal \"(none)\".\n"
+    signature: "format_gen_drift_report(drifts: list<ModuleDrift>, target: string) -> string"
+    behavior: "Pure formatter with no I/O. Produces the guided drift report as lines joined by newline characters. Line 1 is \"BLOCKED  drift detected — cannot run 'napl gen <target>' while generated files have hand edits that are not reflected in any prompt.\" with the target substituted; line 2 is empty. Then, for each ModuleDrift in input order: a header line indented two spaces reading \"  module <module> (<module.target>) — <file count> file(s) drifted (from <prompt_file>):\"; then one block per drifted file in order; then an empty line; then the resolutions block — \"  Resolve it one of three ways:\" indented two spaces, followed by three lines indented four spaces: \"    1) napl reconcile <module>  — fold this edit back into your prompt\", \"    2) napl gen <module.target> --module <module> --force  — discard the edit, the prompt wins\", \"    3) edit the prompt to describe the change, then napl gen <module.target>\" (two spaces precede the em dash in lines 1 and 2); then an empty line. A file block for reason Missing is \"    <file> (missing — the locked file was deleted)\" indented four spaces, plus \"      recorded hash: <expected_hash>\" indented six spaces only when expected_hash is present. A file block for reason Edited is \"    <file> (edited by hand)\" indented four spaces, then: if diff is present and not blank (not empty and not whitespace-only), \"      recorded baseline -> current:\" indented six spaces followed by the diff text with each of its lines indented six spaces; otherwise three lines each indented six spaces: \"      baseline content is not recoverable from the journal (pre-journal state); comparing hashes only:\", \"      recorded: <expected_hash or (none)>\", and \"      current:  <actual_hash or (none)>\" (one space after \"recorded:\", two after \"current:\", so values align), where an absent hash renders as the literal \"(none)\". An empty drift list yields only the header line and an empty line."
 tests:
   - name: edited_file_with_diff
-    given: 'One ModuleDrift for module "greeting" (prompt "examples/greeting.napl", target "typescript") with a single Edited file ".napl/src/typescript/greet.ts" having a non-empty diff "-hello\n+hello there"; target "typescript".
-'
-    expect: 'Report contains "drift detected", "module greeting (typescript)", ".napl/src/typescript/greet.ts (edited by hand)", "recorded baseline -> current:", the diff lines indented six spaces ("      -hello", "      +hello there"), "1) napl reconcile greeting", "2) napl gen typescript --module greeting --force", and "3) edit the prompt to describe the change, then napl gen typescript".
-'
+    given: One ModuleDrift for module "greeting", prompt_file "examples/greeting.napl", target "typescript", containing one Edited DriftedFile ".napl/src/typescript/greet.ts" with expected_hash "aaa", actual_hash "bbb", baseline "hello", current "hello there", and diff "-hello\n+hello there"; formatted with target "typescript".
+    expect: Report contains "drift detected", "module greeting (typescript)", ".napl/src/typescript/greet.ts (edited by hand)", "recorded baseline -> current:", the diff lines indented six spaces ("      -hello" and "      +hello there"), "1) napl reconcile greeting", "2) napl gen typescript --module greeting --force", and "3) edit the prompt to describe the change, then napl gen typescript".
   - name: edited_file_without_diff_compares_hashes
-    given: 'One Edited file with diff absent (none), expected_hash "aaa", actual_hash "bbb"; target "typescript".
-'
-    expect: 'Report contains "comparing hashes only", "recorded: aaa", and "current:  bbb" (two spaces before bbb).
-'
+    given: One ModuleDrift for module "greeting" with one Edited DriftedFile whose diff, baseline, and current are absent, expected_hash "aaa", actual_hash "bbb"; formatted with target "typescript".
+    expect: 'Report contains "comparing hashes only", "recorded: aaa", and "current:  bbb" (two spaces before the value).'
   - name: edited_file_with_blank_diff_compares_hashes
-    given: 'One Edited file "greet.ts" with a whitespace-only diff "   \n", and both expected_hash and actual_hash absent; target "typescript".
-'
-    expect: 'Report contains "comparing hashes only", "recorded: (none)", and "current:  (none)".
-'
+    given: One ModuleDrift with one Edited DriftedFile "greet.ts" whose diff is whitespace-only ("   \n") and whose expected_hash and actual_hash are absent; formatted with target "typescript".
+    expect: 'Report contains "comparing hashes only", "recorded: (none)", and "current:  (none)" — a blank diff is treated as no diff.'
   - name: missing_file_with_hash
-    given: 'One Missing file "gone.ts" with expected_hash "h"; target "typescript".
-'
-    expect: 'Report contains "gone.ts (missing — the locked file was deleted)" and "recorded hash: h".
-'
+    given: One ModuleDrift with one Missing DriftedFile "gone.ts" whose expected_hash is "h"; formatted with target "typescript".
+    expect: 'Report contains "gone.ts (missing — the locked file was deleted)" and "recorded hash: h".'
   - name: missing_file_without_hash_has_no_recorded_line
-    given: 'One Missing file "gone.ts" with expected_hash absent; target "typescript".
-'
+    given: One ModuleDrift with one Missing DriftedFile "gone.ts" whose expected_hash is absent; formatted with target "typescript".
     expect: Report does not contain "recorded hash:".
   - name: header_and_resolutions_use_target
-    given: 'One ModuleDrift with a single Missing file; target "typescript".
-'
-    expect: "Report starts with \"BLOCKED  drift detected — cannot run 'napl gen typescript' while generated files have hand edits that are not reflected in any prompt.\\n\\n\" (target substituted, followed by a blank line).\n"
+    given: One ModuleDrift with one Missing DriftedFile and no hashes; formatted with target "typescript".
+    expect: Report starts with "BLOCKED  drift detected — cannot run 'napl gen typescript' while generated files have hand edits that are not reflected in any prompt." followed by two newline characters.
   - name: multiple_modules_each_get_full_block
-    given: 'Two ModuleDrifts, modules "a" and "b", each with one Missing file, target "typescript".
-'
-    expect: 'Report contains "module a (typescript)", "module b (typescript)", "napl reconcile a", and "napl reconcile b" — each module gets its own full block.
-'
+    given: Two ModuleDrift entries for modules "a" and "b", each with prompt_file "examples/<module>.napl", target "typescript", and one Missing DriftedFile "x.ts"; formatted with target "typescript".
+    expect: Report contains "module a (typescript)", "module b (typescript)", "napl reconcile a", and "napl reconcile b" — every module gets its own header and resolutions block.
   - name: drift_reason_and_drifted_file_support_equality_and_copy
-    given: "A DriftReason copied by value; two Edited/Missing reasons compared; a DriftedFile cloned.\n"
-    expect: Copied reason equals its source, Edited does not equal Missing, and a cloned DriftedFile equals the original (equality and copy supported).
+    given: A DriftReason value assigned to a second binding, and a DriftedFile duplicated.
+    expect: The copied DriftReason equals the original, "Edited" is not equal to "Missing", and the duplicated DriftedFile equals the original.

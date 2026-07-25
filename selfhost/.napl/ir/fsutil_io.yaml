@@ -2,40 +2,40 @@ module: fsutil_io
 deps: []
 types:
   - name: READONLY_MODE
-    description: Public unsigned 32-bit integer constant equal to octal 444; the read-only unix permission bit pattern for locked, generated source.
+    description: Public unsigned 32-bit integer constant equal to octal 444; the read-only unix permission bits used for locked, generated source.
   - name: WRITABLE_MODE
-    description: Public unsigned 32-bit integer constant equal to octal 644; the writable unix permission bit pattern for unlocked source.
+    description: Public unsigned 32-bit integer constant equal to octal 644; the writable unix permission bits used for unlocked source.
   - name: EXEC_MODE
-    description: Public unsigned 32-bit integer constant equal to octal 755; the executable unix permission bit pattern for the installed pre-commit hook.
+    description: Public unsigned 32-bit integer constant equal to octal 755; the executable unix permission bits used for the installed pre-commit hook.
 functions:
   - name: read_opt
-    signature: "read_opt(path: Path) -> Result<Option<String>, IoError>"
-    behavior: Reads the entire file at path into a string. Returns Some(content) on success; returns None only when the file does not exist (not-found error kind); every other I/O error is propagated as Err. A permission failure must surface as an error, not as absence.
+    signature: "read_opt(path: FilesystemPath) -> Result<Optional<String>, IoError>"
+    behavior: Reads the entire file at path into a string. Yields a present value holding the file content on success. Yields an absent value only when the failure is the not-found error kind. Any other I/O failure, including permission denial, is propagated as an error and must never be reported as absence.
   - name: mkdir_parent
-    signature: "mkdir_parent(path: Path) -> Result<(), IoError>"
-    behavior: Recursively creates the parent directory of path (mkdir -p on the parent), including all missing ancestors, when the parent component is non-empty. When there is no parent or the parent is the empty path, does nothing and returns Ok. Creating a tree that already exists is not an error.
+    signature: "mkdir_parent(path: FilesystemPath) -> Result<Unit, IoError>"
+    behavior: Recursively creates the parent directory of path together with all missing ancestors, equivalent to mkdir -p applied to the parent. If path has no parent component, or the parent component is the empty path, it is a no-op that succeeds. An already-existing directory tree is not an error. Other I/O failures propagate as errors.
   - name: write
-    signature: "write(path: Path, content: string) -> Result<(), IoError>"
-    behavior: Creates the parent directory of path via the same recursive parent creation as mkdir_parent, then writes content to path, truncating any existing file.
+    signature: "write(path: FilesystemPath, content: String) -> Result<Unit, IoError>"
+    behavior: "First creates the parent directory of path using the same recursive parent-creation semantics as mkdir_parent, then writes content to path, truncating any pre-existing file. Postcondition on success: path exists and reads back exactly as content. Failure of either step propagates as an error."
   - name: set_mode
-    signature: "set_mode(path: Path, mode: u32) -> Result<(), IoError>"
-    behavior: Sets the unix permission bits of path to the raw mode value, using the standard library's unix permissions extension. Unix-specific.
+    signature: "set_mode(path: FilesystemPath, mode: UInt32) -> Result<Unit, IoError>"
+    behavior: "Sets the unix permission bits of path to the raw mode value, typically one of the module constants. Unix-specific. Precondition: path exists. Postcondition on success: the low nine permission bits of path equal the low nine bits of mode. I/O failures propagate as errors."
   - name: exists
-    signature: "exists(path: Path) -> bool"
-    behavior: Returns whether path currently exists on disk.
+    signature: "exists(path: FilesystemPath) -> Boolean"
+    behavior: Reports whether path currently exists on disk. Never fails; any error while probing is reported as non-existence.
 tests:
   - name: read_opt_missing_is_none
-    given: A path under a unique temporary directory that does not exist.
-    expect: read_opt returns Ok(None).
+    given: A path inside a unique temporary directory that has never been created.
+    expect: read_opt returns success carrying an absent value.
   - name: write_then_read_round_trips
-    given: write(path, "hello") is called on a path with missing parent directories, then set_mode is applied with READONLY_MODE and later WRITABLE_MODE.
-    expect: read_opt returns Ok(Some("hello")); after READONLY_MODE the low nine mode bits equal octal 444; after WRITABLE_MODE they equal octal 644.
+    given: A path under nested, not-yet-existing subdirectories of a unique temporary directory; write is called with content "hello", then set_mode with READONLY_MODE, then set_mode with WRITABLE_MODE.
+    expect: read_opt returns success carrying the present value "hello"; after the first set_mode the low nine permission bits equal octal 444; after the second set_mode they equal octal 644.
   - name: write_creates_missing_parents
-    given: write is called on a deeply nested path whose parent dirs are absent.
-    expect: The parents are created and the file exists on disk.
+    given: A path several directory levels deep under a unique temporary directory, with none of the intermediate directories existing, written with content "x".
+    expect: write succeeds and exists reports true for the path.
   - name: mkdir_parent_without_parent_is_ok
-    given: mkdir_parent is called on a bare relative name with an empty parent.
-    expect: It is a no-op and returns Ok.
+    given: A bare relative filename whose parent component is the empty path.
+    expect: mkdir_parent succeeds as a no-op rather than failing.
   - name: exists_reflects_disk
-    given: A path checked before creation and again after writing to it.
-    expect: exists returns false before the write and true after.
+    given: A path in a unique temporary directory checked before creation, then written with empty content and checked again.
+    expect: exists reports false before the write and true after it.

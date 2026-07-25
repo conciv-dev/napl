@@ -2,21 +2,42 @@ module: watch_filter
 target: rust
 entries:
   - promptLines:
-      - 10
-      - 17
+      - 1
+      - 46
     kind: no-op
-    message: Module already existed and matched the prompt, so agent made no changes.
-    reasoning: Changes were "NO CHANGES". The instruction is to create the `watch_filter/` member crate (Cargo.toml + src/lib.rs) and ensure `cargo test` passes. Agent reports the crate already exists with `IGNORED_DIRS` in correct order, an `is_ignored` that strips the root prefix and matches components at any depth, and 8 passing tests — so the requirement was already satisfied and nothing needed writing. No independent verification of that claim is recorded here.
+    message: No changes — existing watch_filter crate already satisfies every prompt requirement.
+    reasoning: "Prompt diff was empty and agent verified existing code against full body: IGNORED_DIRS is a public [&str; 3] in the required order, is_ignored strips root prefix with fallback to path unchanged, comparison is per-component string equality at any depth, and all 6 worked decisions plus not-under-root and constant-order are covered by tests. `cargo test -p watch_filter` reported 8 passed, 0 failed. Nothing to write."
   - promptLines:
-      - 31
-      - 32
+      - 21
+      - 22
     kind: ambiguity
-    message: '"Compare component names as strings" leaves non-UTF-8 path components undefined.'
-    reasoning: Rust `Path` components are `OsStr`, not guaranteed UTF-8. "Compare as strings" does not say whether to use `to_str()` (a non-UTF-8 component then never matches) or `OsStr`-level equality. On typical inputs both agree, but the behavior on non-UTF-8 paths is unspecified. Agent did not note which it relied on.
-    suggestion: '"Compare each component to the ignored names using OS-string equality (`component.as_os_str() == name`), so comparison works regardless of UTF-8 validity."'
+    message: Constant name never specified — only "public constant array".
+    reasoning: "Prompt fixes element order and visibility but not the identifier or element type. Existing code uses `IGNORED_DIRS: [&str; 3]`. A regen from scratch could pick a different name/type (e.g. `&[&str]`), silently breaking downstream callers in the I/O shell."
+    suggestion: "Expose `pub const IGNORED_DIRS: [&str; 3]` containing, in exactly this order: `node_modules`, `.napl`, `.git`."
+  - promptLines:
+      - 29
+      - 32
+    kind: assumption
+    message: Non-UTF-8 path components assumed to never match an ignored name.
+    reasoning: '"Compare component names as strings" leaves undefined what happens when a component is not valid UTF-8 (`to_str()` returns None). Implementation treats such components as non-matching rather than erroring or lossy-converting. Also unspecified: case sensitivity — exact byte comparison assumed, so `Node_Modules` is not ignored.'
+    suggestion: Compare component names as UTF-8 strings, case-sensitively; a component that is not valid UTF-8 never matches.
+  - promptLines:
+      - 16
+      - 17
+    kind: note
+    message: Root-level `cargo test` not run; only `cargo test -p watch_filter`.
+    reasoning: Prompt requires `cargo test` to pass from the workspace root. Agent ran the package-scoped variant (8 passed). Since no files changed, other workspace members are unaffected, but the literal instruction was not executed as written.
+  - promptLines:
+      - 12
+      - 15
+    kind: note
+    message: Prompt says "Create this module" though the crate already exists.
+    reasoning: Line 13 is phrased as a fresh-creation instruction, but `watch_filter/Cargo.toml` and `watch_filter/src/lib.rs` are already present and conformant. Read as idempotent (ensure-exists) rather than recreate-from-scratch; no files were overwritten.
+    suggestion: This module lives as its own workspace member crate at `watch_filter/` (`watch_filter/Cargo.toml`, package name `watch_filter`, and `watch_filter/src/lib.rs`) — create it if absent.
   - promptLines:
       - 29
       - 30
-    kind: note
-    message: Behavior when `path` equals `root` exactly is not spelled out.
-    reasoning: Stripping the `root` prefix from a path equal to `root` yields an empty relative path with no components, which correctly returns `false`, but the prompt's worked decisions do not cover this edge case.
+    kind: ambiguity
+    message: '"stripping the `root` prefix" — component-wise vs. string prefix unstated.'
+    reasoning: The fallback rule ("if `path` does not start with `root`, use `path` unchanged") is only well-defined once prefix semantics are pinned. Implementation uses `Path::strip_prefix`, which matches whole components, so `/projX/.git` does not strip against root `/proj` and falls through to the unchanged-path branch — where `.git` still matches and returns `true`. Relative-vs-absolute and symlink/`..` normalization are also unaddressed; no normalization is performed.
+    suggestion: Compute the relative path with `Path::strip_prefix(root)` (whole-component matching); on failure, use `path` unchanged. Paths are used as given — no normalization or symlink resolution.

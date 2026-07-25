@@ -2,16 +2,48 @@ module: schemas_attribution
 target: rust
 entries:
   - promptLines:
-      - 30
-      - 30
+      - 1
+      - 79
     kind: no-op
-    message: Added constraint (use sibling LineRange, no reimplementation, no hand-written dep) already satisfied by existing code — no edit realizes it.
-    reasoning: "The only prompt change was line 30, reinforcing that the generated `schemas_line_range` sibling crate's `LineRange` must back every line-range field, with no in-module reimplementation and no hand-written crate dependency. Existing source already met this exactly: `lib.rs` does `use schemas_line_range::LineRange;` for both `prompt_lines` and `lines`, reimplements no parsing, and `Cargo.toml`'s sole line-range dep is `schemas_line_range = { path = \"../schemas_line_range\" }` (plus `serde`, `serde_json`). Reinforcing constraint, no behavior change, so nothing to edit. Agent reports tests pass (13 passed, 0 failed).\n"
+    message: No changes — existing schemas_attribution crate already satisfied whole prompt; 13 tests pass.
+    reasoning: The coding agent reported an empty prompt diff and verified the existing module against every requirement (types, validators, lookup, LineRange reuse). `cargo test -p schemas_attribution` reported 13 passed, 0 failed, so no edits were produced. Nothing in the prompt was left unimplemented; this is a re-compile of an already-satisfied contract.
+  - promptLines:
+      - 50
+      - 50
+    kind: ambiguity
+    message: Error type left as `_` in both signatures — concrete error type unspecified.
+    reasoning: The signature writes `Result<Attribution, _>` (and `Result<Vec<AttributionEntry>, _>` on line 57), leaving the error type entirely to the implementer. Deserialization errors and validation errors ("module must not be empty") are different failure classes, and the prompt never says whether they share one type, whether it is `serde_json::Error`, `String`, or a custom enum. Existing code was left as-is; a re-compile from scratch could pick a different type and silently break callers.
+    suggestion: "`validate_attribution(value: serde_json::Value) -> Result<Attribution, ValidationError>` where `ValidationError` is a public enum with variants for deserialization failure and for each validation rule (empty `module`, empty `target`, empty entry `file`)."
+  - promptLines:
+      - 57
+      - 61
+    kind: ambiguity
+    message: "`parse_attribution_entries` swallows non-array input but errors on malformed array — inconsistent strictness."
+    reasoning: A non-array value (a string, an object, `null`) silently yields an empty list, yet a malformed *entry inside* an array is a hard error. Both are equally malformed input; the prompt gives no rationale for the split. It is unclear whether the lenient branch is deliberate tolerance for absent/optional data or an oversight.
+    suggestion: State the intent explicitly, e.g. "a non-array value means 'no entries were supplied' and is not an error (this is deliberate — callers may pass a missing/`null` field); once the value *is* an array, every element must deserialize and validate or the call fails."
+  - promptLines:
+      - 63
+      - 65
+    kind: note
+    message: Lines 63-65 and 73-78 are worked examples, not new requirements.
+    reasoning: These paragraphs restate behavior already specified by the `LineRange` normalization (lines 19-28), the `note` default (line 41), and the lookup rule (lines 69-71). They read naturally as test cases. They were treated as illustrative — expected to be covered by tests, not to add any new behavior. If they were meant to mandate specific test cases, the prompt does not say so.
+  - promptLines:
+      - 73
+      - 78
+    kind: assumption
+    message: Example entries omit `file`/`lines`/`module`/`target`, which the prompt elsewhere requires non-empty.
+    reasoning: The illustrative documents show only `promptLines` and `note`, but lines 50-56 require `module`, `target`, and every entry's `file` to be non-empty. Taken literally these examples would be rejected by `validate_attribution`. Assumed they are abbreviated shorthand for the lookup illustration only, with the omitted fields present and non-empty in any real document.
+    suggestion: Mark the example as elided, e.g. "given a document (other required fields omitted for brevity) whose entries are …".
   - promptLines:
       - 30
       - 30
-    kind: ambiguity
-    message: '"do not depend on any hand-written crate" is vague on what counts as hand-written vs generated.'
-    reasoning: 'The clause forbids depending on "any hand-written crate" but the module inherently depends on `serde`/`serde_json` (external, hand-written crates). Intent is clearly "no hand-written line-range crate — use the generated sibling instead," but the literal wording could be read to bar all hand-written deps. Agent interpreted it narrowly (line-range dep only), which is correct, but the phrasing invites misreading.
-'
-    suggestion: '"...do not reimplement line-range parsing here, and do not add a separate hand-written line-range crate — depend only on the generated `schemas_line_range` sibling for line ranges (serde/serde_json aside)."'
+    kind: note
+    message: '"do not depend on any hand-written crate" is an unusual constraint with no stated enforcement.'
+    reasoning: The clause forbids depending on hand-written crates, presumably to force use of the generated `schemas_line_range` sibling. But "hand-written" is not a property Cargo can check, and the crate does depend on `serde`/`serde_json` (hand-written, third-party). Read as "do not substitute a hand-authored LineRange implementation for the generated sibling crate"; external dependencies named in line 5-6 are unaffected.
+    suggestion: Depend on the generated `../schemas_line_range` crate for `LineRange`; do not reimplement it locally and do not swap in a different LineRange implementation. (`serde`/`serde_json` dependencies are expected.)
+  - promptLines:
+      - 15
+      - 15
+    kind: assumption
+    message: '"`cargo test` passes from workspace root" verified only for this crate (`-p schemas_attribution`).'
+    reasoning: Line 15 asks for a workspace-root `cargo test`, but line 14 says touch nothing outside `schemas_attribution/`. The agent ran `cargo test -p schemas_attribution` (13 passed). Assumed per-crate verification suffices, since sibling crates are out of scope and any failure there would not be actionable under the line-14 constraint.

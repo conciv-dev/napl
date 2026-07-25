@@ -2,48 +2,53 @@ module: lsp_ml
 target: rust
 entries:
   - promptLines:
-      - 21
-      - 22
-    kind: ambiguity
-    message: '"declared sibling crates" are never named in the prompt body.'
-    reasoning: 'The prompt repeatedly defers to "declared siblings" for the conversion helpers, the Ml/MlEntry/MlKind types, and the line-range type, but no list of sibling crate names appears anywhere in the body. The agent resolved them by inspecting the workspace: `lsp_convert` (for `range` and `utf16_len`), `schemas_ml` (for `Ml`, `MlEntry`, `MlKind`), and `schemas_line_range` (dev-dependency, for building `LineRange` in tests). If the intended set differs, the dependency list is wrong.'
-    suggestion: "Name the sibling crates explicitly: the conversion helpers come from `lsp_convert` (`range`, `utf16_len`) and the machine-layer types from `schemas_ml` (`Ml`, `MlEntry`, `MlKind`); tests may use `schemas_line_range` as a dev-dependency."
+      - 1
+      - 104
+    kind: no-op
+    message: Prompt diff empty; existing lsp_ml already satisfies every requirement, so zero edits.
+    reasoning: "Agent reports NO CHANGES. It audited the whole prompt body against the existing crate: public surface (ml_severity/ml_diagnostics/ml_hover_markdown), line math with body_start_line offset, 200 fallback char, napl-mapl source, UTF-16 length + range via lsp_convert, hover header/em-dash/kind labels/trim guards/fence, dependency set (lsp_convert, schemas_ml, tower-lsp-server 0.23 + proposed, dev schemas_line_range), and the no-comment rule. All matched, so nothing to write. cargo test green (12/12 in lsp_ml, workspace 0 failed)."
   - promptLines:
-      - 31
+      - 28
       - 34
     kind: ambiguity
-    message: "\"Read these through the types' public accessors\" — sibling types expose public fields, not accessor methods."
-    reasoning: The prompt directs reading entry data via public accessors, implying getter methods. The actual `schemas_ml` types expose public struct fields, so the code reads `entry.kind`, `entry.message`, `entry.reasoning`, `entry.suggestion`, `entry.prompt_lines`, and `ml.entries` directly. Assumed "public accessors" means "the type's public API, whatever form it takes" rather than mandating methods.
-    suggestion: Use each type's public API (fields or getters, whichever the sibling actually exposes) rather than reconstructing the data.
+    message: Sibling crates named only by description, never by name.
+    reasoning: Prompt says 'the declared sibling crates' and 'the conversion sibling' / 'the schema sibling' without naming them. Resolution depends on an external declaration list not present in the prompt body. Agent resolved to lsp_convert (conversions/utf16_len/range) and schemas_ml (Ml, MlEntry, MlKind), plus schemas_line_range as a dev-dependency.
+    suggestion: "Name the siblings explicitly: conversions and text helpers come from `lsp_convert` (`utf16_len`, `range`); `Ml`, `MlEntry`, and `MlKind` come from `schemas_ml`."
   - promptLines:
       - 58
       - 60
     kind: ambiguity
-    message: Bare `200` fallback for the end character is unmotivated and unexplained.
-    reasoning: When the end document line is past the end of `doc_lines`, the spec hardcodes character 200 with no rationale. This is an odd magic constant for a range end — 200 is neither a line length nor a conventional "end of line" sentinel like `u32::MAX`. Implemented literally as `.unwrap_or(200)`, but the intent (and whether it should be a named constant) is unclear. Note also this fallback only triggers when the index is out of bounds, not when the line is merely shorter than 200 columns.
-    suggestion: State why 200 is used (e.g. "an arbitrary wide column so the editor highlights to end-of-line") and whether it should be a named constant.
+    message: Magic fallback `200` for the end character is unexplained.
+    reasoning: When the end document line is past the end of doc_lines, the end character is hardcoded to 200. No motivation given (why 200, not usize::MAX or 0), and it silently produces a range pointing at a nonexistent line. Implemented literally as specified.
+    suggestion: "State why: '…or `200` (an arbitrary wide column) when that index is past the end of `doc_lines`, so the diagnostic still spans the whole missing line.'"
   - promptLines:
-      - 84
-      - 86
+      - 61
+      - 65
     kind: ambiguity
-    message: Multi-line reasoning is emitted "verbatim" — only the first line gets the two-space indent.
-    reasoning: 'Reasoning is explicitly allowed to be multi-line (line 32), but the rendering rule says "one further line: two spaces followed by the reasoning string verbatim". Taken literally, a reasoning of "because\nof this" produces "  because\nof this" — the continuation lines are unindented and break the Markdown list item. Implemented literally (test `hover_indents_non_blank_reasoning_and_skips_blank_reasoning` asserts exactly this). If every line should be indented, the rule needs to say so.'
-    suggestion: Say whether each line of a multi-line reasoning is indented by two spaces, or only the first (verbatim append).
+    message: Source string `napl-mapl` given with no definition of the term.
+    reasoning: The literal `napl-mapl` appears only here; the prompt elsewhere calls the format `.mapl`. Reads like a compound of two project names. Taken verbatim as the diagnostic source, exactly as written.
+  - promptLines:
+      - 52
+      - 57
+    kind: assumption
+    message: No guard specified for start > end, zero-valued, or underflowing line ranges.
+    reasoning: Prompt gives the arithmetic `body_start_line + start - 1` with no behavior for `start == 0` (usize underflow panic) or inverted ranges. Assumed inputs are well-formed one-based ranges as the schema guarantees; no defensive clamping added.
+    suggestion: "Add: 'Entry ranges are guaranteed one-based and non-zero by the schema; no clamping is required.' — or specify the clamp if one is wanted."
   - promptLines:
       - 69
       - 69
     kind: assumption
-    message: "`ml_hover_markdown` takes entries directly; no filtering or ordering is applied."
-    reasoning: The prompt gives no rule for which entries reach the hover or how they are selected from an `Ml` — the caller passes an already-chosen slice. Assumed the function renders every entry it is given, in slice order, with no dedup or sorting.
-  - promptLines:
-      - 78
-      - 83
-    kind: note
-    message: Kind labels duplicated in a private `kind_label` helper, not exported.
-    reasoning: The public surface is fixed at three functions (line 96), so the kind-to-label mapping lives in a private `fn kind_label(MlKind) -> &'static str`. Worth knowing if another module later needs the same labels — it would have to duplicate them or the surface would have to widen.
+    message: "`ml_hover_markdown` takes `&[&MlEntry]` (slice of references), not `&[MlEntry]`."
+    reasoning: Double indirection is unusual for a public API but is stated explicitly, so it was implemented verbatim. Presumably callers filter entries by line and collect references.
   - promptLines:
       - 91
       - 92
     kind: note
-    message: Empty-entry output relies on the join of the two header lines, not a special case.
-    reasoning: '`**machine says**\n` falls out naturally from joining `["**machine says**", ""]` with `\n`, so no branch for the empty case exists. Confirmed by test `hover_with_no_entries_is_the_header_and_a_trailing_newline`. Note the corollary: with entries present, the output has NO trailing newline — the string ends with the last entry line.'
+    message: Empty-entries result relies on the join, giving a trailing newline.
+    reasoning: With no entries the line list is `["**machine says**", ""]`, joined by `\n` → `"**machine says**\n"`. Consistent with the general rule; noted because a caller may not expect a non-empty hover for an empty machine layer.
+  - promptLines:
+      - 97
+      - 103
+    kind: note
+    message: Zero-comment rule stated three times with overlapping phrasing.
+    reasoning: Lines 97-103 repeat the ban on `//`, `/* */`, and `//!` in runtime code and tests, plus 'The code must be self-explanatory'. Redundant but unambiguous; enforced (only `///` on the three public fns).

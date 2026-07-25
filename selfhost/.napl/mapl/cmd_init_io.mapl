@@ -2,54 +2,41 @@ module: cmd_init_io
 target: rust
 entries:
   - promptLines:
-      - 8
-      - 10
-    kind: note
-    message: Byte-for-byte parity with hand-written `cmd_init.rs` was asserted but not verified against that file.
-    reasoning: The prompt pins behavior to the hand-written `cmd_init.rs` and the conformance init scenarios, but also forbids depending on any hand-written crate and touching anything outside `cmd_init_io/`. The implementation was written from the prose spec alone; parity is asserted by construction and by the module's own unit tests, not by diffing against `cmd_init.rs` or running the conformance suite.
-    suggestion: State whether the agent may read (not depend on) the hand-written `cmd_init.rs` and how to run the init conformance scenarios to verify parity.
+      - 1
+      - 181
+    kind: no-op
+    message: Prompt body unchanged from prior compile; existing cmd_init_io already satisfies every clause, so no edits were made.
+    reasoning: The agent reports the prompt diff was empty and re-verified the existing crate against all 8 steps of the spec (base dirs, lock line with DEFAULT_MODEL, map, guard docs, example prompt, Claude settings merge, git-dir walk-up + hook, closing lines, Ok(0)), plus bare-string error mapping and path-local deps. `cargo test -p cmd_init_io` passed 11 tests and full workspace tests reported 0 failures. Nothing needed changing.
   - promptLines:
-      - 105
-      - 111
-    kind: assumption
-    message: "`run` prints via `println!`; an internal `scaffold(root, emit)` seam was added so tests can capture lines."
-    reasoning: The prompt describes printing but does not say whether output must go directly to stdout from `run` or whether an injectable sink is allowed. An internal, private `scaffold` taking `&mut dyn FnMut(&str)` was added; `run` is the only public item and passes `println!`, so the public API matches the prompt exactly.
-  - promptLines:
-      - 45
-      - 46
+      - 117
+      - 120
     kind: ambiguity
-    message: Line 118 calls DEFAULT_MODEL the "`guard`/lock default-model constant" but lines 45-46 place it in `schemas_lock`.
-    reasoning: The module list assigns `DEFAULT_MODEL` to `schemas_lock`, while step 2 refers to it as the `guard`/lock constant. `guard` was assumed to be a slip; the constant is imported from `schemas_lock::DEFAULT_MODEL`.
-    suggestion: In step 2, write "`{DEFAULT_MODEL}` is the `schemas_lock` default-model constant".
+    message: '`{DEFAULT_MODEL}` is called "the `guard`/lock default-model constant" but the module list declares it only on `schemas_lock`.'
+    reasoning: 'Line 45 states `DEFAULT_MODEL: &str` comes from `schemas_lock`; `guard` is documented as exposing only guard assets and settings-merge helpers. The phrase "guard/lock default-model constant" implies it might live in `guard`, which contradicts the dependency list. Resolved as `schemas_lock::DEFAULT_MODEL`.'
+    suggestion: …where `{DEFAULT_MODEL}` is `schemas_lock::DEFAULT_MODEL` and `claude-cli` is literal.
   - promptLines:
       - 138
       - 143
     kind: ambiguity
-    message: For `Create`/`Update` the prompt says "if the result carries `content`" but never says what to do when it does not.
-    reasoning: "`content` is an `Option<String>`, and the prompt only specifies the some-branch. The none-branch was implemented as a silent no-op: nothing written, nothing printed, no error. If the intent was that `Create`/`Update` always carry content (making a `None` an invariant violation), that is unstated."
-    suggestion: 'Add: "if `content` is absent for `Create` or `Update`, do nothing and print nothing."'
+    message: '"if the result carries `content`" leaves the `content: None` branch for Create/Update undefined.'
+    reasoning: "For `Create` and `Update` the prompt only specifies behavior when `content` is `Some`. It does not say whether a `None` content should print nothing, print the line anyway, or be an error. Assumed: do nothing (no write, no print) when `content` is `None`."
+    suggestion: …if the result carries `content`, … ; if `content` is `None`, write nothing and print nothing.
   - promptLines:
-      - 152
-      - 155
-    kind: assumption
-    message: Git-dir walk-up returns the `.git` path itself, and a `.git` file (worktree/submodule pointer) is not accepted.
-    reasoning: The prompt says "if joining it with `.git` is a directory, that is the git directory" — read literally, the git directory is the joined `.git` path, so hooks land at `<root>/.git/hooks`. The `is_dir` test also means a `.git` *file* (git worktrees and submodules use one) is skipped and the walk continues upward, which may not be the desired behavior for worktrees.
-    suggestion: "Confirm: a `.git` file (worktree/submodule gitdir pointer) is deliberately ignored rather than followed."
-  - promptLines:
-      - 163
+      - 162
       - 166
-    kind: assumption
-    message: The existing-hook line uses the raw `to_string_lossy` path even though the prompt writes `{hook_path}`, not `{display(hook_path)}`.
-    reasoning: Steps 7 and 8 use bare `{hook_path}` placeholders while the rest of the prompt is explicit about `display(...)`. The path-display rule at lines 65-67 was applied uniformly, so all hook lines print the lossy rendering.
+    kind: ambiguity
+    message: Hook-exists line uses `{hook_path}` while the rest of the spec uses `{display(...)}`.
+    reasoning: Lines 166 and 170 interpolate `{hook_path}` bare, whereas every other line uses the explicit `display(...)` form defined in the Path display section. Line 168's parenthetical ("the displayed hook path") clarifies it is the lossy rendering, but the notation is inconsistent and could read as a different value. Assumed `display(hook_path)` throughout.
+    suggestion: Use `{display(hook_path)}` in both the `exists` and `create` hook lines for consistency.
   - promptLines:
       - 146
-      - 150
+      - 151
     kind: note
-    message: Em dashes in the `Manual` note, the no-git note, and the existing-hook line were emitted as literal U+2014.
-    reasoning: The prompt calls out the em dash three times but the character only appears inside indented blocks. Each was reproduced as a literal `—` in the format string; the prompt's parenthetical warnings suggest this is the intended byte and not an ASCII `--`.
+    message: Em-dash and quoting details are load-bearing and easy to lose in transit.
+    reasoning: "Three places call out exact punctuation: an em dash in the `Manual` note (line 150), an em dash in the no-git note (line 159), and straight double quotes around `PRE_COMMIT_HOOK_LINE` (line 166) and around `napl gen <target>` (line 177). Since the module is byte-pinned against `cmd_init.rs`, any editor auto-substitution of these characters silently breaks conformance. Worth keeping the conformance suite as the guard here."
   - promptLines:
-      - 25
-      - 25
+      - 7
+      - 10
     kind: note
-    message: "`cargo test` passes workspace-wide, but the tree's CLAUDE.md flags directly-written source as drift."
-    reasoning: The agent reported that this repository's CLAUDE.md states files are NAPL-generated and hand edits count as drift. The prompt instructed writing the crate directly, so `cmd_init_io/` now exists as source without a matching prompt-side entry, which the drift gate (and the pre-commit hook this very module installs) may flag.
+    message: Byte-for-byte match against `cmd_init.rs` is asserted but not mechanically checkable from this prompt alone.
+    reasoning: The prompt says output must match the hand-written `cmd_init.rs` exactly, yet also forbids depending on any hand-written crate (line 31). Correctness therefore rests entirely on the conformance suite's init scenarios covering every printed line and file mode. If a line is untested there, drift can go unnoticed.

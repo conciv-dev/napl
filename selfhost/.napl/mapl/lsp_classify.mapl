@@ -2,62 +2,43 @@ module: lsp_classify
 target: rust
 entries:
   - promptLines:
-      - 116
-      - 125
-    kind: note
-    message: Only change this compile made was deleting the crate-level `//!` header; rest of module already conformed.
-    reasoning: Agent reports the sole edit was removing the `//!` crate doc-comment from lsp_classify/src/lib.rs. Every other requirement (enum shape, two-stage API, error contract, sibling imports, tests) was already satisfied by pre-existing source, so this compile is effectively a comment-policy enforcement pass rather than a build. The comment ban is stated three times in slightly different wording (lines 119-125), which invites exactly this kind of near-no-op churn.
-    suggestion: Documentation appears only as `///` doc-comments on public items. No `//!`, `//`, or `/* */` comments anywhere, in runtime code or tests.
-  - promptLines:
-      - 119
-      - 120
-    kind: ambiguity
-    message: '"where the workspace convention earns a note, that is the only form it takes" is unclear guidance.'
-    reasoning: 'The clause names an unspecified "workspace convention" and an undefined bar for when it "earns a note". It is not actionable: it neither requires nor forbids anything checkable. Treated as a restatement that any note must be a `///` doc-comment.'
-    suggestion: If a workspace convention needs explaining, put that explanation in a `///` doc-comment on the relevant public item.
+      - 1
+      - 126
+    kind: no-op
+    message: No changes — agent reports existing lsp_classify crate already satisfies whole prompt.
+    reasoning: Coding agent reported the prompt diff was empty and existing source already implements staged `prepare`/`finish`, the pinned frontmatter messages, drift-over-unattributed ordering, and the comment ban. It made no edits and verified with `cargo test -p lsp_classify` (17 passed) plus a clean workspace `cargo test`. Nothing in the prompt was acted on because nothing needed acting on; no independent confirmation of clause-by-clause coverage was produced beyond the agent's claim.
   - promptLines:
       - 95
       - 97
-    kind: assumption
-    message: "`drift` was assumed to be ignorable when no record exists; classification order was reordered to make that true."
-    reasoning: "Step 1 says to check drift \"when a record is present\", but step 2's no-record case comes textually later. Implemented as: no-record check first (early `PromptStale { never generated }`), then drift, then unattributed. That matches the prose semantics and is pinned by the test `drift_is_ignored_when_there_is_no_record`, but the numbered order in the prompt reads as if the record lookup and drift branch precede the no-record branch."
-    suggestion: 'Classify in this order: (1) if there is no record for `rel_path`, return `PromptStale { "never generated" }`; (2) if `drift` is `Some`, return `Drift`; (3) if any per-target record is flagged unattributed, return `Unattributed`; (4) walk declared targets in order; (5) otherwise `Clean`.'
+    kind: ambiguity
+    message: "`drift` param typed as bare `Option<(String, String)>` with tuple order only stated in prose."
+    reasoning: The `(target, file)` ordering of the tuple is a positional contract carried only by prose, and the same two `String` fields appear named in `Drift { target, file }`. A caller swapping them compiles fine and silently mislabels diagnostics. A named struct or newtype would pin it.
+    suggestion: "…`drift: Option<DriftSample>` where `DriftSample` is a struct with named `target: String` and `file: String` fields, or keep the tuple and state that position 0 is the target name and position 1 is the generated file path."
   - promptLines:
-      - 106
-      - 114
-    kind: assumption
-    message: A prompt declaring zero targets classifies as `Clean` once a record exists.
-    reasoning: The prompt does not say what an empty declared-targets list means. The loop over zero targets falls through to `Clean`, so a recorded prompt with no declared targets is Clean even though nothing was ever generated for it. Test `a_prompt_declaring_no_targets_is_clean_once_recorded` pins this. If the intent was to treat that as stale, the contract needs a separate rule.
-    suggestion: State explicitly whether a prompt with an empty `targets` list is `Clean` or `PromptStale` once a record exists.
+      - 99
+      - 105
+    kind: ambiguity
+    message: Step ordering is stated as "exactly this order" but step 2 handles the case step 1 already branched on.
+    reasoning: Step 1 says "when a record is present", step 2 says "when there is no record". Read literally as sequential steps, step 2's condition can never be reached after step 1's branch falls through, and step 3 ("against the present record") re-enters the record-present branch. The intended control flow is a single match on record presence, not four ordered checks. Behavior is unambiguous, but the numbering misleads.
+    suggestion: 'Restructure as: if no record for `rel_path`, return `PromptStale { detail: "never generated" }`. Otherwise, with the record present, check in order: drift → unattributed → per-target walk → `Clean`.'
   - promptLines:
-      - 51
-      - 52
-    kind: assumption
-    message: Invalid-YAML message asserted only by prefix, since the inner `Display` text is not pinned.
-    reasoning: "`{inner}` is whatever serde_yaml's Display emits, which is not a stable string. The test only asserts the `invalid YAML frontmatter: ` prefix and non-empty remainder rather than a full match, so this part of the \"pinned observable contract\" is not exactly pinned by tests."
+      - 12
+      - 16
+    kind: note
+    message: Two-stage split lets `map` change between `prepare` and `finish`; prompt does not say what happens then.
+    reasoning: "`prepare` records whether the map holds a record, and `finish` looks the record up again from a `map` argument. If the read path passes a different or mutated map, `needs_drift()` and `finish`'s lookup can disagree — e.g. `needs_drift()` false so no drift sampled, but a record now exists. The prompt neither forbids this nor specifies which observation wins; the classification in step 1–2 is driven by `finish`'s fresh lookup, so the stale `Prepared` flag is effectively advisory."
+    suggestion: "Add: callers must pass the same map to `prepare` and `finish`; `finish` classifies from its own lookup and the `Prepared` record flag is advisory for drift sampling only."
   - promptLines:
-      - 57
+      - 40
       - 58
     kind: assumption
-    message: Invalid-test-field variant carries extra fields beyond `field`; the extras are discarded.
-    reasoning: The prompt names only `{field}`. The real `FrontmatterError::InvalidTestField` carries additional data, matched with `{ field, .. }` and the rest dropped. If any of the discarded data (e.g. the test name) belongs in the observable message, the contract must say so.
+    message: Frontmatter error variants assumed to map 1:1 onto the four listed cases with no fallback.
+    reasoning: The contract lists exactly four cases (missing frontmatter, invalid YAML, empty module, invalid test field) and says "convert the frontmatter error into exactly these message strings". It does not say what to emit if the sibling crate's error enum has a fifth variant now or later. Assumed the sibling's variants are exhaustively covered by these four; any added variant would be a compile error rather than a silent wrong message, which is the safer default.
+    suggestion: State whether the four cases are exhaustive over the sibling error enum, and what message to use if a new variant is added.
   - promptLines:
-      - 31
-      - 34
-    kind: assumption
-    message: Sibling crates resolved as `hash::content_hash`, `schemas_frontmatter::parse_frontmatter`, and `schemas_map`.
-    reasoning: Only `schemas_map` is named in the prompt (line 83). The hash crate and frontmatter crate are described but not named, so their identities were inferred from workspace source. If "declared siblings" means a specific dependency list somewhere else, it was not given here.
-    suggestion: List the sibling crate names explicitly, e.g. "depend on `hash`, `schemas_frontmatter`, and `schemas_map`".
-  - promptLines:
-      - 38
-      - 38
+      - 116
+      - 125
     kind: ambiguity
-    message: "\"iterate them through the types' public accessors\" conflicts with the implementation's direct field access."
-    reasoning: The code reaches into public struct fields directly (`map.prompts`, `record.targets`, `target_record.unattributed`, `prompt_hash_at_gen`) rather than calling accessor methods. Since the fields are public, this compiles and honors the spirit (no reimplementation), but if the requirement was literally method-based access, the sibling types do not appear to expose such methods.
-    suggestion: Say "use whatever the sibling types expose publicly (fields or methods); do not duplicate their logic" if direct field access is acceptable.
-  - promptLines:
-      - 24
-      - 24
-    kind: note
-    message: 17 tests reported passing; `cargo test` result not shown in this record.
-    reasoning: The agent claims 17 passing tests. That count matches the visible `#[test]` functions plus workspace siblings only if other crates contribute; the lib.rs diff shows 15 tests. Worth confirming the pass came from `cargo test` at the workspace root as line 24 requires.
+    message: '"where the workspace convention earns a note" is vague about when a `///` doc-comment is required.'
+    reasoning: The paragraph bans every comment form except `///` on public items, then adds a clause implying doc-comments should appear only when some unstated "workspace convention earns a note". It gives no test for when that is earned, so whether each of the five public items must carry a doc-comment, or may carry none, is left open. Since no changes were made, whatever the existing code does stands.
+    suggestion: Replace with an explicit rule, e.g. "each of the five public items carries a one-line `///` doc-comment; no other comments of any kind appear."

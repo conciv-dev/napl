@@ -3,68 +3,68 @@ deps:
   - text_diff
 types:
   - name: BlameSourceEntry
-    description: "One recorded generation that touched a file. Comparable and cloneable. Fields: gen (i64 generation number), timestamp (string), module (string), patch (string, the unified-diff patch that generation applied to the file), and prompt_diff (string, the diff of the prompt body at that generation)."
+    description: 'One recorded generation touching a file. Comparable and cloneable. Public fields: "gen" (64-bit integer generation number), "timestamp" (string), "module" (string), "patch" (string, the unified-diff patch that generation applied to the file), "prompt_diff" (string, the diff of the prompt body at that generation).'
   - name: BlameLine
-    description: "One blamed line of the current content. Comparable and cloneable. Fields: line (1-based line number), gen (i64 generation that last wrote the line), timestamp (string), module (string), and text (string, the line content)."
+    description: 'One blamed line of the current content. Comparable and cloneable. Public fields: "line" (1-based line index), "gen" (64-bit integer generation that last wrote the line), "timestamp" (string), "module" (string), "text" (string, the line content without terminator).'
 functions:
   - name: apply_patch_to_blame
-    signature: "apply_patch_to_blame(blame: [i64], patch: string, gen: i64) -> [i64]"
-    behavior: "Replays one unified-diff patch against a per-line generation vector, where blame[i] is the generation that wrote old line i, returning the new vector for the post-patch content with inserted lines tagged with gen. Parses the patch into hunks; if there are none, returns the input vector unchanged. Walks a cursor old_idx from 0. For each hunk: first copies untouched old entries up to (excluding) the hunk start (while old_idx < hunk.old_start-1, saturating at 0, and within bounds, push blame[old_idx] and advance). Then processes hunk lines in order: a context line pushes blame[old_idx] (or gen if past the end) and advances old_idx; a deletion line advances old_idx without pushing; an insertion line pushes gen and does not advance. After the last hunk, appends any remaining blame[old_idx..] entries in order."
+    signature: "apply_patch_to_blame(blame: list<int64>, patch: string, gen: int64) -> list<int64>"
+    behavior: "Replays one unified-diff patch against a per-line generation vector, where blame[i] is the generation that wrote old line i, returning the vector for the post-patch content. Parses the patch into hunks via text_diff.parse_hunks; if there are no hunks, returns a copy of the input unchanged. Walks a cursor old_idx from 0: for each hunk, first copies untouched entries while old_idx < (hunk.old_start - 1, saturating at 0) and old_idx is in bounds, pushing blame[old_idx] and advancing. Then per hunk line in order: a Context line pushes blame[old_idx] if in bounds else gen, and advances old_idx; a Del line advances old_idx without pushing; an Ins line pushes gen and does not advance old_idx. After the last hunk, appends any remaining blame[old_idx..] in order. Pure: no I/O."
   - name: blame_file
-    signature: "blame_file(history: [BlameSourceEntry], current_content: string) -> [BlameLine]"
-    behavior: "Computes line-level generation blame for a file's current content given its history. Sorts a copy of history ascending by gen. Folds patches starting from an empty blame vector, setting blame = apply_patch_to_blame(blame, entry.patch, entry.gen) for each entry in ascending order. Chooses a fallback generation: the highest-gen entry's gen, or 0 if history is empty. For each line of to_lines(current_content) at 0-based index, its generation is blame[index] if present else the fallback; produces a BlameLine with line = index+1, that gen, and the timestamp and module of the looked-up entry with matching gen (empty strings if no entry), and text = the line."
+    signature: "blame_file(history: list<BlameSourceEntry>, current_content: string) -> list<BlameLine>"
+    behavior: "Computes line-level generation ancestry for the current content. Sorts a copy of history ascending by gen (input order irrelevant). Folds patches from an empty blame vector: blame = apply_patch_to_blame(blame, entry.patch, entry.gen) for each entry in ascending gen order. Fallback generation is the highest-gen entry's gen, or 0 when history is empty. For each line of text_diff.to_lines(current_content) at 0-based index: gen is blame[index] when present, else the fallback; the matching history entry supplies timestamp and module, or empty strings when no entry has that gen. Emits BlameLine with line = index + 1 and text = the line. Empty content yields an empty list. Pure: no I/O."
   - name: blame_line_at
-    signature: "blame_line_at(history: [BlameSourceEntry], current_content: string, line: usize) -> BlameLine?"
-    behavior: Returns the single BlameLine whose 1-based line equals the given line, or none if out of range.
+    signature: "blame_line_at(history: list<BlameSourceEntry>, current_content: string, line: uint) -> optional<BlameLine>"
+    behavior: Returns the single BlameLine whose line field equals the given 1-based line number, or none when the line is out of range (including any line number for empty content). Equivalent to selecting from blame_file(history, current_content).
   - name: first_prompt_diff_line
     signature: "first_prompt_diff_line(prompt_diff: string) -> string"
-    behavior: Returns the most informative single line of a prompt diff. Scans the diff's lines, stripping a trailing carriage return from each. Ignores everything until the first hunk header (a line starting with "@@") and skips header lines themselves. For each remaining line, takes the text after the first character (the +/-/space marker), trimmed; skips lines whose trimmed text is empty. Returns the first added line's text (marker "+") if any; otherwise the first removed line's text (marker "-"); otherwise the empty string.
+    behavior: "Returns the most informative single line of a prompt diff. Scans lines, stripping one trailing carriage return from each. Ignores everything before the first hunk header (a line starting with \"@@\") and skips header lines themselves. For each remaining line, the text is everything after the first character (the marker) trimmed; lines whose trimmed text is empty are skipped. Returns the first added line's text (marker \"+\") if any; otherwise the first removed line's text (marker \"-\"); otherwise the empty string. Returns empty string when the diff contains no hunk header or only context lines. Pure: no I/O."
 tests:
   - name: apply_patch_to_blame_empty_patch_returns_unchanged
-    given: blame vector [1,1,2], empty patch string, gen 3
-    expect: result equals the input [1,1,2]
+    given: Blame vector [1, 1, 2] and an empty patch string with gen 3.
+    expect: Result equals [1, 1, 2].
   - name: apply_patch_to_blame_pure_insertion_into_empty
-    given: empty blame vector, patch = diff of "" -> "a\nb\n", gen 1
-    expect: result equals [1,1]
+    given: Empty blame vector and the unified diff from "" to "a\nb\n" with gen 1.
+    expect: Result equals [1, 1].
   - name: apply_patch_to_blame_context_lines_preserve_gen
-    given: blame [1,1,1] (gen1 wrote a/b/c), patch changing middle line to B, gen 2
-    expect: result equals [1,2,1]
+    given: Blame vector [1, 1, 1] and the unified diff from "a\nb\nc\n" to "a\nB\nc\n" with gen 2.
+    expect: Result equals [1, 2, 1] — context lines keep their original generation, the replaced line takes the new one.
   - name: apply_patch_to_blame_deletion_removes_entry
-    given: blame [1,1,1], patch deleting the middle line (a/b/c -> a/c), gen 2
-    expect: result equals [1,1]
+    given: Blame vector [1, 1, 1] and the unified diff from "a\nb\nc\n" to "a\nc\n" with gen 2.
+    expect: Result equals [1, 1].
   - name: apply_patch_to_blame_trailing_untouched_lines_preserved
-    given: blame [1,1,1,1], patch changing first line (a -> A) of a/b/c/d, gen 2
-    expect: result equals [2,1,1,1]
+    given: Blame vector [1, 1, 1, 1] and the unified diff from "a\nb\nc\nd\n" to "A\nb\nc\nd\n" with gen 2.
+    expect: Result equals [2, 1, 1, 1] — untouched trailing entries are preserved.
   - name: blame_file_empty_history_uses_fallback_zero
-    given: empty history, content "a\nb\n"
-    expect: two lines; line[0] has gen 0, empty timestamp, empty module, text "a"; line[1] has line number 2
+    given: Empty history and current content "a\nb\n".
+    expect: Two blame lines; first has gen 0, empty timestamp, empty module, text "a"; second has line 2.
   - name: blame_file_single_generation
-    given: history with one entry gen 1 (t1/mod1) whose patch builds "a\nb\n", content "a\nb\n"
-    expect: two lines, each with gen 1, timestamp "t1", module "mod1"; texts "a" and "b"
+    given: History with one entry gen 1, timestamp "t1", module "mod1", patch = unified diff from "" to "a\nb\n"; current content "a\nb\n".
+    expect: Two blame lines, each with gen 1, timestamp "t1", module "mod1"; texts "a" and "b".
   - name: blame_file_multiple_generations_out_of_order_input
-    given: 'history provided in descending order: gen 2 (t2/mod2) changing middle line to B, gen 1 (t1/mod1) building a/b/c; content "a\nB\nc\n"'
-    expect: three lines; line[0] gen 1 module mod1; line[1] gen 2 module mod2; line[2] gen 1 (sorting is applied)
+    given: 'History given in descending order: entry gen 2 ("t2", "mod2", patch from "a\nb\nc\n" to "a\nB\nc\n") then entry gen 1 ("t1", "mod1", patch from "" to "a\nb\nc\n"); current content "a\nB\nc\n".'
+    expect: 'Three blame lines: line 1 gen 1 module "mod1", line 2 gen 2 module "mod2", line 3 gen 1 — history is sorted ascending by gen before replay.'
   - name: blame_line_at_returns_correct_line
-    given: history one entry gen 1 building a/b/c, content "a\nb\nc\n", line 2
-    expect: some BlameLine with line 2 and text "b"
+    given: History with one entry gen 1 whose patch produces "a\nb\nc\n"; current content "a\nb\nc\n"; line 2.
+    expect: Some BlameLine with line 2 and text "b".
   - name: blame_line_at_out_of_range_returns_none
-    given: empty history, content "a\nb\n", line 5
-    expect: none
+    given: Empty history, current content "a\nb\n", line 5.
+    expect: None.
   - name: first_prompt_diff_line_prefers_added_over_removed
-    given: diff with header then "-old line", "+new line", context
-    expect: returns "new line"
+    given: Diff "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-old line\n+new line\n context\n".
+    expect: '"new line" — added lines win over removed ones even when the removal comes first.'
   - name: first_prompt_diff_line_falls_back_to_removed
-    given: diff with header then "-removed line", context (no added line)
-    expect: returns "removed line"
+    given: Diff "--- a\n+++ b\n@@ -1,2 +1,1 @@\n-removed line\n context\n" with no added lines.
+    expect: '"removed line".'
   - name: first_prompt_diff_line_no_hunk_returns_empty
-    given: diff with only file headers, no @@ hunk header
-    expect: returns empty string
+    given: Diff "--- a\n+++ b\n" containing no hunk header.
+    expect: Empty string.
   - name: first_prompt_diff_line_skips_empty_lines_and_header
-    given: hunk with a bare space line, a "+  " whitespace-only line, then "+actual content"
-    expect: returns "actual content"
+    given: Diff "@@ -1,1 +1,2 @@\n \n+  \n+actual content\n" whose first entries are blank or whitespace-only after the marker.
+    expect: '"actual content".'
   - name: first_prompt_diff_line_no_changes_returns_empty
-    given: hunk containing only a context line
-    expect: returns empty string
+    given: Diff "@@ -1,1 +1,1 @@\n context only\n" with only context lines.
+    expect: Empty string.
   - name: first_prompt_diff_line_strips_trailing_cr
-    given: hunk header and "+added" lines terminated with CRLF
-    expect: returns "added"
+    given: Diff "@@ -1,1 +1,1 @@\r\n+added\r\n" with CRLF terminators.
+    expect: '"added" — trailing carriage returns are stripped.'

@@ -5,11 +5,54 @@ entries:
       - 1
       - 63
     kind: no-op
-    message: No changes made — agent reports existing code already satisfies the full prompt.
-    reasoning: "The prompt diff was \"NO CHANGES\". The coding agent claims the pre-existing source in schemas_ordered_map/ already implements the entire contract: OrderedMap<V>, Default/new, all query/mutation methods, iter/keys/values, serde Serialize/Deserialize, PartialEq, and the three worked-behavior cases. It reports `cargo test -p schemas_ordered_map` passing 9/9. Nothing was produced because there was nothing left to build. Note: the agent's claim rests on the test run; it did not show the existing source, so the human cannot independently confirm every listed method exists from this record alone — verify by reading schemas_ordered_map/src/lib.rs if certainty matters."
+    message: No changes — prompt diff empty and existing crate already satisfies whole prompt.
+    reasoning: "Coding agent reported empty prompt diff, so no new work was triggered. It re-verified existing schemas_ordered_map/src/lib.rs against the full prompt body: OrderedMap<V>, Default/new(), all ten query/mutation methods, in-place re-insert, gap-closing remove, manual Serialize/Deserialize preserving map order, PartialEq — all present, with tests covering the three worked behaviors. cargo test -p schemas_ordered_map: 9 passed; full workspace green."
   - promptLines:
-      - 18
+      - 8
+      - 9
+    kind: assumption
+    message: '"Bring in serde" leaves derive-vs-manual impl and feature flags unspecified.'
+    reasoning: The prompt says to add serde (and serde_json for tests) but never states whether the map should use derive macros or hand-written Serialize/Deserialize. Existing code uses manual impls, which is what actually guarantees insertion-ordered emission and order-preserving reads; a derive on the inner storage would not necessarily. Feature selection (e.g. serde's "derive" feature) and version pinning were also left to the implementer.
+    suggestion: Depend on `serde` (default features) and, as a dev-dependency, `serde_json`. Implement `Serialize`/`Deserialize` by hand (not via derive) so map ordering is explicit.
+  - promptLines:
+      - 22
+      - 26
+    kind: ambiguity
+    message: Trait bounds on V (Clone, Debug, PartialEq) and key-type genericity are unspecified.
+    reasoning: The prompt fixes keys to `String` and leaves V fully generic, but never says which standard traits `OrderedMap<V>` should derive or forward (Clone, Debug, Eq, Hash). Only PartialEq is required (line 62). The implementer had to pick the derived-trait set; anything omitted is a silent API gap for downstream toolchain users.
+    suggestion: Derive/implement `Clone`, `Debug`, and `PartialEq` for `OrderedMap<V>` where `V` supports them; no other trait impls are required.
+  - promptLines:
+      - 33
+      - 34
+    kind: ambiguity
+    message: '"or nothing" — return type left as prose; presumably Option, not a sentinel or panic.'
+    reasoning: '"a shared reference ... or nothing" and "remove ... returning its value if it was present (otherwise nothing)" describe absence in prose rather than naming `Option<&V>` / `Option<V>`. Idiomatic Rust makes this unambiguous in practice, but the prompt never states it, so the signature was inferred.'
+    suggestion: "`get(key: &str) -> Option<&V>`, `get_mut(key: &str) -> Option<&mut V>`, `remove(key: &str) -> Option<V>`."
+  - promptLines:
+      - 35
+      - 37
+    kind: ambiguity
+    message: insert() return value unspecified — whether it yields the replaced old value.
+    reasoning: Every other method's result is described, but insert only says "set the value for a key". Standard-library convention (`HashMap::insert -> Option<V>`) suggests returning the displaced value, yet the prompt neither requires nor forbids it. The implementer had to choose; callers relying on stdlib intuition could be surprised either way.
+    suggestion: "`insert(key: String, value: V)` returns `Option<V>` — the previous value if the key was already present, else `None`."
+  - promptLines:
+      - 41
+      - 43
+    kind: ambiguity
+    message: Iterator return types unspecified — named types vs. `impl Iterator`, and no IntoIterator required.
+    reasoning: "\"visit (&String, &V) pairs\" does not say whether these return concrete named iterator types (`Iter<'_, V>`), `impl Iterator<Item = ...>`, or whether `OrderedMap` should also implement `IntoIterator`/`FromIterator`. Named types are part of the public API surface and hard to change later; `impl Trait` is not nameable by callers."
+    suggestion: Return `impl Iterator<Item = (&String, &V)> + '_` (etc.) from `iter()`/`keys()`/`values()`; `IntoIterator` and `FromIterator` are not required.
+  - promptLines:
+      - 13
       - 18
     kind: note
-    message: '"Ensure cargo test passes from the workspace root" verified only via -p flag, not a root-level full run.'
-    reasoning: The prompt asks that `cargo test` pass from the workspace root before finishing. The agent ran `cargo test -p schemas_ordered_map` (package-scoped), not a bare `cargo test` at the root. For a pure single-crate addition these are effectively equivalent, but they are not identical — a bare root run also exercises other workspace members. Recorded as a minor gap between the literal instruction and what was verified.
+    message: '"leave root manifest alone" conflicts with adding a new workspace member.'
+    reasoning: A new member crate normally must be listed in the root manifest's `[workspace] members` (unless a glob already covers the subdirectory) for `cargo test` from the workspace root to include it. The prompt forbids touching anything outside `schemas_ordered_map/` while also requiring root-level `cargo test` to pass. This only works if the root manifest already globs members — worth confirming, since a future non-globbed root would make this instruction unsatisfiable.
+    suggestion: The root manifest already globs workspace members, so do not edit it; if it did not, stop and report rather than editing outside `schemas_ordered_map/`.
+  - promptLines:
+      - 56
+      - 61
+    kind: ambiguity
+    message: Deserialize behavior on duplicate keys in input map is unspecified.
+    reasoning: "\"reading entries in the order they appear, keeping that order\" says nothing about a JSON object containing the same key twice (legal in JSON, and serde will surface both). Options are last-wins-in-place (matching insert's semantics), last-wins-moved-to-end, first-wins, or error. The implementer's `Deserialize` picks one silently; round-trip tests never exercise this since serialization can't emit duplicates."
+    suggestion: On deserialization, a repeated key overwrites the earlier value in place, keeping the key at its first-seen position — matching `insert` semantics.

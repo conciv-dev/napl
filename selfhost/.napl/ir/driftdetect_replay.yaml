@@ -5,21 +5,21 @@ deps:
 types: []
 functions:
   - name: reconstruct_file_content
-    signature: "reconstruct_file_content(entries: &[schemas_journal::JournalEntry], file_path: &str) -> Option<String>"
-    behavior: Pure baseline reconstruction of a single file from journal patches. Considers every journal entry in ascending gen order (input is not assumed sorted and the caller's slice is not mutated; only a borrowed view is sorted). Starts with no accumulated content. For each entry in gen order, finds the file whose path equals file_path; if present, parses that file's patch into hunks and applies them to the current accumulated content (empty string when nothing accumulated yet), and the result becomes the new accumulated content. Returns the final accumulated content, or None if no entry ever contained file_path.
+    signature: "reconstruct_file_content(entries: readonly JournalEntry[], file_path: string) -> Option<string>"
+    behavior: "Pure; no filesystem access. Rebuilds the baseline content the toolchain last wrote for file_path by replaying that file's recorded patches across the journal in ascending gen order. Input slice is never mutated: ordering is done on a borrowed/sorted view. Starts with no content. For each entry in gen order, finds the first file in entry.files whose path equals file_path exactly; if present, parses that file's patch into hunks and applies them to the content so far (empty string when there is none yet), and the result becomes the new current content. Entry files with other paths are ignored. Returns the accumulated content after all entries, or none if no entry ever touched file_path. Entries lacking file_path are skipped without resetting content."
 tests:
   - name: replays_two_patches_in_gen_order
-    given: Two entries for "a.rs" — gen 1 inserting "line one", gen 2 appending "line two" — already in ascending gen order.
-    expect: Reconstruction returns Some("line one\nline two").
+    given: two entries for "a.rs" — gen 1 patching "" -> "line one", gen 2 patching "line one" -> "line one\nline two"
+    expect: reconstruct_file_content(entries, "a.rs") is "line one\nline two"
   - name: sorts_out_of_order_entries_without_mutating_input
-    given: Two entries for "a.rs" supplied out of gen order (gen 2 before gen 1).
-    expect: Reconstruction returns Some("line one\nline two"), applying patches in ascending gen order, and the caller's input slice is left unchanged.
+    given: same two entries supplied in descending gen order (gen 2 first, then gen 1)
+    expect: result is "line one\nline two" and the input entries are unchanged (equal to a pre-call clone)
   - name: returns_none_for_untouched_path
-    given: A single entry touching only "a.rs", queried for path "b.rs".
-    expect: Reconstruction returns None.
+    given: a single gen-1 entry touching only "a.rs"
+    expect: reconstruct_file_content(entries, "b.rs") is none
   - name: ignores_files_from_other_entries_with_different_paths
-    given: One entry containing two files, "a.rs" ("content a") and "b.rs" ("content b").
-    expect: Querying "a.rs" returns Some("content a") and querying "b.rs" returns Some("content b"); each path is reconstructed only from its matching file.
+    given: one gen-1 entry whose files list contains both "a.rs" ("" -> "content a") and "b.rs" ("" -> "content b")
+    expect: querying "a.rs" yields "content a" and querying "b.rs" yields "content b"
   - name: three_entries_apply_in_ascending_gen_order
-    given: Three entries for "a.rs" supplied out of order (gens 3, 1, 2), each appending one line.
-    expect: Reconstruction returns Some("v1\nv2\nv3").
+    given: three "a.rs" entries supplied in order gen 3, gen 1, gen 2 building "v1" then "v1\nv2" then "v1\nv2\nv3"
+    expect: result is "v1\nv2\nv3"

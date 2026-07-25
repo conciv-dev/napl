@@ -4,48 +4,52 @@ deps:
   - schemas_attribution
 types:
   - name: BodyLineDiff
-    description: "Result of a line-level diff between two prompt bodies. Structural record with three public fields: unified (a unified-diff string with 3 lines of context, no trailing newline), changed_old_lines (list of 1-based old-body line numbers that were deleted, in order), and changed_new_lines (list of 1-based new-body line numbers that were inserted, in order). Comparable and cloneable; two diffs are equal when all three fields match.\n"
+    description: 'Result of a line-level diff between two prompt bodies. Fields: "unified" (string, unified diff text with 3 lines of context, hunks joined by newline, no trailing newline, empty when there are no changes), "changed_old_lines" (list of 1-based old-body line numbers that were deleted, in diff order), "changed_new_lines" (list of 1-based new-body line numbers that were inserted, in diff order). Comparable for equality and cloneable; renders for debugging.'
+  - name: AttributionEntry (consumed from schemas_attribution)
+    description: 'External type read by this module: has "prompt_lines" (inclusive 1-based LineRange over prompt lines), "file" (string path relative to the target directory), plus "lines" and "note". This module reads "prompt_lines" and "file" and returns cloned values unchanged.'
+  - name: LineRange (consumed from schemas_line_range)
+    description: 'External type: inclusive 1-based range with unsigned integer "start" and "end" fields, constructed by "new(start, end)".'
 functions:
   - name: diff_body_lines
     signature: "diff_body_lines(old_body: string, new_body: string) -> BodyLineDiff"
-    behavior: "Splits each body into lines on newline, stripping a single trailing carriage return from each line (so a trailing newline yields a final empty line). Computes a longest-common-subsequence alignment producing ordered equal/deletion/insertion operations; when a deletion vs insertion choice is free, prefers the deletion. changed_old_lines gets the deletions' 1-based old line numbers in order; changed_new_lines gets the insertions' 1-based new line numbers in order. unified groups operations into hunks with 3 lines of context (equal runs wider than the context split hunks); each hunk starts with an \"@@ -oldStart,oldCount +newStart,newCount @@\" header where start is the first relevant line number in the hunk or 0 if none and count is the number of old/new lines, followed by one line per operation: leading space + text for equal, leading '-' + old text for deletion, leading '+' + new text for insertion. Hunk lines joined by newline with no trailing newline; identical bodies produce empty changed lists and an empty unified string.\n"
+    behavior: 'Pure, no I/O. Splits each body on newline and strips one trailing carriage return per line, so a body ending in a newline yields a final empty line. Aligns the two line sequences by longest common subsequence into an ordered sequence of equal / deletion / insertion operations; deletions carry 1-based old-body line numbers, insertions carry 1-based new-body line numbers, equals carry both. When deletion and insertion are equally optimal, deletion is emitted first. Postconditions: "changed_old_lines" lists deletion old-line numbers in order; "changed_new_lines" lists insertion new-line numbers in order; "unified" is a unified diff with 3 lines of context, where operations within 3 positions of a change form a hunk and overlapping or adjacent windows merge into one hunk, while an equal run wider than the context splits hunks. Each hunk starts with a header "@@ -oldStart,oldCount +newStart,newCount @@" where old counts cover equals plus deletions, new counts cover equals plus insertions, and each start is the first such line number in the hunk or 0 if none. Body lines are prefixed with a space (equal), "-" (deletion, old text), or "+" (insertion, new text). All hunk lines are joined with newline with no trailing newline; identical bodies produce an empty unified string and empty change lists.'
   - name: select_intersecting_entries
-    signature: "select_intersecting_entries(entries: list<AttributionEntry>, changed_old_lines: list<int>) -> list<AttributionEntry>"
-    behavior: "Returns cloned copies of every entry whose inclusive prompt_lines range (start..=end, compared as unsigned integers) contains at least one line number present in changed_old_lines. Input order is preserved; entries with no intersecting line are dropped.\n"
+    signature: "select_intersecting_entries(entries: list<AttributionEntry>, changed_old_lines: list<integer>) -> list<AttributionEntry>"
+    behavior: Pure. Returns cloned copies of every entry whose inclusive prompt range "prompt_lines.start ..= prompt_lines.end" contains at least one line number present in "changed_old_lines". Input order is preserved. Empty changed lines or empty entries yield an empty result.
   - name: incremental_unlock_list
     signature: "incremental_unlock_list(owned_files: list<string>, intersecting_entries: list<AttributionEntry>, target_rel_to_root: string) -> list<string>"
-    behavior: "Starts from the owned files, then for each intersecting entry appends the string formed by joining target_rel_to_root and the entry's file with a '/'. Sorts the combined list ascending and removes duplicates, returning the sorted deduplicated vector. Empty inputs yield an empty list.\n"
+    behavior: Pure. Starts from the owned file paths, then appends "{target_rel_to_root}/{entry.file}" for each intersecting entry. Returns the combined list sorted ascending with adjacent duplicates removed. Empty inputs yield an empty list.
 tests:
   - name: splits_lines_and_strips_cr
-    given: Diff of identical CRLF-terminated bodies "a\r\nb\r\n" against itself.
-    expect: changed_old_lines empty, changed_new_lines empty, unified is the empty string.
+    given: Both bodies are "a\r\nb\r\n".
+    expect: No changed old lines, no changed new lines, and an empty unified diff — the trailing carriage returns are stripped so the bodies compare equal.
   - name: identical_bodies_produce_no_changes
-    given: Two identical single-line bodies.
-    expect: Both changed line lists empty and unified is the empty string.
+    given: Both bodies are "Greet a person by name.".
+    expect: Empty changed_old_lines, empty changed_new_lines, and empty unified string.
   - name: single_line_change_reports_delete_and_insert
-    given: Sole body line changed from "Greet a person by name." to "Greet a person by name, loudly.".
-    expect: changed_old_lines is [1], changed_new_lines is [1], unified starts with "@@ -1,1 +1,1 @@" and contains a '-' old line and a '+' new line for the change.
+    given: Old body "Greet a person by name." and new body "Greet a person by name, loudly.".
+    expect: changed_old_lines is [1], changed_new_lines is [1], the unified diff contains "-Greet a person by name." and "+Greet a person by name, loudly.", and starts with the header "@@ -1,1 +1,1 @@".
   - name: context_lines_are_included_in_hunk
-    given: Five-line body with the third line changed from "three" to "CHANGED".
-    expect: changed lines are [3]/[3] and unified equals "@@ -1,5 +1,5 @@\n one\n two\n-three\n+CHANGED\n four\n five".
+    given: Old body lines one/two/three/four/five and new body with the third line replaced by "CHANGED".
+    expect: changed_old_lines is [3], changed_new_lines is [3], and unified equals "@@ -1,5 +1,5 @@\n one\n two\n-three\n+CHANGED\n four\n five".
   - name: distant_changes_split_into_separate_hunks
-    given: Twenty-line body with the first and last lines changed (gap far exceeds context).
-    expect: The unified diff contains two hunks.
+    given: Twenty lines "line1".."line20" with the first and last lines changed in the new body.
+    expect: The unified diff contains exactly two hunk headers.
   - name: adjacent_changes_merge_into_one_hunk
-    given: Eight-line body with the first and last lines changed (gap within merge distance).
-    expect: The unified diff contains a single hunk.
+    given: Eight lines "line1".."line8" with the first and last lines changed, leaving six equal lines between the changes.
+    expect: The unified diff contains exactly one hunk header — the context windows merge.
   - name: prefers_deletion_on_free_choice
-    given: Bodies "a\nx" and "a\ny" where the second line differs with a free delete/insert choice.
-    expect: changed_old_lines is [2] and changed_new_lines is [2] (deletion taken first).
+    given: Old body "a\nx" and new body "a\ny", where deleting or inserting first is equally optimal.
+    expect: changed_old_lines is [2] and changed_new_lines is [2] — the deletion is emitted before the insertion.
   - name: select_intersecting_entries_keeps_only_overlapping_ranges
-    given: Entries with prompt ranges 1-2, 3-3, 5-6 and changed lines [3, 7].
-    expect: Exactly one entry selected, the one with file "b.rs" (range 3-3).
+    given: Entries covering prompt lines 1-2 (a.rs), 3-3 (b.rs), 5-6 (c.rs) and changed old lines [3, 7].
+    expect: Exactly one entry is returned, the one whose file is "b.rs".
   - name: select_intersecting_entries_preserves_order
-    given: Entries with ranges 5-5 ("z.rs") then 1-1 ("a.rs") and changed lines [1, 5].
-    expect: 'Two entries selected in original order: "z.rs" then "a.rs".'
+    given: Entries in input order 5-5 (z.rs) then 1-1 (a.rs), with changed old lines [1, 5].
+    expect: 'Both entries returned in input order: "z.rs" first, then "a.rs".'
   - name: unlock_list_merges_owned_and_intersecting_sorted_deduped
-    given: Owned files ["b.rs", "a.rs"], entries with files "a.rs" and "c.rs", target "target/rust".
-    expect: Returns ["a.rs", "b.rs", "target/rust/a.rs", "target/rust/c.rs"] sorted and deduplicated.
+    given: Owned files ["b.rs", "a.rs"], entries for files "a.rs" and "c.rs", and target_rel_to_root "target/rust".
+    expect: '["a.rs", "b.rs", "target/rust/a.rs", "target/rust/c.rs"].'
   - name: unlock_list_is_empty_when_no_input
-    given: Empty owned files and empty entries with target "target/rust".
-    expect: Returns an empty list.
+    given: Empty owned files, empty entries, target_rel_to_root "target/rust".
+    expect: An empty list.

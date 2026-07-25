@@ -1,68 +1,67 @@
 module: lsp_convert
 deps:
   - scanner
-  - tower-lsp-server
 types:
   - name: Position
-    description: 'Protocol position: zero-based 32-bit unsigned "line" and zero-based 32-bit unsigned UTF-16 "character". Re-used from the protocol types module, not defined here.'
+    description: Protocol position with a zero-based "line" and a zero-based UTF-16 "character", both 32-bit unsigned integers. Re-used from the protocol types, not defined here.
   - name: Range
-    description: 'Protocol range: a "start" and an "end" protocol Position. Re-used from the protocol types module, not defined here.'
+    description: Protocol range holding a "start" and an "end" protocol position. Re-used from the protocol types, not defined here.
   - name: Uri
-    description: Protocol URI value with a string form, constructible from a filesystem path. Re-used from the protocol types module, not defined here.
+    description: Protocol URI value with a string form such as "file:///tmp/foo.napl". Re-used from the protocol types, not defined here.
   - name: ScanPosition
-    description: 'Scanner-side position from the scanner dependency: zero-based unsigned-integer "line" and "character" measured in UTF-16 code units.'
+    description: Scanner position from the "scanner" dependency, carrying zero-based "line" and "character" as unsigned machine-word integers measured in UTF-16 code units.
   - name: ScanSpan
-    description: 'Scanner-side span from the scanner dependency: a "start" and an "end" ScanPosition.'
+    description: Scanner span from the "scanner" dependency, holding a "start" and an "end" scanner position.
 functions:
   - name: utf16_len
-    signature: "(s: string) -> integer"
-    behavior: Returns the number of UTF-16 code units in the string, matching a JavaScript string length. Basic-Multilingual-Plane characters count as one unit; astral characters (surrogate pairs) count as two. Empty string yields 0. Pure; total for any input.
+    signature: "(s: string) -> unsigned integer"
+    behavior: "Returns the number of UTF-16 code units in the text, matching a JavaScript string length. Basic Multilingual Plane characters count as one unit; astral characters (surrogate pairs) count as two. Empty text yields zero. Pure: no side effects."
   - name: split_lines
     signature: "(text: string) -> list of string slices borrowed from text"
-    behavior: Splits text on the newline character only, then drops a single trailing carriage return from each resulting segment so CRLF endings collapse. A text with N newlines yields exactly N+1 segments; the empty string yields one empty segment; text ending in a newline keeps a trailing empty segment. Only one trailing CR is removed per segment. Result borrows from the input, so no copying.
+    behavior: Splits text on the newline character only, then drops a single trailing carriage return from each resulting segment so Windows line endings collapse. Text with N newlines always yields N + 1 segments, so empty text yields one empty segment and text ending in a newline keeps a trailing empty final segment. Only one carriage return is stripped per segment; extra carriage returns remain.
   - name: position
-    signature: "(line: integer, character: integer) -> Position"
-    behavior: Builds a protocol Position from a zero-based line and zero-based UTF-16 character, converting each coordinate to the 32-bit unsigned field. No arithmetic adjustment is applied to the coordinates.
+    signature: "(line: unsigned integer, character: unsigned integer) -> Position"
+    behavior: Builds a protocol position by direct structural mapping of the zero-based line and zero-based UTF-16 character into the 32-bit protocol fields. No arithmetic on the coordinates.
   - name: range
-    signature: "(start_line: integer, start_char: integer, end_line: integer, end_char: integer) -> Range"
-    behavior: Builds a protocol Range whose start equals position(start_line, start_char) and whose end equals position(end_line, end_char). No ordering or validity check on the endpoints.
+    signature: "(start_line: unsigned integer, start_char: unsigned integer, end_line: unsigned integer, end_char: unsigned integer) -> Range"
+    behavior: Builds a protocol range whose start equals position(start_line, start_char) and whose end equals position(end_line, end_char).
   - name: scan_position
     signature: "(p: ScanPosition) -> Position"
-    behavior: Maps a scanner position's line and character through position, producing the corresponding protocol Position. Direct structural mapping with no coordinate arithmetic.
+    behavior: Converts a scanner position into a protocol position by mapping its line and character through position. Coordinates are unchanged since both models are zero-based and UTF-16.
   - name: scan_span
     signature: "(span: ScanSpan) -> Range"
-    behavior: Produces a protocol Range whose start is scan_position of the span's start and whose end is scan_position of the span's end.
+    behavior: Converts a scanner span into a protocol range whose start is scan_position of the span start and whose end is scan_position of the span end.
   - name: uri_for_path
     signature: "(path: filesystem path) -> optional Uri"
-    behavior: Returns the file:// URI for the given path, obtained from the protocol Uri type's construction from a filesystem path rather than by string building. Absolute paths encode successfully; paths that cannot be encoded as a file URI, such as relative paths, yield none.
+    behavior: Returns the "file://" URI for the path, obtained from the protocol URI type's construction from a filesystem path rather than by building the string by hand. Absolute paths encode; a path that cannot be encoded as a file URI, such as a relative path, yields none.
 tests:
   - name: utf16_len_counts_bmp_characters_as_one_unit
     given: The strings "hello", "", and "café".
     expect: Lengths 5, 0, and 4 respectively.
   - name: utf16_len_counts_astral_characters_as_two_units
-    given: The strings "a<astral>b" and "<astral>", where <astral> is a character outside the Basic Multilingual Plane.
+    given: The strings "a<astral>b" and "<astral>", where <astral> is the character U+1F9D1.
     expect: Lengths 4 and 2 respectively.
   - name: split_lines_yields_one_more_segment_than_newlines
     given: The texts "", "a\nb", "a\n", and "\n\n".
     expect: Segments [""], ["a", "b"], ["a", ""], and ["", "", ""] respectively.
   - name: split_lines_drops_a_single_trailing_carriage_return
     given: The texts "a\r", "a\r\nb\r\n", and "a\r\r\nb".
-    expect: Segments ["a"], ["a", "b", ""], and ["a\r", "b"] respectively; only one trailing carriage return is dropped per segment.
+    expect: Segments ["a"], ["a", "b", ""], and ["a\r", "b"] respectively; only one carriage return is stripped per segment.
   - name: position_maps_coordinates_to_the_protocol_type
-    given: position called with line 3 and character 7.
-    expect: A protocol Position whose line is 3 and whose character is 7.
+    given: position(3, 7).
+    expect: A protocol position whose line is 3 and whose character is 7.
   - name: range_builds_start_and_end_positions
-    given: range called with 1, 2, 3, 4.
-    expect: A Range whose start equals position(1, 2) and whose end equals position(3, 4).
+    given: range(1, 2, 3, 4).
+    expect: A range whose start equals position(1, 2) and whose end equals position(3, 4).
   - name: scan_position_maps_the_scanner_position
     given: A scanner position with line 5 and character 11.
-    expect: A protocol Position equal to position(5, 11).
+    expect: A protocol position equal to position(5, 11).
   - name: scan_span_maps_both_ends_of_the_scanner_span
     given: A scanner span from line 2 character 0 to line 2 character 9.
-    expect: A Range equal to range(2, 0, 2, 9).
+    expect: A range equal to range(2, 0, 2, 9).
   - name: uri_for_path_encodes_an_absolute_path
     given: The absolute path "/tmp/foo.napl".
-    expect: A Uri is produced whose string form is exactly "file:///tmp/foo.napl".
+    expect: Some URI whose string form is exactly "file:///tmp/foo.napl".
   - name: uri_for_path_rejects_a_relative_path
     given: The relative path "relative/foo.napl".
-    expect: No Uri is produced.
+    expect: None.

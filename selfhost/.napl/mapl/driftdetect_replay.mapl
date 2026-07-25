@@ -5,18 +5,55 @@ entries:
       - 1
       - 47
     kind: no-op
-    message: No changes — existing crate already satisfies the prompt; edit was doc-only cleanup.
-    reasoning: 'Changes were "NO CHANGES". Per the coding agent, the prompt edit only deleted one redundant explanatory paragraph about the two path dependencies; every fact it stated survives elsewhere (the schemas_journal/text_diff bullets still mandate the path deps, and the "depend only on generated siblings" clause is preserved in the intro). Function signature, gen-order replay, and None-on-untouched behavior are unchanged, and lib.rs + Cargo.toml already match. Tests: 5 passed, 0 failed. So no source edit was warranted.'
+    message: No changes — agent reports existing driftdetect_replay crate already satisfies whole prompt.
+    reasoning: 'Changes were "NO CHANGES". Agent states the prompt diff was empty (no behavior change requested since last compile) and that existing code already matches the full prompt body. It verified with `cargo test -p driftdetect_replay` (5 passed, 0 failed) rather than `cargo test` from the workspace root as line 17 requires, so workspace-root pass status is asserted only indirectly.
+'
+  - promptLines:
+      - 17
+      - 17
+    kind: note
+    message: Verification ran `cargo test -p driftdetect_replay`, not `cargo test` from workspace root.
+    reasoning: "Line 17 demands `cargo test` pass from the workspace root. The agent ran a package-scoped test instead. Narrower scope; a break in a sibling crate or workspace-level test would go unnoticed. Likely deliberate (scope discipline — only this crate is owned) but it is not the literal check the prompt names.\n"
+    suggestion: Ensure `cargo test -p driftdetect_replay` passes, and that `cargo test` from the workspace root is no worse than before.
+  - promptLines:
+      - 37
+      - 43
+    kind: ambiguity
+    message: '"Start with no content yet (conceptually `None`)" vs. "empty string when there is none" conflates two states. '
+    reasoning: 'Lines 37 and 40 describe the accumulator as `None` initially but say to feed the empty string into `apply_hunks`. That makes an entry whose patch reduces content to `""` indistinguishable from "never touched" only if the implementation tracks presence separately. The prompt does not say which representation is authoritative, so a naive `String` accumulator would return `Some("")` where the intent may be `None`, or vice versa.
+'
+    suggestion: "Track presence explicitly: keep `Option<String>`; a matching file always sets it to `Some(result)` even when the result is the empty string. Return `None` only when no entry matched `file_path`.\n"
+  - promptLines:
+      - 35
+      - 36
+    kind: assumption
+    message: Sort stability for equal `gen` values unspecified.
+    reasoning: "Journal entries can share a `gen`. The prompt says sort ascending by `gen` on a borrowed view but never says what order equal-`gen` entries replay in — and since patches compose order-dependently, that changes the output. Assumed a stable sort preserving original slice order for ties.\n"
+    suggestion: Order by ascending `gen` using a stable sort, so entries with equal `gen` replay in their original slice order.
+  - promptLines:
+      - 38
+      - 41
+    kind: assumption
+    message: Multiple files in one entry matching the same path — behavior unspecified.
+    reasoning: "\"look for a file in that entry's `files` whose `path` equals `file_path`\" implies at most one match per entry. If an entry lists the same path twice, the prompt gives no rule. Assumed first match wins (the natural reading of \"look for\").\n"
+    suggestion: …use the first file in that entry's `files` whose `path` equals `file_path` (duplicates within one entry are ignored).
+  - promptLines:
+      - 38
+      - 41
+    kind: ambiguity
+    message: No error path — patch that fails to parse or apply has undefined behavior.
+    reasoning: "`parse_hunks`/`apply_hunks` return non-fallible types, so a malformed or non-applying patch silently yields whatever those functions produce. The prompt never says whether a bad patch should abort replay, be skipped, or be applied best-effort. Assumed best-effort: trust `text_diff` and take its output unconditionally.\n"
+  - promptLines:
+      - 45
+      - 47
+    kind: note
+    message: Example spells `line one\nline two` literally — read as a real newline, not backslash-n.
+    reasoning: 'In prose, `\n` in the expected reconstruction is ambiguous between a two-character escape and an actual line break. Read as an actual newline, matching how unified-diff hunks reconstruct text. Note also the example says "no trailing newline", which the prompt does not state explicitly — that detail is inferred from the literal string.
+'
   - promptLines:
       - 48
       - 48
     kind: ambiguity
-    message: Stray `</content>` tag on line 48 looks like an accidental insertion.
-    reasoning: Line 48 is a lone `</content>` closing tag with no matching opening tag anywhere in the prompt body. It reads like leftover markup from a copy/paste or templating step, not part of the requirement prose. It has no effect on the reconstructed module but should be removed to avoid confusion.
-    suggestion: Delete line 48 (`</content>`).
-  - promptLines:
-      - 42
-      - 47
-    kind: note
-    message: Empty-base insertion semantics rely on text_diff applying a hunk to "".
-    reasoning: The spec says the first patch applies to the empty string (base "" when no content yet). Correctness of the "line one\nline two" example depends on text_diff's apply_hunks handling an empty base as a pure insertion. The agent reported tests pass, so this holds for the current text_diff, but it is an implicit contract between the two crates worth noting.
+    message: Stray `</content>` tag at end of prompt body — looks like a leaked wrapper, not a requirement.
+    reasoning: "Line 48 contains a bare closing XML-ish tag `</content>` with no opening counterpart anywhere in the body. It carries no requirement and reads as an accidental artifact of however the prompt was assembled or pasted. Ignored as content. Worth deleting so it never gets read as part of the spec.\n"
+    suggestion: Delete line 48.

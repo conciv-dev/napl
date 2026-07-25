@@ -2,57 +2,57 @@ module: scanner
 deps: []
 types:
   - name: Position
-    description: A zero-based document location with a line (count of lines from 0) and a character (count of UTF-16 code units within that line). Value type supporting equality and copy.
+    description: A zero-based source location with "line" (usize, lines counted from 0) and "character" (usize, a count of UTF-16 code units within the line). BMP characters count 1 unit; astral characters count 2. Supports equality and copy.
   - name: Span
-    description: A source range with a start and end Position, inclusive in spirit on both ends. Value type supporting equality and copy.
+    description: A source range with "start" and "end" positions, inclusive in spirit on both ends. Supports equality and copy.
   - name: RegionSpan
-    description: A possibly-absent document region, with a present flag and an optional Span that is set when present is true.
+    description: 'A possibly-absent document region: "present" (bool) and "span" (optional Span). When absent, present is false and span is nothing.'
   - name: FrontmatterKeyToken
-    description: A frontmatter key occurrence, with the key string and a key_span covering the key text (colon excluded).
+    description: 'A frontmatter key occurrence: "key" (string, the key name without colon) and "key_span" (Span from column 0 to the UTF-16 length of the key on that line).'
   - name: ModuleValueToken
-    description: The resolved value of the module key, with the value string and its Span.
+    description: 'The value of the "module:" key: "value" (string, quotes stripped) and "span" (Span covering the value text only).'
   - name: DepSource
-    description: Enum distinguishing where a dependency was declared; variants Deps and Extends. Value type supporting equality and copy.
+    description: 'Enumeration of which frontmatter key produced a dependency entry: "Deps" or "Extends". Supports equality and copy.'
   - name: DepToken
-    description: A single dependency entry, with the value string, its Span, and a source (DepSource) indicating deps vs extends origin.
+    description: 'A dependency entry: "value" (string, quotes stripped), "span" (Span over the value text) and "source" (DepSource).'
   - name: RefToken
-    description: An in-body @module/ref mention, with the referenced module string and the Span of the whole @name token.
+    description: 'An "@module/ref" mention in the body: "module" (string, the reference characters after the "@") and "span" (Span covering the whole "@name" token, the "@" included).'
   - name: ScanResult
-    description: The complete scan output — frontmatter and body RegionSpans, a list of FrontmatterKeyTokens, an optional ModuleValueToken, a list of DepTokens, and a list of RefTokens.
+    description: 'The full scan of a document: "frontmatter" (RegionSpan), "body" (RegionSpan), "keys" (list of FrontmatterKeyToken), "module_value" (optional ModuleValueToken), "deps" (list of DepToken), "refs" (list of RefToken).'
   - name: Target
-    description: Enum of a resolvable navigation target under a position; variants ModuleValue{module,span}, Dep{module,span,source}, and Ref{module,span}. Supports equality.
+    description: A navigation target resolved from a position; one of "ModuleValue" with module and span, "Dep" with module, span and source, or "Ref" with module and span. Supports equality.
 functions:
   - name: scan
     signature: "scan(text: string) -> ScanResult"
-    behavior: "Pure; no I/O. Splits text into lines on newline, stripping a single trailing carriage return per segment so CRLF and LF behave identically (a trailing newline yields a final empty line). Detects a frontmatter block when the first line (trailing-whitespace-trimmed) equals exactly '---' and a later line (from line 1 on, trailing-trimmed) also equals '---' as the closing delimiter; inner lines are 1..close-1. When frontmatter exists, frontmatter region is present spanning (1,0) to (close-1, UTF-16 length of the last inner line), or (1,0)-(1,0) when there are no inner lines; the body begins at line close+1 and, when that line exists, spans (close+1,0) to (last line, UTF-16 length of last line), else the body is absent. With no frontmatter, frontmatter is absent and body is present whenever at least one line exists, spanning (0,0) to (last line, UTF-16 length of last line). Walks inner frontmatter lines to emit FrontmatterKeyTokens (key matches ^[A-Za-z0-9_-]+:), resolves module: as a scalar ModuleValueToken, and emits DepTokens from deps:/extends: whether inline list ([...] split on commas), single scalar, or block-list items (^\\s*-\\s+...). Scalar/list/item values measure leading whitespace in UTF-16 units and strip a single pair of matching surrounding ASCII quotes, shifting the start by one unit when stripped. Scans @module/ref mentions only within the body region (from close+1, or from line 0 when no frontmatter); a reference is an @ followed by one or more of [A-Za-z0-9_/-], its module being that run and its span covering the whole @name token in UTF-16 columns; a bare @ is not a reference. Returns the assembled ScanResult."
+    behavior: "Pure; no I/O. Splits text on \"\\n\" and strips a single trailing \"\\r\" from each segment, so CRLF and LF behave identically and a trailing newline yields a final empty line. Frontmatter exists when line 0, trimmed at its end, is exactly \"---\" and some line from index 1 onward, also end-trimmed, is exactly \"---\" (the first such line is the closing delimiter at index close); inner lines are 1..close-1. Frontmatter region is then present spanning (1,0) to (close-1, UTF-16 length of that last inner line), or (1,0)-(1,0) when there are no inner lines; otherwise the region is absent. Inner lines are scanned in order: a line matching a run of one or more of [A-Za-z0-9_-] followed by \":\" is a key line, yielding a FrontmatterKeyToken spanning (i,0)-(i, UTF-16 length of key) and clearing any open block-list state. Key \"module\" yields module_value by the scalar rule: measure leading whitespace of the after-colon text in UTF-16 units, trim it, no token if empty, otherwise start = key length + 1 + leading whitespace units, strip one pair of matching surrounding ASCII single or double quotes shifting start by 1 more, end = start + UTF-16 length of the value. Keys \"deps\" and \"extends\" yield DepTokens with source Deps or Extends: if the trimmed after-colon text starts with \"[\" it is an inline list taking the text between the first \"[\" and the last \"]\" (or to end if unclosed), base column = key length + 1 + UTF-16 offset of the \"[\" + 1, items are comma-separated maximal runs excluding \",\", \"[\", \"]\", each trimmed, empties skipped, quotes stripped, start = base column + item's UTF-16 offset within the inner text (+1 if quoted), end = start + UTF-16 length of value; if the after-colon text is empty a block list of that source is opened for following lines; otherwise a single scalar dep is emitted. While a block list is open, a line of indentation, a dash, at least one space, then the rest is a list item whose value starts at indent UTF-16 units + 1 + number of spaces after the dash, trimmed, quotes stripped (start shifted by 1 if so), emitted with the remembered source; a dash with no following space is not an item. Body region: with frontmatter, present from (close+1, 0) to (last line index, UTF-16 length of last line) when line close+1 exists, absent otherwise; with no frontmatter, present from (0,0) to (last line index, UTF-16 length of last line). Refs are scanned only from the body start line onward (close+1, or 0 with no frontmatter), so frontmatter references are never collected: an \"@\" followed by one or more of [A-Za-z0-9_/-] starts a ref whose module is that run and whose span runs from the \"@\"'s UTF-16 column to that column plus the UTF-16 length of the whole \"@name\" token; a bare \"@\" is not a ref."
   - name: find_target_at_position
-    signature: "find_target_at_position(scan: ScanResult, position: Position) -> Option<Target>"
-    behavior: "Returns the token whose span contains position, tested in precedence order: the module value first, then each dep in order, then each ref in order. A span contains a position when the position is not before the span start nor after the span end, comparing line then character, inclusive on both ends. Returns nothing when no token contains the position."
+    signature: "find_target_at_position(scan: ScanResult, position: Position) -> Target | nothing"
+    behavior: Pure. Returns the first token whose span contains the position, testing the module value first, then each dep in order, then each ref in order. A span contains a position when the position is neither before the span start nor after the span end, comparing line first then character, inclusive on both ends. Returns nothing when no token contains the position.
 tests:
   - name: main_doc_module_value
-    given: The main reference document is scanned.
-    expect: module_value is present with value 'auth/session' and span (1,8)-(1,20).
+    given: 'The main reference document with frontmatter "module: auth/session", "deps: [auth/tokens, auth/users]", "targets: [typescript]" and a body mentioning @auth/tokens, @auth/users and @auth/session.'
+    expect: module_value is present with value "auth/session" and span (1,8)-(1,20).
   - name: main_doc_deps
-    given: The main reference document is scanned.
-    expect: Exactly two deps; first value 'auth/tokens', source Deps, span (2,7)-(2,18); second value 'auth/users' with start (2,20) and end (2,30).
+    given: The main reference document scanned.
+    expect: 'Exactly two deps: "auth/tokens" with source Deps spanning (2,7)-(2,18), and "auth/users" starting at (2,20) and ending at (2,30).'
   - name: main_doc_refs
-    given: The main reference document is scanned.
-    expect: Body refs are 'auth/tokens', 'auth/users', 'auth/session' in order, with the first spanning (7,21)-(7,33).
+    given: The main reference document scanned.
+    expect: refs modules are "auth/tokens", "auth/users", "auth/session" in that order, and the first ref spans (7,21)-(7,33).
   - name: main_doc_regions
-    given: The main reference document is scanned.
-    expect: Frontmatter present, starting at (1,0) with end on line 3; body present, starting on line 5.
+    given: The main reference document scanned.
+    expect: frontmatter is present starting at (1,0) with end on line 3; body is present and starts on line 5.
   - name: main_doc_find_target
-    given: The main reference document is scanned and positions (1,10), (2,10), (7,25), (5,0) are resolved.
-    expect: (1,10) yields ModuleValue 'auth/session'; (2,10) yields Dep 'auth/tokens' with source Deps; (7,25) yields Ref 'auth/tokens'; (5,0) yields nothing.
-  - name: block_list_document
-    given: "The document '---\\nmodule: a\\ndeps:\\n  - one\\n  - \"two/x\"\\nextends: base\\n---\\nbody\\n' is scanned."
-    expect: Deps are, by source, deps:one, deps:two/x, extends:base; 'one' spans (3,4)-(3,7), 'two/x' starts at (4,5), and 'base' starts at (5,9).
-  - name: empty_inline_deps
-    given: "The document '---\\nmodule: greeting\\ndeps: []\\n---\\nbody\\n' is scanned."
-    expect: There are no deps and module_value is 'greeting'.
-  - name: astral_prefix_ref
-    given: "The document '---\\nmodule: m\\n---\\n😀😀@auth/x\\n' (two astral emoji before the @) is scanned."
-    expect: One ref 'auth/x' starting at (3,4) and ending at (3,11), each emoji counting as 2 UTF-16 units.
-  - name: bmp_prefix_ref
-    given: "The document '---\\nmodule: m\\n---\\né@x/y\\n' (one BMP é before the @) is scanned."
-    expect: The ref starts at (3,1), the é counting as 1 UTF-16 unit.
+    given: The main reference document scanned, resolving positions (1,10), (2,10), (7,25) and (5,0).
+    expect: (1,10) yields the module value "auth/session"; (2,10) yields a Dep "auth/tokens" with source Deps; (7,25) yields a Ref "auth/tokens"; (5,0) yields nothing.
+  - name: block_list_deps
+    given: 'The document "---\nmodule: a\ndeps:\n  - one\n  - \"two/x\"\nextends: base\n---\nbody\n".'
+    expect: Deps, labelled by source, are "deps:one", "deps:two/x", "extends:base"; "one" spans (3,4)-(3,7), "two/x" starts at (4,5), "base" starts at (5,9).
+  - name: empty_inline_list
+    given: 'The document "---\nmodule: greeting\ndeps: []\n---\nbody\n".'
+    expect: No deps are produced and module_value is "greeting".
+  - name: astral_ref_columns
+    given: 'The document "---\nmodule: m\n---\n😀😀@auth/x\n" with two astral emoji before the "@".'
+    expect: One ref "auth/x" spanning (3,4)-(3,11), since each emoji counts as 2 UTF-16 units.
+  - name: bmp_ref_columns
+    given: 'The document "---\nmodule: m\n---\né@x/y\n" with one BMP "é" before the "@".'
+    expect: The ref starts at (3,1), since "é" counts as 1 UTF-16 unit.

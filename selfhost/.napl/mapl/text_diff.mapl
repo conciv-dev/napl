@@ -5,11 +5,64 @@ entries:
       - 1
       - 88
     kind: no-op
-    message: No changes made — module already exists and reportedly matches the full spec.
-    reasoning: The changes were "NO CHANGES". The coding agent reports that the text_diff crate (Cargo.toml + src/lib.rs) already exists in the working tree, that all of to_lines, unified_diff/unified_diff_with_context, parse_hunks, and apply_hunks already implement the described behavior, and that its 18 tests pass. Because the prior state already satisfied the contract, there was nothing to edit. Note that the "18 tests pass" claim is the agent's own assertion and is not independently evidenced by any diff in this compile.
+    message: No changes — agent reports existing text_diff crate already matches every requirement.
+    reasoning: 'Changes were "NO CHANGES". Agent claims the prompt diff was empty and the current source already implements to_lines, unified_diff, unified_diff_with_context, parse_hunks, apply_hunks, plus the Hunk/HunkLine/HunkKind types with the specced public fields, with 18 tests passing. Nothing in the prompt was acted on because nothing was reported as missing. Note this is an unverified self-report: no diff exists to confirm field names, marker handling, or hunk-header semantics actually match.'
+    suggestion: If a fresh compile is expected, state it explicitly (e.g. "Create the crate from scratch; assume no existing text_diff/ directory") so an unchanged-source path is not silently taken.
+  - promptLines:
+      - 88
+      - 88
+    kind: ambiguity
+    message: Prompt body ends with a stray literal `</content>` tag.
+    reasoning: Line 88 is `</content>`, a closing XML/HTML tag with no opening counterpart anywhere in the prompt. It is not part of any requirement and reads as leaked wrapper markup from whatever produced this prompt body. It could be misread as content the module must emit or parse.
+    suggestion: Delete line 88.
   - promptLines:
       - 9
       - 14
+    kind: ambiguity
+    message: '"generated `body_lines` crate" at repo root is asserted but never explained or used.'
+    reasoning: The prompt says the working directory "already contains a generated `body_lines` crate" and to leave it untouched, but text_diff never references it and the name is suspiciously close to this module's own line-splitting concern. Unclear whether it is a sibling artifact, a stale leftover, or something text_diff was supposed to reuse. Treated as pure "do not touch" scenery.
+    suggestion: '"A sibling crate `body_lines/` exists at the repo root; it is unrelated to this module — do not read, depend on, or modify it."'
+  - promptLines:
+      - 12
+      - 13
+    kind: ambiguity
+    message: '"Do not add a workspace manifest" conflicts with two sibling crates in one repo root.'
+    reasoning: Two independent crates sit side by side with no workspace, so `cargo test` only works from inside `text_diff/` (as line 13-14 concedes) and the crates get separate target dirs and lockfiles. This is an unusual layout a careful engineer would question; assumed deliberate and honored literally.
+  - promptLines:
+      - 43
+      - 45
+    kind: ambiguity
+    message: "`oldStart = 0` fallback for insertion-only hunks is non-standard unified-diff behavior."
+    reasoning: Real unified diff emits the line number *before* the insertion point (and `,0` count), not `0`. Lines 51-53 pin the `""` → `a\nb\n` case to `@@ -0,0 +1,2 @@`, which is only correct because the before-side is genuinely empty. For an insertion-only hunk in the *middle* of a non-empty file the spec forces `oldStart = 0`, which no standard patch tool accepts. Assumed intentional (this is a self-contained format, and apply_hunks never reads old_start), but it means output is not `patch(1)`-compatible.
+    suggestion: 'Add: "This is an internal format, not patch(1)-compatible: a hunk containing only insertions always reports oldStart = 0, even mid-file."'
+  - promptLines:
+      - 76
+      - 83
+    kind: ambiguity
+    message: apply_hunks ignores hunk start positions and relies purely on sequential order.
+    reasoning: "\"first copying any original lines before each hunk's start\" implies old_start drives the cursor, but the rest of the algorithm is a pure sequential walk. Combined with the oldStart=0 rule above, using old_start to seek would corrupt output for insertion-only hunks. Assumed: copy up to `max(cursor, old_start - 1)` clamped, or ignore old_start entirely when it is 0 — either way the round-trip property in lines 85-87 is what actually pins behavior."
+    suggestion: State explicitly how the original-line cursor is positioned for each hunk, and what happens when old_start is 0 or lies behind the current cursor.
+  - promptLines:
+      - 82
+      - 83
+    kind: ambiguity
+    message: apply_hunks joins with `\n` and so cannot reproduce a trailing newline.
+    reasoning: Because to_lines strips one trailing terminator and apply_hunks joins with `\n`, applying a diff to `a\nb\n` yields `a\nb` — the round-trip in lines 85-87 is defined over *joined lines*, not the original byte string. CRLF input also comes back as LF. Assumed intentional given line 87 spells out the weaker property, but the module is therefore lossy on line endings.
+  - promptLines:
+      - 61
+      - 64
+    kind: ambiguity
+    message: Lines outside any hunk, and unrecognized marker characters, are silently dropped.
+    reasoning: '"Any other line, when a hunk is open" leaves lines before the first `@@` undefined (assumed: ignored), and unknown first characters are explicitly ignored with no error signal. A malformed diff parses as a partially-empty success rather than a failure — assumed acceptable since parse_hunks returns a plain vector with no error type.'
+  - promptLines:
+      - 59
+      - 60
+    kind: assumption
+    message: Header match strictness (exact spacing, trailing text) left unspecified.
+    reasoning: '"A line matching the header shape `@@ -A,B +C,D @@`" does not say whether trailing content after the closing `@@` (real diffs put the enclosing function name there) is permitted, nor whether the counts may be omitted as they are in real unified diffs (`@@ -1 +1 @@`). Assumed: strict four-number form, trailing text after `@@` tolerated and discarded; omitted counts not supported.'
+  - promptLines:
+      - 66
+      - 69
     kind: note
-    message: Instruction assumes a specific pre-existing repo layout (root body_lines crate, no workspace).
-    reasoning: The prompt pins the module to a subdirectory crate that must coexist with a generated body_lines crate at the repo root, with no workspace manifest. Since NO CHANGES were made, the agent did not (re)establish this layout; correctness depends entirely on the already-present files matching these constraints (package name text_diff, no workspace manifest, nothing outside text_diff/ touched). Worth confirming the existing crate actually conforms rather than trusting the "already exists" report.
+    message: Rust struct fields specced with unspecified integer width and no derives.
+    reasoning: '"unsigned integers" does not pin a width and no `derive` list (Debug, Clone, PartialEq) is given, though tests comparing hunks effectively require PartialEq + Debug. Assumed `usize` fields and `#[derive(Debug, Clone, PartialEq, Eq)]` on all three types.'

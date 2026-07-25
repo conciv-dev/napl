@@ -3,36 +3,30 @@ deps:
   - drift
   - prompts
   - text_diff
-types:
-  - name: DriftReason
-    description: Imported from drift. Enumerates why a locked file drifted. Variant Edited means the file was changed by hand; variant Missing means a locked file was deleted.
-  - name: DriftedFile
-    description: "Imported from drift. One detected drift record. Fields used here: file (string path relative to project root), reason (DriftReason), current (optional string of current on-disk content, absent when the file has no available content), diff (optional string holding a baseline-to-current unified diff when one was computed)."
-  - name: ReconcileFile
-    description: "Imported from prompts. A per-file input for the reconcile task. Public fields: file (string path) and diff (string containing the unified diff to fold back into the prompt)."
+types: []
 functions:
   - name: editable_drifted
-    signature: "editable_drifted(files: list<DriftedFile>) -> list<ref DriftedFile>"
-    behavior: Pure. Returns references to the subset of files eligible to fold back into the prompt, preserving the input order. A file is kept exactly when its reason is Edited AND its current content is present (Some). Missing files are dropped (deleted, nothing to accept as new baseline) and Edited files with no current content are dropped. Given input [a.ts(edited,current), b.ts(missing), c.ts(edited,no current), d.ts(edited,current)], returns [a.ts, d.ts] in that order. Empty input or no qualifying files yields an empty list.
+    signature: "editable_drifted(files: list<DriftedFile>) -> list<reference to DriftedFile>"
+    behavior: Pure; no filesystem or process access. Returns references to exactly those drifted files whose reason is Edited AND whose current content is present (Some), preserving the input order. Drops every Missing file and every Edited file with absent current content. Returns an empty list when no file qualifies.
   - name: build_reconcile_files
     signature: "build_reconcile_files(files: list<DriftedFile>) -> list<ReconcileFile>"
-    behavior: Pure. Produces one ReconcileFile per editable drifted file, using the same editability rule and order as editable_drifted. For each editable file, the result's file equals the drifted file's file. The result's diff is the drifted file's recorded diff verbatim when it is present (Some); otherwise it is unified_diff("", current), where a missing current is treated as the empty string (though an editable file always has current present). Non-editable files contribute no entry, so input of only Missing and content-less Edited files yields an empty list.
+    behavior: Pure. Produces one ReconcileFile per editable drifted file (same editability rule and order as editable_drifted). Each result's file equals the drifted file's file path. Each result's diff equals the drifted file's recorded diff verbatim when present; otherwise it equals unified_diff("", current), treating an absent current as the empty string. Non-editable files (Missing, or Edited with no current) contribute nothing, so an input with no editable files yields an empty list.
 tests:
   - name: editable_drifted_keeps_edited_with_current_in_order
-    given: Files [a.ts(edited, current "a content"), b.ts(missing), c.ts(edited, no current), d.ts(edited, current "d content")].
-    expect: editable_drifted returns files named [a.ts, d.ts] in that order.
+    given: Files [a.ts edited with current, b.ts missing, c.ts edited without current, d.ts edited with current].
+    expect: Result file paths are ["a.ts", "d.ts"] in that order.
   - name: editable_drifted_empty_when_none_qualify
-    given: Files [a.ts(missing), b.ts(edited, no current)].
-    expect: editable_drifted returns an empty list.
+    given: Files [a.ts missing, b.ts edited without current].
+    expect: Result is empty.
   - name: build_reconcile_files_uses_recorded_diff_verbatim
-    given: Files [a.ts(edited, current "a content", recorded diff "PRERECORDED DIFF")].
-    expect: Returns one ReconcileFile with file "a.ts" and diff "PRERECORDED DIFF" used verbatim.
+    given: One file a.ts edited with current "a content" and recorded diff "PRERECORDED DIFF".
+    expect: One ReconcileFile with file "a.ts" and diff "PRERECORDED DIFF".
   - name: build_reconcile_files_computes_diff_when_missing
-    given: Files [a.ts(edited, current "new content", no recorded diff)].
-    expect: Returns one ReconcileFile whose diff equals unified_diff("", "new content").
+    given: One file a.ts edited with current "new content" and no recorded diff.
+    expect: One ReconcileFile whose diff equals unified_diff("", "new content").
   - name: build_reconcile_files_skips_missing_and_contentless_files
-    given: Files [a.ts(missing), b.ts(edited, no current)].
-    expect: build_reconcile_files returns an empty list.
+    given: Files [a.ts missing, b.ts edited without current].
+    expect: Result is empty.
   - name: build_reconcile_files_preserves_order
-    given: Files [a.ts(edited, current "a", diff "diff a"), skip.ts(missing), b.ts(edited, current "b", diff "diff b")].
-    expect: Returns ReconcileFiles named [a.ts, b.ts] in that order.
+    given: Files [a.ts edited with current "a" and diff "diff a", skip.ts missing, b.ts edited with current "b" and diff "diff b"].
+    expect: Result file paths are ["a.ts", "b.ts"] in that order.

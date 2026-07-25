@@ -5,79 +5,83 @@ deps:
   - body_lines
 types:
   - name: GeneratedPathInfo
-    description: "Split of a generated file path. Comparable and cloneable. Public fields: target (String) — the top segment after the generated prefix; and target_rel_path (String) — the remainder of the path within that target."
+    description: Comparable, cloneable record splitting a generated file path into a public "target" string and a public "target_rel_path" string.
   - name: AttributionSource
-    description: "One module's attribution together with the prompt files contributing to it. Comparable and cloneable. Public fields: module (String), target (String), entries (list of AttributionEntry), and prompt_files (list of String)."
+    description: "Comparable, cloneable record of one module's attribution: public \"module\" string, \"target\" string, \"entries\" list of AttributionEntry, and \"prompt_files\" list of strings naming the prompt files contributing to it."
   - name: ReverseMatch
-    description: "One code range paired with the prompt span behind it. Comparable and cloneable. Public fields: module (String), target (String), prompt_file (String), note (String), prompt_lines (LineRange), and code_lines (LineRange)."
+    description: 'Comparable, cloneable record pairing one code range with the prompt span behind it: public "module", "target", "prompt_file", "note" strings plus "prompt_lines" and "code_lines" inclusive 1-based line ranges.'
+  - name: GENERATED_PREFIX
+    description: Public string constant equal to ".napl/src/" — the prefix every generated file path carries.
+  - name: DRIFT_LENS_PREFIX
+    description: Public string constant equal to "DRIFT — edits here are not reflected in any prompt".
 functions:
   - name: parse_generated_path
-    signature: "parse_generated_path(rel_full: string) -> Option<GeneratedPathInfo>"
-    behavior: Normalizes backslashes to forward slashes, then strips the GENERATED_PREFIX (".napl/src/"). The text up to the first '/' becomes target and the remainder becomes target_rel_path. Returns None when the prefix is absent, when there is no '/' after the prefix, when target is empty (leading slash), or when the target-relative path is empty. Otherwise returns the split path info.
+    signature: "(rel_full: string) -> optional GeneratedPathInfo"
+    behavior: 'Normalizes backslashes to forward slashes, strips GENERATED_PREFIX, then splits the remainder at the first "/": text before it is "target", text after it is "target_rel_path". Yields nothing when the prefix is absent, when no "/" follows the prefix, when the target is empty, or when the target-relative path is empty. Side-effect-free.'
   - name: reverse_matches
-    signature: "reverse_matches(sources: [AttributionSource], target: string, target_rel_path: string, code_line: Option<u32>) -> [ReverseMatch]"
-    behavior: For each source whose target equals the given target, for each entry whose file equals target_rel_path, and (when code_line is Some) whose lines range contains that line inclusive, emits one ReverseMatch per prompt file in the source's prompt_files. Each match carries the source's module and target, that prompt file, the entry's note and prompt_lines, and the entry's lines as code_lines. A None code_line returns all entries for the file regardless of line. Order follows sources, then entries, then prompt files.
+    signature: "(sources: list of AttributionSource, target: string, target_rel_path: string, code_line: optional unsigned integer) -> list of ReverseMatch"
+    behavior: Selects sources whose "target" equals the given target, then entries whose "file" equals target_rel_path, and — only when code_line is present — entries whose "lines" range contains that line inclusively. For each surviving entry emits one match per prompt file in the source's "prompt_files", carrying the source's module and target, that prompt file, the entry's note and prompt_lines, and the entry's lines as "code_lines". An absent code_line returns every entry for the file regardless of line. Result order follows sources, then entries, then prompt files. Side-effect-free.
   - name: prompt_absolute_lines
-    signature: "prompt_absolute_lines(body_start_line: usize, prompt_lines: LineRange) -> (usize, usize)"
-    behavior: "Converts body-relative 1-based prompt lines to absolute 0-based document lines: returns (body_start_line + start - 1, body_start_line + end - 1)."
+    signature: "(body_start_line: unsigned integer, prompt_lines: LineRange) -> (unsigned integer, unsigned integer)"
+    behavior: Converts body-relative 1-based prompt lines to absolute 0-based document lines as (body_start_line + start - 1, body_start_line + end - 1). Pure.
   - name: match_prompt_lines
-    signature: "match_prompt_lines(body: PromptBody, prompt_lines: LineRange) -> (usize, usize)"
-    behavior: Same conversion as prompt_absolute_lines, using body.body_start_line as the body start line.
+    signature: "(body: PromptBody, prompt_lines: LineRange) -> (unsigned integer, unsigned integer)"
+    behavior: Applies the same body-relative to absolute conversion as prompt_absolute_lines, using the body's "body_start_line". Pure.
   - name: is_file_drifted
-    signature: "is_file_drifted(recorded_hash: Option<string>, actual_hash: string) -> bool"
-    behavior: When a hash was recorded, returns whether it differs from actual_hash. When no hash was recorded, returns false.
+    signature: "(recorded_hash: optional string, actual_hash: string) -> boolean"
+    behavior: True when a hash was recorded and it differs from the actual hash; false when no hash was recorded. Pure.
   - name: code_lens_title
-    signature: "code_lens_title(prompt_basename: string, absolute_line: usize, note: string) -> string"
-    behavior: When note is empty, returns "⇠ {prompt_basename}:{absolute_line}". Otherwise returns "⇠ {prompt_basename}:{absolute_line} — {note}". Leading glyph is U+21E0 (leftwards dashed arrow); separator is space, em-dash (U+2014), space.
+    signature: "(prompt_basename: string, absolute_line: unsigned integer, note: string) -> string"
+    behavior: Returns "⇠ {prompt_basename}:{absolute_line}" when the note is empty, otherwise "⇠ {prompt_basename}:{absolute_line} — {note}". The leading glyph is U+21E0 and the separator is space, em-dash U+2014, space. Pure.
   - name: dedupe_matches
-    signature: "dedupe_matches(matches: [ReverseMatch]) -> [ReverseMatch]"
-    behavior: Keeps the first match for each distinct (prompt_file, prompt_lines.start, prompt_lines.end) span, dropping later duplicates and preserving order.
+    signature: "(matches: list of ReverseMatch) -> list of ReverseMatch"
+    behavior: Keeps the first match for each distinct span key of (prompt_file, prompt_lines.start, prompt_lines.end), dropping later duplicates and preserving input order. Pure.
 tests:
-  - name: parses_a_generated_path
-    given: parse_generated_path(".napl/src/typescript/src/greeting.ts")
-    expect: Some with target "typescript" and target_rel_path "src/greeting.ts".
-  - name: normalizes_backslashes
-    given: parse_generated_path(".napl\src\typescript\src\greeting.ts")
-    expect: Some with target "typescript" and target_rel_path "src/greeting.ts".
-  - name: none_without_trailing_path
-    given: parse_generated_path(".napl/src/typescript")
-    expect: None (no '/' after target).
-  - name: none_without_prefix
-    given: parse_generated_path("examples/greeting.napl") and parse_generated_path("src/greeting.ts")
-    expect: None for both (prefix absent).
-  - name: none_with_empty_target
-    given: parse_generated_path(".napl/src//src/greeting.ts")
-    expect: None (empty target from leading slash).
-  - name: none_with_empty_rel_path
-    given: parse_generated_path(".napl/src/typescript/")
-    expect: None (empty target-relative path).
-  - name: reverse_matches_filters_by_target_and_file
-    given: 'Two sources: one with target "rust" and entry file "src/lib.rs" (note "builds greeting"), one with target "typescript"; query target "rust", file "src/lib.rs", code_line None.'
-    expect: One match, module "greeting", note "builds greeting".
-  - name: reverse_matches_none_code_line_ignores_line_filter
-    given: One source, target "rust", two entries for "src/lib.rs" (lines 5-5 and 10-12); query target "rust", file "src/lib.rs", code_line None.
-    expect: Two matches (line filter ignored).
-  - name: reverse_matches_some_code_line_filters_by_containment
-    given: Same source with entries at lines 5-5 ("a") and 10-12 ("b"); queried with code_line Some(11), then Some(6).
-    expect: Some(11) yields one match with note "b"; Some(6) yields empty.
-  - name: reverse_matches_emits_one_per_prompt_file
-    given: One source, one matching entry, prompt_files ["p1.napl", "p2.napl"]; query target "rust", file "src/lib.rs", code_line None.
-    expect: Two matches, prompt_file "p1.napl" then "p2.napl".
-  - name: prompt_absolute_lines_converts_body_relative_to_absolute
-    given: prompt_absolute_lines(12,[7,7]); (12,[3,4]); (3,[1,1]).
-    expect: (18,18); (14,15); (3,3).
-  - name: match_prompt_lines_uses_body_start_line
-    given: 'PromptBody from "---\nkey: value\n---\nfirst\nsecond" (body_start_line 3), converting [1,1] and [2,2].'
-    expect: body_start_line is 3; [1,1] -> (3,3); [2,2] -> (4,4).
-  - name: is_file_drifted_detects_hash_mismatch
-    given: is_file_drifted(Some("abc"),"def"); (Some("abc"),"abc"); (None,"abc").
-    expect: true; false; false.
-  - name: code_lens_title_without_note
-    given: code_lens_title("greeting.napl", 18, "")
-    expect: '"⇠ greeting.napl:18".'
-  - name: code_lens_title_with_note
-    given: code_lens_title("greeting.napl", 18, "builds the greeting")
-    expect: '"⇠ greeting.napl:18 — builds the greeting".'
-  - name: dedupe_matches_keeps_first_occurrence_per_span
-    given: 'Three matches for prompt_file "p.napl": two with span [2,2] (notes "first", "duplicate") and one with span [3,3] (note "different span").'
-    expect: Two matches kept; note "first" then "different span".
+  - name: parses a generated path
+    given: parse_generated_path with ".napl/src/typescript/src/greeting.ts"
+    expect: target is "typescript" and target_rel_path is "src/greeting.ts"
+  - name: normalizes backslashes
+    given: parse_generated_path with ".napl\\src\\typescript\\src\\greeting.ts"
+    expect: target is "typescript" and target_rel_path is "src/greeting.ts"
+  - name: none without trailing path
+    given: parse_generated_path with ".napl/src/typescript"
+    expect: no result
+  - name: none without prefix
+    given: parse_generated_path with "examples/greeting.napl" and with "src/greeting.ts"
+    expect: no result for either input
+  - name: none with empty target
+    given: parse_generated_path with ".napl/src//src/greeting.ts"
+    expect: no result
+  - name: none with empty rel path
+    given: parse_generated_path with ".napl/src/typescript/"
+    expect: no result
+  - name: reverse_matches filters by target and file
+    given: two sources — module "greeting" target "rust" with entry (promptLines [2,2], file "src/lib.rs", lines [5,5], note "builds greeting") and prompt file "greeting.napl"; module "other" target "typescript" with entry (promptLines [3,3], file "src/lib.rs", lines [5,5], note "wrong target") — queried with target "rust", path "src/lib.rs", no code line
+    expect: exactly one match, with module "greeting" and note "builds greeting"
+  - name: reverse_matches with no code line ignores the line filter
+    given: one source target "rust" with two entries for "src/lib.rs" at lines [5,5] and [10,12], one prompt file; queried with target "rust", path "src/lib.rs", no code line
+    expect: two matches
+  - name: reverse_matches with a code line filters by containment
+    given: the same source with entries at lines [5,5] (note "a") and [10,12] (note "b"); queried with code line 11, then with code line 6
+    expect: code line 11 yields exactly one match with note "b"; code line 6 yields no matches
+  - name: reverse_matches emits one match per prompt file
+    given: one source target "rust" with a single entry for "src/lib.rs" and prompt files ["p1.napl", "p2.napl"]; queried with no code line
+    expect: two matches, in order prompt_file "p1.napl" then "p2.napl"
+  - name: prompt_absolute_lines converts body-relative to absolute
+    given: (12, [7,7]), (12, [3,4]), and (3, [1,1])
+    expect: (18, 18), (14, 15), and (3, 3) respectively
+  - name: match_prompt_lines uses body_start_line
+    given: 'a prompt body parsed from "---\nkey: value\n---\nfirst\nsecond" whose body_start_line is 3, with prompt lines [1,1] and [2,2]'
+    expect: (3, 3) and (4, 4) respectively
+  - name: is_file_drifted detects hash mismatch
+    given: recorded "abc" vs actual "def"; recorded "abc" vs actual "abc"; no recorded hash vs actual "abc"
+    expect: true, false, false respectively
+  - name: code_lens_title without note
+    given: basename "greeting.napl", absolute line 18, empty note
+    expect: '"⇠ greeting.napl:18"'
+  - name: code_lens_title with note
+    given: basename "greeting.napl", absolute line 18, note "builds the greeting"
+    expect: '"⇠ greeting.napl:18 — builds the greeting"'
+  - name: dedupe_matches keeps first occurrence per span
+    given: three matches for prompt file "p.napl" with prompt_lines [2,2] note "first", [2,2] note "duplicate", and [3,3] note "different span"
+    expect: two matches, notes "first" then "different span"

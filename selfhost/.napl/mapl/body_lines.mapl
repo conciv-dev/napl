@@ -5,5 +5,39 @@ entries:
       - 1
       - 59
     kind: no-op
-    message: No changes made — existing body_lines crate already matches the full prompt spec.
-    reasoning: "The agent reported \"NO CHANGES\": the body_lines member crate (Cargo.toml, src/lib.rs) and all four described items — line splitting with CR stripping, prompt_body_lines/PromptBody, body_line_for_doc_line, and number_lines — already exist and satisfy the prompt exactly, with all 15 tests passing. Nothing needed to be produced. No independent verification of the \"already matches\" claim is possible from the diff alone; it rests on the agent's test run."
+    message: No changes — existing body_lines crate already satisfies every spec line.
+    reasoning: 'Agent reported prompt diff empty and existing code matching all four items: split on \n with trailing \r stripped, --- frontmatter detection via trim_end(), i64 doc_line with [1, len] range check, and "{n}: {line}" joined by \n. cargo test -p body_lines: 15 passed. Zero edits made.'
+  - promptLines:
+      - 32
+      - 34
+    kind: ambiguity
+    message: '"ignoring trailing whitespace" left the exact trim semantics open.'
+    reasoning: Prompt says delimiters are compared after ignoring trailing whitespace, but does not say whether leading whitespace matters, nor whether the trim is ASCII-only or Unicode-aware. Existing code uses Rust trim_end() (Unicode whitespace, trailing only), so a line like "  ---" is NOT frontmatter. That matches a literal reading but was never stated.
+    suggestion: A line counts as a `---` delimiter when, after stripping trailing whitespace (leading whitespace is significant and disqualifies the line), the line is exactly `---`.
+  - promptLines:
+      - 33
+      - 34
+    kind: assumption
+    message: '"some later line" assumed to mean the FIRST subsequent `---`, not the last.'
+    reasoning: With three or more `---` lines the prompt does not say which closes the frontmatter. Implementation takes the first `---` after line 0, so later `---` lines fall into the body. The opposite reading (last delimiter) would produce a different body_start_line.
+    suggestion: The closing delimiter is the FIRST line after line 0 that is exactly `---` after trailing-whitespace stripping.
+  - promptLines:
+      - 41
+      - 42
+    kind: note
+    message: Empty-body case is a consequence of the split rule, not a separate rule.
+    reasoning: A document ending right after the closing `---\n` splits into a final empty line (line 19-21 rule), so the body is one empty string automatically. Stated as its own paragraph it reads like an extra special case; it is redundant but harmless. Code handles it at lib.rs:33.
+  - promptLines:
+      - 47
+      - 48
+    kind: ambiguity
+    message: Signed i64 doc_line can overflow `doc_line - body_start_line + 1`; prompt silent on it.
+    reasoning: With doc_line = i64::MIN the subtraction overflows — panic in debug, wrap in release. Prompt says only "may be negative or out of range" and to return nothing when outside the body. Implementation uses checked arithmetic and returns nothing on overflow, which was assumed, not specified.
+    suggestion: The body line is `doc_line - body_start_line + 1`, computed with checked arithmetic; on overflow, or when the result is below 1 or above the number of body lines, return nothing.
+  - promptLines:
+      - 55
+      - 58
+    kind: ambiguity
+    message: Output for an empty slice unspecified.
+    reasoning: "Joining zero lines is undefined by the prompt. Implementation returns the empty string (natural join semantics). Also unspecified: no trailing newline is emitted, and numbers are not padded/right-aligned — both assumed from the `1: a\\n2: b` example."
+    suggestion: 'Each line is prefixed by its 1-based position and `": "` (no padding), joined by newlines with no trailing newline; an empty slice renders as the empty string.'

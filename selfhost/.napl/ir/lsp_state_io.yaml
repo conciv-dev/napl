@@ -15,32 +15,110 @@ types: []
 functions:
   - name: find_workspace_root
     signature: "(start: path) -> optional path"
-    behavior: Walks the ancestor directories of start, beginning at start's parent and never considering start itself, and yields the first ancestor that directly contains a `.napl` directory. Yields nothing when no ancestor qualifies. Read-only; never fails.
+    behavior: Walks the ancestor directories of start, beginning at start's parent and never considering start itself; yields the first ancestor that directly contains a .napl directory, or nothing when no ancestor does. Reads only directory existence.
   - name: read_map
     signature: "(root: path) -> NaplMap"
-    behavior: Reads `.napl/map.json` under root. On a successful read, parses it with the map crate's parser and falls back to the empty-map default when parsing fails. When the file cannot be read at all, yields the empty-map default. Never returns an error, so a missing or corrupt map cannot fail a request.
+    behavior: Reads .napl/map.json under root and parses it with the map crate's parser. Falls back to the empty-map default when the parse fails or the file cannot be read. Never returns an error, so a missing or corrupt map never fails a request.
   - name: load_attribution
     signature: "(root: path, module: string) -> optional Attribution"
-    behavior: Reads `.napl/attribution/{module}.yaml` under root; yields nothing when the file cannot be read, when the YAML-to-JSON bridge fails, or when the attribution validator rejects the document. Otherwise yields the validated attribution document.
+    behavior: Reads .napl/attribution/{module}.yaml under root; yields nothing when the file cannot be read, when the YAML-to-JSON bridge fails, or when the attribution validator rejects the document; otherwise yields the validated attribution document.
   - name: load_ml
     signature: "(root: path, module: string) -> optional Ml"
-    behavior: "For each machine-layer extension supplied by the extensions sibling, in that order, attempts to read `.napl/mapl/{module}{ext}` under root, advancing to the next extension only when the read fails. Commits to the first extension whose file reads: bridges its YAML to JSON, yielding nothing from the whole call when the bridge fails, then validates it and yields the validated document or nothing when validation fails. Yields nothing when no extension's file can be read."
+    behavior: "For each machine-layer extension supplied by the extensions sibling, in order, tries to read .napl/mapl/{module}{ext} under root, skipping to the next extension only when the file cannot be read. Commits to the first readable file: yields nothing when its bridge or validation fails, otherwise the validated machine-layer document. Yields nothing when no extension's file can be read."
   - name: load_ir
     signature: "(root: path, module: string) -> optional Ir"
-    behavior: Reads `.napl/ir/{module}.yaml` under root; yields nothing when the file cannot be read, when the YAML-to-JSON bridge fails, or when the IR validator rejects the document. Otherwise yields the validated IR document.
+    behavior: Reads .napl/ir/{module}.yaml under root; yields nothing when the file cannot be read, when the bridge fails, or when the IR validator rejects the document; otherwise yields the validated IR document.
   - name: load_attribution_sources
     signature: "(root: path, map: NaplMap) -> list of AttributionSource"
-    behavior: Lists the entries of `.napl/attribution` under root, yielding an empty list when the directory cannot be listed. Keeps only readable entries whose file extension is exactly `yaml`, sorts those names ascending, and for each name in that order derives the module by removing exactly one trailing `.yaml` suffix (never repeated, so `x.yaml.yaml` yields module `x.yaml`), loads that module's attribution and skips the name when it does not load. For each loaded attribution, looks up its contributing prompt files via the map crate's per-module prompt-file lookup keyed by the attribution's own module, and emits a record carrying the attribution's module, target, entries, and those prompt files, preserving the sorted order.
+    behavior: Lists .napl/attribution under root, returning an empty list when the directory cannot be listed. Keeps only readable entries whose extension is exactly yaml, sorts their file names ascending, and for each derives the module by removing exactly one trailing .yaml suffix (a single strip, so a name ending in .yaml.yaml yields a module still ending in .yaml). Loads each module's attribution, skipping names that do not load, and pairs each loaded attribution's module, target, and entries with the prompt files the map's per-module prompt lookup reports for that attribution's own module. Results are collected in sorted name order.
   - name: load_mechanical
     signature: "(root: path, info: GeneratedPathInfo) -> optional Mechanical"
-    behavior: Reads `.napl/journal.jsonl` under root, yielding nothing when it cannot be read. Parses it with the journal crate's raw-string reader, keeping entries and discarding warnings, and yields nothing when there are no entries. Builds the workspace-relative generated path as `.napl/src/{target}/{target_rel_path}` from the info, takes that file's history via the journal crate's per-file history helper, and yields nothing when the history is empty. Reads the file at that relative path under root, yielding nothing when it cannot be read. Computes blame lines via the blame crate's per-file blame over the history and the content, and builds a prompt-diff-by-generation table pairing each history entry's generation number with a clone of its prompt-diff string. Yields a mechanical record carrying the blame lines and that table.
+    behavior: Reads .napl/journal.jsonl under root, yielding nothing when unreadable. Parses it with the journal crate's raw-string reader, keeping entries and discarding warnings, and yields nothing when there are no entries. Builds the workspace-relative path .napl/src/{target}/{target_rel_path} from info and takes that file's history through the journal crate's per-file history helper; yields nothing when the history is empty. Reads the file at that relative path under root, yielding nothing when unreadable, computes blame lines through the blame crate's per-file blame computer over the history and content, and returns a Mechanical carrying those blame lines plus a table mapping each history entry's generation number to a clone of its prompt-diff string.
   - name: resolve_generated_context
     signature: "(root: path, doc_path: path) -> optional GeneratedContext"
-    behavior: Computes the document's workspace-relative path via the context crate's relative-path helper against root, then recognizes it via the reverse crate's generated-path parser, yielding nothing when it is not a generated file under the generated-source tree. Otherwise reads the map and aggregates the attribution sources over that map, and yields a generated-file context carrying the relative path, the parsed generated-path info, the map, and the sources.
+    behavior: Computes doc_path's workspace-relative path via the context crate's rel_to against root and parses it with the reverse crate's generated-path parser, yielding nothing when it is not a generated file under the generated-source tree. Otherwise reads the map via read_map, aggregates attribution sources via load_attribution_sources over that map, and returns a GeneratedContext carrying the relative path, the parsed generated-path info, the map, and the sources.
   - name: prompt_location
     signature: "(root: path, m: ReverseMatch) -> optional Location"
-    behavior: Reads the file at the match's prompt-file path joined onto root, yielding nothing when it cannot be read. Otherwise yields whatever location the context crate's prompt-location-from-text resolver produces from that absolute path, the read text, and the match.
+    behavior: Reads the file at the match's prompt-file path joined onto root, yielding nothing when unreadable; otherwise returns the location the context crate's prompt_location_from_text resolves from that absolute path, the read text, and the match.
   - name: classify_prompt
     signature: "(root: path, rel_path: string, raw: string, map: NaplMap) -> result of PromptStatus or error message string"
-    behavior: "Orchestrates the two pure classifier stages around at most one disk-sampled drift read, in a load-bearing order. First runs the classifier's stage-one prepare over rel_path, raw, and map, returning its error message string unchanged as the failure. Second, samples drift only when the prepared state's needs-drift query is true: it looks up the map's prompt record for rel_path and, when a record is present, runs the private drift sampler over root, that record, and the map to obtain an optional (target, file) pair; with no record the drift is absent, and when needs-drift is false the disk is never touched and the drift is absent. Third, runs the classifier's stage-two finish over the prepared state, rel_path, the map, and the sampled drift, and returns its status as the success value."
-tests: []
+    behavior: "Runs the classifier's stage-one prepare over rel_path, raw, and map, returning its error message string unchanged on failure. Samples drift only when the prepared state's needs_drift query is true: it looks up the map's prompt record for rel_path and runs the private drift sampler over root, that record, and map, with drift absent when no record is present. When needs_drift is false it touches no disk and drift is absent. Finally runs the classifier's stage-two finish over the prepared state, rel_path, map, and the sampled drift and returns its status. Order is load-bearing: prepare, then the conditional drift disk read, then finish."
+tests:
+  - name: find_workspace_root_walks_up_to_the_napl_directory
+    given: A workspace directory containing .napl, with a nested path a/b/file.napl beneath it.
+    expect: The found root canonicalizes to the workspace directory.
+  - name: find_workspace_root_ignores_the_start_path_itself
+    given: The start path is the workspace directory that itself contains .napl.
+    expect: Nothing is found, because the walk begins at the parent.
+  - name: find_workspace_root_reports_nothing_without_a_state_tree
+    given: A temporary directory with no .napl anywhere and a nested subdirectory as the start.
+    expect: Nothing is found.
+  - name: read_map_parses_the_map_file
+    given: A workspace whose .napl/map.json holds a serialized map containing a prompt record for prompts/greeting.napl.
+    expect: The read map contains that prompt key.
+  - name: read_map_falls_back_to_the_empty_map_when_the_file_is_corrupt
+    given: A workspace whose .napl/map.json contains the text "not json at all".
+    expect: The read map equals the empty-map default.
+  - name: read_map_falls_back_to_the_empty_map_when_the_file_is_missing
+    given: A workspace with no .napl/map.json.
+    expect: The read map equals the empty-map default.
+  - name: load_attribution_reads_a_valid_document
+    given: A workspace with .napl/attribution/greeting.yaml holding a valid attribution document with one entry.
+    expect: The loaded attribution has module "greeting" and exactly one entry.
+  - name: load_attribution_reports_nothing_for_a_missing_file
+    given: A workspace with no attribution document for the module.
+    expect: Nothing is loaded.
+  - name: load_attribution_reports_nothing_for_malformed_yaml
+    given: 'An attribution file whose contents are unparseable YAML ("module: [unclosed").'
+    expect: Nothing is loaded.
+  - name: load_attribution_reports_nothing_when_validation_fails
+    given: 'An attribution file that parses as YAML but omits required fields (only "module: greeting").'
+    expect: Nothing is loaded.
+  - name: load_ml_tries_the_machine_extensions_in_order
+    given: A workspace where only the file with the second machine-layer extension exists and holds a valid one-entry machine-layer document.
+    expect: The loaded machine-layer document has exactly one entry.
+  - name: load_ml_commits_to_the_first_readable_extension
+    given: Files exist for both the first and second machine-layer extensions; the first is invalid and the second is valid.
+    expect: Nothing is loaded, because the first readable extension is committed to and fails validation.
+  - name: load_ml_reports_nothing_without_any_document
+    given: A workspace with no machine-layer document for the module under any extension.
+    expect: Nothing is loaded.
+  - name: load_ir_reads_a_valid_document
+    given: A workspace with .napl/ir/greeting.yaml holding a valid IR document.
+    expect: The loaded IR document has module "greeting".
+  - name: load_ir_reports_nothing_for_a_missing_file
+    given: A workspace with no IR document for the module.
+    expect: Nothing is loaded.
+  - name: load_attribution_sources_aggregates_yaml_documents_in_sorted_order
+    given: A workspace whose attribution directory holds zulu.yaml and alpha.yaml plus a non-yaml notes.txt.
+    expect: The aggregate lists modules ["alpha", "zulu"], with the non-yaml file ignored.
+  - name: load_attribution_sources_tags_each_module_with_its_prompt_files
+    given: A workspace with a valid greeting.yaml attribution and a map whose prompt record covers that module.
+    expect: The first source's prompt files equal ["prompts/greeting.napl"].
+  - name: load_attribution_sources_strips_only_one_yaml_suffix
+    given: An attribution file named greeting.yaml.yaml whose document declares module "greeting.yaml".
+    expect: The aggregate lists the single module "greeting.yaml".
+  - name: load_attribution_sources_skips_documents_that_do_not_load
+    given: An attribution directory holding broken.yaml that fails validation.
+    expect: The aggregate is empty.
+  - name: load_attribution_sources_is_empty_without_the_directory
+    given: A workspace with no .napl/attribution directory.
+    expect: The aggregate is empty.
+  - name: load_mechanical_blames_the_generated_file
+    given: A journal with one generation-1 entry patching .napl/src/rust/greeting.rs with prompt diff "added main", and that generated file present on disk.
+    expect: One blame line attributed to generation 1, and the prompt-diff table maps generation 1 to "added main".
+  - name: load_mechanical_reports_nothing_without_a_journal
+    given: A workspace with no .napl/journal.jsonl.
+    expect: Nothing is loaded.
+  - name: load_mechanical_reports_nothing_when_the_journal_is_empty
+    given: A workspace whose .napl/journal.jsonl is empty.
+    expect: Nothing is loaded.
+  - name: load_mechanical_reports_nothing_when_the_file_has_no_history
+    given: A journal whose only entry touches a different generated file than the one requested.
+    expect: Nothing is loaded.
+  - name: load_mechanical_reports_nothing_when_the_generated_file_is_gone
+    given: A journal with history for the generated file, but the generated file is absent from disk.
+    expect: Nothing is loaded.
+  - name: resolve_generated_context_describes_a_generated_file
+    given: A workspace with a serialized map, an attribution document, and a document path under the generated-source tree.
+    expect: A generated-file context carrying the workspace-relative path, the parsed generated-path info, the map, and the attribution sources.

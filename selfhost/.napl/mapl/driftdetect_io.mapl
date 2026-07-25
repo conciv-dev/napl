@@ -5,38 +5,60 @@ entries:
       - 1
       - 97
     kind: no-op
-    message: No changes — prompt diff empty, existing driftdetect_io crate already satisfies every clause.
-    reasoning: "Agent reported old and new prompt bodies identical, so no new behavior to realize. It verified existing code against the full body: Cargo.toml deps exactly the six runtime crates plus schemas_ordered_map dev-only; classify_file implements expected_hash/baseline/Missing/Edited/unified_diff rules; detect_gen_drift implements map-order walk, module_scope filter, unattributed skip, prompt_paths fallback, Result<_, String>. `cargo test -p driftdetect_io` 11 passed."
-  - promptLines:
-      - 86
-      - 88
-    kind: ambiguity
-    message: '"unattributed flag is exactly true" — "exactly" implies Option<bool>, never stated.'
-    reasoning: Prompt says skip if flag is "exactly `true`", wording that only makes sense if the field is Option<bool> or tri-state. The schemas_map bullet (lines 45-49) describes it as an "unattributed flag" with no type. Existing code uses `unattributed == Some(true)`, so None and Some(false) both fall through. Prompt should state the type.
-    suggestion: Skip it if that target record's `unattributed` flag (an `Option<bool>`) is `Some(true)`; `None` and `Some(false)` are both attributed.
-  - promptLines:
-      - 63
-      - 63
-    kind: ambiguity
-    message: '"Resolve `file_path` against `root`" unspecified for absolute paths.'
-    reasoning: No rule for what happens if file_path is absolute, or whether normalization/canonicalization applies. Rust's `Path::join` silently replaces root with an absolute operand. Existing code presumably uses plain join; that behavior is untested by the prompt.
-    suggestion: Resolve `file_path` against `root` with `root.join(file_path)` (an absolute `file_path` therefore ignores `root`).
+    message: No changes — agent claims existing driftdetect_io crate already matches spec exactly.
+    reasoning: Changes were "NO CHANGES". Agent reports the crate already exists with `classify_file` + `detect_gen_drift`, deps as declared, and `cargo test` green from workspace root (124 targets, driftdetect_io's own 11 tests pass). So the prompt was a re-compile of an already-satisfied contract, not a new requirement. Nothing in the prompt body was acted on because nothing needed to change. No independent verification of per-clause conformance was reported beyond "matches spec exactly" plus the test run.
   - promptLines:
       - 7
       - 10
-    kind: note
-    message: Module declares no given/expect corpus; correctness pinned only by external conformance suite.
-    reasoning: Prompt explicitly waives an in-module corpus and defers to "the drift scenarios" of a conformance suite that lives outside this crate. Nothing in this module's own text pins the I/O edge cases (unreadable file, directory-at-path, non-UTF8 content). The agent's 11 passing crate tests are the only local evidence.
-  - promptLines:
-      - 69
-      - 70
-    kind: assumption
-    message: Non-UTF-8 file content behavior unspecified; treated as I/O error via read-to-string.
-    reasoning: Prompt says "read the current content off disk (propagating any I/O error as its display string)" and then hashes it as a `&str`. That forces `read_to_string`, which fails on invalid UTF-8 with an InvalidData error whose display string is propagated. Prompt never says whether that is intended or whether such a file should count as drifted.
-    suggestion: Read the current content as UTF-8 text; propagate any I/O error (including invalid UTF-8) as its display string.
+    kind: ambiguity
+    message: '"declares no given/expect corpus" and "report formatting lives elsewhere" are unverifiable meta-claims.'
+    reasoning: These sentences describe the module's status in an external prompt/test pipeline (a given/expect corpus, a conformance suite of "drift scenarios") that the source code cannot express. Nothing in the crate can be checked against them. They read as compiler-frontend metadata leaking into the body.
+    suggestion: Move corpus/conformance-suite statements into frontmatter; keep the body to behavior the code implements.
   - promptLines:
       - 53
       - 57
+    kind: ambiguity
+    message: "\"no dependency may be introduced that is not declared in this prompt's `deps:` frontmatter\" references frontmatter not shown."
+    reasoning: The body constrains deps by pointing at a `deps:` frontmatter block that is not part of the prompt body given here. The seven crates are named in prose (six + schemas_ordered_map as test-only), so the effective dep set is inferable, but the authoritative list is off-body and unverifiable from the text.
+    suggestion: 'State the exact dependency list inline, e.g. "Dependencies: drift, driftdetect_replay, hash, schemas_journal, schemas_map, text_diff; dev-dependency: schemas_ordered_map. No others."'
+  - promptLines:
+      - 25
+      - 25
+    kind: ambiguity
+    message: Heading says "six modules" but seven crates are described.
+    reasoning: Section lists six runtime crates, then lines 53-57 add `schemas_ordered_map` as a seventh (test-only) dependency under the same heading. A reader counting deps gets a mismatch between the heading and the section contents.
+    suggestion: "## Builds on six runtime modules of this workspace (plus one test-only module)"
+  - promptLines:
+      - 88
+      - 88
+    kind: ambiguity
+    message: '"unattributed flag is exactly `true`" — the word "exactly" implies a non-bool type.'
+    reasoning: If `unattributed` is a plain `bool`, "exactly true" is redundant; the emphasis hints the field may be `Option<bool>` or tri-state, where `None`/absent must NOT skip. The compiled code's handling of a missing/`None` value is therefore underspecified by the prose.
+    suggestion: State the field's type and the rule for each value, e.g. "skip the record when `unattributed` is `Some(true)`; treat `None` and `Some(false)` as attributed."
+  - promptLines:
+      - 63
+      - 65
+    kind: assumption
+    message: Path resolution and `expected_hash` lookup key are keyed on the raw `file_path`, not the resolved path.
+    reasoning: Line 63 says resolve `file_path` against `root`, but the map `files` lookup and the `reconstruct_file_content` call (line 65) both take the un-resolved `file_path`. The prompt never says so explicitly; the implementation must use `root.join(file_path)` only for the disk read and the bare `file_path` for map/journal lookups.
+    suggestion: '"Resolve `file_path` against `root` for disk access only; look up the map `files` entry and call `reconstruct_file_content` with the unresolved `file_path`."'
+  - promptLines:
+      - 66
+      - 68
+    kind: ambiguity
+    message: '"does not exist on disk" — no rule for I/O errors during the existence check itself.'
+    reasoning: Line 69 propagates read errors as display strings, but the existence probe on line 66 has no stated error path. Permission-denied or a broken symlink is neither clearly `Missing` nor clearly an error. Implementation presumably uses `Path::exists()`, which swallows all errors as `false` → `Missing`.
+    suggestion: '"If the resolved path does not exist on disk (any stat failure counts as not existing), the file is drifted with reason `Missing`."'
+  - promptLines:
+      - 70
+      - 71
+    kind: ambiguity
+    message: Clean-file rule means a `None` `expected_hash` always yields `Edited` drift.
+    reasoning: "`expected_hash == Some(actual_hash)` is false whenever the map has no hash entry for the path, so an unrecorded-but-present file is always reported as `Edited` drift. That may be intended, but it is a notable consequence never stated, and `Edited` is a odd label for a file with no recorded baseline hash."
+    suggestion: 'Add: "A file with no recorded hash (`expected_hash` is `None`) is always reported as `Edited`."'
+  - promptLines:
+      - 12
+      - 14
     kind: note
-    message: Dependency closure is a hard constraint tied to `deps:` frontmatter not shown in the body.
-    reasoning: Line 56-57 forbids any dependency not declared in "this prompt's `deps:` frontmatter", but the frontmatter is not part of the numbered body given here. The six runtime crates plus the schemas_ordered_map dev-dependency were inferred from the prose sections; the agent confirmed Cargo.toml matches exactly that set.
+    message: "`Result<T, String>` with a bare I/O message is stringly-typed error handling."
+    reasoning: The prompt pins the error type to `String` carrying only the I/O display text — no path context. A drift report over many files that fails yields an error with no indication of which file failed. Deliberate per the contract ("the CLI shell maps that string unchanged"), so flagged as a note, not a defect.
