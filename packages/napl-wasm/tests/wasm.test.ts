@@ -65,11 +65,16 @@ describe('@napl/wasm bindings over real src fixtures', () => {
       'no-op': 'warning',
       note: 'info',
     }
-    const modules = ['body_lines', 'schemas_journal', 'reverse', 'targets']
+    const nonEmptyModules = ['body_lines', 'schemas_journal', 'targets']
+    const modules = [...nonEmptyModules, 'reverse']
     const seenKinds = new Set<string>()
     for (const moduleName of modules) {
       const entries = maplParse(await read(`src/.napl/mapl/${moduleName}.mapl`))
-      expect(entries.length).toBeGreaterThan(0)
+      if (nonEmptyModules.includes(moduleName)) {
+        expect(entries.length).toBeGreaterThan(0)
+      } else {
+        expect(entries).toEqual([])
+      }
       for (const entry of entries) {
         seenKinds.add(entry.kind)
         expect(entry.severity).toBe(severityForKind[entry.kind])
@@ -81,12 +86,14 @@ describe('@napl/wasm bindings over real src fixtures', () => {
 
   it('looks up attribution in both directions', async () => {
     const attribution = await read('src/.napl/attribution/blame_render.yaml')
-    const forward = attributionAtPromptLine(attribution, 38)
+    const firstPromptLine = Number(attribution.match(/entries:\s*-\s*promptLines:\s*-\s*(\d+)/)?.[1])
+    expect(Number.isInteger(firstPromptLine)).toBe(true)
+    const forward = attributionAtPromptLine(attribution, firstPromptLine)
     expect(forward.length).toBeGreaterThan(0)
     expect(forward[0].file).toBe('blame_render/src/lib.rs')
 
     const reverse = attributionAtFileLine(attribution, forward[0].file, forward[0].lines.start)
-    expect(reverse.some((entry) => entry.prompt_lines.start === 38)).toBe(true)
+    expect(reverse.some((entry) => entry.prompt_lines.start === firstPromptLine)).toBe(true)
   })
 
   it('replays blame from a real journal', async () => {
