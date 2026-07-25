@@ -1,4 +1,4 @@
-import type {TutorialCheck} from '@napl/editor'
+import type {ReplayFixture, TutorialCheck} from '@napl/editor'
 
 export interface TutorialLessonFile {
   name: string
@@ -21,6 +21,7 @@ export interface TutorialLessonData {
   files: TutorialLessonFile[]
   solution: Record<string, string>
   notes: string | null
+  replay: {fixture: ReplayFixture} | null
 }
 
 const lessonFiles = import.meta.glob<{default: TutorialLessonData}>('../fixtures/tutorial/*.json')

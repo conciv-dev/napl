@@ -1,3 +1,7 @@
+import type {AttributionRecord, WorkflowActionId} from './replay-fixture.ts'
+
+export type {WorkflowActionId, AttributionRecord} from './replay-fixture.ts'
+
 export type CheckSeverity = 'error' | 'warning' | 'info'
 
 export interface CheckDiagnostic {
@@ -11,6 +15,25 @@ export interface CheckLastRun {
   completed: boolean
 }
 
+export interface ReplayPlayedEdge {
+  edgeId: string
+  commandId: string
+  targetNodeId: string
+  actionId?: WorkflowActionId
+}
+
+export interface ReplayCheckState {
+  startNodeId: string
+  currentNodeId: string
+  played: ReplayPlayedEdge[]
+}
+
+export interface AttributionSelection {
+  generatedRangeId: string
+  promptSentenceId: string
+  genId: string
+}
+
 export interface CheckInput {
   files: Record<string, string>
   diagnostics: CheckDiagnostic[]
@@ -18,6 +41,9 @@ export interface CheckInput {
   mapl: Array<{kind: string}>
   lastRun: CheckLastRun | null
   editedSinceSolve: boolean
+  replay?: ReplayCheckState | null
+  selection?: AttributionSelection | null
+  attributions?: AttributionRecord[]
 }
 
 export interface CheckResult {
@@ -43,6 +69,17 @@ export type TutorialCheck =
   | {kind: 'generation-ran'; id: string; label: string; engine?: 'replay' | 'live'}
   | {kind: 'mapl-entry'; id: string; label: string; maplKind: string}
   | {kind: 'edited-since-solve'; id: string; label: string}
+  | {kind: 'replay-node'; id: string; label: string; nodeId: string}
+  | {kind: 'replay-sequence'; id: string; label: string; steps: string[][]}
+  | {
+      kind: 'attribution-selected'
+      id: string
+      label: string
+      generatedRangeId: string
+      promptSentenceId: string
+      genId: string
+    }
+  | {kind: 'workflow-action'; id: string; label: string; actionId: WorkflowActionId}
 
 export type CheckKind = TutorialCheck['kind']
 
@@ -125,6 +162,62 @@ const passGenerationRan = (check: CheckOf<'generation-ran'>, input: CheckInput):
 const passMaplEntry = (check: CheckOf<'mapl-entry'>, input: CheckInput): boolean =>
   input.mapl.some((entry) => entry.kind === check.maplKind)
 
+const passReplayNode = (check: CheckOf<'replay-node'>, input: CheckInput): boolean => {
+  const replay = input.replay
+  if (!replay) return false
+  if (replay.currentNodeId !== check.nodeId) return false
+  return check.nodeId === replay.startNodeId || replay.played.some((edge) => edge.targetNodeId === check.nodeId)
+}
+
+const passReplaySequence = (check: CheckOf<'replay-sequence'>, input: CheckInput): boolean => {
+  const replay = input.replay
+  if (!replay || check.steps.length === 0) return false
+  let cursor = 0
+  let lastTarget: string | null = null
+  for (const group of check.steps) {
+    let matched = false
+    while (cursor < replay.played.length) {
+      const edge = replay.played[cursor]
+      cursor += 1
+      if (edge && group.includes(edge.edgeId)) {
+        matched = true
+        lastTarget = edge.targetNodeId
+        break
+      }
+    }
+    if (!matched) return false
+  }
+  return lastTarget !== null && lastTarget === replay.currentNodeId
+}
+
+const passAttributionSelected = (check: CheckOf<'attribution-selected'>, input: CheckInput): boolean => {
+  const selection = input.selection
+  if (!selection) return false
+  if (
+    selection.generatedRangeId !== check.generatedRangeId ||
+    selection.promptSentenceId !== check.promptSentenceId ||
+    selection.genId !== check.genId
+  ) {
+    return false
+  }
+  const replay = input.replay
+  if (!replay) return false
+  const records = input.attributions ?? []
+  return records.some(
+    (record) =>
+      record.genId === selection.genId &&
+      record.generatedRangeId === selection.generatedRangeId &&
+      record.promptSentenceId === selection.promptSentenceId &&
+      record.nodeId === replay.currentNodeId,
+  )
+}
+
+const passWorkflowAction = (check: CheckOf<'workflow-action'>, input: CheckInput): boolean => {
+  const replay = input.replay
+  if (!replay) return false
+  return replay.played.some((edge) => edge.actionId === check.actionId && edge.targetNodeId === replay.currentNodeId)
+}
+
 const evaluate = (check: TutorialCheck, input: CheckInput): boolean => {
   switch (check.kind) {
     case 'no-diagnostic':
@@ -143,6 +236,14 @@ const evaluate = (check: TutorialCheck, input: CheckInput): boolean => {
       return passMaplEntry(check, input)
     case 'edited-since-solve':
       return input.editedSinceSolve
+    case 'replay-node':
+      return passReplayNode(check, input)
+    case 'replay-sequence':
+      return passReplaySequence(check, input)
+    case 'attribution-selected':
+      return passAttributionSelected(check, input)
+    case 'workflow-action':
+      return passWorkflowAction(check, input)
   }
 }
 

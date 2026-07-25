@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as SelfhostRouteImport } from './routes/selfhost'
+import { Route as ReplayHarnessRouteImport } from './routes/replay-harness'
 import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
 import { Route as LlmsFullDottxtRouteImport } from './routes/llms-full[.]txt'
 import { Route as IndexRouteImport } from './routes/index'
@@ -22,6 +23,11 @@ import { Route as ApiSearchRouteImport } from './routes/api/search'
 const SelfhostRoute = SelfhostRouteImport.update({
   id: '/selfhost',
   path: '/selfhost',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ReplayHarnessRoute = ReplayHarnessRouteImport.update({
+  id: '/replay-harness',
+  path: '/replay-harness',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LlmsDottxtRoute = LlmsDottxtRouteImport.update({
@@ -69,6 +75,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
+  '/replay-harness': typeof ReplayHarnessRoute
   '/selfhost': typeof SelfhostRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
@@ -80,6 +87,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
+  '/replay-harness': typeof ReplayHarnessRoute
   '/selfhost': typeof SelfhostRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
@@ -92,6 +100,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
+  '/replay-harness': typeof ReplayHarnessRoute
   '/selfhost': typeof SelfhostRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
@@ -105,6 +114,7 @@ export interface FileRouteTypes {
     | '/'
     | '/llms-full.txt'
     | '/llms.txt'
+    | '/replay-harness'
     | '/selfhost'
     | '/api/search'
     | '/docs/$'
@@ -116,6 +126,7 @@ export interface FileRouteTypes {
     | '/'
     | '/llms-full.txt'
     | '/llms.txt'
+    | '/replay-harness'
     | '/selfhost'
     | '/api/search'
     | '/docs/$'
@@ -127,6 +138,7 @@ export interface FileRouteTypes {
     | '/'
     | '/llms-full.txt'
     | '/llms.txt'
+    | '/replay-harness'
     | '/selfhost'
     | '/api/search'
     | '/docs/$'
@@ -139,6 +151,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   LlmsFullDottxtRoute: typeof LlmsFullDottxtRoute
   LlmsDottxtRoute: typeof LlmsDottxtRoute
+  ReplayHarnessRoute: typeof ReplayHarnessRoute
   SelfhostRoute: typeof SelfhostRoute
   ApiSearchRoute: typeof ApiSearchRoute
   DocsSplatRoute: typeof DocsSplatRoute
@@ -154,6 +167,13 @@ declare module '@tanstack/react-router' {
       path: '/selfhost'
       fullPath: '/selfhost'
       preLoaderRoute: typeof SelfhostRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/replay-harness': {
+      id: '/replay-harness'
+      path: '/replay-harness'
+      fullPath: '/replay-harness'
+      preLoaderRoute: typeof ReplayHarnessRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/llms.txt': {
@@ -219,6 +239,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   LlmsFullDottxtRoute: LlmsFullDottxtRoute,
   LlmsDottxtRoute: LlmsDottxtRoute,
+  ReplayHarnessRoute: ReplayHarnessRoute,
   SelfhostRoute: SelfhostRoute,
   ApiSearchRoute: ApiSearchRoute,
   DocsSplatRoute: DocsSplatRoute,

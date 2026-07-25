@@ -2,15 +2,17 @@ import {mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {initNaplWasm, parseFrontmatterDiagnostics, type Diagnostic} from '@napl/wasm'
-import type {TutorialCheck} from '@napl/editor'
+import type {ReplayFixture, TutorialCheck} from '@napl/editor'
 import {parse as parseYaml} from 'yaml'
 import {z} from 'zod'
+import {makeReplayDerive, parseReplayTraceDoc, validateReplayLesson} from './replay-build.ts'
+import {validateReplayFixtures} from './validate-replay-fixtures.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const siteRoot = resolve(here, '..')
-const contentDir = join(siteRoot, 'content/tutorial')
-const fixturesDir = join(siteRoot, 'src/fixtures/tutorial')
-const indexFile = join(siteRoot, 'src/lib/tutorial-index.gen.ts')
+const contentDir = process.env.TUTORIAL_CONTENT_DIR ?? join(siteRoot, 'content/tutorial')
+const fixturesDir = process.env.TUTORIAL_FIXTURES_DIR ?? join(siteRoot, 'src/fixtures/tutorial')
+const indexFile = process.env.TUTORIAL_INDEX_FILE ?? join(siteRoot, 'src/lib/tutorial-index.gen.ts')
 
 const checkSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -53,6 +55,27 @@ const checkSchema = z.discriminatedUnion('kind', [
   }),
   z.object({kind: z.literal('mapl-entry'), id: z.string(), label: z.string(), maplKind: z.string()}),
   z.object({kind: z.literal('edited-since-solve'), id: z.string(), label: z.string()}),
+  z.object({kind: z.literal('replay-node'), id: z.string(), label: z.string(), nodeId: z.string()}),
+  z.object({
+    kind: z.literal('replay-sequence'),
+    id: z.string(),
+    label: z.string(),
+    steps: z.array(z.array(z.string()).min(1)).min(1),
+  }),
+  z.object({
+    kind: z.literal('attribution-selected'),
+    id: z.string(),
+    label: z.string(),
+    generatedRangeId: z.string(),
+    promptSentenceId: z.string(),
+    genId: z.string(),
+  }),
+  z.object({
+    kind: z.literal('workflow-action'),
+    id: z.string(),
+    label: z.string(),
+    actionId: z.enum(['reconcile-amend', 'drift-discard']),
+  }),
 ])
 
 const manifestSchema = z.object({
@@ -96,6 +119,7 @@ interface BuiltLesson {
   files: Array<{name: string; language: 'napl' | 'source' | 'mapl'; content: string}>
   solution: Record<string, string>
   notes: string | null
+  replay: {fixture: ReplayFixture} | null
 }
 
 interface BuiltEntry {
@@ -204,6 +228,11 @@ const evaluateCheck = (check: Check, state: BuildCheckState): boolean => {
       return checkMaplEntry(check, state)
     case 'edited-since-solve':
       return state.editedSinceSolve
+    case 'replay-node':
+    case 'replay-sequence':
+    case 'attribution-selected':
+    case 'workflow-action':
+      throw new Error(`replay check "${check.id}" cannot be evaluated statically; it belongs to a replay lesson`)
   }
 }
 
@@ -238,33 +267,12 @@ const buildLesson = async (dirName: string): Promise<BuiltEntry> => {
   const manifest = parsed.data
 
   const startFiles = await readDir(join(lessonDir, 'files'))
-  const solutionFiles = await readDir(join(lessonDir, 'solution'))
-
   for (const file of manifest.files) {
     if (!(file.name in startFiles)) throw new Error(`lesson ${manifest.id}: files/${file.name} is missing`)
-    if (!(file.name in solutionFiles)) throw new Error(`lesson ${manifest.id}: solution/${file.name} is missing`)
   }
 
-  const promptName = promptFileName(manifest)
-  const promptContent = solutionFiles[promptName] ?? ''
-  const state: BuildCheckState = {
-    diagnostics: parseFrontmatterDiagnostics(promptContent),
-    frontmatter: parseFrontmatterBlock(promptContent),
-    files: solutionFiles,
-    promptName,
-    mapl: [],
-    lastRun: manifest.engine === 'none' ? null : {engine: manifest.engine, completed: true},
-    editedSinceSolve: true,
-  }
-
-  for (const check of manifest.checks) {
-    if (!evaluateCheck(check, state)) {
-      throw new Error(
-        `lesson ${manifest.id}: solution FAILS its own check "${check.id}" (${check.kind}). ` +
-          `The tutorial cannot ship a self-contradictory lesson.`,
-      )
-    }
-  }
+  const replay = manifest.engine === 'replay' ? await buildReplayLesson(manifest, lessonDir) : null
+  const solutionFiles = replay ? {} : await buildStaticSolution(manifest, lessonDir)
 
   return {
     dirName,
@@ -288,8 +296,54 @@ const buildLesson = async (dirName: string): Promise<BuiltEntry> => {
       })),
       solution: Object.fromEntries(manifest.files.map((file) => [file.name, solutionFiles[file.name] ?? ''])),
       notes: manifest.notes ?? null,
+      replay: replay ? {fixture: replay} : null,
     },
   }
+}
+
+const buildStaticSolution = async (manifest: Manifest, lessonDir: string): Promise<Record<string, string>> => {
+  const solutionFiles = await readDir(join(lessonDir, 'solution'))
+  for (const file of manifest.files) {
+    if (!(file.name in solutionFiles)) throw new Error(`lesson ${manifest.id}: solution/${file.name} is missing`)
+  }
+  const promptName = promptFileName(manifest)
+  const promptContent = solutionFiles[promptName] ?? ''
+  const state: BuildCheckState = {
+    diagnostics: parseFrontmatterDiagnostics(promptContent),
+    frontmatter: parseFrontmatterBlock(promptContent),
+    files: solutionFiles,
+    promptName,
+    mapl: [],
+    lastRun: manifest.engine === 'none' ? null : {engine: manifest.engine, completed: true},
+    editedSinceSolve: true,
+  }
+  for (const check of manifest.checks) {
+    if (!evaluateCheck(check, state)) {
+      throw new Error(
+        `lesson ${manifest.id}: solution FAILS its own check "${check.id}" (${check.kind}). ` +
+          `The tutorial cannot ship a self-contradictory lesson.`,
+      )
+    }
+  }
+  return solutionFiles
+}
+
+const readReplayJson = async <T>(path: string): Promise<T> => {
+  const raw = await readFile(path, 'utf8')
+  return JSON.parse(raw) as T
+}
+
+const buildReplayLesson = async (manifest: Manifest, lessonDir: string): Promise<ReplayFixture> => {
+  const where = `lesson ${manifest.id}`
+  if (manifest.checks.length === 0) throw new Error(`${where}: a replay lesson must declare at least one check`)
+  const fixturePath = join(lessonDir, 'replay/fixture.json')
+  const tracePath = join(lessonDir, 'replay/trace.json')
+  const fixture = await readReplayJson<ReplayFixture>(fixturePath)
+  const traceDoc = parseReplayTraceDoc(await readReplayJson<unknown>(tracePath), `${where}: replay/trace.json`)
+  const checks = manifest.checks.map(stripJustification)
+  const derive = makeReplayDerive((content) => parseFrontmatterDiagnostics(content))
+  validateReplayLesson({fixture, checks, traceDoc}, derive, where)
+  return fixture
 }
 
 const renderIndex = (lessons: BuiltEntry[]): string => {
@@ -355,7 +409,7 @@ const run = async (): Promise<void> => {
   const dirNames = entries
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
-    .sort((a, b) => a.localeCompare(b))
+    .toSorted((a, b) => a.localeCompare(b))
 
   const lessons: BuiltEntry[] = []
   for (const dirName of dirNames) {
@@ -382,7 +436,12 @@ const run = async (): Promise<void> => {
 
   await writeFile(indexFile, renderIndex(lessons))
 
+  const fixtureReport = await validateReplayFixtures()
+  if (!fixtureReport.ok) {
+    throw new Error(`${fixtureReport.summary}\n${fixtureReport.failures.join('\n')}`)
+  }
   process.stdout.write(`built ${lessons.length} tutorial lessons; every solution passed its own checks\n`)
+  process.stdout.write(`${fixtureReport.summary}\n`)
 }
 
 run().catch((error: unknown) => {
