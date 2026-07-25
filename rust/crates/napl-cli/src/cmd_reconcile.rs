@@ -11,7 +11,7 @@ use napl_core::targets::get_adapter;
 
 use crate::clock::now;
 use crate::error::{CliError, CliResult};
-use crate::paths::resolve_paths;
+use paths_core::resolve_paths;
 use crate::process::{require_engine, resolve_engine, run_coding_agent};
 use crate::state::read_lock;
 

@@ -7,14 +7,9 @@ mod cmd_build;
 mod cmd_gen;
 mod cmd_reconcile;
 mod cmd_watch;
-mod driftdetect;
 mod error;
-mod fsutil;
-mod paths;
 mod process;
-mod snapshot;
 mod state;
-mod statusclass;
 
 use clap::{Parser, Subcommand};
 

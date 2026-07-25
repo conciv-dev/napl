@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::clock;
 use crate::error::{CliError, CliResult};
-use crate::paths::resolve_paths;
+use paths_core::resolve_paths;
 use crate::process::{
     llm_complete, require_claude, require_engine, resolve_engine, run_coding_agent,
 };
