@@ -1,86 +1,86 @@
 # napl init: a first-class first touch
 
-Date: 2026-07-25. Status: rev 2 after adversarial review round 1 (napl-reviewer substituting for codex, verdict SOUND-WITH-FIXES, all 9 findings applied; dispositions at the end). Maintainer directive (2026-07-25): `napl init` gets a TanStack-CLI-grade interactive UX (reference: https://github.com/tanstack/cli). Ships after the tutorial T1 lane, before release prep and the v0.0.1 tag, because init is the first thing an installed user runs.
+Date: 2026-07-25. Status: rev 3 after two adversarial rounds (r1 napl-reviewer SOUND-WITH-FIXES, 9 findings applied; r2 codex gpt-5.6-sol, 14 findings, 1 CRITICAL, all applied; dispositions at the end). Maintainer directives (2026-07-25): TanStack-CLI-grade interactive UX for `napl init` (reference: https://github.com/tanstack/cli), and everything new is written in NAPL. Ships after the tutorial T1 lane, before release prep and the v0.0.1 tag.
 
 ## Current state (grep-verified)
 
-`napl init` is a bare clap subcommand: no flags, no arguments, runs in cwd. It unconditionally creates the `.napl/` layout, a `lock.json` pinning `claude-sonnet-5` / `claude-cli` / agent preset `claude`, empty `map.json`, ts + react starter target trees with guard docs (AGENTS.md, CLAUDE.md), `examples/greeting.napl`, a `.claude/settings.json` denying Edit on generated trees, and either installs the `napl status` pre-commit hook or prints the no-git notice. Every byte of this is pinned by the init conformance scenarios (01-init-fresh and the git-variant scenarios). Output is a plain `create <path>` line list.
+`napl init` is a bare clap subcommand: no flags, no arguments, runs in cwd. It unconditionally creates the `.napl/` layout, a `lock.json` pinning `claude-sonnet-5` / `claude-cli` / agent preset `claude`, empty `map.json`, ts + react starter target trees with guard docs, `examples/greeting.napl`, a `.claude/settings.json` denying Edit on generated trees, and either installs the `napl status` pre-commit hook or prints the no-git notice. Every byte is pinned by init conformance scenarios (01, 02, 62, 63 family). napl-cli already depends directly on the generated `cmd_init_io` crate.
 
 ## Goals
 
-1. On a TTY, `napl init` becomes an interactive wizard: pickers, sensible defaults, a plan summary, progress feedback, and a next-steps epilogue.
-2. Off TTY (CI, pipes, the conformance runner) and under `--yes`, behavior stays byte-identical to today. Zero golden edits to existing scenarios is a hard acceptance criterion.
-3. Every wizard answer has a flag equivalent, so the full matrix is scriptable non-interactively.
-4. The wizard's decision logic is a generated NAPL module. This feature is the language's new-feature-via-prompt-only validation: prompts first, toolchain generates the implementation, only the TTY event loop is hand-written glue.
+1. On a TTY (stdin AND stdout both terminals), `napl init` becomes an interactive wizard: pickers, defaults, a plan summary, progress feedback, an epilogue.
+2. Off TTY and under `--yes`, behavior stays byte-identical to today; zero golden edits to existing scenarios is a hard acceptance criterion, proven by preserving the legacy execution path itself, not a lookalike (see Legacy mode).
+3. Every wizard answer has a flag equivalent with a pinned validation contract.
+4. All new logic is generated from prompts. Hand-edits are confined to two one-line changes in main.rs. This is the language's new-feature-via-prompt-only validation.
 
 ## Non-goals
 
-No telemetry (nothing to disable; stays that way). No npm `create-napl` wrapper in this slice (separate follow-up once v0.0.1 is published). No template/add-on marketplace; targets are the built-in adapters. No color themes or config files for the wizard itself.
+No telemetry. No npm `create-napl` wrapper this slice. No template marketplace. No wizard config files. No change to the sonnet model default (golden-pinned; changing it is a separate sanctioned-golden decision).
+
+## Architecture (r2 CRITICAL fix: one facade at the existing dependency slot)
+
+- `cmd_init_io` remains the ONLY init crate napl-cli names. Its prompt is amended so the generated crate exports: `InitArgs` (a `#[derive(clap::Args)]` struct: the flag schema), `run(root, args) -> i32` (the entry), and internally composes the subordinate generated crate `init_wizard_core` via `deps:` frontmatter. No new direct dependency for the binary; the crate graph is acyclic: napl-cli -> cmd_init_io -> init_wizard_core.
+- `init_wizard_core` (new prompt, `src/cli/init_wizard_core.napl`, pure): the decision state machine, specified as a transition API pinned in its tests:
+  `advance(facts, flags, answers) -> Ask(question) | Ready(plan) | Invalid(error)`
+  One call per step; conditional follow-ups (custom agent command, subdirectory name) fall out of the transition function, so the shell never decides which question comes next (r2-4). Questions carry stable identifiers, choices, defaults, and validation; summary lines are plain semantic text, no ANSI (r1 MED-4).
+- `InitFacts` (r2-5): an immutable snapshot the I/O side produces BEFORE the wizard starts: per-file existence for every candidate artifact, existing `.claude/settings.json` merge classification, hook state, ancestor `.git` discovery (not just cwd), destination existence and emptiness, per-target guard-file state. The summary renders predicted per-file outcomes (create, exists, update) from facts; the executor re-checks at write time and reports divergence honestly instead of contradicting the printed plan.
+- Legacy mode (r2-6): a distinguished core outcome. Non-TTY with no flags, and `--yes` with no other flags, resolve to `LegacyPlan`, and the facade routes that outcome through the EXISTING `run(root)` code path unchanged: same ordering, wording, ancestor git discovery, settings merge, partial-write behavior, file modes, and no wizard text on any stream. Existing scenarios 01/02/62/63 pass without edits because they execute the same code.
+- TTY interaction lives inside `cmd_init_io`'s generated shell code (prompts-only directive): inquire render-and-collect loop driven by `advance`, indicatif progress from the create-plan, uniform colorization of plain summary lines. inquire/indicatif/owo-colors are crates.io deps of the generated crate.
+- clap version ownership (r2-2): clap is pinned once at the rust workspace level; the generated crate's prompt requires using that exact workspace version. The consuming binary gets a compile-and-parse test (help shape, flag round-trip) at the binary boundary, and the `Init(InitArgs)` tuple composition is verified against the intended `napl init --help` output, which becomes a NEW pinned conformance scenario (r2-13).
+- Hand-edits, total: main.rs enum variant becomes `Init(cmd_init_io::InitArgs)`; the dispatch arm passes the args through. Two one-line edits at the existing seam, no manifest changes.
 
 ## UX specification (TTY path)
 
-Flow, in order; a flag-provided answer skips its prompt (TanStack pattern):
+Wizard steps as core transitions; a flag-provided answer resolves its question without prompting:
 
-1. Where: default current directory when it is empty; when cwd is non-empty, offer "initialize here" vs "create a subdirectory <name>". Open question 1 covers whether `napl init [dir]` also lands as a positional.
-2. Targets: multi-select of the built-in target adapters (typescript, react, rust), default typescript + react (today's set, so the default plan equals current behavior).
-3. Agent engine: select claude (default) / codex / custom command template; custom prompts for the `{task}`/`{dir}` template string, validated the same way lock.json validation does.
-4. Model: select claude-sonnet-5 (default, UNCHANGED in this slice: the init goldens and README pin it, so changing the default is a separate sanctioned-golden decision, review HIGH-2) / claude-opus-4-8 / custom string. Free text allowed; written to lock.json verbatim.
-5. Git: when `.git` exists, offer hook install, default yes (today's behavior). When no `.git` exists, the DEFAULT is today's behavior exactly: no git init, the pinned no-git notice; the wizard offers "also run git init and install the hook" as an opt-in extra that is NOT part of the accepted-defaults set, so `--yes` and non-TTY never take it (review HIGH-1: the 01-init-fresh golden pins the no-git notice byte-exact).
-6. Example: include `examples/greeting.napl`, default yes.
+1. Where: cwd when empty; when non-empty, "initialize here" vs "create a subdirectory <name>" (name prompt is a conditional follow-up transition).
+2. Targets: multi-select from a new available-targets API; default typescript + react. `starter_targets()` is FROZEN as the legacy default set and order (r2-10); the wizard path validates selections, deduplicates, rejects empty.
+3. Agent engine: claude (default) / codex / custom; choosing custom transitions to the command question.
+4. Model: claude-sonnet-5 (default, unchanged) / claude-opus-4-8 / custom string, written to lock.json verbatim.
+5. Git: with `.git` (ancestor-discovered), offer hook install, default yes. Without: default is exactly today's no-git notice; "git init + hook" is a TTY-only opt-in OUTSIDE the accepted-defaults set (r1 HIGH-1).
+6. Example greeting: default yes.
 
-Then: a colored plan summary block (every file to be created, the lock.json choices), one confirm prompt, per-file progress with a spinner while the coding-agent-independent scaffold writes (it is fast; the spinner is honesty about fs work, not decoration), and an epilogue: edit a prompt, `napl gen <target>`, `napl status`, docs link.
+Then: plan summary from facts, one confirm, per-file progress, epilogue (edit a prompt, `napl gen <target>`, `napl status`, docs link). ZERO filesystem mutation before the confirm (r2-12). Cancellation contract (r2-12): Ctrl-C or inquire cancel at any point exits 130, prints `init cancelled, nothing written` to stderr, stdout stays clean, no files touched. NO_COLOR: owo-colors via `if_supports_color`, inquire empty RenderConfig, NO_COLOR=1 run in the PTY gate.
 
-Interaction stack (hand-written glue, napl-cli deps): `inquire` for prompts, `indicatif` for progress, `owo-colors` for color. The wizard engages only when BOTH stdin and stdout are terminals (`std::io::IsTerminal` on both; review LOW-8). `NO_COLOR` support is explicit work, not a crate freebie (review MED-7): owo-colors styling goes through `if_supports_color`, inquire gets an empty `RenderConfig` when `NO_COLOR` is set, and the manual verification checklist includes a `NO_COLOR=1` TTY run.
+## Flags contract (r2-7, r2-8, r2-9)
 
-## Non-TTY and flags contract
-
-- Non-TTY invocation with no flags: exactly today's behavior, byte-for-byte, including every stdout line the scenarios pin. The conformance runner is non-TTY, so existing scenarios never meet the wizard.
-- `--yes` (`-y`): accept all defaults, skip the wizard, TTY or not. With no other flags this is byte-identical to today's output.
-- Flag equivalents, each usable non-interactively: `--target <t>` (repeatable, replaces the default pair), `--agent <preset>`, `--agent-command <template>` (implies custom), `--model <m>`, `--git`/`--no-git` (hook install toggle), `--no-example`.
-- New flags are NEW behavior: each gets a sanctioned NEW conformance scenario (targets-only-rust, codex preset, no-example, yes-default equivalence). No existing golden changes; any diff in an existing scenario during this slice is a halt-and-investigate finding.
-
-## Architecture: prompts first
-
-- New pure module `init_wizard_core` (`src/cli/init_wizard_core.napl`, rust target): owns the decision state machine, INCLUDING the interactive flow itself (review MED-3): given the flags already provided and the environment facts (cwd empty or not, `.git` present or not), it emits the ordered list of questions still to ask, each with its choices and default; given the accumulated answers it emits the `InitPlan` (directory mode, target list, agent config, model, git actions, example inclusion), the plain-text summary lines, and the create-plan as data. Summary lines are PLAIN semantic text with no ANSI codes (review MED-4); the corpus pins plain lines and the glue applies color as a uniform presentation pass. Carries its given/expect corpus in frontmatter (until the tests-removal feature replaces that channel). No I/O, no TTY types in its API.
-- `cmd_init_io` (already generated): its prompt is amended to consume an `InitPlan` instead of the fixed built-in plan, with the default plan defined to reproduce today's behavior exactly. This is a real behavioral prompt change with real patches expected; it is NOT under expected-no-op discipline, and it is gated by the unchanged existing init scenarios plus the new flag scenarios.
-- Generated TTY shell `init_wizard_io` (`src/cli/init_wizard_io.napl`, rust target, `deps: init_wizard_core`): MAINTAINER DIRECTIVE 2026-07-25, everything from this point on is written in NAPL, so the render-and-collect loop is a generated I/O shell like every `cmd_*_io` module, not hand-written glue. It detects the terminal (both stdin and stdout), iterates the question plan the core emitted, renders each with inquire, feeds answers back, drives indicatif from the create-plan, colorizes the core's plain summary lines, prints the epilogue. Its prompt pins the decision-free contract: every branch it takes is dictated by core output. inquire/indicatif/owo-colors are crates.io dependencies of the generated crate (the deps gate polices sibling path-deps only). Generated code stays clippy-pedantic-clean and comment-free (review LOW-9).
-- Flag schema is generated too: `init_wizard_core` (or a dedicated `init_args` module if attribution favors the split) exports a `#[derive(clap::Args)]` `InitArgs` struct, so the flag names, defaults, and help text are prompt-authored. Hand-edits collapse to two one-line seam touches in main.rs: the enum variant becomes `Init(InitArgs)` and the dispatch arm calls the generated shell. main.rs itself stays the hand-written bootstrap kernel deliberately: it is the binary that runs gen (a broken regen of it would have to be repaired outside the toolchain), and the clap enum is the most widely-coupled type in the binary, exactly the shape-change regen risk the fixpoint run documented. No new hand-written file, no new logic outside prompts.
-- `docs/architecture.md` inventory update in the same slice (review MED-6): the wizard ships as two generated modules; the hand-written remainder is unchanged (clap schema + dispatch only).
-
-## Documentation carriers (review MED-5)
-
-`apps/site/content/docs/cli.mdx` (the napl-help block and the flag table it will need) and `quickstart.mdx` document init's observable text and go stale the moment flags land; both update in-slice. The napl-help block is a highlight grammar, not binary-verified, so this is accuracy drift rather than a golden, but the slice treats it as a carrier. `install.sh` is a verified non-carrier (it points at `napl --help`, not init output).
+- `--yes` / `-y`: accept defaults for every UNRESOLVED question; with no other flags this is LegacyPlan.
+- `--target <t>` repeatable (replaces the default pair; empty or duplicate values = validation error).
+- `--agent <preset>` (claude|codex|custom).
+- `--agent-command-arg <word>` repeatable (r2-9): maps 1:1 onto the lock schema's `Option<Vec<String>>`, no shell parsing ever; requires `--agent custom`; `--agent custom` without at least one command arg containing the placeholders = error. Resulting lock.json bytes pinned in a scenario.
+- Git split (r2-8): `--hook` / `--no-hook` toggle hook install (requires a discovered repo for `--hook`); `--git-init` explicitly runs git init first (its subprocess failure = hard error with pinned stderr, exit 1).
+- `--no-example`.
+- Validation table (pinned as NEW conformance scenarios, exact stderr and exit codes): conflicting `--hook --no-hook` (clap conflicts_with, exit 2, clap's message shape as pinned), `--agent custom` missing command args (exit 1), `--agent-command-arg` without `--agent custom` (exit 1), empty/duplicate `--target` (exit 1), `--hook` with no repo and no `--git-init` (exit 1), placeholder validation failure (exit 1, consumes nothing).
+- New-flag scenarios in addition: targets-only-rust, codex preset, no-example, `--yes` legacy equivalence, `napl init --help` exact output.
 
 ## Verification
 
-- Existing init scenarios: unchanged, green, zero deltas (the acceptance criterion of goal 2).
-- New scenarios for each flag path, sanctioned as new goldens in this slice.
-- `init_wizard_core`: its frontmatter corpus plus `src/equivalence` replay, standard gen gates (attribution, lock, status clean).
-- TTY loop: not corpus-testable (verified: the conformance runner spawns with stdin ignored, so IsTerminal is false in every environment including CI). `init_wizard_io` is gated by its in-gen cargo test plus a manual verification checklist (wizard run, NO_COLOR=1 run, non-TTY equivalence spot-check) and a PTY-driven smoke test if `portable-pty` proves low-friction (open question 2); the decision surface lives in `init_wizard_core`'s corpus either way.
-- Full battery as always: conformance, workspace tests, clippy, equivalence, generated-tree tests, status clean.
+- Existing init scenarios: unchanged bytes, guaranteed by the preserved legacy path.
+- `init_wizard_core`: gated by its generated-crate unit tests AND a hand-written `src/equivalence/tests/init_wizard_core.rs` with its Cargo.toml dep line (r2-3). This is the standing equivalence pattern used by all 46 existing suites, sanctioned here explicitly: the corpus is hand-authored by design (it is the spec), the implementation is generated.
+- Binary-boundary tests: clap compile/parse/help test in napl-cli (r2-2).
+- PTY gate is MANDATORY, an acceptance criterion, not optional (r2-11): a PTY-driven test (portable-pty or equivalent; the dependency choice is open, the test is not) covering: full default flow, conditional custom-command flow, subdirectory flow, cancellation at each phase, invalid input retry, NO_COLOR=1, stdin-only and stdout-only half-TTY rejection (must take the non-interactive path), completion epilogue.
+- Full battery as always. Conformance delta = ONLY the enumerated new scenarios; any existing-scenario diff is halt-and-investigate.
+
+## Documentation carriers (r1 MED-5 + r2-13)
+
+In-slice updates: `apps/site/content/docs/cli.mdx` (flag table + napl-help block), `quickstart.mdx`, `drift.mdx` (files init writes), `running.mdx` (hook description), `docs/src-map.md` (module inventory gains init_wizard_core, cmd_init_io description changes), `docs/architecture.md` (inventory: wizard ships as generated modules; hand-written remainder unchanged). Verified non-carriers: `install.sh` (points at `napl --help`), `rust/crates/napl-cli/Cargo.toml` (facade slot preserved, r2-1).
+
+## Em-dash note (r2-14)
+
+Frozen legacy output strings keep their existing bytes wherever goldens pin them; they are quoted, not authored. All NEW wizard copy, prompts, and scenarios are written without em dashes per AGENTS.md. The prompt files quoting legacy strings rely on the same lint reality as today's prompts (the napl/* lint rules govern authored code surfaces; goldens and state are excluded trees).
 
 ## Sequencing
 
-spec review -> user go -> new scenarios authored (sanctioned-new) -> `init_wizard_core.napl` authored + gen -> `cmd_init_io.napl` amendment + regen -> clap + TTY glue -> battery -> adversarial review -> commit. Slot: after tutorial T1 lane, before release-prep v0.0.1.
+spec approval -> new scenarios authored (sanctioned-new, including help and validation table) -> `init_wizard_core.napl` gen + hand-written equivalence suite -> `cmd_init_io.napl` amendment + regen (facade: InitArgs, advance-driven wizard, LegacyPlan routing) -> main.rs two-line seam edit -> PTY gate -> battery -> adversarial review -> commit. Slot: after tutorial T1, before release-prep v0.0.1.
 
 ## Open questions (user)
 
-1. Directory mode: keep cwd-only (with the non-empty-dir guard prompt), or also add `napl init <dir>` positional that creates the directory? TanStack creates; classic `git init` semantics stay in cwd. Recommendation: add the positional, it is one more flag scenario.
-2. Is a PTY smoke test worth the dependency, or is manual-checklist verification of the TTY loop acceptable for v1?
-3. `--json` introspection (machine-readable list of available targets/presets, TanStack's agent-friendly pattern): v1 or defer to the AI-harness tooling slice (docs/specs/2026-07-24-ai-harness-tooling-design.md), which already owns the JSON CLI contract? Recommendation: defer to that slice so the contract is designed once.
+1. Directory mode: also add `napl init <dir>` positional that creates the directory? Recommendation: yes, one more scenario.
+2. Cancellation exit code: 130 (SIGINT convention, specced above) or plain 1? Recommendation: 130.
+3. `--json` introspection: defer to the AI-harness tooling slice (recommendation) or pull into v1?
 
-(Resolved in rev 2: the model default stays claude-sonnet-5 in this slice; changing it is a separate sanctioned-golden decision. Review HIGH-2.)
+## Review dispositions
 
-## Review round 1 dispositions (napl-reviewer substituting for codex; verdict SOUND-WITH-FIXES)
+r1 (napl-reviewer, SOUND-WITH-FIXES, 9 findings): all applied in rev 2; carried forward here (git default notice-only, sonnet frozen, question plan from core, plain summary lines, doc carriers, architecture.md inventory, NO_COLOR work, dual-TTY predicate, pedantic-clean).
 
-1. HIGH-1 interactive git default vs pinned no-git notice: fixed, notice-only default, git-init is a TTY-only opt-in outside accepted defaults.
-2. HIGH-2 model default is golden-breaking: fixed, sonnet frozen for this slice, question retired.
-3. MED-3 flow logic smuggled into glue: fixed, core emits the ordered question plan; the shell is render-and-collect.
-4. MED-4 ANSI in corpus vs presentation in glue: fixed, core emits plain semantic lines, color is a uniform presentation pass.
-5. MED-5 missing doc carriers: fixed, cli.mdx and quickstart.mdx added as in-slice carriers, install.sh recorded as verified non-carrier.
-6. MED-6 architecture.md inventory: fixed, inventory updates in-slice; superseded in part by the prompts-only directive, the wizard ships as generated modules.
-7. MED-7 NO_COLOR accuracy: fixed, concrete if_supports_color + RenderConfig work plus a NO_COLOR=1 manual check.
-8. LOW-8 TTY stream: fixed, stdin AND stdout must both be terminals.
-9. LOW-9 pedantic clippy and size: acknowledged, generated code held to pedantic-clean, comment-free.
-
-Post-review maintainer directive folded in: everything from this point on is written in NAPL. The TTY loop became the generated `init_wizard_io` shell, and the flag schema became a generated `#[derive(clap::Args)]` struct; hand-edits are two one-line seam touches in main.rs.
+r2 (codex, 14 findings): 1 CRITICAL crate-graph/seam-budget -> cmd_init_io becomes the single facade at its existing dependency slot, graph acyclic, zero manifest edits. 2 clap version ownership -> workspace pin + binary-boundary compile test + pinned help scenario. 3 frontmatter corpus is not an equivalence gate -> explicit hand-written equivalence suite sanctioned as the standing pattern. 4 conditional questions -> advance() transition API. 5 insufficient facts -> InitFacts snapshot + honest divergence reporting. 6 byte-identity boundary -> LegacyPlan routes through the preserved legacy code path, proven on 01/02/62/63. 7 --yes conflicts -> validation table with pinned stderr/exit codes. 8 --git ambiguity -> split --git-init vs --hook/--no-hook. 9 command string vs Vec<String> -> repeatable --agent-command-arg, no shell parsing. 10 scaffold vs adapters -> starter_targets() frozen, separate available-targets API. 11 optional PTY test -> mandatory acceptance criterion. 12 cancellation semantics -> no-mutation-before-confirm + exit 130 contract. 13 missing carriers -> drift.mdx, running.mdx, src-map.md added; Cargo.toml re-verified non-carrier under the facade; help output pinned. 14 em-dash contradiction -> frozen-legacy vs new-copy distinction stated.
