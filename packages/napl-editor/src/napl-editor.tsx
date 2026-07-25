@@ -32,7 +32,7 @@ const readOnlyExtension = (readOnly: boolean): Extension => [
 
 const setHighlightRanges = StateEffect.define<HighlightRange[]>()
 
-const highlightLineDecoration = Decoration.line({class: 'cm-napl-linked'})
+const highlightLineDecoration = Decoration.line({class: 'cm-napl-linked', attributes: {'aria-current': 'true'}})
 
 const highlightField = StateField.define<HighlightRange[]>({
   create: () => [],
@@ -61,7 +61,7 @@ const highlightPlugin = EditorView.decorations.compute([highlightField], (state)
       }
     }
   }
-  for (const line of [...lines].sort((a, b) => a - b)) {
+  for (const line of [...lines].toSorted((a, b) => a - b)) {
     builder.add(state.doc.line(line).from, state.doc.line(line).from, highlightLineDecoration)
   }
   return builder.finish()
@@ -190,7 +190,5 @@ export const NaplEditor = ({
     view.dispatch({effects: setHighlightRanges.of(highlightRanges ?? [])})
   }, [highlightRanges])
 
-  return (
-    <div ref={hostRef} className={className ? `napl-editor ${className}` : 'napl-editor'} />
-  )
+  return <div ref={hostRef} className={className ? `napl-editor ${className}` : 'napl-editor'} />
 }

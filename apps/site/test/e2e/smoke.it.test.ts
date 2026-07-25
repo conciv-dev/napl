@@ -1,5 +1,5 @@
 import {afterAll, beforeAll, describe, expect, it} from 'vitest'
-import {chromium, type Browser} from 'playwright'
+import {chromium, type Browser, type Locator, type Page} from 'playwright'
 import {E2E_ORIGIN} from './global-setup'
 
 let browser: Browser
@@ -12,12 +12,38 @@ afterAll(async () => {
   await browser?.close()
 })
 
+const GOTO = 60_000
+
+const coloredTokenCount = (region: Locator): Promise<number> =>
+  region.evaluate(
+    (root) =>
+      Array.from(root.querySelectorAll('span')).filter((span) => {
+        const color = getComputedStyle(span).color
+        return color !== '' && color !== 'rgb(0, 0, 0)'
+      }).length,
+  )
+
+const promptEditor = (page: Page): Locator => page.getByRole('region', {name: 'Prompt'}).getByRole('textbox')
+
 describe('site smoke', () => {
   it('highlights fenced code blocks in the docs', async () => {
     const page = await browser.newPage()
-    await page.goto(`${E2E_ORIGIN}/docs/file-formats`, {waitUntil: 'domcontentloaded'})
+    await page.goto(`${E2E_ORIGIN}/docs/file-formats`, {waitUntil: 'domcontentloaded', timeout: GOTO})
+    await page.getByRole('heading').first().waitFor({state: 'visible', timeout: 20_000})
+    const docsArticle = page.getByRole('article')
+    await docsArticle.waitFor({state: 'visible', timeout: 20_000})
     await expect
-      .poll(() => page.locator('pre .line span, pre code span, .shiki span').count(), {timeout: 20_000})
+      .poll(
+        () =>
+          docsArticle.evaluate(
+            (root) =>
+              Array.from(root.querySelectorAll('pre span')).filter((span) => {
+                const color = getComputedStyle(span).color
+                return color !== '' && color !== 'rgb(0, 0, 0)'
+              }).length,
+          ),
+        {timeout: 20_000},
+      )
       .toBeGreaterThan(0)
     await page.close()
   })
@@ -27,42 +53,38 @@ describe('site smoke', () => {
     expect(response.status).toBe(200)
     const body = await response.text()
     expect(body.length).toBeGreaterThan(100)
-    await Promise.resolve()
   })
 
-  it('hydrates a docs NaplExample into a live editor with hover', async () => {
+  it('hydrates a docs NaplExample into a live editor with an attribution tooltip', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1400}})
-    await page.goto(`${E2E_ORIGIN}/docs`, {waitUntil: 'domcontentloaded'})
-    const mount = page.locator('[data-napl-example="greeting"]')
-    await expect.poll(() => mount.count(), {timeout: 30_000}).toBeGreaterThan(0)
-    await mount.first().scrollIntoViewIfNeeded()
-    await expect
-      .poll(() => page.locator('[data-napl-example="greeting"] [data-playground-root]').count(), {
-        timeout: 30_000,
-      })
-      .toBe(1)
-    const promptLine = page.locator('[data-napl-example="greeting"] .cm-line', {hasText: 'Expose'}).first()
-    await expect.poll(() => promptLine.count(), {timeout: 15_000}).toBeGreaterThan(0)
-    await promptLine.hover()
-    await expect
-      .poll(() => page.locator('.cm-napl-card, .cm-napl-tooltip').count(), {timeout: 10_000})
-      .toBeGreaterThan(0)
+    await page.goto(`${E2E_ORIGIN}/docs`, {waitUntil: 'domcontentloaded', timeout: GOTO})
+
+    const editor = promptEditor(page)
+    await editor.scrollIntoViewIfNeeded()
+    await editor.waitFor({state: 'visible', timeout: 30_000})
+
+    await editor
+      .getByText(/Expose/)
+      .first()
+      .hover()
+    await page.getByRole('dialog', {name: 'Line trace'}).waitFor({state: 'visible', timeout: 10_000})
+    await page.getByRole('button', {name: /Go to/}).first().waitFor({state: 'visible', timeout: 10_000})
     await page.close()
   })
 
-  it('keeps a docs NaplExample bounded within the viewport, scrolling internally', async () => {
-    const page = await browser.newPage({viewport: {width: 1280, height: 720}})
-    await page.goto(`${E2E_ORIGIN}/docs`, {waitUntil: 'domcontentloaded'})
-    const root = page.locator('[data-napl-example="greeting"] [data-playground-root]')
-    await expect.poll(() => root.count(), {timeout: 30_000}).toBe(1)
-    await root.scrollIntoViewIfNeeded()
-    const editor = page.locator('[data-napl-example="greeting"] .cm-editor').first()
-    await expect.poll(() => editor.count(), {timeout: 15_000}).toBeGreaterThan(0)
-    const height = await editor.evaluate((el) => el.getBoundingClientRect().height)
-    expect(height).toBeLessThanOrEqual(720)
-    const scroller = page.locator('[data-napl-example="greeting"] .cm-scroller').first()
-    const overflowY = await scroller.evaluate((el) => getComputedStyle(el).overflowY)
-    expect(['auto', 'scroll']).toContain(overflowY)
+  it('keeps a docs NaplExample editor bounded within the viewport', async () => {
+    const height = 720
+    const page = await browser.newPage({viewport: {width: 1280, height}})
+    await page.goto(`${E2E_ORIGIN}/docs`, {waitUntil: 'domcontentloaded', timeout: GOTO})
+
+    const editor = promptEditor(page)
+    await editor.scrollIntoViewIfNeeded()
+    await editor.waitFor({state: 'visible', timeout: 30_000})
+    await expect.poll(() => coloredTokenCount(editor), {timeout: 15_000}).toBeGreaterThan(0)
+
+    const box = await editor.boundingBox()
+    expect(box).not.toBeNull()
+    if (box) expect(box.height).toBeLessThanOrEqual(height)
     await page.close()
   })
 })

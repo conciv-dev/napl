@@ -73,13 +73,8 @@ export function NaplExampleClient({
   }
 
   return (
-    <div className="napl-example" data-testid="napl-example">
-      <NaplPlaygroundClient
-        module={data}
-        compact={compact}
-        readOnly={readOnly}
-        showGen={showGen}
-      />
+    <div className="napl-example [&_.napl-playground_.cm-editor]:max-h-[440px]!" data-testid="napl-example">
+      <NaplPlaygroundClient module={data} compact={compact} readOnly={readOnly} showGen={showGen} />
     </div>
   )
 }

@@ -1,5 +1,6 @@
 import type {ProjectedState} from '@napl/editor'
 import type {ReactElement} from 'react'
+import {MARGIN_ENTRY, MARGIN_KIND, MARGIN_LABEL, MARGIN_LOCK, MARGIN_SECTION, MARGIN_TASK} from './playground-classes'
 
 export interface ReplayMarginProps {
   state: ProjectedState | null
@@ -25,28 +26,24 @@ export function ReplayMargin({state, compact = false}: ReplayMarginProps): React
   return (
     <div>
       {state.task ? (
-        <div className="napl-margin__section">
-          <div className="napl-margin__label">The task handed to the agent</div>
-          <div className="napl-margin__task">{state.task}</div>
+        <div className={MARGIN_SECTION}>
+          <div className={MARGIN_LABEL}>The task handed to the agent</div>
+          <div className={MARGIN_TASK}>{state.task}</div>
         </div>
       ) : null}
       {!compact && state.maplEntries.length > 0 ? (
-        <div className="napl-margin__section">
+        <div className={MARGIN_SECTION}>
           <div
-            className="napl-margin__label"
-            title="Notes the AI agent left about its own work — assumptions, ambiguities, and no-ops."
+            className={MARGIN_LABEL}
+            title="Notes the AI agent left about its own work: assumptions, ambiguities, and no-ops."
           >
             Machine layer
           </div>
           {state.maplEntries.map((item, index) => (
-            <div
-              key={`${item.entry.kind}-${index}`}
-              className="napl-margin__entry"
-              data-severity={item.entry.severity}
-            >
-              <div className="napl-margin__kind">
-                {KIND_LABEL[item.entry.kind] ?? item.entry.kind} · prompt lines{' '}
-                {item.entry.promptLines[0]}–{item.entry.promptLines[1]}
+            <div key={`${item.entry.kind}-${index}`} className={MARGIN_ENTRY} data-severity={item.entry.severity}>
+              <div className={MARGIN_KIND}>
+                {KIND_LABEL[item.entry.kind] ?? item.entry.kind} · prompt lines {item.entry.promptLines[0]}–
+                {item.entry.promptLines[1]}
               </div>
               <div>{item.entry.message}</div>
             </div>
@@ -54,8 +51,8 @@ export function ReplayMargin({state, compact = false}: ReplayMarginProps): React
         </div>
       ) : null}
       {state.locked ? (
-        <div className="napl-margin__section">
-          <span className="napl-margin__lock">
+        <div className={MARGIN_SECTION}>
+          <span className={MARGIN_LOCK}>
             ● {lockedCount} file{lockedCount === 1 ? '' : 's'} generated and locked read-only
           </span>
         </div>

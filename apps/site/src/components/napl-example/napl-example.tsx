@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type ComponentType,
-  type ReactElement,
-  type ReactNode,
-} from 'react'
+import {useEffect, useRef, useState, type ComponentType, type ReactElement, type ReactNode} from 'react'
 import {DynamicCodeBlock} from 'fumadocs-ui/components/dynamic-codeblock'
 import type {InlineFile, NaplExampleImplProps} from './napl-example-impl'
 
@@ -81,18 +74,16 @@ export function NaplExample(props: NaplExampleProps): ReactElement {
           readOnly={props.readOnly ?? false}
           showGen={props.showGen ?? false}
         />
+      ) : fallbackSource ? (
+        <DynamicCodeBlock
+          lang={shikiLangForFilename(filename ?? inlineFiles?.[0]?.name ?? 'example.napl')}
+          code={fallbackSource}
+          codeblock={{title: filename ?? inlineFiles?.[0]?.name, className: 'napl-example__fallback my-0'}}
+        />
       ) : (
-        fallbackSource ? (
-          <DynamicCodeBlock
-            lang={shikiLangForFilename(filename ?? inlineFiles?.[0]?.name ?? 'example.napl')}
-            code={fallbackSource}
-            codeblock={{title: filename ?? inlineFiles?.[0]?.name, className: 'napl-example__fallback my-0'}}
-          />
-        ) : (
-          <div className="napl-example napl-example--static">
-            <div className="napl-example__placeholder">Loading example…</div>
-          </div>
-        )
+        <div className="napl-example napl-example--static">
+          <div className="napl-example__placeholder">Loading example…</div>
+        </div>
       )}
     </div>
   )

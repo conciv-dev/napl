@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type ComponentType,
-  type ReactElement,
-  type ReactNode,
-} from 'react'
+import {useEffect, useRef, useState, type ComponentType, type ReactElement, type ReactNode} from 'react'
 import type {ShowcaseModule} from '@/lib/fixtures'
 import type {NaplPlaygroundClientProps} from './napl-playground-impl'
 
@@ -18,16 +11,12 @@ export interface NaplPlaygroundProps {
 
 type ClientComponent = ComponentType<NaplPlaygroundClientProps>
 
-export function NaplPlayground({
-  module,
-  compact = false,
-  speed = 1,
-  fallback,
-}: NaplPlaygroundProps): ReactElement {
+export function NaplPlayground({module, compact = false, speed = 1, fallback}: NaplPlaygroundProps): ReactElement {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const [visible, setVisible] = useState(false)
   const [Client, setClient] = useState<ClientComponent | null>(null)
   const [data, setData] = useState<ShowcaseModule | null>(null)
+  const [ready, setReady] = useState(false)
 
   useEffect(() => {
     const element = mountRef.current
@@ -65,13 +54,25 @@ export function NaplPlayground({
     }
   }, [visible, module])
 
+  const resolvedFallback = fallback ?? <PlaygroundFallback module={module} />
+  const clientLoaded = Client !== null && data !== null
+
   return (
-    <div ref={mountRef} className="napl-playground-mount" data-playground-mount={module}>
-      {Client && data ? (
-        <Client module={data} compact={compact} speed={speed} />
-      ) : (
-        (fallback ?? <PlaygroundFallback module={module} />)
-      )}
+    <div
+      ref={mountRef}
+      className="block"
+      data-playground-mount={module}
+      style={clientLoaded && !ready ? {position: 'relative'} : undefined}
+    >
+      {Client && data ? <Client module={data} compact={compact} speed={speed} onReady={() => setReady(true)} /> : null}
+      {!ready ? (
+        <div
+          aria-hidden={clientLoaded ? true : undefined}
+          style={clientLoaded ? {position: 'absolute', inset: 0} : undefined}
+        >
+          {resolvedFallback}
+        </div>
+      ) : null}
     </div>
   )
 }

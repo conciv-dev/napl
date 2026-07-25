@@ -1,28 +1,13 @@
 import {Link} from '@tanstack/react-router'
 import {HomeLayout} from 'fumadocs-ui/layouts/home'
-import {CodeBlock} from 'fumadocs-ui/components/codeblock'
 import {baseOptions} from '@/lib/layout.shared'
 import {NaplPlayground} from '@/components/playground/napl-playground'
-
-export const PROMPT_EXAMPLE = `---
-module: greeting
-targets: [typescript]
-tests:
-  - name: greets by name
-    given: { name: World }
-    expect: { message: "Hello, World!" }
----
-# Greeting
-
-Expose a \`greet\` function that takes a person's name and
-returns a friendly greeting of the form \`Hello, <name>!\`.
-Leading and trailing whitespace is trimmed. An empty name
-is rejected with an error.`
+import {PlaygroundStatic, type HeroFallbackData} from '@/components/playground/playground-static'
 
 const PILLARS = [
   {
     title: 'Prompts are the source',
-    body: 'You write what you mean in a .napl file. The code is a build artifact — generated, tested, and locked read-only.',
+    body: 'You write what you mean in a .napl file. The code is a build artifact: generated, tested, and locked read-only.',
   },
   {
     title: 'Attribution is a hard gate',
@@ -34,7 +19,7 @@ const PILLARS = [
   },
 ]
 
-export function LandingPage({sampleHtml}: {sampleHtml: string}) {
+export function LandingPage({hero}: {hero: HeroFallbackData}) {
   return (
     <HomeLayout {...baseOptions()}>
       <main className="flex flex-col items-center px-6 py-20 gap-16">
@@ -59,7 +44,7 @@ export function LandingPage({sampleHtml}: {sampleHtml: string}) {
             </Link>
             <Link
               to="/docs/$"
-              params={{_splat: 'cli/install'}}
+              params={{_splat: 'cli'}}
               className="rounded-md border border-fd-border px-5 py-2.5 text-sm font-medium"
             >
               Install napl
@@ -68,16 +53,7 @@ export function LandingPage({sampleHtml}: {sampleHtml: string}) {
         </section>
 
         <section className="w-full max-w-3xl text-left">
-          <NaplPlayground
-            module="greeting"
-            compact
-            speed={1.4}
-            fallback={
-              <CodeBlock title="greeting.napl" className="my-0 [&_pre]:px-4">
-                <div dangerouslySetInnerHTML={{__html: sampleHtml}} />
-              </CodeBlock>
-            }
-          />
+          <NaplPlayground module="greeting" compact speed={1.4} fallback={<PlaygroundStatic data={hero} />} />
           <p className="mt-3 text-center text-sm text-fd-muted-foreground">
             <code className="font-mono">napl gen typescript</code> hands this to a coding agent, then proves the
             connection. Press <strong>Run gen</strong> to replay it.

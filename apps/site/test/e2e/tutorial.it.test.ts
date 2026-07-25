@@ -94,7 +94,10 @@ describe('tutorial phase 1', () => {
   it('does not complete lesson 4 on the placeholder body, then completes when the spec sentence is written', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openLesson(page, 'the-body-is-the-spec', 'The body is the spec')
-    await page.getByText('Body states the greeting form').waitFor({state: 'visible', timeout: SETTLE})
+    await page
+      .getByRole('listitem')
+      .filter({hasText: 'Body states the greeting form'})
+      .waitFor({state: 'visible', timeout: SETTLE})
     expect(await completeBanner(page).count()).toBe(0)
 
     await setPrompt(

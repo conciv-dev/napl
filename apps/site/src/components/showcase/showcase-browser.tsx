@@ -1,9 +1,4 @@
-import {
-  useEffect,
-  useState,
-  type ComponentType,
-  type ReactElement,
-} from 'react'
+import {useEffect, useState, type ComponentType, type ReactElement} from 'react'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {useTheme} from 'next-themes'
 import {showcaseIndex} from '@/lib/fixtures'
@@ -42,7 +37,10 @@ export function ShowcaseBrowser(): ReactElement {
             </div>
           </div>
         </Panel>
-        <Separator className="w-1.5 shrink-0 cursor-col-resize bg-fd-border/70 outline-none transition-colors hover:bg-fd-primary data-[resize-handle-state=drag]:bg-fd-primary data-[resize-handle-state=hover]:bg-fd-primary" />
+        <Separator
+          aria-label="Resize the sidebar"
+          className="w-1.5 shrink-0 cursor-col-resize bg-fd-border/70 outline-none transition-colors hover:bg-fd-primary data-[separator=active]:bg-fd-primary data-[separator=hover]:bg-fd-primary"
+        />
         <Panel defaultSize="80%" minSize="40%" className="min-w-0">
           {Detail ? (
             <Detail name={selected} theme={theme} />

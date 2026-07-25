@@ -11,14 +11,7 @@ import {
   type ReplaySnapshot,
 } from '@napl/editor'
 import '@napl/editor/styles.css'
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactElement,
-} from 'react'
+import {useCallback, useEffect, useMemo, useRef, useState, type ReactElement} from 'react'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {
   Bot,
@@ -77,13 +70,9 @@ const severityIcon = (severity: string) => {
 }
 
 const severityClass = (severity: string) =>
-  severity === 'error'
-    ? 'text-red-500'
-    : severity === 'warning'
-      ? 'text-amber-500'
-      : 'text-fd-primary'
+  severity === 'error' ? 'text-red-500' : severity === 'warning' ? 'text-amber-500' : 'text-fd-primary'
 
-export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactElement {
+export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement {
   const [wasmReady, setWasmReady] = useState(false)
   const [data, setData] = useState<ShowcaseModule | null>(null)
   const [fileIndex, setFileIndex] = useState(0)
@@ -96,9 +85,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
   const genApiRef = useRef<NaplEditorApi | null>(null)
 
   useEffect(() => {
-    setHintDismissed(
-      typeof window !== 'undefined' && window.localStorage.getItem(HINT_KEY) === '1',
-    )
+    setHintDismissed(typeof window !== 'undefined' && window.localStorage.getItem(HINT_KEY) === '1')
   }, [])
 
   const dismissHint = useCallback(() => {
@@ -144,10 +131,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
   const viewFiles = useMemo(() => {
     if (!data) return []
     if (!data.maplContent) return data.files
-    return [
-      ...data.files,
-      {path: data.maplFile, journalPath: '', content: data.maplContent, language: 'mapl'},
-    ]
+    return [...data.files, {path: data.maplFile, journalPath: '', content: data.maplContent, language: 'mapl'}]
   }, [data])
 
   const activeFile = viewFiles[fileIndex] ?? null
@@ -156,9 +140,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
   const generatedContent = useMemo(() => {
     if (!activeFile) return ''
     if (isMaplView) return activeFile.content
-    const edited = data?.session.events.some(
-      (event) => event.type === 'file-edit' && event.path === activeFile.path,
-    )
+    const edited = data?.session.events.some((event) => event.type === 'file-edit' && event.path === activeFile.path)
     const replayed = snapshot?.state.files[activeFile.path]
     if (edited && snapshot && (snapshot.playing || (snapshot.position > 0 && !snapshot.done))) {
       return replayed ?? ''
@@ -169,12 +151,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
   const promptHover = useCallback(
     (context: HoverContext): HoverCard | null => {
       if (!wasmReady || !data?.attributionYaml || !activeFile) return null
-      const spans = resolvePromptHover(
-        data.prompt.content,
-        data.attributionYaml,
-        data.promptAtGen,
-        context.line,
-      )
+      const spans = resolvePromptHover(data.prompt.content, data.attributionYaml, data.promptAtGen, context.line)
       if (spans.length === 0) {
         setGenHighlight([])
         return null
@@ -188,7 +165,11 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
       return {
         kind: 'card',
         excerpt: excerptFile
-          ? {code: excerptFromContent(excerptFile.content, chosen.lines), caption: chosen.note, language: languageForFilename(chosen.file)}
+          ? {
+              code: excerptFromContent(excerptFile.content, chosen.lines),
+              caption: chosen.note,
+              language: languageForFilename(chosen.file),
+            }
           : undefined,
         meta: `${chosen.file} · lines ${chosen.lines[0]}–${chosen.lines[1]}`,
         jump: {
@@ -251,9 +232,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
 
   if (!data) {
     return (
-      <div className="flex h-full items-center justify-center text-sm text-fd-muted-foreground">
-        Loading {name}…
-      </div>
+      <div className="flex h-full items-center justify-center text-sm text-fd-muted-foreground">Loading {name}…</div>
     )
   }
 
@@ -269,15 +248,15 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
       .join('\n') || 'Generated from the prompt'
 
   return (
-    <div className="dark flex h-full min-h-0 flex-col bg-fd-background text-fd-foreground" data-testid="showcase-detail">
+    <div
+      className="dark flex h-full min-h-0 flex-col bg-fd-background text-fd-foreground"
+      data-testid="showcase-detail"
+    >
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-fd-border px-4 py-2.5">
         <div className="flex flex-col">
-          <span
-            data-testid="module-name"
-            className="font-mono text-[15px] font-semibold text-fd-foreground"
-          >
+          <h2 data-testid="module-name" className="m-0 font-mono text-[15px] font-semibold text-fd-foreground">
             {data.module}
-          </span>
+          </h2>
           <span className="text-xs text-fd-muted-foreground" title={genHistory}>
             {targetLabel} module · generated {genCount === 0 ? 'from the prompt' : countLabel(genCount)}
           </span>
@@ -334,7 +313,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
               <span className="uppercase tracking-wide text-fd-foreground/70">Prompt</span>
               <span className="font-mono lowercase">{data.prompt.file}</span>
             </div>
-            <div className="min-h-0 flex-1 overflow-hidden" data-testid="prompt-pane">
+            <div className="min-h-0 flex-1 overflow-hidden" data-testid="prompt-pane" role="region" aria-label="Prompt">
               <NaplEditor
                 value={data.prompt.content}
                 readOnly
@@ -346,7 +325,10 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
               />
             </div>
           </Panel>
-          <Separator className="w-1.5 shrink-0 cursor-col-resize bg-fd-border/70 outline-none transition-colors hover:bg-fd-primary data-[resize-handle-state=hover]:bg-fd-primary data-[resize-handle-state=drag]:bg-fd-primary" />
+          <Separator
+            aria-label="Resize prompt and generated source"
+            className="w-1.5 shrink-0 cursor-col-resize bg-fd-border/70 outline-none transition-colors hover:bg-fd-primary data-[separator=hover]:bg-fd-primary data-[separator=active]:bg-fd-primary"
+          />
           <Panel defaultSize="48%" minSize="28%" className="flex min-w-0 flex-col">
             <div className="flex shrink-0 items-center gap-1.5 border-b border-fd-border/70 bg-fd-secondary/60 px-4 py-1.5 text-[11px] font-medium text-fd-muted-foreground">
               <span className="uppercase tracking-wide text-fd-foreground/70">
@@ -357,9 +339,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
             {!hintDismissed && !isMaplView ? (
               <div className="flex shrink-0 items-center gap-2 border-b border-fd-border/70 bg-fd-primary/5 px-4 py-1.5 text-xs text-fd-muted-foreground">
                 <MousePointerClick className="size-3.5 shrink-0 text-fd-primary" />
-                <span className="flex-1">
-                  Hover any line to trace it back to the prompt sentence that produced it.
-                </span>
+                <span className="flex-1">Hover any line to trace it back to the prompt sentence that produced it.</span>
                 <button
                   type="button"
                   onClick={dismissHint}
@@ -370,7 +350,12 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
                 </button>
               </div>
             ) : null}
-            <div className="min-h-0 flex-1 overflow-hidden" data-testid="generated-pane">
+            <div
+              className="min-h-0 flex-1 overflow-hidden"
+              data-testid="generated-pane"
+              role="region"
+              aria-label={isMaplView ? 'Machine reply' : 'Generated source'}
+            >
               <NaplEditor
                 key={activeFile?.path}
                 value={generatedContent}
@@ -391,7 +376,7 @@ export function ShowcaseDetailClient({name, theme}: ShowcaseDetailProps): ReactE
           <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2 text-xs text-fd-muted-foreground select-none marker:hidden">
             <span
               className="font-medium text-fd-foreground/70"
-              title="Notes the AI agent left about its own work — assumptions it made, ambiguities in the prompt, and changes it decided were unnecessary."
+              title="Notes the AI agent left about its own work: assumptions it made, ambiguities in the prompt, and changes it decided were unnecessary."
             >
               Machine layer
             </span>

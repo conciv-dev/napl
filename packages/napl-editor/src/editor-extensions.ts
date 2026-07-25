@@ -90,6 +90,8 @@ const mountExcerpt = (container: HTMLElement, excerpt: HoverCardExcerpt): (() =>
 const buildCardDom = (card: HoverCard): {dom: HTMLElement; destroy?: () => void} => {
   const root = document.createElement('div')
   root.className = 'cm-napl-card'
+  root.setAttribute('role', 'dialog')
+  root.setAttribute('aria-label', 'Line trace')
   const cleanups: Array<() => void> = []
   if (card.heading) {
     const heading = document.createElement('div')
@@ -183,6 +185,8 @@ const hoverExtension = (source: HoverSource): Extension =>
           if (typeof result === 'string') {
             const dom = document.createElement('div')
             dom.className = 'cm-napl-tooltip'
+            dom.setAttribute('role', 'tooltip')
+            dom.setAttribute('aria-label', 'Line trace')
             dom.textContent = result
             return {dom}
           }

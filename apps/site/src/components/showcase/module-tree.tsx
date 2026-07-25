@@ -28,23 +28,19 @@ export function ModuleTree({entries, selected, onSelect}: ModuleTreeProps): Reac
       byDir.set(dir, bucket)
     }
     return [...byDir.entries()]
-      .sort((a, b) => {
+      .toSorted((a, b) => {
         const ai = DIR_ORDER.indexOf(a[0])
         const bi = DIR_ORDER.indexOf(b[0])
         return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi)
       })
       .map(([dir, list]) => ({
         dir,
-        list: [...list].sort((a, b) => a.module.localeCompare(b.module)),
+        list: [...list].toSorted((a, b) => a.module.localeCompare(b.module)),
       }))
   }, [entries])
 
   return (
-    <Accordion.Root
-      type="multiple"
-      defaultValue={groups.map((group) => group.dir)}
-      className="flex flex-col gap-0.5"
-    >
+    <Accordion.Root type="multiple" defaultValue={groups.map((group) => group.dir)} className="flex flex-col gap-0.5">
       {groups.map((group) => (
         <Accordion.Item key={group.dir} value={group.dir} className="border-none">
           <Accordion.Header className="m-0">
@@ -79,10 +75,7 @@ export function ModuleTree({entries, selected, onSelect}: ModuleTreeProps): Reac
                     )}
                   >
                     <FileText
-                      className={cn(
-                        'size-3.5 shrink-0',
-                        active ? 'text-fd-primary' : 'text-fd-muted-foreground/70',
-                      )}
+                      className={cn('size-3.5 shrink-0', active ? 'text-fd-primary' : 'text-fd-muted-foreground/70')}
                     />
                     <span className="truncate font-mono text-xs">{entry.promptFile}</span>
                   </button>
