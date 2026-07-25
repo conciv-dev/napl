@@ -45,6 +45,7 @@ export {
   allPass,
   runCheck,
   runChecks,
+  tutorialCheckSchema,
   type AttributionSelection,
   type CheckDiagnostic,
   type CheckInput,

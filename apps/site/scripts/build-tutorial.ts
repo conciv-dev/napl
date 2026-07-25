@@ -3,6 +3,7 @@ import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {initNaplWasm, parseFrontmatterDiagnostics, type Diagnostic} from '@napl-lang/wasm'
 import type {ReplayFixture, TutorialCheck} from '@napl-lang/editor'
+import {tutorialCheckSchema} from '@napl-lang/editor/replay'
 import {parse as parseYaml} from 'yaml'
 import {z} from 'zod'
 import {makeReplayDerive, parseReplayTraceDoc, validateReplayLesson} from './replay-build.ts'
@@ -14,70 +15,6 @@ const contentDir = process.env.TUTORIAL_CONTENT_DIR ?? join(siteRoot, 'content/t
 const fixturesDir = process.env.TUTORIAL_FIXTURES_DIR ?? join(siteRoot, 'src/fixtures/tutorial')
 const indexFile = process.env.TUTORIAL_INDEX_FILE ?? join(siteRoot, 'src/lib/tutorial-index.gen.ts')
 
-const checkSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('no-diagnostic'),
-    id: z.string(),
-    label: z.string(),
-    code: z.string().optional(),
-    severity: z.enum(['error', 'warning', 'info']).optional(),
-  }),
-  z.object({
-    kind: z.literal('has-diagnostic'),
-    id: z.string(),
-    label: z.string(),
-    code: z.string(),
-    severity: z.enum(['error', 'warning', 'info']).optional(),
-  }),
-  z.object({
-    kind: z.literal('frontmatter-key'),
-    id: z.string(),
-    label: z.string(),
-    key: z.string(),
-    present: z.boolean().optional(),
-    equals: z.string().optional(),
-    contains: z.string().optional(),
-  }),
-  z.object({kind: z.literal('test-count'), id: z.string(), label: z.string(), min: z.number().int()}),
-  z.object({
-    kind: z.literal('prompt-contains'),
-    id: z.string(),
-    label: z.string(),
-    pattern: z.string(),
-    target: z.string().optional(),
-    justification: z.string(),
-  }),
-  z.object({
-    kind: z.literal('generation-ran'),
-    id: z.string(),
-    label: z.string(),
-    engine: z.enum(['replay', 'live']).optional(),
-  }),
-  z.object({kind: z.literal('mapl-entry'), id: z.string(), label: z.string(), maplKind: z.string()}),
-  z.object({kind: z.literal('edited-since-solve'), id: z.string(), label: z.string()}),
-  z.object({kind: z.literal('replay-node'), id: z.string(), label: z.string(), nodeId: z.string()}),
-  z.object({
-    kind: z.literal('replay-sequence'),
-    id: z.string(),
-    label: z.string(),
-    steps: z.array(z.array(z.string()).min(1)).min(1),
-  }),
-  z.object({
-    kind: z.literal('attribution-selected'),
-    id: z.string(),
-    label: z.string(),
-    generatedRangeId: z.string(),
-    promptSentenceId: z.string(),
-    genId: z.string(),
-  }),
-  z.object({
-    kind: z.literal('workflow-action'),
-    id: z.string(),
-    label: z.string(),
-    actionId: z.enum(['reconcile-amend', 'drift-discard']),
-  }),
-])
-
 const manifestSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
   part: z.number().int().positive(),
@@ -87,11 +24,10 @@ const manifestSchema = z.object({
   objective: z.string(),
   engine: z.enum(['none', 'replay', 'live']),
   files: z.array(z.object({name: z.string(), language: z.enum(['napl', 'source', 'mapl'])})).min(1),
-  checks: z.array(checkSchema),
+  checks: z.array(tutorialCheckSchema),
   notes: z.string().optional(),
 })
 
-type Check = z.infer<typeof checkSchema>
 type Manifest = z.infer<typeof manifestSchema>
 
 interface BuildCheckState {
@@ -170,7 +106,7 @@ const valueContains = (value: unknown, needle: string): boolean => {
   return String(value).includes(needle)
 }
 
-type CheckOf<K extends Check['kind']> = Extract<Check, {kind: K}>
+type CheckOf<K extends TutorialCheck['kind']> = Extract<TutorialCheck, {kind: K}>
 
 const checkNoDiagnostic = (check: CheckOf<'no-diagnostic'>, state: BuildCheckState): boolean =>
   !state.diagnostics.some((diagnostic) => diagnosticMatches(diagnostic, check.code, check.severity))
@@ -210,7 +146,7 @@ const checkGenerationRan = (check: CheckOf<'generation-ran'>, state: BuildCheckS
 const checkMaplEntry = (check: CheckOf<'mapl-entry'>, state: BuildCheckState): boolean =>
   state.mapl.some((entry) => entry.kind === check.maplKind)
 
-const evaluateCheck = (check: Check, state: BuildCheckState): boolean => {
+const evaluateCheck = (check: TutorialCheck, state: BuildCheckState): boolean => {
   switch (check.kind) {
     case 'no-diagnostic':
       return checkNoDiagnostic(check, state)
@@ -252,19 +188,25 @@ const readDir = async (dir: string): Promise<Record<string, string>> => {
   return files
 }
 
-const stripJustification = (check: Check): TutorialCheck => {
-  if (check.kind !== 'prompt-contains') return check
-  return {kind: check.kind, id: check.id, label: check.label, pattern: check.pattern, target: check.target}
+const assertPromptJustifications = (raw: unknown, id: string): void => {
+  const checks = isRecord(raw) && Array.isArray(raw.checks) ? raw.checks : []
+  for (const check of checks) {
+    if (isRecord(check) && check.kind === 'prompt-contains' && typeof check.justification !== 'string') {
+      throw new Error(`lesson ${id}: prompt-contains check "${String(check.id ?? '')}" requires a justification`)
+    }
+  }
 }
 
 const buildLesson = async (dirName: string): Promise<BuiltEntry> => {
   const lessonDir = join(contentDir, dirName)
   const manifestRaw = await readFile(join(lessonDir, 'manifest.yaml'), 'utf8')
-  const parsed = manifestSchema.safeParse(parseYaml(manifestRaw))
+  const rawManifest: unknown = parseYaml(manifestRaw)
+  const parsed = manifestSchema.safeParse(rawManifest)
   if (!parsed.success) {
     throw new Error(`manifest ${dirName} is invalid:\n${JSON.stringify(z.treeifyError(parsed.error), null, 2)}`)
   }
   const manifest = parsed.data
+  assertPromptJustifications(rawManifest, manifest.id)
 
   const startFiles = await readDir(join(lessonDir, 'files'))
   for (const file of manifest.files) {
@@ -287,7 +229,7 @@ const buildLesson = async (dirName: string): Promise<BuiltEntry> => {
       title: manifest.title,
       objective: manifest.objective,
       engine: manifest.engine,
-      checks: manifest.checks.map(stripJustification),
+      checks: manifest.checks,
       completeOnVisit: manifest.checks.length === 0,
       files: manifest.files.map((file) => ({
         name: file.name,
@@ -340,7 +282,7 @@ const buildReplayLesson = async (manifest: Manifest, lessonDir: string): Promise
   const tracePath = join(lessonDir, 'replay/trace.json')
   const fixture = await readReplayJson<ReplayFixture>(fixturePath)
   const traceDoc = parseReplayTraceDoc(await readReplayJson<unknown>(tracePath), `${where}: replay/trace.json`)
-  const checks = manifest.checks.map(stripJustification)
+  const checks = manifest.checks
   const derive = makeReplayDerive((content) => parseFrontmatterDiagnostics(content))
   validateReplayLesson({fixture, checks, traceDoc}, derive, where)
   return fixture

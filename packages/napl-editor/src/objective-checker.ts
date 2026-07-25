@@ -1,3 +1,4 @@
+import {z} from 'zod'
 import type {AttributionRecord, WorkflowActionId} from './replay-fixture.ts'
 
 export type {WorkflowActionId, AttributionRecord} from './replay-fixture.ts'
@@ -52,34 +53,70 @@ export interface CheckResult {
   pass: boolean
 }
 
-export type TutorialCheck =
-  | {kind: 'no-diagnostic'; id: string; label: string; code?: string; severity?: CheckSeverity}
-  | {kind: 'has-diagnostic'; id: string; label: string; code: string; severity?: CheckSeverity}
-  | {
-      kind: 'frontmatter-key'
-      id: string
-      label: string
-      key: string
-      present?: boolean
-      equals?: string
-      contains?: string
-    }
-  | {kind: 'test-count'; id: string; label: string; min: number}
-  | {kind: 'prompt-contains'; id: string; label: string; pattern: string; target?: string}
-  | {kind: 'generation-ran'; id: string; label: string; engine?: 'replay' | 'live'}
-  | {kind: 'mapl-entry'; id: string; label: string; maplKind: string}
-  | {kind: 'edited-since-solve'; id: string; label: string}
-  | {kind: 'replay-node'; id: string; label: string; nodeId: string}
-  | {kind: 'replay-sequence'; id: string; label: string; steps: string[][]}
-  | {
-      kind: 'attribution-selected'
-      id: string
-      label: string
-      generatedRangeId: string
-      promptSentenceId: string
-      genId: string
-    }
-  | {kind: 'workflow-action'; id: string; label: string; actionId: WorkflowActionId}
+export const tutorialCheckSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('no-diagnostic'),
+    id: z.string(),
+    label: z.string(),
+    code: z.string().optional(),
+    severity: z.enum(['error', 'warning', 'info']).optional(),
+  }),
+  z.object({
+    kind: z.literal('has-diagnostic'),
+    id: z.string(),
+    label: z.string(),
+    code: z.string(),
+    severity: z.enum(['error', 'warning', 'info']).optional(),
+  }),
+  z.object({
+    kind: z.literal('frontmatter-key'),
+    id: z.string(),
+    label: z.string(),
+    key: z.string(),
+    present: z.boolean().optional(),
+    equals: z.string().optional(),
+    contains: z.string().optional(),
+  }),
+  z.object({kind: z.literal('test-count'), id: z.string(), label: z.string(), min: z.number().int()}),
+  z.object({
+    kind: z.literal('prompt-contains'),
+    id: z.string(),
+    label: z.string(),
+    pattern: z.string(),
+    target: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('generation-ran'),
+    id: z.string(),
+    label: z.string(),
+    engine: z.enum(['replay', 'live']).optional(),
+  }),
+  z.object({kind: z.literal('mapl-entry'), id: z.string(), label: z.string(), maplKind: z.string()}),
+  z.object({kind: z.literal('edited-since-solve'), id: z.string(), label: z.string()}),
+  z.object({kind: z.literal('replay-node'), id: z.string(), label: z.string(), nodeId: z.string()}),
+  z.object({
+    kind: z.literal('replay-sequence'),
+    id: z.string(),
+    label: z.string(),
+    steps: z.array(z.array(z.string()).min(1)).min(1),
+  }),
+  z.object({
+    kind: z.literal('attribution-selected'),
+    id: z.string(),
+    label: z.string(),
+    generatedRangeId: z.string(),
+    promptSentenceId: z.string(),
+    genId: z.string(),
+  }),
+  z.object({
+    kind: z.literal('workflow-action'),
+    id: z.string(),
+    label: z.string(),
+    actionId: z.enum(['reconcile-amend', 'drift-discard']),
+  }),
+])
+
+export type TutorialCheck = z.infer<typeof tutorialCheckSchema>
 
 export type CheckKind = TutorialCheck['kind']
 
