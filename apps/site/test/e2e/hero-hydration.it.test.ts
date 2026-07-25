@@ -1,6 +1,6 @@
-import {afterAll, beforeAll, describe, expect, it} from 'vitest'
+import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
 import {chromium, type Browser} from 'playwright'
-import {E2E_ORIGIN} from './global-setup'
+const E2E_ORIGIN = inject('e2eOrigin')
 
 let browser: Browser
 
