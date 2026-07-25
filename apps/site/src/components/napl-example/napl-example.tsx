@@ -1,17 +1,10 @@
-import {useEffect, useRef, useState, type ComponentType, type ReactElement, type ReactNode} from 'react'
-import {DynamicCodeBlock} from 'fumadocs-ui/components/dynamic-codeblock'
+import {Suspense, lazy, useEffect, useRef, useState, type ComponentType, type ReactElement, type ReactNode} from 'react'
+import {ClientOnly} from '@tanstack/react-router'
 import type {InlineFile, NaplExampleImplProps} from './napl-example-impl'
 
-const shikiLangForFilename = (name: string): string => {
-  const lower = name.toLowerCase()
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript'
-  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs') || lower.endsWith('.cjs'))
-    return 'javascript'
-  if (lower.endsWith('.json')) return 'json'
-  if (lower.endsWith('.toml')) return 'toml'
-  if (lower.endsWith('.rs')) return 'rust'
-  return 'yaml'
-}
+const NaplExampleFallback = lazy(() =>
+  import('./napl-example-fallback').then((module) => ({default: module.NaplExampleFallback})),
+)
 
 export interface NaplExampleProps {
   module?: string
@@ -33,6 +26,14 @@ const resolveFiles = (props: NaplExampleProps): InlineFile[] | undefined => {
   const raw = typeof props.code === 'string' ? props.code : typeof props.children === 'string' ? props.children : null
   if (raw === null) return undefined
   return [{name: props.filename ?? 'example.napl', content: toText(raw)}]
+}
+
+function ExamplePlaceholder(): ReactElement {
+  return (
+    <div className="napl-example napl-example--static">
+      <div className="napl-example__placeholder">Loading example…</div>
+    </div>
+  )
 }
 
 export function NaplExample(props: NaplExampleProps): ReactElement {
@@ -63,6 +64,7 @@ export function NaplExample(props: NaplExampleProps): ReactElement {
   }, [])
 
   const fallbackSource = inlineFiles?.[0]?.content ?? ''
+  const fallbackName = filename ?? inlineFiles?.[0]?.name ?? 'example.napl'
 
   return (
     <div ref={mountRef} className="napl-example-mount" data-napl-example={module ?? filename ?? 'snippet'}>
@@ -75,15 +77,13 @@ export function NaplExample(props: NaplExampleProps): ReactElement {
           showGen={props.showGen ?? false}
         />
       ) : fallbackSource ? (
-        <DynamicCodeBlock
-          lang={shikiLangForFilename(filename ?? inlineFiles?.[0]?.name ?? 'example.napl')}
-          code={fallbackSource}
-          codeblock={{title: filename ?? inlineFiles?.[0]?.name, className: 'napl-example__fallback my-0'}}
-        />
+        <ClientOnly fallback={<ExamplePlaceholder />}>
+          <Suspense fallback={<ExamplePlaceholder />}>
+            <NaplExampleFallback code={fallbackSource} name={fallbackName} title={filename ?? inlineFiles?.[0]?.name} />
+          </Suspense>
+        </ClientOnly>
       ) : (
-        <div className="napl-example napl-example--static">
-          <div className="napl-example__placeholder">Loading example…</div>
-        </div>
+        <ExamplePlaceholder />
       )}
     </div>
   )
