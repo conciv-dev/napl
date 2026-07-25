@@ -1,6 +1,6 @@
 import {defineConfig, defineDocs} from 'fumadocs-mdx/config'
 import {remarkMdxMermaid} from 'fumadocs-core/mdx-plugins'
-import {naplLanguage, maplLanguage} from '@napl/grammar'
+import {naplLanguage, maplLanguage, naplHelpLanguage} from '@napl/grammar'
 
 export const docs = defineDocs({
   dir: 'content/docs',
@@ -23,6 +23,7 @@ export const tutorial = defineDocs({
 
 const naplLang = {...naplLanguage, name: 'napl'}
 const maplLang = {...maplLanguage, name: 'mapl'}
+const naplHelpLang = {...naplHelpLanguage, name: 'napl-help'}
 
 export default defineConfig({
   mdxOptions: {
@@ -32,7 +33,7 @@ export default defineConfig({
         light: 'github-light',
         dark: 'github-dark',
       },
-      langs: [naplLang, maplLang, 'yaml', 'markdown'],
+      langs: [naplLang, maplLang, naplHelpLang, 'yaml', 'markdown'],
     },
   },
 })

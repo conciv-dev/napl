@@ -2,7 +2,7 @@ import {readFile} from 'node:fs/promises'
 import {fileURLToPath} from 'node:url'
 import {createHighlighter, type HighlighterGeneric} from 'shiki'
 import {describe, expect, it} from 'vitest'
-import {loadNaplLanguages, maplLanguage, naplLanguage} from '../src/index.ts'
+import {loadNaplLanguages, maplLanguage, naplHelpLanguage, naplLanguage} from '../src/index.ts'
 import {findPromptFile} from '../../../tools/test-support/find-prompt.ts'
 
 const repoFile = (path: string): string => fileURLToPath(new URL(`../../../${path}`, import.meta.url))
@@ -267,6 +267,149 @@ describe('NAPL TextMate grammars', () => {
     `)
     expect(new Set(selected.map((token) => token.color)).size).toBe(3)
     expect(highlighter.getLoadedLanguages()).toContain('🤖')
+    highlighter.dispose()
+  })
+
+  it('tokenizes clap-style CLI help text with distinct scopes for each token tier', async () => {
+    const source = [
+      'Usage: napl watch [OPTIONS] <TARGET>',
+      '',
+      'Arguments:',
+      '  <TARGET>  Target language (e.g. typescript, react)',
+      '',
+      'Options:',
+      '  -m, --module <MODULE>      Scope the run to a single module by name',
+      '      --debounce <DEBOUNCE>  Debounce window in milliseconds [default: 400]',
+      '      --once                 Process the currently-pending changes once, then exit',
+      '      --path <PATH>          Avoid [drift] with the <documentation>; use -hyphen here',
+    ].join('\n')
+    const highlighter = (await createHighlighter({
+      themes: ['github-dark'],
+      langs: [],
+    })) as unknown as HighlighterGeneric<string, string>
+
+    await highlighter.loadLanguage(naplHelpLanguage)
+
+    const tokens = highlighter.codeToTokensBase(source, {
+      lang: 'napl-help',
+      theme: 'github-dark',
+      includeExplanation: true,
+    })
+    const flat = tokens.flat()
+    const selected = flat
+      .filter((token) =>
+        ['Usage', 'napl watch', '--module', '<TARGET>', '400', '[OPTIONS]', '-m'].includes(token.content),
+      )
+      .map((token) => ({
+        content: token.content,
+        color: token.color,
+        scopes: token.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName)),
+      }))
+
+    expect(selected).toMatchInlineSnapshot(`
+      [
+        {
+          "color": "#F97583",
+          "content": "Usage",
+          "scopes": [
+            "source.napl-help",
+            "keyword.control.section.napl-help",
+          ],
+        },
+        {
+          "color": "#B392F0",
+          "content": "napl watch",
+          "scopes": [
+            "source.napl-help",
+            "entity.name.function.command.napl-help",
+          ],
+        },
+        {
+          "color": "#85E89D",
+          "content": "[OPTIONS]",
+          "scopes": [
+            "source.napl-help",
+            "entity.name.tag.bracket.napl-help",
+          ],
+        },
+        {
+          "color": "#FFAB70",
+          "content": "<TARGET>",
+          "scopes": [
+            "source.napl-help",
+            "variable.parameter.placeholder.napl-help",
+          ],
+        },
+        {
+          "color": "#FFAB70",
+          "content": "<TARGET>",
+          "scopes": [
+            "source.napl-help",
+            "variable.parameter.placeholder.napl-help",
+          ],
+        },
+        {
+          "color": "#79B8FF",
+          "content": "-m",
+          "scopes": [
+            "source.napl-help",
+            "support.function.flag.napl-help",
+          ],
+        },
+        {
+          "color": "#79B8FF",
+          "content": "--module",
+          "scopes": [
+            "source.napl-help",
+            "support.function.flag.napl-help",
+          ],
+        },
+        {
+          "color": "#9ECBFF",
+          "content": "400",
+          "scopes": [
+            "source.napl-help",
+            "string.unquoted.default-value.napl-help",
+          ],
+        },
+      ]
+    `)
+    expect(new Set(selected.map((token) => token.color)).size).toBe(6)
+    expect(highlighter.getLoadedLanguages()).toContain('napl-help')
+
+    const proseToken = flat.find((token) => token.content.includes('[drift]'))
+    expect(proseToken?.content).toBe('          Avoid [drift] with the <documentation>; use -hyphen here')
+    expect(proseToken?.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName))).toEqual([
+      'source.napl-help',
+    ])
+
+    highlighter.dispose()
+  })
+
+  it('registers napl-help via the aggregate loadNaplLanguages() loader', async () => {
+    const source = ['Usage: napl gen <TARGET>', '', 'Options:', '  -f, --force  Overwrite existing files'].join('\n')
+    const highlighter = (await createHighlighter({
+      themes: ['github-dark'],
+      langs: [],
+    })) as unknown as HighlighterGeneric<string, string>
+
+    await loadNaplLanguages(highlighter)
+
+    expect(highlighter.getLoadedLanguages()).toContain('napl-help')
+
+    const tokens = highlighter.codeToTokensBase(source, {
+      lang: 'napl-help',
+      theme: 'github-dark',
+      includeExplanation: true,
+    })
+    const flagToken = tokens.flat().find((token) => token.content === '--force')
+
+    expect(flagToken?.color).toBe('#79B8FF')
+    expect(flagToken?.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName))).toEqual([
+      'source.napl-help',
+      'support.function.flag.napl-help',
+    ])
+
     highlighter.dispose()
   })
 })
