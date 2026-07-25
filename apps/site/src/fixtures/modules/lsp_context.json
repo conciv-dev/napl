@@ -1,0 +1,1284 @@
+{
+  "module": "lsp_context",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "lsp_context.napl",
+    "path": "lsp/lsp_context.napl",
+    "content": "---\nmodule: lsp_context\ndeps: [lsp_convert, blame, body_lines, reverse, schemas_frontmatter, schemas_map]\ntargets: [rust]\ntests: []\n---\n# Pure resolution helpers for the language server\n\nThis module is the **pure** set of resolution helpers the hover, navigation, and\ndiagnostics layers share: workspace-relative paths, prompt-body context at a\ndocument position, the prompt-file location a reverse match points to, file\nordering, the machine (blame) label for a generated line, and the Markdown fence\nlanguage for a file. It is pure: no filesystem access, no process spawning, no\nglobal state. Every input is already-read text or an already-resolved value, and\nthe read paths that own filesystem access assemble these results.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_context/`: `lsp_context/Cargo.toml` (package\nname `lsp_context`) and `lsp_context/src/lib.rs`. Touch nothing outside\n`lsp_context/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Location` type this module produces. Add no other\nexternal dependency beyond the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and text helpers, the\nfrontmatter parse, the prompt-body line model and its doc-line-to-body-line\nlookup, the reverse-match record and its prompt-line resolver, the blame line\nrecord and first-prompt-diff-line helper, the map type, and the reverse\nattribution-source and generated-path records the signatures below name are all\nprovided by declared siblings; take each from its owning crate.\n\n## The shared value types\n\nExpose these three public structs whose fields are all public and carry sibling\ntypes by their real names:\n\n- `GeneratedContext` describes a generated file resolved against its workspace and\n  holds: `rel_full: String` (the file's workspace-relative path), `info` (the\n  reverse crate's generated-path info), `map` (the map type from the map sibling),\n  and `sources` (a `Vec` of the reverse crate's attribution-source records).\n- `BodyContext` describes the prompt line at a document position and holds:\n  `module: String` and `body_line: u32`.\n- `Mechanical` holds the blame result and prompt-diff-by-gen table for a generated\n  file: `blamed` (a `Vec` of the blame crate's blame-line records) and\n  `prompt_diff_by_gen` (a `std::collections::HashMap` from `i64` gen number to the\n  `String` prompt diff for that gen).\n\n## The relative path\n\nExpose `rel_to(root: &Path, path: &Path) -> String`: the path of `path` relative\nto `root`, in POSIX form. Strip the `root` prefix from `path`, falling back to\n`path` unchanged when it is not under `root`, then render it lossily to a string\nand replace the platform's main path separator with a forward slash so the result\nalways uses `/`.\n\n## The body context\n\nExpose `resolve_body_context(text: &str, line: u32) -> Option<BodyContext>`: the\nprompt module and body-relative line at the zero-based document line `line`, or\n`None` when the frontmatter is invalid or the position is outside the body. Parse\nthe frontmatter of `text` and take the module from the successful parse (any parse\nfailure yields `None`). Build the prompt body model from `text` and look up the\nbody line for the document line (widening `line` to the lookup's signed type);\nwhen that lookup yields nothing, return `None`. Otherwise return a `BodyContext`\nwhose `module` is the parsed module and whose `body_line` is that body line as a\n`u32`.\n\n## The prompt-file location\n\nExpose `prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location>`,\nwhere `ReverseMatch` is the reverse crate's match record. `abs` is used only to\nbuild the URI. Build the prompt body model from `text`, resolve the match's prompt\nline range against it through the reverse crate's prompt-line resolver into a\nzero-based start document line and end document line, and split `text` into lines.\nThe end character is the UTF-16 length (via the conversion sibling's length\nhelper) of the line at the end document line, or `0` when that index is past the\nend. Return a `Location` whose URI is built from `abs` through the conversion\nsibling's path-to-URI helper (returning `None` when the path cannot be encoded)\nand whose range (built through the conversion sibling's range helper) runs from\nthe start document line at character zero to the end document line at that end\ncharacter.\n\n## The mechanical label\n\nExpose `mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String>`:\nthe \"caused by gen\" label for the one-based generated line `line1`, or `None` when\nthat line has no blame. Find the blame entry whose line equals `line1`; when none\nmatches, return `None`. Look up the prompt diff for that entry's gen number in the\ntable, treating a missing entry as an empty diff, and take its first prompt-diff\nline through the blame sibling's helper. The date is the first ten bytes of the\nentry's timestamp when byte offset ten falls on a valid character boundary, and\notherwise the entire timestamp unchanged: take a checked byte-prefix of length ten\nand fall back to the whole timestamp when that prefix is not a valid boundary, so\nthis never panics, whatever bytes the timestamp holds. When the first prompt-diff\nline is empty the edit description is\nexactly `initial generation`; otherwise it is `prompt edit: ` followed by that\nfirst line. Return exactly `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`,\nwhere `{gen}` is the entry's gen number, and each `MIDDLEDOT` is a space, the\nsingle middle-dot character `\\u{00B7}`, and a space. For gen 3, date\n`2026-07-25`, and no prompt edit, the label reads exactly\n`caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation`.\n\n## The fence language\n\nExpose `fence_lang(file_path: &str) -> &'static str`: the Markdown fence language\nfor a file's extension, matched case-insensitively. The extension `ts` or `tsx`\ngives `ts`; `js` or `jsx` gives `js`; `css` gives `css`; `html` gives `html`;\nanything else, including a file with no extension, gives `text`.\n\n## The file ordering\n\nExpose `ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T>`:\nreorder `files` so implementation files come before test files, preserving the\noriginal relative order within each group (a stable partition). A path is a test\nfile exactly when, lowercased, it contains `.test.` and the portion after the last\noccurrence of `.test.` is non-empty and consists only of ASCII alphabetic\ncharacters; every other path, including one whose post-`.test.` portion is empty\nor contains a digit, is an implementation file.\n\n## Public surface and comments\n\nThe three structs, `rel_to`, `resolve_body_context`, `prompt_location_from_text`,\n`mechanical_label`, `fence_lang`, and `ordered_files` are the public surface.\nDocumentation appears only as a `///` doc-comment on a public item; where the\nworkspace convention earns a note, that is the only form it takes. The generated\nRust carries no crate-level or module-level `//!` doc-comment anywhere, and zero\nordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n"
+  },
+  "promptAtGen": "# Pure resolution helpers for the language server\n\nThis module is the **pure** set of resolution helpers the hover, navigation, and\ndiagnostics layers share: workspace-relative paths, prompt-body context at a\ndocument position, the prompt-file location a reverse match points to, file\nordering, the machine (blame) label for a generated line, and the Markdown fence\nlanguage for a file. It is pure: no filesystem access, no process spawning, no\nglobal state. Every input is already-read text or an already-resolved value, and\nthe read paths that own filesystem access assemble these results.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_context/`: `lsp_context/Cargo.toml` (package\nname `lsp_context`) and `lsp_context/src/lib.rs`. Touch nothing outside\n`lsp_context/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Location` type this module produces. Add no other\nexternal dependency beyond the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and text helpers, the\nfrontmatter parse, the prompt-body line model and its doc-line-to-body-line\nlookup, the reverse-match record and its prompt-line resolver, the blame line\nrecord and first-prompt-diff-line helper, the map type, and the reverse\nattribution-source and generated-path records the signatures below name are all\nprovided by declared siblings; take each from its owning crate.\n\n## The shared value types\n\nExpose these three public structs whose fields are all public and carry sibling\ntypes by their real names:\n\n- `GeneratedContext` describes a generated file resolved against its workspace and\n  holds: `rel_full: String` (the file's workspace-relative path), `info` (the\n  reverse crate's generated-path info), `map` (the map type from the map sibling),\n  and `sources` (a `Vec` of the reverse crate's attribution-source records).\n- `BodyContext` describes the prompt line at a document position and holds:\n  `module: String` and `body_line: u32`.\n- `Mechanical` holds the blame result and prompt-diff-by-gen table for a generated\n  file: `blamed` (a `Vec` of the blame crate's blame-line records) and\n  `prompt_diff_by_gen` (a `std::collections::HashMap` from `i64` gen number to the\n  `String` prompt diff for that gen).\n\n## The relative path\n\nExpose `rel_to(root: &Path, path: &Path) -> String`: the path of `path` relative\nto `root`, in POSIX form. Strip the `root` prefix from `path`, falling back to\n`path` unchanged when it is not under `root`, then render it lossily to a string\nand replace the platform's main path separator with a forward slash so the result\nalways uses `/`.\n\n## The body context\n\nExpose `resolve_body_context(text: &str, line: u32) -> Option<BodyContext>`: the\nprompt module and body-relative line at the zero-based document line `line`, or\n`None` when the frontmatter is invalid or the position is outside the body. Parse\nthe frontmatter of `text` and take the module from the successful parse (any parse\nfailure yields `None`). Build the prompt body model from `text` and look up the\nbody line for the document line (widening `line` to the lookup's signed type);\nwhen that lookup yields nothing, return `None`. Otherwise return a `BodyContext`\nwhose `module` is the parsed module and whose `body_line` is that body line as a\n`u32`.\n\n## The prompt-file location\n\nExpose `prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location>`,\nwhere `ReverseMatch` is the reverse crate's match record. `abs` is used only to\nbuild the URI. Build the prompt body model from `text`, resolve the match's prompt\nline range against it through the reverse crate's prompt-line resolver into a\nzero-based start document line and end document line, and split `text` into lines.\nThe end character is the UTF-16 length (via the conversion sibling's length\nhelper) of the line at the end document line, or `0` when that index is past the\nend. Return a `Location` whose URI is built from `abs` through the conversion\nsibling's path-to-URI helper (returning `None` when the path cannot be encoded)\nand whose range (built through the conversion sibling's range helper) runs from\nthe start document line at character zero to the end document line at that end\ncharacter.\n\n## The mechanical label\n\nExpose `mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String>`:\nthe \"caused by gen\" label for the one-based generated line `line1`, or `None` when\nthat line has no blame. Find the blame entry whose line equals `line1`; when none\nmatches, return `None`. Look up the prompt diff for that entry's gen number in the\ntable, treating a missing entry as an empty diff, and take its first prompt-diff\nline through the blame sibling's helper. The date is the first ten bytes of the\nentry's timestamp when byte offset ten falls on a valid character boundary, and\notherwise the entire timestamp unchanged: take a checked byte-prefix of length ten\nand fall back to the whole timestamp when that prefix is not a valid boundary, so\nthis never panics, whatever bytes the timestamp holds. When the first prompt-diff\nline is empty the edit description is\nexactly `initial generation`; otherwise it is `prompt edit: ` followed by that\nfirst line. Return exactly `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`,\nwhere `{gen}` is the entry's gen number, and each `MIDDLEDOT` is a space, the\nsingle middle-dot character `\\u{00B7}`, and a space. For gen 3, date\n`2026-07-25`, and no prompt edit, the label reads exactly\n`caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation`.\n\n## The fence language\n\nExpose `fence_lang(file_path: &str) -> &'static str`: the Markdown fence language\nfor a file's extension, matched case-insensitively. The extension `ts` or `tsx`\ngives `ts`; `js` or `jsx` gives `js`; `css` gives `css`; `html` gives `html`;\nanything else, including a file with no extension, gives `text`.\n\n## The file ordering\n\nExpose `ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T>`:\nreorder `files` so implementation files come before test files, preserving the\noriginal relative order within each group (a stable partition). A path is a test\nfile exactly when, lowercased, it contains `.test.` and the portion after the last\noccurrence of `.test.` is non-empty and consists only of ASCII alphabetic\ncharacters; every other path, including one whose post-`.test.` portion is empty\nor contains a digit, is an implementation file.\n\n## Public surface and comments\n\nThe three structs, `rel_to`, `resolve_body_context`, `prompt_location_from_text`,\n`mechanical_label`, `fence_lang`, and `ordered_files` are the public surface.\nDocumentation appears only as a `///` doc-comment on a public item; where the\nworkspace convention earns a note, that is the only form it takes. The generated\nRust carries no crate-level or module-level `//!` doc-comment anywhere, and zero\nordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n",
+  "summary": "Pure resolution helpers for the language server",
+  "files": [
+    {
+      "path": "lsp_context/Cargo.toml",
+      "journalPath": ".napl/src/rust/lsp_context/Cargo.toml",
+      "content": "[package]\nname = \"lsp_context\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nblame = { path = \"../blame\" }\nbody_lines = { path = \"../body_lines\" }\nlsp_convert = { path = \"../lsp_convert\" }\nreverse = { path = \"../reverse\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n\n[dev-dependencies]\nschemas_line_range = { path = \"../schemas_line_range\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "lsp_context/src/lib.rs",
+      "journalPath": ".napl/src/rust/lsp_context/src/lib.rs",
+      "content": "use std::collections::HashMap;\nuse std::path::{Path, MAIN_SEPARATOR};\n\nuse blame::{first_prompt_diff_line, BlameLine};\nuse body_lines::{body_line_for_doc_line, prompt_body_lines};\nuse lsp_convert::{range, split_lines, uri_for_path, utf16_len};\nuse reverse::{match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch};\nuse schemas_frontmatter::parse_frontmatter;\nuse schemas_map::NaplMap;\nuse tower_lsp_server::ls_types::Location;\n\n/// A generated file resolved against its workspace: its relative path, its\n/// target decomposition, the project map, and the attribution sources that\n/// cover it.\n#[derive(Debug, Clone)]\npub struct GeneratedContext {\n    pub rel_full: String,\n    pub info: GeneratedPathInfo,\n    pub map: NaplMap,\n    pub sources: Vec<AttributionSource>,\n}\n\n/// The prompt line a document position sits on.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct BodyContext {\n    pub module: String,\n    pub body_line: u32,\n}\n\n/// The blame of a generated file together with the prompt diff of each\n/// generation that touched it.\n#[derive(Debug, Clone)]\npub struct Mechanical {\n    pub blamed: Vec<BlameLine>,\n    pub prompt_diff_by_gen: HashMap<i64, String>,\n}\n\n/// The path of `path` relative to `root`, in POSIX form.\npub fn rel_to(root: &Path, path: &Path) -> String {\n    path.strip_prefix(root)\n        .unwrap_or(path)\n        .to_string_lossy()\n        .replace(MAIN_SEPARATOR, \"/\")\n}\n\n/// The prompt module and body-relative line at the zero-based document line\n/// `line`, or `None` outside a valid body.\npub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {\n    let parsed = parse_frontmatter(text).ok()?;\n    let body = prompt_body_lines(text);\n    let body_line = body_line_for_doc_line(&body, line as i64)?;\n    Some(BodyContext {\n        module: parsed.frontmatter.module,\n        body_line: body_line as u32,\n    })\n}\n\n/// The prompt-file location a reverse match points to.\npub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {\n    let body = prompt_body_lines(text);\n    let (start_doc_line, end_doc_line) = match_prompt_lines(&body, m.prompt_lines);\n    let lines = split_lines(text);\n    let end_char = lines.get(end_doc_line).map(|line| utf16_len(line)).unwrap_or(0);\n    Some(Location {\n        uri: uri_for_path(abs)?,\n        range: range(start_doc_line, 0, end_doc_line, end_char),\n    })\n}\n\n/// The \"caused by gen\" label for the one-based generated line `line1`.\npub fn mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String> {\n    let entry = mechanical.blamed.iter().find(|blamed| blamed.line == line1)?;\n    let prompt_diff = mechanical\n        .prompt_diff_by_gen\n        .get(&entry.gen)\n        .map(String::as_str)\n        .unwrap_or(\"\");\n    let first_line = first_prompt_diff_line(prompt_diff);\n    let date = entry\n        .timestamp\n        .get(..10)\n        .unwrap_or(entry.timestamp.as_str())\n        .to_string();\n    let edit = if first_line.is_empty() {\n        \"initial generation\".to_string()\n    } else {\n        format!(\"prompt edit: {first_line}\")\n    };\n    Some(format!(\n        \"caused by gen #{} \\u{00B7} {date} \\u{00B7} {edit}\",\n        entry.gen\n    ))\n}\n\n/// The Markdown fence language for a file's extension.\npub fn fence_lang(file_path: &str) -> &'static str {\n    let ext = file_path\n        .rsplit_once('.')\n        .map(|(_, ext)| ext.to_ascii_lowercase())\n        .unwrap_or_default();\n    match ext.as_str() {\n        \"ts\" | \"tsx\" => \"ts\",\n        \"js\" | \"jsx\" => \"js\",\n        \"css\" => \"css\",\n        \"html\" => \"html\",\n        _ => \"text\",\n    }\n}\n\nfn is_test_path(path: &str) -> bool {\n    let lowered = path.to_lowercase();\n    match lowered.rsplit_once(\".test.\") {\n        Some((_, rest)) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()),\n        None => false,\n    }\n}\n\n/// `files` reordered so implementation files precede test files, stably.\npub fn ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T> {\n    let (impls, tests): (Vec<T>, Vec<T>) = files\n        .into_iter()\n        .partition(|file| !is_test_path(path_of(file)));\n    impls.into_iter().chain(tests).collect()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_line_range::LineRange;\n\n    fn blame_line(line: usize, gen: i64, timestamp: &str) -> BlameLine {\n        BlameLine {\n            line,\n            gen,\n            timestamp: timestamp.to_string(),\n            module: \"m\".to_string(),\n            text: \"code\".to_string(),\n        }\n    }\n\n    fn prompt_text() -> String {\n        \"---\\nmodule: demo\\n---\\nfirst body line\\nsecond body line\\n\".to_string()\n    }\n\n    #[test]\n    fn rel_to_strips_the_root_prefix() {\n        assert_eq!(\n            rel_to(Path::new(\"/w\"), Path::new(\"/w/src/lib.rs\")),\n            \"src/lib.rs\"\n        );\n    }\n\n    #[test]\n    fn rel_to_falls_back_to_the_path_when_it_is_outside_the_root() {\n        assert_eq!(rel_to(Path::new(\"/w\"), Path::new(\"/other/a.ts\")), \"/other/a.ts\");\n    }\n\n    #[test]\n    fn resolve_body_context_reports_the_module_and_body_line() {\n        let ctx = resolve_body_context(&prompt_text(), 4).unwrap();\n        assert_eq!(\n            ctx,\n            BodyContext {\n                module: \"demo\".to_string(),\n                body_line: 2,\n            }\n        );\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_a_position_above_the_body() {\n        assert_eq!(resolve_body_context(&prompt_text(), 1), None);\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_invalid_frontmatter() {\n        assert_eq!(resolve_body_context(\"no frontmatter here\\n\", 0), None);\n    }\n\n    #[test]\n    fn prompt_location_from_text_spans_the_matched_prompt_lines() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 2),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.start.line, 3);\n        assert_eq!(loc.range.start.character, 0);\n        assert_eq!(loc.range.end.line, 4);\n        assert_eq!(loc.range.end.character, \"second body line\".len() as u32);\n        assert!(loc.uri.as_str().ends_with(\"/w/demo.napl\"));\n    }\n\n    #[test]\n    fn prompt_location_from_text_uses_a_zero_end_character_past_the_last_line() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 40),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.end.line, 42);\n        assert_eq!(loc.range.end.character, 0);\n    }\n\n    #[test]\n    fn mechanical_label_reads_as_an_initial_generation_without_a_prompt_diff() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 1).unwrap(),\n            \"caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_reports_the_first_prompt_diff_line() {\n        let mut prompt_diff_by_gen = HashMap::new();\n        prompt_diff_by_gen.insert(\n            4,\n            \"--- a\\n+++ b\\n@@ -1 +1 @@\\n-old sentence\\n+new sentence\\n\".to_string(),\n        );\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(7, 4, \"2026-01-02T03:04:05Z\")],\n            prompt_diff_by_gen,\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 7).unwrap(),\n            \"caused by gen #4 \\u{00B7} 2026-01-02 \\u{00B7} prompt edit: new sentence\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_keeps_a_short_timestamp_whole() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(2, 1, \"2026-07\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 2).unwrap(),\n            \"caused by gen #1 \\u{00B7} 2026-07 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_keeps_a_timestamp_whole_when_ten_bytes_splits_a_character() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(2, 1, \"2026-07-2\\u{00E9}5\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 2).unwrap(),\n            \"caused by gen #1 \\u{00B7} 2026-07-2\\u{00E9}5 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_is_none_for_an_unblamed_line() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(mechanical_label(&mechanical, 9), None);\n    }\n\n    #[test]\n    fn fence_lang_maps_known_extensions_case_insensitively() {\n        assert_eq!(fence_lang(\"a/b.ts\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.TSX\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.js\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.Jsx\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.css\"), \"css\");\n        assert_eq!(fence_lang(\"a/b.HTML\"), \"html\");\n    }\n\n    #[test]\n    fn fence_lang_falls_back_to_text() {\n        assert_eq!(fence_lang(\"a/b.rs\"), \"text\");\n        assert_eq!(fence_lang(\"Makefile\"), \"text\");\n    }\n\n    #[test]\n    fn ordered_files_puts_implementations_first_and_is_stable() {\n        let files = vec![\"a.test.ts\", \"b.ts\", \"c.test.tsx\", \"d.ts\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"b.ts\", \"d.ts\", \"a.test.ts\", \"c.test.tsx\"]\n        );\n    }\n\n    #[test]\n    fn ordered_files_treats_non_alphabetic_suffixes_as_implementations() {\n        let files = vec![\"a.test.\", \"b.test.ts\", \"c.test.t2s\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"a.test.\", \"c.test.t2s\", \"b.test.ts\"]\n        );\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        20,
+        22
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        10,
+        10
+      ],
+      "note": "imports Location from tower-lsp-server ls_types"
+    },
+    {
+      "promptLines": [
+        29,
+        34
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        4,
+        9
+      ],
+      "note": "pulls sibling crate types and helpers"
+    },
+    {
+      "promptLines": [
+        41,
+        44
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        15,
+        21
+      ],
+      "note": "GeneratedContext struct with rel_full/info/map/sources"
+    },
+    {
+      "promptLines": [
+        45,
+        46
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        24,
+        28
+      ],
+      "note": "BodyContext struct with module and body_line"
+    },
+    {
+      "promptLines": [
+        47,
+        50
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        32,
+        36
+      ],
+      "note": "Mechanical struct with blamed and prompt_diff_by_gen"
+    },
+    {
+      "promptLines": [
+        54,
+        54
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        39,
+        39
+      ],
+      "note": "rel_to signature"
+    },
+    {
+      "promptLines": [
+        55,
+        56
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        40,
+        41
+      ],
+      "note": "strips root prefix, falls back to path unchanged"
+    },
+    {
+      "promptLines": [
+        56,
+        58
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        42,
+        43
+      ],
+      "note": "lossy render, separator replaced by slash"
+    },
+    {
+      "promptLines": [
+        54,
+        58
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        145,
+        156
+      ],
+      "note": "tests for prefix strip and outside-root fallback"
+    },
+    {
+      "promptLines": [
+        62,
+        63
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        48,
+        48
+      ],
+      "note": "resolve_body_context signature"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        49,
+        49
+      ],
+      "note": "parses frontmatter, None on parse failure"
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        50,
+        51
+      ],
+      "note": "body model, widened i64 doc-line lookup, None when absent"
+    },
+    {
+      "promptLines": [
+        68,
+        70
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        52,
+        55
+      ],
+      "note": "returns BodyContext with module and body line as u32"
+    },
+    {
+      "promptLines": [
+        62,
+        70
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        158,
+        178
+      ],
+      "note": "tests for module/body line, above body, invalid frontmatter"
+    },
+    {
+      "promptLines": [
+        74,
+        75
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        59,
+        59
+      ],
+      "note": "prompt_location_from_text signature"
+    },
+    {
+      "promptLines": [
+        76,
+        78
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        60,
+        62
+      ],
+      "note": "body model, prompt-line resolver, split text into lines"
+    },
+    {
+      "promptLines": [
+        79,
+        81
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        63,
+        63
+      ],
+      "note": "end char as UTF-16 length of end line, 0 past end"
+    },
+    {
+      "promptLines": [
+        81,
+        85
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        64,
+        67
+      ],
+      "note": "Location with URI from path helper and built range"
+    },
+    {
+      "promptLines": [
+        76,
+        85
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        180,
+        211
+      ],
+      "note": "tests for matched span and past-end zero character"
+    },
+    {
+      "promptLines": [
+        89,
+        90
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        71,
+        71
+      ],
+      "note": "mechanical_label signature"
+    },
+    {
+      "promptLines": [
+        91,
+        92
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        72,
+        72
+      ],
+      "note": "finds blame entry by one-based line, None when no match"
+    },
+    {
+      "promptLines": [
+        92,
+        93
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        73,
+        77
+      ],
+      "note": "prompt diff lookup by gen, missing treated as empty"
+    },
+    {
+      "promptLines": [
+        93,
+        94
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        78,
+        78
+      ],
+      "note": "first prompt-diff line via blame helper"
+    },
+    {
+      "promptLines": [
+        94,
+        98
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        79,
+        83
+      ],
+      "note": "checked ten-byte timestamp prefix with whole fallback"
+    },
+    {
+      "promptLines": [
+        98,
+        101
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        84,
+        88
+      ],
+      "note": "initial generation vs prompt edit description"
+    },
+    {
+      "promptLines": [
+        101,
+        105
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        89,
+        92
+      ],
+      "note": "formats label with middle-dot separators"
+    },
+    {
+      "promptLines": [
+        103,
+        105
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        213,
+        223
+      ],
+      "note": "test of exact gen 3 initial-generation label"
+    },
+    {
+      "promptLines": [
+        99,
+        101
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        225,
+        240
+      ],
+      "note": "test of prompt-edit label from first diff line"
+    },
+    {
+      "promptLines": [
+        95,
+        98
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        242,
+        264
+      ],
+      "note": "tests short timestamp and non-boundary ten-byte split"
+    },
+    {
+      "promptLines": [
+        90,
+        92
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        266,
+        273
+      ],
+      "note": "test None for unblamed line"
+    },
+    {
+      "promptLines": [
+        109,
+        109
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        96,
+        96
+      ],
+      "note": "fence_lang signature"
+    },
+    {
+      "promptLines": [
+        110,
+        110
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        97,
+        100
+      ],
+      "note": "extracts extension, lowercased case-insensitive match"
+    },
+    {
+      "promptLines": [
+        110,
+        112
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        101,
+        107
+      ],
+      "note": "extension to fence language mapping with text fallback"
+    },
+    {
+      "promptLines": [
+        110,
+        112
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        275,
+        289
+      ],
+      "note": "tests known extensions and text fallback"
+    },
+    {
+      "promptLines": [
+        116,
+        116
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        119,
+        119
+      ],
+      "note": "ordered_files generic signature"
+    },
+    {
+      "promptLines": [
+        117,
+        118
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        120,
+        123
+      ],
+      "note": "stable partition, impls before tests"
+    },
+    {
+      "promptLines": [
+        119,
+        122
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        110,
+        116
+      ],
+      "note": "test-path predicate: lowercased .test. with alphabetic suffix"
+    },
+    {
+      "promptLines": [
+        117,
+        122
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        291,
+        307
+      ],
+      "note": "tests stable ordering and non-alphabetic suffix handling"
+    },
+    {
+      "promptLines": [
+        128,
+        129
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        12,
+        14
+      ],
+      "note": "doc-comment only on public item"
+    },
+    {
+      "promptLines": [
+        130,
+        134
+      ],
+      "file": "lsp_context/src/lib.rs",
+      "lines": [
+        1,
+        11
+      ],
+      "note": "no crate-level doc comment or code comments"
+    }
+  ],
+  "attributionYaml": "module: lsp_context\ntarget: rust\nentries:\n  - promptLines:\n      - 20\n      - 22\n    file: lsp_context/src/lib.rs\n    lines:\n      - 10\n      - 10\n    note: imports Location from tower-lsp-server ls_types\n  - promptLines:\n      - 29\n      - 34\n    file: lsp_context/src/lib.rs\n    lines:\n      - 4\n      - 9\n    note: pulls sibling crate types and helpers\n  - promptLines:\n      - 41\n      - 44\n    file: lsp_context/src/lib.rs\n    lines:\n      - 15\n      - 21\n    note: GeneratedContext struct with rel_full/info/map/sources\n  - promptLines:\n      - 45\n      - 46\n    file: lsp_context/src/lib.rs\n    lines:\n      - 24\n      - 28\n    note: BodyContext struct with module and body_line\n  - promptLines:\n      - 47\n      - 50\n    file: lsp_context/src/lib.rs\n    lines:\n      - 32\n      - 36\n    note: Mechanical struct with blamed and prompt_diff_by_gen\n  - promptLines:\n      - 54\n      - 54\n    file: lsp_context/src/lib.rs\n    lines:\n      - 39\n      - 39\n    note: rel_to signature\n  - promptLines:\n      - 55\n      - 56\n    file: lsp_context/src/lib.rs\n    lines:\n      - 40\n      - 41\n    note: strips root prefix, falls back to path unchanged\n  - promptLines:\n      - 56\n      - 58\n    file: lsp_context/src/lib.rs\n    lines:\n      - 42\n      - 43\n    note: lossy render, separator replaced by slash\n  - promptLines:\n      - 54\n      - 58\n    file: lsp_context/src/lib.rs\n    lines:\n      - 145\n      - 156\n    note: tests for prefix strip and outside-root fallback\n  - promptLines:\n      - 62\n      - 63\n    file: lsp_context/src/lib.rs\n    lines:\n      - 48\n      - 48\n    note: resolve_body_context signature\n  - promptLines:\n      - 64\n      - 65\n    file: lsp_context/src/lib.rs\n    lines:\n      - 49\n      - 49\n    note: parses frontmatter, None on parse failure\n  - promptLines:\n      - 66\n      - 68\n    file: lsp_context/src/lib.rs\n    lines:\n      - 50\n      - 51\n    note: body model, widened i64 doc-line lookup, None when absent\n  - promptLines:\n      - 68\n      - 70\n    file: lsp_context/src/lib.rs\n    lines:\n      - 52\n      - 55\n    note: returns BodyContext with module and body line as u32\n  - promptLines:\n      - 62\n      - 70\n    file: lsp_context/src/lib.rs\n    lines:\n      - 158\n      - 178\n    note: tests for module/body line, above body, invalid frontmatter\n  - promptLines:\n      - 74\n      - 75\n    file: lsp_context/src/lib.rs\n    lines:\n      - 59\n      - 59\n    note: prompt_location_from_text signature\n  - promptLines:\n      - 76\n      - 78\n    file: lsp_context/src/lib.rs\n    lines:\n      - 60\n      - 62\n    note: body model, prompt-line resolver, split text into lines\n  - promptLines:\n      - 79\n      - 81\n    file: lsp_context/src/lib.rs\n    lines:\n      - 63\n      - 63\n    note: end char as UTF-16 length of end line, 0 past end\n  - promptLines:\n      - 81\n      - 85\n    file: lsp_context/src/lib.rs\n    lines:\n      - 64\n      - 67\n    note: Location with URI from path helper and built range\n  - promptLines:\n      - 76\n      - 85\n    file: lsp_context/src/lib.rs\n    lines:\n      - 180\n      - 211\n    note: tests for matched span and past-end zero character\n  - promptLines:\n      - 89\n      - 90\n    file: lsp_context/src/lib.rs\n    lines:\n      - 71\n      - 71\n    note: mechanical_label signature\n  - promptLines:\n      - 91\n      - 92\n    file: lsp_context/src/lib.rs\n    lines:\n      - 72\n      - 72\n    note: finds blame entry by one-based line, None when no match\n  - promptLines:\n      - 92\n      - 93\n    file: lsp_context/src/lib.rs\n    lines:\n      - 73\n      - 77\n    note: prompt diff lookup by gen, missing treated as empty\n  - promptLines:\n      - 93\n      - 94\n    file: lsp_context/src/lib.rs\n    lines:\n      - 78\n      - 78\n    note: first prompt-diff line via blame helper\n  - promptLines:\n      - 94\n      - 98\n    file: lsp_context/src/lib.rs\n    lines:\n      - 79\n      - 83\n    note: checked ten-byte timestamp prefix with whole fallback\n  - promptLines:\n      - 98\n      - 101\n    file: lsp_context/src/lib.rs\n    lines:\n      - 84\n      - 88\n    note: initial generation vs prompt edit description\n  - promptLines:\n      - 101\n      - 105\n    file: lsp_context/src/lib.rs\n    lines:\n      - 89\n      - 92\n    note: formats label with middle-dot separators\n  - promptLines:\n      - 103\n      - 105\n    file: lsp_context/src/lib.rs\n    lines:\n      - 213\n      - 223\n    note: test of exact gen 3 initial-generation label\n  - promptLines:\n      - 99\n      - 101\n    file: lsp_context/src/lib.rs\n    lines:\n      - 225\n      - 240\n    note: test of prompt-edit label from first diff line\n  - promptLines:\n      - 95\n      - 98\n    file: lsp_context/src/lib.rs\n    lines:\n      - 242\n      - 264\n    note: tests short timestamp and non-boundary ten-byte split\n  - promptLines:\n      - 90\n      - 92\n    file: lsp_context/src/lib.rs\n    lines:\n      - 266\n      - 273\n    note: test None for unblamed line\n  - promptLines:\n      - 109\n      - 109\n    file: lsp_context/src/lib.rs\n    lines:\n      - 96\n      - 96\n    note: fence_lang signature\n  - promptLines:\n      - 110\n      - 110\n    file: lsp_context/src/lib.rs\n    lines:\n      - 97\n      - 100\n    note: extracts extension, lowercased case-insensitive match\n  - promptLines:\n      - 110\n      - 112\n    file: lsp_context/src/lib.rs\n    lines:\n      - 101\n      - 107\n    note: extension to fence language mapping with text fallback\n  - promptLines:\n      - 110\n      - 112\n    file: lsp_context/src/lib.rs\n    lines:\n      - 275\n      - 289\n    note: tests known extensions and text fallback\n  - promptLines:\n      - 116\n      - 116\n    file: lsp_context/src/lib.rs\n    lines:\n      - 119\n      - 119\n    note: ordered_files generic signature\n  - promptLines:\n      - 117\n      - 118\n    file: lsp_context/src/lib.rs\n    lines:\n      - 120\n      - 123\n    note: stable partition, impls before tests\n  - promptLines:\n      - 119\n      - 122\n    file: lsp_context/src/lib.rs\n    lines:\n      - 110\n      - 116\n    note: \"test-path predicate: lowercased .test. with alphabetic suffix\"\n  - promptLines:\n      - 117\n      - 122\n    file: lsp_context/src/lib.rs\n    lines:\n      - 291\n      - 307\n    note: tests stable ordering and non-alphabetic suffix handling\n  - promptLines:\n      - 128\n      - 129\n    file: lsp_context/src/lib.rs\n    lines:\n      - 12\n      - 14\n    note: doc-comment only on public item\n  - promptLines:\n      - 130\n      - 134\n    file: lsp_context/src/lib.rs\n    lines:\n      - 1\n      - 11\n    note: no crate-level doc comment or code comments\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        135
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — agent reports existing lsp_context crate already satisfies whole prompt body.",
+      "reasoning": "The prompt diff was empty and the agent found the module already implements all three structs, all six public functions, the comment ban, and the declared dependencies. It verified with `cargo test` from the workspace root (124 test targets ok, lsp_context 16/16) and made no edits. Nothing in the prompt could not be acted upon; the source was simply already in the compiled state."
+    },
+    {
+      "promptLines": [
+        101,
+        105
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`MIDDLEDOT` is a literal placeholder token inside a format string that is otherwise \"exact\".",
+      "reasoning": "Line 101 demands the label be returned \"exactly\" as `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`, but MIDDLEDOT is not a field like {gen}/{date}/{edit} — it is an unquoted all-caps word that must be substituted per line 102-103 with space + U+00B7 + space. A reader taking \"exactly\" at face value would emit the literal string MIDDLEDOT. The worked example on lines 104-105 disambiguates, but the placeholder convention itself is inconsistent with the braced fields around it.",
+      "suggestion": "Return exactly `caused by gen #{gen} · {date} · {edit}` (the separator is space, U+00B7 MIDDLE DOT, space), where `{gen}` is the entry's gen number."
+    },
+    {
+      "promptLines": [
+        94,
+        98
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Date rule is stated twice — as a boundary condition and as a checked-prefix recipe — without saying which governs.",
+      "reasoning": "Lines 94-96 describe the date as \"the first ten bytes ... when byte offset ten falls on a valid character boundary, otherwise the entire timestamp\", then lines 96-98 restate it as \"take a checked byte-prefix of length ten and fall back to the whole timestamp\". These agree for a Rust `get(..10)`, but the duplication plus the extra justification clause (\"so this never panics, whatever bytes the timestamp holds\") reads like leftover editing rather than a single requirement. A timestamp shorter than ten bytes is also unaddressed by the first phrasing — `get(..10)` returns None there, so the whole timestamp is used, which the second phrasing covers only by accident.",
+      "suggestion": "The date is the timestamp's first ten bytes via a checked byte-prefix (`get(..10)`), falling back to the whole timestamp when that prefix is absent — i.e. when the timestamp is shorter than ten bytes or offset ten is not a character boundary."
+    },
+    {
+      "promptLines": [
+        128,
+        129
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"where the workspace convention earns a note\" gives no test for when a doc-comment is warranted.",
+      "reasoning": "The sentence permits `///` doc-comments on public items only \"where the workspace convention earns a note\", but names no convention and no criterion for earning one. Combined with the absolute bans that follow, it is unclear whether doc-comments are expected on every public item, on some, or on none. Since no changes were made, the existing crate's doc-comment density was accepted as-is.",
+      "suggestion": "Documentation appears only as `///` doc-comments on public items. Put a `///` on every public item (or: on no item — pick one) and nowhere else."
+    },
+    {
+      "promptLines": [
+        17,
+        18
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Verification gate passed: `cargo test` green at workspace root.",
+      "reasoning": "The prompt requires `cargo test` to pass from the workspace root before finishing. The agent ran it and reported 124 test targets ok with 0 failures, plus 16/16 in lsp_context specifically. The gate was satisfied against unmodified source."
+    },
+    {
+      "promptLines": [
+        119,
+        122
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Test-file rule makes `foo.test.` (trailing empty) and `a.test.ts.bak` implementation files.",
+      "reasoning": "The rule keys off the portion after the LAST `.test.` being non-empty and all-ASCII-alphabetic. Worth surfacing that this classifies `x.test.ts.bak` as implementation (post-segment `ts.bak` contains a dot, not alphabetic) and `x.test.` as implementation (empty). The prompt states these outcomes explicitly for the empty and digit cases, so they appear intentional, but the dot case is only implied."
+    },
+    {
+      "promptLines": [
+        20,
+        23
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Assumed `tower-lsp-server` 0.23 + `proposed` and the sibling crates are already wired in Cargo.toml.",
+      "reasoning": "The prompt permits exactly one external dependency, at a pinned version with a specific feature, and forbids any other. With no changes made, the existing `lsp_context/Cargo.toml` was taken to already declare that dependency and feature and nothing extra beyond the declared siblings; the agent asserted deps match but did not enumerate them line by line in its report."
+    }
+  ],
+  "maplContent": "module: lsp_context\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 135\n    kind: no-op\n    message: No changes — agent reports existing lsp_context crate already satisfies whole prompt body.\n    reasoning: The prompt diff was empty and the agent found the module already implements all three structs, all six public functions, the comment ban, and the declared dependencies. It verified with `cargo test` from the workspace root (124 test targets ok, lsp_context 16/16) and made no edits. Nothing in the prompt could not be acted upon; the source was simply already in the compiled state.\n  - promptLines:\n      - 101\n      - 105\n    kind: ambiguity\n    message: '`MIDDLEDOT` is a literal placeholder token inside a format string that is otherwise \"exact\".'\n    reasoning: 'Line 101 demands the label be returned \"exactly\" as `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`, but MIDDLEDOT is not a field like {gen}/{date}/{edit} — it is an unquoted all-caps word that must be substituted per line 102-103 with space + U+00B7 + space. A reader taking \"exactly\" at face value would emit the literal string MIDDLEDOT. The worked example on lines 104-105 disambiguates, but the placeholder convention itself is inconsistent with the braced fields around it.'\n    suggestion: \"Return exactly `caused by gen #{gen} · {date} · {edit}` (the separator is space, U+00B7 MIDDLE DOT, space), where `{gen}` is the entry's gen number.\"\n  - promptLines:\n      - 94\n      - 98\n    kind: ambiguity\n    message: Date rule is stated twice — as a boundary condition and as a checked-prefix recipe — without saying which governs.\n    reasoning: Lines 94-96 describe the date as \"the first ten bytes ... when byte offset ten falls on a valid character boundary, otherwise the entire timestamp\", then lines 96-98 restate it as \"take a checked byte-prefix of length ten and fall back to the whole timestamp\". These agree for a Rust `get(..10)`, but the duplication plus the extra justification clause (\"so this never panics, whatever bytes the timestamp holds\") reads like leftover editing rather than a single requirement. A timestamp shorter than ten bytes is also unaddressed by the first phrasing — `get(..10)` returns None there, so the whole timestamp is used, which the second phrasing covers only by accident.\n    suggestion: The date is the timestamp's first ten bytes via a checked byte-prefix (`get(..10)`), falling back to the whole timestamp when that prefix is absent — i.e. when the timestamp is shorter than ten bytes or offset ten is not a character boundary.\n  - promptLines:\n      - 128\n      - 129\n    kind: ambiguity\n    message: '\"where the workspace convention earns a note\" gives no test for when a doc-comment is warranted.'\n    reasoning: The sentence permits `///` doc-comments on public items only \"where the workspace convention earns a note\", but names no convention and no criterion for earning one. Combined with the absolute bans that follow, it is unclear whether doc-comments are expected on every public item, on some, or on none. Since no changes were made, the existing crate's doc-comment density was accepted as-is.\n    suggestion: \"Documentation appears only as `///` doc-comments on public items. Put a `///` on every public item (or: on no item — pick one) and nowhere else.\"\n  - promptLines:\n      - 17\n      - 18\n    kind: note\n    message: \"Verification gate passed: `cargo test` green at workspace root.\"\n    reasoning: The prompt requires `cargo test` to pass from the workspace root before finishing. The agent ran it and reported 124 test targets ok with 0 failures, plus 16/16 in lsp_context specifically. The gate was satisfied against unmodified source.\n  - promptLines:\n      - 119\n      - 122\n    kind: note\n    message: Test-file rule makes `foo.test.` (trailing empty) and `a.test.ts.bak` implementation files.\n    reasoning: The rule keys off the portion after the LAST `.test.` being non-empty and all-ASCII-alphabetic. Worth surfacing that this classifies `x.test.ts.bak` as implementation (post-segment `ts.bak` contains a dot, not alphabetic) and `x.test.` as implementation (empty). The prompt states these outcomes explicitly for the empty and digit cases, so they appear intentional, but the dot case is only implied.\n  - promptLines:\n      - 20\n      - 23\n    kind: assumption\n    message: Assumed `tower-lsp-server` 0.23 + `proposed` and the sibling crates are already wired in Cargo.toml.\n    reasoning: The prompt permits exactly one external dependency, at a pinned version with a specific feature, and forbids any other. With no changes made, the existing `lsp_context/Cargo.toml` was taken to already declare that dependency and feature and nothing extra beyond the declared siblings; the agent asserted deps match but did not enumerate them line by line in its report.\n",
+  "maplFile": "lsp_context.mapl",
+  "journal": [
+    {
+      "gen": 138,
+      "timestamp": "2026-07-25T03:00:24.616Z",
+      "mode": "full",
+      "promptHash": "623e96279abb626df1bb838ccf325a4571dc1f474adef3bccd23434c5b8e2cfe",
+      "files": [
+        {
+          "path": "lsp_context/Cargo.toml",
+          "journalPath": ".napl/src/rust/lsp_context/Cargo.toml",
+          "patch": "@@ -0,0 +1,16 @@\n+[package]\n+name = \"lsp_context\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+blame = { path = \"../blame\" }\n+body_lines = { path = \"../body_lines\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+reverse = { path = \"../reverse\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n+\n+[dev-dependencies]\n+schemas_line_range = { path = \"../schemas_line_range\" }"
+        },
+        {
+          "path": "lsp_context/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_context/src/lib.rs",
+          "patch": "@@ -0,0 +1,296 @@\n+use std::collections::HashMap;\n+use std::path::{Path, MAIN_SEPARATOR};\n+\n+use blame::{first_prompt_diff_line, BlameLine};\n+use body_lines::{body_line_for_doc_line, prompt_body_lines};\n+use lsp_convert::{range, split_lines, uri_for_path, utf16_len};\n+use reverse::{match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch};\n+use schemas_frontmatter::parse_frontmatter;\n+use schemas_map::NaplMap;\n+use tower_lsp_server::ls_types::Location;\n+\n+/// A generated file resolved against its workspace: its relative path, its\n+/// target decomposition, the project map, and the attribution sources that\n+/// cover it.\n+#[derive(Debug, Clone)]\n+pub struct GeneratedContext {\n+    pub rel_full: String,\n+    pub info: GeneratedPathInfo,\n+    pub map: NaplMap,\n+    pub sources: Vec<AttributionSource>,\n+}\n+\n+/// The prompt line a document position sits on.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub struct BodyContext {\n+    pub module: String,\n+    pub body_line: u32,\n+}\n+\n+/// The blame of a generated file together with the prompt diff of each\n+/// generation that touched it.\n+#[derive(Debug, Clone)]\n+pub struct Mechanical {\n+    pub blamed: Vec<BlameLine>,\n+    pub prompt_diff_by_gen: HashMap<i64, String>,\n+}\n+\n+/// The path of `path` relative to `root`, in POSIX form.\n+pub fn rel_to(root: &Path, path: &Path) -> String {\n+    path.strip_prefix(root)\n+        .unwrap_or(path)\n+        .to_string_lossy()\n+        .replace(MAIN_SEPARATOR, \"/\")\n+}\n+\n+/// The prompt module and body-relative line at the zero-based document line\n+/// `line`, or `None` outside a valid body.\n+pub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {\n+    let parsed = parse_frontmatter(text).ok()?;\n+    let body = prompt_body_lines(text);\n+    let body_line = body_line_for_doc_line(&body, line as i64)?;\n+    Some(BodyContext {\n+        module: parsed.frontmatter.module,\n+        body_line: body_line as u32,\n+    })\n+}\n+\n+/// The prompt-file location a reverse match points to.\n+pub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {\n+    let body = prompt_body_lines(text);\n+    let (start_doc_line, end_doc_line) = match_prompt_lines(&body, m.prompt_lines);\n+    let lines = split_lines(text);\n+    let end_char = lines.get(end_doc_line).map(|line| utf16_len(line)).unwrap_or(0);\n+    Some(Location {\n+        uri: uri_for_path(abs)?,\n+        range: range(start_doc_line, 0, end_doc_line, end_char),\n+    })\n+}\n+\n+/// The \"caused by gen\" label for the one-based generated line `line1`.\n+pub fn mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String> {\n+    let entry = mechanical.blamed.iter().find(|blamed| blamed.line == line1)?;\n+    let prompt_diff = mechanical\n+        .prompt_diff_by_gen\n+        .get(&entry.gen)\n+        .map(String::as_str)\n+        .unwrap_or(\"\");\n+    let first_line = first_prompt_diff_line(prompt_diff);\n+    let date = if entry.timestamp.len() < 10 {\n+        entry.timestamp.clone()\n+    } else {\n+        entry.timestamp[..10].to_string()\n+    };\n+    let edit = if first_line.is_empty() {\n+        \"initial generation\".to_string()\n+    } else {\n+        format!(\"prompt edit: {first_line}\")\n+    };\n+    Some(format!(\n+        \"caused by gen #{} \\u{00B7} {date} \\u{00B7} {edit}\",\n+        entry.gen\n+    ))\n+}\n+\n+/// The Markdown fence language for a file's extension.\n+pub fn fence_lang(file_path: &str) -> &'static str {\n+    let ext = file_path\n+        .rsplit_once('.')\n+        .map(|(_, ext)| ext.to_ascii_lowercase())\n+        .unwrap_or_default();\n+    match ext.as_str() {\n+        \"ts\" | \"tsx\" => \"ts\",\n+        \"js\" | \"jsx\" => \"js\",\n+        \"css\" => \"css\",\n+        \"html\" => \"html\",\n+        _ => \"text\",\n+    }\n+}\n+\n+fn is_test_path(path: &str) -> bool {\n+    let lowered = path.to_lowercase();\n+    match lowered.rsplit_once(\".test.\") {\n+        Some((_, rest)) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()),\n+        None => false,\n+    }\n+}\n+\n+/// `files` reordered so implementation files precede test files, stably.\n+pub fn ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T> {\n+    let (impls, tests): (Vec<T>, Vec<T>) = files\n+        .into_iter()\n+        .partition(|file| !is_test_path(path_of(file)));\n+    impls.into_iter().chain(tests).collect()\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_line_range::LineRange;\n+\n+    fn blame_line(line: usize, gen: i64, timestamp: &str) -> BlameLine {\n+        BlameLine {\n+            line,\n+            gen,\n+            timestamp: timestamp.to_string(),\n+            module: \"m\".to_string(),\n+            text: \"code\".to_string(),\n+        }\n+    }\n+\n+    fn prompt_text() -> String {\n+        \"---\\nmodule: demo\\n---\\nfirst body line\\nsecond body line\\n\".to_string()\n+    }\n+\n+    #[test]\n+    fn rel_to_strips_the_root_prefix() {\n+        assert_eq!(\n+            rel_to(Path::new(\"/w\"), Path::new(\"/w/src/lib.rs\")),\n+            \"src/lib.rs\"\n+        );\n+    }\n+\n+    #[test]\n+    fn rel_to_falls_back_to_the_path_when_it_is_outside_the_root() {\n+        assert_eq!(rel_to(Path::new(\"/w\"), Path::new(\"/other/a.ts\")), \"/other/a.ts\");\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_reports_the_module_and_body_line() {\n+        let ctx = resolve_body_context(&prompt_text(), 4).unwrap();\n+        assert_eq!(\n+            ctx,\n+            BodyContext {\n+                module: \"demo\".to_string(),\n+                body_line: 2,\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_rejects_a_position_above_the_body() {\n+        assert_eq!(resolve_body_context(&prompt_text(), 1), None);\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_rejects_invalid_frontmatter() {\n+        assert_eq!(resolve_body_context(\"no frontmatter here\\n\", 0), None);\n+    }\n+\n+    #[test]\n+    fn prompt_location_from_text_spans_the_matched_prompt_lines() {\n+        let m = ReverseMatch {\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: \"demo.napl\".to_string(),\n+            note: String::new(),\n+            prompt_lines: LineRange::new(1, 2),\n+            code_lines: LineRange::new(1, 3),\n+        };\n+        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n+        assert_eq!(loc.range.start.line, 3);\n+        assert_eq!(loc.range.start.character, 0);\n+        assert_eq!(loc.range.end.line, 4);\n+        assert_eq!(loc.range.end.character, \"second body line\".len() as u32);\n+        assert!(loc.uri.as_str().ends_with(\"/w/demo.napl\"));\n+    }\n+\n+    #[test]\n+    fn prompt_location_from_text_uses_a_zero_end_character_past_the_last_line() {\n+        let m = ReverseMatch {\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: \"demo.napl\".to_string(),\n+            note: String::new(),\n+            prompt_lines: LineRange::new(1, 40),\n+            code_lines: LineRange::new(1, 3),\n+        };\n+        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n+        assert_eq!(loc.range.end.line, 42);\n+        assert_eq!(loc.range.end.character, 0);\n+    }\n+\n+    #[test]\n+    fn mechanical_label_reads_as_an_initial_generation_without_a_prompt_diff() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 1).unwrap(),\n+            \"caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_reports_the_first_prompt_diff_line() {\n+        let mut prompt_diff_by_gen = HashMap::new();\n+        prompt_diff_by_gen.insert(\n+            4,\n+            \"--- a\\n+++ b\\n@@ -1 +1 @@\\n-old sentence\\n+new sentence\\n\".to_string(),\n+        );\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(7, 4, \"2026-01-02T03:04:05Z\")],\n+            prompt_diff_by_gen,\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 7).unwrap(),\n+            \"caused by gen #4 \\u{00B7} 2026-01-02 \\u{00B7} prompt edit: new sentence\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_keeps_a_short_timestamp_whole() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(2, 1, \"2026-07\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 2).unwrap(),\n+            \"caused by gen #1 \\u{00B7} 2026-07 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_is_none_for_an_unblamed_line() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(mechanical_label(&mechanical, 9), None);\n+    }\n+\n+    #[test]\n+    fn fence_lang_maps_known_extensions_case_insensitively() {\n+        assert_eq!(fence_lang(\"a/b.ts\"), \"ts\");\n+        assert_eq!(fence_lang(\"a/b.TSX\"), \"ts\");\n+        assert_eq!(fence_lang(\"a/b.js\"), \"js\");\n+        assert_eq!(fence_lang(\"a/b.Jsx\"), \"js\");\n+        assert_eq!(fence_lang(\"a/b.css\"), \"css\");\n+        assert_eq!(fence_lang(\"a/b.HTML\"), \"html\");\n+    }\n+\n+    #[test]\n+    fn fence_lang_falls_back_to_text() {\n+        assert_eq!(fence_lang(\"a/b.rs\"), \"text\");\n+        assert_eq!(fence_lang(\"Makefile\"), \"text\");\n+    }\n+\n+    #[test]\n+    fn ordered_files_puts_implementations_first_and_is_stable() {\n+        let files = vec![\"a.test.ts\", \"b.ts\", \"c.test.tsx\", \"d.ts\"];\n+        assert_eq!(\n+            ordered_files(files, |f| f),\n+            vec![\"b.ts\", \"d.ts\", \"a.test.ts\", \"c.test.tsx\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn ordered_files_treats_non_alphabetic_suffixes_as_implementations() {\n+        let files = vec![\"a.test.\", \"b.test.ts\", \"c.test.t2s\"];\n+        assert_eq!(\n+            ordered_files(files, |f| f),\n+            vec![\"a.test.\", \"c.test.t2s\", \"b.test.ts\"]\n+        );\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 141,
+      "timestamp": "2026-07-25T03:27:14.332Z",
+      "mode": "incremental",
+      "promptHash": "d2ece078e4ea909c55074e2e55edbf08e578fee747584a999c2c220275e3e226",
+      "files": [
+        {
+          "path": "lsp_context/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_context/src/lib.rs",
+          "patch": "@@ -76,11 +76,11 @@\n         .map(String::as_str)\n         .unwrap_or(\"\");\n     let first_line = first_prompt_diff_line(prompt_diff);\n-    let date = if entry.timestamp.len() < 10 {\n-        entry.timestamp.clone()\n-    } else {\n-        entry.timestamp[..10].to_string()\n-    };\n+    let date = entry\n+        .timestamp\n+        .get(..10)\n+        .unwrap_or(entry.timestamp.as_str())\n+        .to_string();\n     let edit = if first_line.is_empty() {\n         \"initial generation\".to_string()\n     } else {\n@@ -252,6 +252,18 @@\n     }\n \n     #[test]\n+    fn mechanical_label_keeps_a_timestamp_whole_when_ten_bytes_splits_a_character() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(2, 1, \"2026-07-2\\u{00E9}5\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 2).unwrap(),\n+            \"caused by gen #1 \\u{00B7} 2026-07-2\\u{00E9}5 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n     fn mechanical_label_is_none_for_an_unblamed_line() {\n         let mechanical = Mechanical {\n             blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],"
+        }
+      ]
+    },
+    {
+      "gen": 203,
+      "timestamp": "2026-07-25T07:48:31.851Z",
+      "mode": "incremental",
+      "promptHash": "d2ece078e4ea909c55074e2e55edbf08e578fee747584a999c2c220275e3e226",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "lsp_context/Cargo.toml",
+      "hash": "915045b41275e9c2ff46fc2e8e890c088f65ecd96d23e2ae696b637f2c198098"
+    },
+    {
+      "path": "lsp_context/src/lib.rs",
+      "hash": "84373a6147050fcbf8744fb7cfb3d4887e2035c96833c604d3d04c4a3f00f960"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → lsp_context",
+    "files": {
+      "lsp_context.napl": "---\nmodule: lsp_context\ndeps: [lsp_convert, blame, body_lines, reverse, schemas_frontmatter, schemas_map]\ntargets: [rust]\ntests: []\n---\n# Pure resolution helpers for the language server\n\nThis module is the **pure** set of resolution helpers the hover, navigation, and\ndiagnostics layers share: workspace-relative paths, prompt-body context at a\ndocument position, the prompt-file location a reverse match points to, file\nordering, the machine (blame) label for a generated line, and the Markdown fence\nlanguage for a file. It is pure: no filesystem access, no process spawning, no\nglobal state. Every input is already-read text or an already-resolved value, and\nthe read paths that own filesystem access assemble these results.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_context/`: `lsp_context/Cargo.toml` (package\nname `lsp_context`) and `lsp_context/src/lib.rs`. Touch nothing outside\n`lsp_context/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Location` type this module produces. Add no other\nexternal dependency beyond the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and text helpers, the\nfrontmatter parse, the prompt-body line model and its doc-line-to-body-line\nlookup, the reverse-match record and its prompt-line resolver, the blame line\nrecord and first-prompt-diff-line helper, the map type, and the reverse\nattribution-source and generated-path records the signatures below name are all\nprovided by declared siblings; take each from its owning crate.\n\n## The shared value types\n\nExpose these three public structs whose fields are all public and carry sibling\ntypes by their real names:\n\n- `GeneratedContext` describes a generated file resolved against its workspace and\n  holds: `rel_full: String` (the file's workspace-relative path), `info` (the\n  reverse crate's generated-path info), `map` (the map type from the map sibling),\n  and `sources` (a `Vec` of the reverse crate's attribution-source records).\n- `BodyContext` describes the prompt line at a document position and holds:\n  `module: String` and `body_line: u32`.\n- `Mechanical` holds the blame result and prompt-diff-by-gen table for a generated\n  file: `blamed` (a `Vec` of the blame crate's blame-line records) and\n  `prompt_diff_by_gen` (a `std::collections::HashMap` from `i64` gen number to the\n  `String` prompt diff for that gen).\n\n## The relative path\n\nExpose `rel_to(root: &Path, path: &Path) -> String`: the path of `path` relative\nto `root`, in POSIX form. Strip the `root` prefix from `path`, falling back to\n`path` unchanged when it is not under `root`, then render it lossily to a string\nand replace the platform's main path separator with a forward slash so the result\nalways uses `/`.\n\n## The body context\n\nExpose `resolve_body_context(text: &str, line: u32) -> Option<BodyContext>`: the\nprompt module and body-relative line at the zero-based document line `line`, or\n`None` when the frontmatter is invalid or the position is outside the body. Parse\nthe frontmatter of `text` and take the module from the successful parse (any parse\nfailure yields `None`). Build the prompt body model from `text` and look up the\nbody line for the document line (widening `line` to the lookup's signed type);\nwhen that lookup yields nothing, return `None`. Otherwise return a `BodyContext`\nwhose `module` is the parsed module and whose `body_line` is that body line as a\n`u32`.\n\n## The prompt-file location\n\nExpose `prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location>`,\nwhere `ReverseMatch` is the reverse crate's match record. `abs` is used only to\nbuild the URI. Build the prompt body model from `text`, resolve the match's prompt\nline range against it through the reverse crate's prompt-line resolver into a\nzero-based start document line and end document line, and split `text` into lines.\nThe end character is the UTF-16 length (via the conversion sibling's length\nhelper) of the line at the end document line, or `0` when that index is past the\nend. Return a `Location` whose URI is built from `abs` through the conversion\nsibling's path-to-URI helper (returning `None` when the path cannot be encoded)\nand whose range (built through the conversion sibling's range helper) runs from\nthe start document line at character zero to the end document line at that end\ncharacter.\n\n## The mechanical label\n\nExpose `mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String>`:\nthe \"caused by gen\" label for the one-based generated line `line1`, or `None` when\nthat line has no blame. Find the blame entry whose line equals `line1`; when none\nmatches, return `None`. Look up the prompt diff for that entry's gen number in the\ntable, treating a missing entry as an empty diff, and take its first prompt-diff\nline through the blame sibling's helper. The date is the first ten bytes of the\nentry's timestamp when byte offset ten falls on a valid character boundary, and\notherwise the entire timestamp unchanged: take a checked byte-prefix of length ten\nand fall back to the whole timestamp when that prefix is not a valid boundary, so\nthis never panics, whatever bytes the timestamp holds. When the first prompt-diff\nline is empty the edit description is\nexactly `initial generation`; otherwise it is `prompt edit: ` followed by that\nfirst line. Return exactly `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`,\nwhere `{gen}` is the entry's gen number, and each `MIDDLEDOT` is a space, the\nsingle middle-dot character `\\u{00B7}`, and a space. For gen 3, date\n`2026-07-25`, and no prompt edit, the label reads exactly\n`caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation`.\n\n## The fence language\n\nExpose `fence_lang(file_path: &str) -> &'static str`: the Markdown fence language\nfor a file's extension, matched case-insensitively. The extension `ts` or `tsx`\ngives `ts`; `js` or `jsx` gives `js`; `css` gives `css`; `html` gives `html`;\nanything else, including a file with no extension, gives `text`.\n\n## The file ordering\n\nExpose `ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T>`:\nreorder `files` so implementation files come before test files, preserving the\noriginal relative order within each group (a stable partition). A path is a test\nfile exactly when, lowercased, it contains `.test.` and the portion after the last\noccurrence of `.test.` is non-empty and consists only of ASCII alphabetic\ncharacters; every other path, including one whose post-`.test.` portion is empty\nor contains a digit, is an implementation file.\n\n## Public surface and comments\n\nThe three structs, `rel_to`, `resolve_body_context`, `prompt_location_from_text`,\n`mechanical_label`, `fence_lang`, and `ordered_files` are the public surface.\nDocumentation appears only as a `///` doc-comment on a public item; where the\nworkspace convention earns a note, that is the only form it takes. The generated\nRust carries no crate-level or module-level `//!` doc-comment anywhere, and zero\nordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → lsp_context"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_context/Cargo.toml",
+        "patch": "@@ -0,0 +1,16 @@\n+[package]\n+name = \"lsp_context\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+blame = { path = \"../blame\" }\n+body_lines = { path = \"../body_lines\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+reverse = { path = \"../reverse\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n+\n+[dev-dependencies]\n+schemas_line_range = { path = \"../schemas_line_range\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_context/Cargo.toml",
+        "content": "[package]\nname = \"lsp_context\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nblame = { path = \"../blame\" }\nbody_lines = { path = \"../body_lines\" }\nlsp_convert = { path = \"../lsp_convert\" }\nreverse = { path = \"../reverse\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n\n[dev-dependencies]\nschemas_line_range = { path = \"../schemas_line_range\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_context/src/lib.rs",
+        "patch": "@@ -0,0 +1,296 @@\n+use std::collections::HashMap;\n+use std::path::{Path, MAIN_SEPARATOR};\n+\n+use blame::{first_prompt_diff_line, BlameLine};\n+use body_lines::{body_line_for_doc_line, prompt_body_lines};\n+use lsp_convert::{range, split_lines, uri_for_path, utf16_len};\n+use reverse::{match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch};\n+use schemas_frontmatter::parse_frontmatter;\n+use schemas_map::NaplMap;\n+use tower_lsp_server::ls_types::Location;\n+\n+/// A generated file resolved against its workspace: its relative path, its\n+/// target decomposition, the project map, and the attribution sources that\n+/// cover it.\n+#[derive(Debug, Clone)]\n+pub struct GeneratedContext {\n+    pub rel_full: String,\n+    pub info: GeneratedPathInfo,\n+    pub map: NaplMap,\n+    pub sources: Vec<AttributionSource>,\n+}\n+\n+/// The prompt line a document position sits on.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub struct BodyContext {\n+    pub module: String,\n+    pub body_line: u32,\n+}\n+\n+/// The blame of a generated file together with the prompt diff of each\n+/// generation that touched it.\n+#[derive(Debug, Clone)]\n+pub struct Mechanical {\n+    pub blamed: Vec<BlameLine>,\n+    pub prompt_diff_by_gen: HashMap<i64, String>,\n+}\n+\n+/// The path of `path` relative to `root`, in POSIX form.\n+pub fn rel_to(root: &Path, path: &Path) -> String {\n+    path.strip_prefix(root)\n+        .unwrap_or(path)\n+        .to_string_lossy()\n+        .replace(MAIN_SEPARATOR, \"/\")\n+}\n+\n+/// The prompt module and body-relative line at the zero-based document line\n+/// `line`, or `None` outside a valid body.\n+pub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {\n+    let parsed = parse_frontmatter(text).ok()?;\n+    let body = prompt_body_lines(text);\n+    let body_line = body_line_for_doc_line(&body, line as i64)?;\n+    Some(BodyContext {\n+        module: parsed.frontmatter.module,\n+        body_line: body_line as u32,\n+    })\n+}\n+\n+/// The prompt-file location a reverse match points to.\n+pub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {\n+    let body = prompt_body_lines(text);\n+    let (start_doc_line, end_doc_line) = match_prompt_lines(&body, m.prompt_lines);\n+    let lines = split_lines(text);\n+    let end_char = lines.get(end_doc_line).map(|line| utf16_len(line)).unwrap_or(0);\n+    Some(Location {\n+        uri: uri_for_path(abs)?,\n+        range: range(start_doc_line, 0, end_doc_line, end_char),\n+    })\n+}\n+\n+/// The \"caused by gen\" label for the one-based generated line `line1`.\n+pub fn mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String> {\n+    let entry = mechanical.blamed.iter().find(|blamed| blamed.line == line1)?;\n+    let prompt_diff = mechanical\n+        .prompt_diff_by_gen\n+        .get(&entry.gen)\n+        .map(String::as_str)\n+        .unwrap_or(\"\");\n+    let first_line = first_prompt_diff_line(prompt_diff);\n+    let date = if entry.timestamp.len() < 10 {\n+        entry.timestamp.clone()\n+    } else {\n+        entry.timestamp[..10].to_string()\n+    };\n+    let edit = if first_line.is_empty() {\n+        \"initial generation\".to_string()\n+    } else {\n+        format!(\"prompt edit: {first_line}\")\n+    };\n+    Some(format!(\n+        \"caused by gen #{} \\u{00B7} {date} \\u{00B7} {edit}\",\n+        entry.gen\n+    ))\n+}\n+\n+/// The Markdown fence language for a file's extension.\n+pub fn fence_lang(file_path: &str) -> &'static str {\n+    let ext = file_path\n+        .rsplit_once('.')\n+        .map(|(_, ext)| ext.to_ascii_lowercase())\n+        .unwrap_or_default();\n+    match ext.as_str() {\n+        \"ts\" | \"tsx\" => \"ts\",\n+        \"js\" | \"jsx\" => \"js\",\n+        \"css\" => \"css\",\n+        \"html\" => \"html\",\n+        _ => \"text\",\n+    }\n+}\n+\n+fn is_test_path(path: &str) -> bool {\n+    let lowered = path.to_lowercase();\n+    match lowered.rsplit_once(\".test.\") {\n+        Some((_, rest)) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()),\n+        None => false,\n+    }\n+}\n+\n+/// `files` reordered so implementation files precede test files, stably.\n+pub fn ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T> {\n+    let (impls, tests): (Vec<T>, Vec<T>) = files\n+        .into_iter()\n+        .partition(|file| !is_test_path(path_of(file)));\n+    impls.into_iter().chain(tests).collect()\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_line_range::LineRange;\n+\n+    fn blame_line(line: usize, gen: i64, timestamp: &str) -> BlameLine {\n+        BlameLine {\n+            line,\n+            gen,\n+            timestamp: timestamp.to_string(),\n+            module: \"m\".to_string(),\n+            text: \"code\".to_string(),\n+        }\n+    }\n+\n+    fn prompt_text() -> String {\n+        \"---\\nmodule: demo\\n---\\nfirst body line\\nsecond body line\\n\".to_string()\n+    }\n+\n+    #[test]\n+    fn rel_to_strips_the_root_prefix() {\n+        assert_eq!(\n+            rel_to(Path::new(\"/w\"), Path::new(\"/w/src/lib.rs\")),\n+            \"src/lib.rs\"\n+        );\n+    }\n+\n+    #[test]\n+    fn rel_to_falls_back_to_the_path_when_it_is_outside_the_root() {\n+        assert_eq!(rel_to(Path::new(\"/w\"), Path::new(\"/other/a.ts\")), \"/other/a.ts\");\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_reports_the_module_and_body_line() {\n+        let ctx = resolve_body_context(&prompt_text(), 4).unwrap();\n+        assert_eq!(\n+            ctx,\n+            BodyContext {\n+                module: \"demo\".to_string(),\n+                body_line: 2,\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_rejects_a_position_above_the_body() {\n+        assert_eq!(resolve_body_context(&prompt_text(), 1), None);\n+    }\n+\n+    #[test]\n+    fn resolve_body_context_rejects_invalid_frontmatter() {\n+        assert_eq!(resolve_body_context(\"no frontmatter here\\n\", 0), None);\n+    }\n+\n+    #[test]\n+    fn prompt_location_from_text_spans_the_matched_prompt_lines() {\n+        let m = ReverseMatch {\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: \"demo.napl\".to_string(),\n+            note: String::new(),\n+            prompt_lines: LineRange::new(1, 2),\n+            code_lines: LineRange::new(1, 3),\n+        };\n+        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n+        assert_eq!(loc.range.start.line, 3);\n+        assert_eq!(loc.range.start.character, 0);\n+        assert_eq!(loc.range.end.line, 4);\n+        assert_eq!(loc.range.end.character, \"second body line\".len() as u32);\n+        assert!(loc.uri.as_str().ends_with(\"/w/demo.napl\"));\n+    }\n+\n+    #[test]\n+    fn prompt_location_from_text_uses_a_zero_end_character_past_the_last_line() {\n+        let m = ReverseMatch {\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: \"demo.napl\".to_string(),\n+            note: String::new(),\n+            prompt_lines: LineRange::new(1, 40),\n+            code_lines: LineRange::new(1, 3),\n+        };\n+        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n+        assert_eq!(loc.range.end.line, 42);\n+        assert_eq!(loc.range.end.character, 0);\n+    }\n+\n+    #[test]\n+    fn mechanical_label_reads_as_an_initial_generation_without_a_prompt_diff() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 1).unwrap(),\n+            \"caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_reports_the_first_prompt_diff_line() {\n+        let mut prompt_diff_by_gen = HashMap::new();\n+        prompt_diff_by_gen.insert(\n+            4,\n+            \"--- a\\n+++ b\\n@@ -1 +1 @@\\n-old sentence\\n+new sentence\\n\".to_string(),\n+        );\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(7, 4, \"2026-01-02T03:04:05Z\")],\n+            prompt_diff_by_gen,\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 7).unwrap(),\n+            \"caused by gen #4 \\u{00B7} 2026-01-02 \\u{00B7} prompt edit: new sentence\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_keeps_a_short_timestamp_whole() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(2, 1, \"2026-07\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 2).unwrap(),\n+            \"caused by gen #1 \\u{00B7} 2026-07 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n+    fn mechanical_label_is_none_for_an_unblamed_line() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(mechanical_label(&mechanical, 9), None);\n+    }\n+\n+    #[test]\n+    fn fence_lang_maps_known_extensions_case_insensitively() {\n+        assert_eq!(fence_lang(\"a/b.ts\"), \"ts\");\n+        assert_eq!(fence_lang(\"a/b.TSX\"), \"ts\");\n+        assert_eq!(fence_lang(\"a/b.js\"), \"js\");\n+        assert_eq!(fence_lang(\"a/b.Jsx\"), \"js\");\n+        assert_eq!(fence_lang(\"a/b.css\"), \"css\");\n+        assert_eq!(fence_lang(\"a/b.HTML\"), \"html\");\n+    }\n+\n+    #[test]\n+    fn fence_lang_falls_back_to_text() {\n+        assert_eq!(fence_lang(\"a/b.rs\"), \"text\");\n+        assert_eq!(fence_lang(\"Makefile\"), \"text\");\n+    }\n+\n+    #[test]\n+    fn ordered_files_puts_implementations_first_and_is_stable() {\n+        let files = vec![\"a.test.ts\", \"b.ts\", \"c.test.tsx\", \"d.ts\"];\n+        assert_eq!(\n+            ordered_files(files, |f| f),\n+            vec![\"b.ts\", \"d.ts\", \"a.test.ts\", \"c.test.tsx\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn ordered_files_treats_non_alphabetic_suffixes_as_implementations() {\n+        let files = vec![\"a.test.\", \"b.test.ts\", \"c.test.t2s\"];\n+        assert_eq!(\n+            ordered_files(files, |f| f),\n+            vec![\"a.test.\", \"c.test.t2s\", \"b.test.ts\"]\n+        );\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_context/src/lib.rs",
+        "content": "use std::collections::HashMap;\nuse std::path::{Path, MAIN_SEPARATOR};\n\nuse blame::{first_prompt_diff_line, BlameLine};\nuse body_lines::{body_line_for_doc_line, prompt_body_lines};\nuse lsp_convert::{range, split_lines, uri_for_path, utf16_len};\nuse reverse::{match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch};\nuse schemas_frontmatter::parse_frontmatter;\nuse schemas_map::NaplMap;\nuse tower_lsp_server::ls_types::Location;\n\n/// A generated file resolved against its workspace: its relative path, its\n/// target decomposition, the project map, and the attribution sources that\n/// cover it.\n#[derive(Debug, Clone)]\npub struct GeneratedContext {\n    pub rel_full: String,\n    pub info: GeneratedPathInfo,\n    pub map: NaplMap,\n    pub sources: Vec<AttributionSource>,\n}\n\n/// The prompt line a document position sits on.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct BodyContext {\n    pub module: String,\n    pub body_line: u32,\n}\n\n/// The blame of a generated file together with the prompt diff of each\n/// generation that touched it.\n#[derive(Debug, Clone)]\npub struct Mechanical {\n    pub blamed: Vec<BlameLine>,\n    pub prompt_diff_by_gen: HashMap<i64, String>,\n}\n\n/// The path of `path` relative to `root`, in POSIX form.\npub fn rel_to(root: &Path, path: &Path) -> String {\n    path.strip_prefix(root)\n        .unwrap_or(path)\n        .to_string_lossy()\n        .replace(MAIN_SEPARATOR, \"/\")\n}\n\n/// The prompt module and body-relative line at the zero-based document line\n/// `line`, or `None` outside a valid body.\npub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {\n    let parsed = parse_frontmatter(text).ok()?;\n    let body = prompt_body_lines(text);\n    let body_line = body_line_for_doc_line(&body, line as i64)?;\n    Some(BodyContext {\n        module: parsed.frontmatter.module,\n        body_line: body_line as u32,\n    })\n}\n\n/// The prompt-file location a reverse match points to.\npub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {\n    let body = prompt_body_lines(text);\n    let (start_doc_line, end_doc_line) = match_prompt_lines(&body, m.prompt_lines);\n    let lines = split_lines(text);\n    let end_char = lines.get(end_doc_line).map(|line| utf16_len(line)).unwrap_or(0);\n    Some(Location {\n        uri: uri_for_path(abs)?,\n        range: range(start_doc_line, 0, end_doc_line, end_char),\n    })\n}\n\n/// The \"caused by gen\" label for the one-based generated line `line1`.\npub fn mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String> {\n    let entry = mechanical.blamed.iter().find(|blamed| blamed.line == line1)?;\n    let prompt_diff = mechanical\n        .prompt_diff_by_gen\n        .get(&entry.gen)\n        .map(String::as_str)\n        .unwrap_or(\"\");\n    let first_line = first_prompt_diff_line(prompt_diff);\n    let date = if entry.timestamp.len() < 10 {\n        entry.timestamp.clone()\n    } else {\n        entry.timestamp[..10].to_string()\n    };\n    let edit = if first_line.is_empty() {\n        \"initial generation\".to_string()\n    } else {\n        format!(\"prompt edit: {first_line}\")\n    };\n    Some(format!(\n        \"caused by gen #{} \\u{00B7} {date} \\u{00B7} {edit}\",\n        entry.gen\n    ))\n}\n\n/// The Markdown fence language for a file's extension.\npub fn fence_lang(file_path: &str) -> &'static str {\n    let ext = file_path\n        .rsplit_once('.')\n        .map(|(_, ext)| ext.to_ascii_lowercase())\n        .unwrap_or_default();\n    match ext.as_str() {\n        \"ts\" | \"tsx\" => \"ts\",\n        \"js\" | \"jsx\" => \"js\",\n        \"css\" => \"css\",\n        \"html\" => \"html\",\n        _ => \"text\",\n    }\n}\n\nfn is_test_path(path: &str) -> bool {\n    let lowered = path.to_lowercase();\n    match lowered.rsplit_once(\".test.\") {\n        Some((_, rest)) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()),\n        None => false,\n    }\n}\n\n/// `files` reordered so implementation files precede test files, stably.\npub fn ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T> {\n    let (impls, tests): (Vec<T>, Vec<T>) = files\n        .into_iter()\n        .partition(|file| !is_test_path(path_of(file)));\n    impls.into_iter().chain(tests).collect()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_line_range::LineRange;\n\n    fn blame_line(line: usize, gen: i64, timestamp: &str) -> BlameLine {\n        BlameLine {\n            line,\n            gen,\n            timestamp: timestamp.to_string(),\n            module: \"m\".to_string(),\n            text: \"code\".to_string(),\n        }\n    }\n\n    fn prompt_text() -> String {\n        \"---\\nmodule: demo\\n---\\nfirst body line\\nsecond body line\\n\".to_string()\n    }\n\n    #[test]\n    fn rel_to_strips_the_root_prefix() {\n        assert_eq!(\n            rel_to(Path::new(\"/w\"), Path::new(\"/w/src/lib.rs\")),\n            \"src/lib.rs\"\n        );\n    }\n\n    #[test]\n    fn rel_to_falls_back_to_the_path_when_it_is_outside_the_root() {\n        assert_eq!(rel_to(Path::new(\"/w\"), Path::new(\"/other/a.ts\")), \"/other/a.ts\");\n    }\n\n    #[test]\n    fn resolve_body_context_reports_the_module_and_body_line() {\n        let ctx = resolve_body_context(&prompt_text(), 4).unwrap();\n        assert_eq!(\n            ctx,\n            BodyContext {\n                module: \"demo\".to_string(),\n                body_line: 2,\n            }\n        );\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_a_position_above_the_body() {\n        assert_eq!(resolve_body_context(&prompt_text(), 1), None);\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_invalid_frontmatter() {\n        assert_eq!(resolve_body_context(\"no frontmatter here\\n\", 0), None);\n    }\n\n    #[test]\n    fn prompt_location_from_text_spans_the_matched_prompt_lines() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 2),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.start.line, 3);\n        assert_eq!(loc.range.start.character, 0);\n        assert_eq!(loc.range.end.line, 4);\n        assert_eq!(loc.range.end.character, \"second body line\".len() as u32);\n        assert!(loc.uri.as_str().ends_with(\"/w/demo.napl\"));\n    }\n\n    #[test]\n    fn prompt_location_from_text_uses_a_zero_end_character_past_the_last_line() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 40),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.end.line, 42);\n        assert_eq!(loc.range.end.character, 0);\n    }\n\n    #[test]\n    fn mechanical_label_reads_as_an_initial_generation_without_a_prompt_diff() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 1).unwrap(),\n            \"caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_reports_the_first_prompt_diff_line() {\n        let mut prompt_diff_by_gen = HashMap::new();\n        prompt_diff_by_gen.insert(\n            4,\n            \"--- a\\n+++ b\\n@@ -1 +1 @@\\n-old sentence\\n+new sentence\\n\".to_string(),\n        );\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(7, 4, \"2026-01-02T03:04:05Z\")],\n            prompt_diff_by_gen,\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 7).unwrap(),\n            \"caused by gen #4 \\u{00B7} 2026-01-02 \\u{00B7} prompt edit: new sentence\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_keeps_a_short_timestamp_whole() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(2, 1, \"2026-07\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 2).unwrap(),\n            \"caused by gen #1 \\u{00B7} 2026-07 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_is_none_for_an_unblamed_line() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(mechanical_label(&mechanical, 9), None);\n    }\n\n    #[test]\n    fn fence_lang_maps_known_extensions_case_insensitively() {\n        assert_eq!(fence_lang(\"a/b.ts\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.TSX\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.js\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.Jsx\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.css\"), \"css\");\n        assert_eq!(fence_lang(\"a/b.HTML\"), \"html\");\n    }\n\n    #[test]\n    fn fence_lang_falls_back_to_text() {\n        assert_eq!(fence_lang(\"a/b.rs\"), \"text\");\n        assert_eq!(fence_lang(\"Makefile\"), \"text\");\n    }\n\n    #[test]\n    fn ordered_files_puts_implementations_first_and_is_stable() {\n        let files = vec![\"a.test.ts\", \"b.ts\", \"c.test.tsx\", \"d.ts\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"b.ts\", \"d.ts\", \"a.test.ts\", \"c.test.tsx\"]\n        );\n    }\n\n    #[test]\n    fn ordered_files_treats_non_alphabetic_suffixes_as_implementations() {\n        let files = vec![\"a.test.\", \"b.test.ts\", \"c.test.t2s\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"a.test.\", \"c.test.t2s\", \"b.test.ts\"]\n        );\n    }\n}"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_context/src/lib.rs",
+        "patch": "@@ -76,11 +76,11 @@\n         .map(String::as_str)\n         .unwrap_or(\"\");\n     let first_line = first_prompt_diff_line(prompt_diff);\n-    let date = if entry.timestamp.len() < 10 {\n-        entry.timestamp.clone()\n-    } else {\n-        entry.timestamp[..10].to_string()\n-    };\n+    let date = entry\n+        .timestamp\n+        .get(..10)\n+        .unwrap_or(entry.timestamp.as_str())\n+        .to_string();\n     let edit = if first_line.is_empty() {\n         \"initial generation\".to_string()\n     } else {\n@@ -252,6 +252,18 @@\n     }\n \n     #[test]\n+    fn mechanical_label_keeps_a_timestamp_whole_when_ten_bytes_splits_a_character() {\n+        let mechanical = Mechanical {\n+            blamed: vec![blame_line(2, 1, \"2026-07-2\\u{00E9}5\")],\n+            prompt_diff_by_gen: HashMap::new(),\n+        };\n+        assert_eq!(\n+            mechanical_label(&mechanical, 2).unwrap(),\n+            \"caused by gen #1 \\u{00B7} 2026-07-2\\u{00E9}5 \\u{00B7} initial generation\"\n+        );\n+    }\n+\n+    #[test]\n     fn mechanical_label_is_none_for_an_unblamed_line() {\n         let mechanical = Mechanical {\n             blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_context/src/lib.rs",
+        "content": "use std::collections::HashMap;\nuse std::path::{Path, MAIN_SEPARATOR};\n\nuse blame::{first_prompt_diff_line, BlameLine};\nuse body_lines::{body_line_for_doc_line, prompt_body_lines};\nuse lsp_convert::{range, split_lines, uri_for_path, utf16_len};\nuse reverse::{match_prompt_lines, AttributionSource, GeneratedPathInfo, ReverseMatch};\nuse schemas_frontmatter::parse_frontmatter;\nuse schemas_map::NaplMap;\nuse tower_lsp_server::ls_types::Location;\n\n/// A generated file resolved against its workspace: its relative path, its\n/// target decomposition, the project map, and the attribution sources that\n/// cover it.\n#[derive(Debug, Clone)]\npub struct GeneratedContext {\n    pub rel_full: String,\n    pub info: GeneratedPathInfo,\n    pub map: NaplMap,\n    pub sources: Vec<AttributionSource>,\n}\n\n/// The prompt line a document position sits on.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct BodyContext {\n    pub module: String,\n    pub body_line: u32,\n}\n\n/// The blame of a generated file together with the prompt diff of each\n/// generation that touched it.\n#[derive(Debug, Clone)]\npub struct Mechanical {\n    pub blamed: Vec<BlameLine>,\n    pub prompt_diff_by_gen: HashMap<i64, String>,\n}\n\n/// The path of `path` relative to `root`, in POSIX form.\npub fn rel_to(root: &Path, path: &Path) -> String {\n    path.strip_prefix(root)\n        .unwrap_or(path)\n        .to_string_lossy()\n        .replace(MAIN_SEPARATOR, \"/\")\n}\n\n/// The prompt module and body-relative line at the zero-based document line\n/// `line`, or `None` outside a valid body.\npub fn resolve_body_context(text: &str, line: u32) -> Option<BodyContext> {\n    let parsed = parse_frontmatter(text).ok()?;\n    let body = prompt_body_lines(text);\n    let body_line = body_line_for_doc_line(&body, line as i64)?;\n    Some(BodyContext {\n        module: parsed.frontmatter.module,\n        body_line: body_line as u32,\n    })\n}\n\n/// The prompt-file location a reverse match points to.\npub fn prompt_location_from_text(abs: &Path, text: &str, m: &ReverseMatch) -> Option<Location> {\n    let body = prompt_body_lines(text);\n    let (start_doc_line, end_doc_line) = match_prompt_lines(&body, m.prompt_lines);\n    let lines = split_lines(text);\n    let end_char = lines.get(end_doc_line).map(|line| utf16_len(line)).unwrap_or(0);\n    Some(Location {\n        uri: uri_for_path(abs)?,\n        range: range(start_doc_line, 0, end_doc_line, end_char),\n    })\n}\n\n/// The \"caused by gen\" label for the one-based generated line `line1`.\npub fn mechanical_label(mechanical: &Mechanical, line1: usize) -> Option<String> {\n    let entry = mechanical.blamed.iter().find(|blamed| blamed.line == line1)?;\n    let prompt_diff = mechanical\n        .prompt_diff_by_gen\n        .get(&entry.gen)\n        .map(String::as_str)\n        .unwrap_or(\"\");\n    let first_line = first_prompt_diff_line(prompt_diff);\n    let date = entry\n        .timestamp\n        .get(..10)\n        .unwrap_or(entry.timestamp.as_str())\n        .to_string();\n    let edit = if first_line.is_empty() {\n        \"initial generation\".to_string()\n    } else {\n        format!(\"prompt edit: {first_line}\")\n    };\n    Some(format!(\n        \"caused by gen #{} \\u{00B7} {date} \\u{00B7} {edit}\",\n        entry.gen\n    ))\n}\n\n/// The Markdown fence language for a file's extension.\npub fn fence_lang(file_path: &str) -> &'static str {\n    let ext = file_path\n        .rsplit_once('.')\n        .map(|(_, ext)| ext.to_ascii_lowercase())\n        .unwrap_or_default();\n    match ext.as_str() {\n        \"ts\" | \"tsx\" => \"ts\",\n        \"js\" | \"jsx\" => \"js\",\n        \"css\" => \"css\",\n        \"html\" => \"html\",\n        _ => \"text\",\n    }\n}\n\nfn is_test_path(path: &str) -> bool {\n    let lowered = path.to_lowercase();\n    match lowered.rsplit_once(\".test.\") {\n        Some((_, rest)) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()),\n        None => false,\n    }\n}\n\n/// `files` reordered so implementation files precede test files, stably.\npub fn ordered_files<T, F: Fn(&T) -> &str>(files: Vec<T>, path_of: F) -> Vec<T> {\n    let (impls, tests): (Vec<T>, Vec<T>) = files\n        .into_iter()\n        .partition(|file| !is_test_path(path_of(file)));\n    impls.into_iter().chain(tests).collect()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_line_range::LineRange;\n\n    fn blame_line(line: usize, gen: i64, timestamp: &str) -> BlameLine {\n        BlameLine {\n            line,\n            gen,\n            timestamp: timestamp.to_string(),\n            module: \"m\".to_string(),\n            text: \"code\".to_string(),\n        }\n    }\n\n    fn prompt_text() -> String {\n        \"---\\nmodule: demo\\n---\\nfirst body line\\nsecond body line\\n\".to_string()\n    }\n\n    #[test]\n    fn rel_to_strips_the_root_prefix() {\n        assert_eq!(\n            rel_to(Path::new(\"/w\"), Path::new(\"/w/src/lib.rs\")),\n            \"src/lib.rs\"\n        );\n    }\n\n    #[test]\n    fn rel_to_falls_back_to_the_path_when_it_is_outside_the_root() {\n        assert_eq!(rel_to(Path::new(\"/w\"), Path::new(\"/other/a.ts\")), \"/other/a.ts\");\n    }\n\n    #[test]\n    fn resolve_body_context_reports_the_module_and_body_line() {\n        let ctx = resolve_body_context(&prompt_text(), 4).unwrap();\n        assert_eq!(\n            ctx,\n            BodyContext {\n                module: \"demo\".to_string(),\n                body_line: 2,\n            }\n        );\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_a_position_above_the_body() {\n        assert_eq!(resolve_body_context(&prompt_text(), 1), None);\n    }\n\n    #[test]\n    fn resolve_body_context_rejects_invalid_frontmatter() {\n        assert_eq!(resolve_body_context(\"no frontmatter here\\n\", 0), None);\n    }\n\n    #[test]\n    fn prompt_location_from_text_spans_the_matched_prompt_lines() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 2),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.start.line, 3);\n        assert_eq!(loc.range.start.character, 0);\n        assert_eq!(loc.range.end.line, 4);\n        assert_eq!(loc.range.end.character, \"second body line\".len() as u32);\n        assert!(loc.uri.as_str().ends_with(\"/w/demo.napl\"));\n    }\n\n    #[test]\n    fn prompt_location_from_text_uses_a_zero_end_character_past_the_last_line() {\n        let m = ReverseMatch {\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: \"demo.napl\".to_string(),\n            note: String::new(),\n            prompt_lines: LineRange::new(1, 40),\n            code_lines: LineRange::new(1, 3),\n        };\n        let loc = prompt_location_from_text(Path::new(\"/w/demo.napl\"), &prompt_text(), &m).unwrap();\n        assert_eq!(loc.range.end.line, 42);\n        assert_eq!(loc.range.end.character, 0);\n    }\n\n    #[test]\n    fn mechanical_label_reads_as_an_initial_generation_without_a_prompt_diff() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 1).unwrap(),\n            \"caused by gen #3 \\u{00B7} 2026-07-25 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_reports_the_first_prompt_diff_line() {\n        let mut prompt_diff_by_gen = HashMap::new();\n        prompt_diff_by_gen.insert(\n            4,\n            \"--- a\\n+++ b\\n@@ -1 +1 @@\\n-old sentence\\n+new sentence\\n\".to_string(),\n        );\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(7, 4, \"2026-01-02T03:04:05Z\")],\n            prompt_diff_by_gen,\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 7).unwrap(),\n            \"caused by gen #4 \\u{00B7} 2026-01-02 \\u{00B7} prompt edit: new sentence\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_keeps_a_short_timestamp_whole() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(2, 1, \"2026-07\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 2).unwrap(),\n            \"caused by gen #1 \\u{00B7} 2026-07 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_keeps_a_timestamp_whole_when_ten_bytes_splits_a_character() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(2, 1, \"2026-07-2\\u{00E9}5\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(\n            mechanical_label(&mechanical, 2).unwrap(),\n            \"caused by gen #1 \\u{00B7} 2026-07-2\\u{00E9}5 \\u{00B7} initial generation\"\n        );\n    }\n\n    #[test]\n    fn mechanical_label_is_none_for_an_unblamed_line() {\n        let mechanical = Mechanical {\n            blamed: vec![blame_line(1, 3, \"2026-07-25T10:00:00Z\")],\n            prompt_diff_by_gen: HashMap::new(),\n        };\n        assert_eq!(mechanical_label(&mechanical, 9), None);\n    }\n\n    #[test]\n    fn fence_lang_maps_known_extensions_case_insensitively() {\n        assert_eq!(fence_lang(\"a/b.ts\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.TSX\"), \"ts\");\n        assert_eq!(fence_lang(\"a/b.js\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.Jsx\"), \"js\");\n        assert_eq!(fence_lang(\"a/b.css\"), \"css\");\n        assert_eq!(fence_lang(\"a/b.HTML\"), \"html\");\n    }\n\n    #[test]\n    fn fence_lang_falls_back_to_text() {\n        assert_eq!(fence_lang(\"a/b.rs\"), \"text\");\n        assert_eq!(fence_lang(\"Makefile\"), \"text\");\n    }\n\n    #[test]\n    fn ordered_files_puts_implementations_first_and_is_stable() {\n        let files = vec![\"a.test.ts\", \"b.ts\", \"c.test.tsx\", \"d.ts\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"b.ts\", \"d.ts\", \"a.test.ts\", \"c.test.tsx\"]\n        );\n    }\n\n    #[test]\n    fn ordered_files_treats_non_alphabetic_suffixes_as_implementations() {\n        let files = vec![\"a.test.\", \"b.test.ts\", \"c.test.t2s\"];\n        assert_eq!(\n            ordered_files(files, |f| f),\n            vec![\"a.test.\", \"c.test.t2s\", \"b.test.ts\"]\n        );\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "lsp_context",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              20,
+              22
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              10,
+              10
+            ],
+            "note": "imports Location from tower-lsp-server ls_types"
+          },
+          {
+            "promptLines": [
+              29,
+              34
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              4,
+              9
+            ],
+            "note": "pulls sibling crate types and helpers"
+          },
+          {
+            "promptLines": [
+              41,
+              44
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              15,
+              21
+            ],
+            "note": "GeneratedContext struct with rel_full/info/map/sources"
+          },
+          {
+            "promptLines": [
+              45,
+              46
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              24,
+              28
+            ],
+            "note": "BodyContext struct with module and body_line"
+          },
+          {
+            "promptLines": [
+              47,
+              50
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              32,
+              36
+            ],
+            "note": "Mechanical struct with blamed and prompt_diff_by_gen"
+          },
+          {
+            "promptLines": [
+              54,
+              54
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              39,
+              39
+            ],
+            "note": "rel_to signature"
+          },
+          {
+            "promptLines": [
+              55,
+              56
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              40,
+              41
+            ],
+            "note": "strips root prefix, falls back to path unchanged"
+          },
+          {
+            "promptLines": [
+              56,
+              58
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              42,
+              43
+            ],
+            "note": "lossy render, separator replaced by slash"
+          },
+          {
+            "promptLines": [
+              54,
+              58
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              145,
+              156
+            ],
+            "note": "tests for prefix strip and outside-root fallback"
+          },
+          {
+            "promptLines": [
+              62,
+              63
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              48,
+              48
+            ],
+            "note": "resolve_body_context signature"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              49,
+              49
+            ],
+            "note": "parses frontmatter, None on parse failure"
+          },
+          {
+            "promptLines": [
+              66,
+              68
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              50,
+              51
+            ],
+            "note": "body model, widened i64 doc-line lookup, None when absent"
+          },
+          {
+            "promptLines": [
+              68,
+              70
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              52,
+              55
+            ],
+            "note": "returns BodyContext with module and body line as u32"
+          },
+          {
+            "promptLines": [
+              62,
+              70
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              158,
+              178
+            ],
+            "note": "tests for module/body line, above body, invalid frontmatter"
+          },
+          {
+            "promptLines": [
+              74,
+              75
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              59,
+              59
+            ],
+            "note": "prompt_location_from_text signature"
+          },
+          {
+            "promptLines": [
+              76,
+              78
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              60,
+              62
+            ],
+            "note": "body model, prompt-line resolver, split text into lines"
+          },
+          {
+            "promptLines": [
+              79,
+              81
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              63,
+              63
+            ],
+            "note": "end char as UTF-16 length of end line, 0 past end"
+          },
+          {
+            "promptLines": [
+              81,
+              85
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              64,
+              67
+            ],
+            "note": "Location with URI from path helper and built range"
+          },
+          {
+            "promptLines": [
+              76,
+              85
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              180,
+              211
+            ],
+            "note": "tests for matched span and past-end zero character"
+          },
+          {
+            "promptLines": [
+              89,
+              90
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              71,
+              71
+            ],
+            "note": "mechanical_label signature"
+          },
+          {
+            "promptLines": [
+              91,
+              92
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              72,
+              72
+            ],
+            "note": "finds blame entry by one-based line, None when no match"
+          },
+          {
+            "promptLines": [
+              92,
+              93
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              73,
+              77
+            ],
+            "note": "prompt diff lookup by gen, missing treated as empty"
+          },
+          {
+            "promptLines": [
+              93,
+              94
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              78,
+              78
+            ],
+            "note": "first prompt-diff line via blame helper"
+          },
+          {
+            "promptLines": [
+              94,
+              98
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              79,
+              83
+            ],
+            "note": "checked ten-byte timestamp prefix with whole fallback"
+          },
+          {
+            "promptLines": [
+              98,
+              101
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              84,
+              88
+            ],
+            "note": "initial generation vs prompt edit description"
+          },
+          {
+            "promptLines": [
+              101,
+              105
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              89,
+              92
+            ],
+            "note": "formats label with middle-dot separators"
+          },
+          {
+            "promptLines": [
+              103,
+              105
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              213,
+              223
+            ],
+            "note": "test of exact gen 3 initial-generation label"
+          },
+          {
+            "promptLines": [
+              99,
+              101
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              225,
+              240
+            ],
+            "note": "test of prompt-edit label from first diff line"
+          },
+          {
+            "promptLines": [
+              95,
+              98
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              242,
+              264
+            ],
+            "note": "tests short timestamp and non-boundary ten-byte split"
+          },
+          {
+            "promptLines": [
+              90,
+              92
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              266,
+              273
+            ],
+            "note": "test None for unblamed line"
+          },
+          {
+            "promptLines": [
+              109,
+              109
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              96,
+              96
+            ],
+            "note": "fence_lang signature"
+          },
+          {
+            "promptLines": [
+              110,
+              110
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              97,
+              100
+            ],
+            "note": "extracts extension, lowercased case-insensitive match"
+          },
+          {
+            "promptLines": [
+              110,
+              112
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              101,
+              107
+            ],
+            "note": "extension to fence language mapping with text fallback"
+          },
+          {
+            "promptLines": [
+              110,
+              112
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              275,
+              289
+            ],
+            "note": "tests known extensions and text fallback"
+          },
+          {
+            "promptLines": [
+              116,
+              116
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              119,
+              119
+            ],
+            "note": "ordered_files generic signature"
+          },
+          {
+            "promptLines": [
+              117,
+              118
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              120,
+              123
+            ],
+            "note": "stable partition, impls before tests"
+          },
+          {
+            "promptLines": [
+              119,
+              122
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              110,
+              116
+            ],
+            "note": "test-path predicate: lowercased .test. with alphabetic suffix"
+          },
+          {
+            "promptLines": [
+              117,
+              122
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              291,
+              307
+            ],
+            "note": "tests stable ordering and non-alphabetic suffix handling"
+          },
+          {
+            "promptLines": [
+              128,
+              129
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              12,
+              14
+            ],
+            "note": "doc-comment only on public item"
+          },
+          {
+            "promptLines": [
+              130,
+              134
+            ],
+            "file": "lsp_context/src/lib.rs",
+            "lines": [
+              1,
+              11
+            ],
+            "note": "no crate-level doc comment or code comments"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            135
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — agent reports existing lsp_context crate already satisfies whole prompt body.",
+          "reasoning": "The prompt diff was empty and the agent found the module already implements all three structs, all six public functions, the comment ban, and the declared dependencies. It verified with `cargo test` from the workspace root (124 test targets ok, lsp_context 16/16) and made no edits. Nothing in the prompt could not be acted upon; the source was simply already in the compiled state."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            101,
+            105
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`MIDDLEDOT` is a literal placeholder token inside a format string that is otherwise \"exact\".",
+          "reasoning": "Line 101 demands the label be returned \"exactly\" as `caused by gen #{gen} MIDDLEDOT {date} MIDDLEDOT {edit}`, but MIDDLEDOT is not a field like {gen}/{date}/{edit} — it is an unquoted all-caps word that must be substituted per line 102-103 with space + U+00B7 + space. A reader taking \"exactly\" at face value would emit the literal string MIDDLEDOT. The worked example on lines 104-105 disambiguates, but the placeholder convention itself is inconsistent with the braced fields around it.",
+          "suggestion": "Return exactly `caused by gen #{gen} · {date} · {edit}` (the separator is space, U+00B7 MIDDLE DOT, space), where `{gen}` is the entry's gen number."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            94,
+            98
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Date rule is stated twice — as a boundary condition and as a checked-prefix recipe — without saying which governs.",
+          "reasoning": "Lines 94-96 describe the date as \"the first ten bytes ... when byte offset ten falls on a valid character boundary, otherwise the entire timestamp\", then lines 96-98 restate it as \"take a checked byte-prefix of length ten and fall back to the whole timestamp\". These agree for a Rust `get(..10)`, but the duplication plus the extra justification clause (\"so this never panics, whatever bytes the timestamp holds\") reads like leftover editing rather than a single requirement. A timestamp shorter than ten bytes is also unaddressed by the first phrasing — `get(..10)` returns None there, so the whole timestamp is used, which the second phrasing covers only by accident.",
+          "suggestion": "The date is the timestamp's first ten bytes via a checked byte-prefix (`get(..10)`), falling back to the whole timestamp when that prefix is absent — i.e. when the timestamp is shorter than ten bytes or offset ten is not a character boundary."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            128,
+            129
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"where the workspace convention earns a note\" gives no test for when a doc-comment is warranted.",
+          "reasoning": "The sentence permits `///` doc-comments on public items only \"where the workspace convention earns a note\", but names no convention and no criterion for earning one. Combined with the absolute bans that follow, it is unclear whether doc-comments are expected on every public item, on some, or on none. Since no changes were made, the existing crate's doc-comment density was accepted as-is.",
+          "suggestion": "Documentation appears only as `///` doc-comments on public items. Put a `///` on every public item (or: on no item — pick one) and nowhere else."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            17,
+            18
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Verification gate passed: `cargo test` green at workspace root.",
+          "reasoning": "The prompt requires `cargo test` to pass from the workspace root before finishing. The agent ran it and reported 124 test targets ok with 0 failures, plus 16/16 in lsp_context specifically. The gate was satisfied against unmodified source."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            119,
+            122
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Test-file rule makes `foo.test.` (trailing empty) and `a.test.ts.bak` implementation files.",
+          "reasoning": "The rule keys off the portion after the LAST `.test.` being non-empty and all-ASCII-alphabetic. Worth surfacing that this classifies `x.test.ts.bak` as implementation (post-segment `ts.bak` contains a dot, not alphabetic) and `x.test.` as implementation (empty). The prompt states these outcomes explicitly for the empty and digit cases, so they appear intentional, but the dot case is only implied."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_context.mapl",
+        "entry": {
+          "promptLines": [
+            20,
+            23
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Assumed `tower-lsp-server` 0.23 + `proposed` and the sibling crates are already wired in Cargo.toml.",
+          "reasoning": "The prompt permits exactly one external dependency, at a pinned version with a specific feature, and forbids any other. With no changes made, the existing `lsp_context/Cargo.toml` was taken to already declare that dependency and feature and nothing extra beyond the declared siblings; the agent asserted deps match but did not enumerate them line by line in its report."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "lsp_context",
+        "target": "rust",
+        "files": [
+          {
+            "path": "lsp_context/Cargo.toml",
+            "hash": "915045b41275e9c2ff46fc2e8e890c088f65ecd96d23e2ae696b637f2c198098"
+          },
+          {
+            "path": "lsp_context/src/lib.rs",
+            "hash": "84373a6147050fcbf8744fb7cfb3d4887e2035c96833c604d3d04c4a3f00f960"
+          }
+        ]
+      }
+    ]
+  }
+}

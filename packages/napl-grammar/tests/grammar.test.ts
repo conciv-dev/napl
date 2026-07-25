@@ -8,9 +8,9 @@ import {findPromptFile} from '../../../tools/test-support/find-prompt.ts'
 const repoFile = (path: string): string => fileURLToPath(new URL(`../../../${path}`, import.meta.url))
 
 const promptFile = (moduleName: string): string => {
-  const found = findPromptFile(repoFile('selfhost'), moduleName)
+  const found = findPromptFile(repoFile('src'), moduleName)
   if (!found) {
-    throw new Error(`could not locate the ${moduleName} prompt under selfhost/`)
+    throw new Error(`could not locate the ${moduleName} prompt under src/`)
   }
   return found
 }

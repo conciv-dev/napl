@@ -17,7 +17,7 @@ const MAPL_EXTENSIONS = ['.mapl', '.🤖']
 const WALK_SKIP = new Set(['node_modules', 'target', '.napl', '.git', 'dist'])
 
 interface FixtureSource {
-  collection: 'selfhost' | 'example'
+  collection: 'source' | 'example'
   promptRoot: string
   projectRoot: string
   stateDir: string
@@ -25,10 +25,10 @@ interface FixtureSource {
 
 const sources: FixtureSource[] = [
   {
-    collection: 'selfhost',
-    promptRoot: join(repoRoot, 'selfhost'),
-    projectRoot: join(repoRoot, 'selfhost'),
-    stateDir: join(repoRoot, 'selfhost/.napl'),
+    collection: 'source',
+    promptRoot: join(repoRoot, 'src'),
+    projectRoot: join(repoRoot, 'src'),
+    stateDir: join(repoRoot, 'src/.napl'),
   },
   {
     collection: 'example',
@@ -276,7 +276,7 @@ const readJournal = async (stateDir: string): Promise<JournalRecord[]> => {
 
 interface FixtureModule {
   module: string
-  collection: 'selfhost' | 'example'
+  collection: 'source' | 'example'
   target: string
   targets: string[]
   prompt: {file: string; path: string; content: string}
@@ -350,7 +350,9 @@ const buildModule = async (
 
   const promptAtGen = await readState(source.stateDir, 'prompts-at-gen', moduleName, ['.md'])
 
-  const moduleRecords = journalRecords.filter((record) => record.module === moduleName).sort((a, b) => a.gen - b.gen)
+  const moduleRecords = journalRecords
+    .filter((record) => record.module === moduleName)
+    .toSorted((a, b) => a.gen - b.gen)
 
   const journal = moduleRecords.map((record) => ({
     gen: record.gen,
@@ -477,7 +479,7 @@ const run = async (): Promise<void> => {
   }
 
   const index = built
-    .filter((module) => module.collection === 'selfhost')
+    .filter((module) => module.collection === 'source')
     .map((module) => ({
       module: module.module,
       target: module.target,
@@ -499,7 +501,7 @@ const run = async (): Promise<void> => {
 
   process.stdout.write(
     `built ${built.length} module fixtures (${JSON.stringify(collections)}); ` +
-      `showcase index lists ${index.length} selfhost modules\n`,
+      `showcase index lists ${index.length} source modules\n`,
   )
 }
 

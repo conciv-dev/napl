@@ -20,9 +20,9 @@ const repoFile = (path: string): string => fileURLToPath(new URL(`../../../${pat
 const read = (path: string): Promise<string> => readFile(repoFile(path), 'utf8')
 
 const readPrompt = (moduleName: string): Promise<string> => {
-  const found = findPromptFile(repoFile('selfhost'), moduleName)
+  const found = findPromptFile(repoFile('src'), moduleName)
   if (!found) {
-    throw new Error(`could not locate the ${moduleName} prompt under selfhost/`)
+    throw new Error(`could not locate the ${moduleName} prompt under src/`)
   }
   return readFile(found, 'utf8')
 }
@@ -31,7 +31,7 @@ beforeAll(async () => {
   await initNaplWasm()
 })
 
-describe('@napl/wasm bindings over real selfhost fixtures', () => {
+describe('@napl/wasm bindings over real src fixtures', () => {
   it('reports no frontmatter diagnostics for a valid prompt', async () => {
     const content = await readPrompt('body_lines')
     expect(parseFrontmatterDiagnostics(content)).toEqual([])
@@ -68,7 +68,7 @@ describe('@napl/wasm bindings over real selfhost fixtures', () => {
     const modules = ['body_lines', 'schemas_journal', 'reverse', 'targets']
     const seenKinds = new Set<string>()
     for (const moduleName of modules) {
-      const entries = maplParse(await read(`selfhost/.napl/mapl/${moduleName}.mapl`))
+      const entries = maplParse(await read(`src/.napl/mapl/${moduleName}.mapl`))
       expect(entries.length).toBeGreaterThan(0)
       for (const entry of entries) {
         seenKinds.add(entry.kind)
@@ -80,7 +80,7 @@ describe('@napl/wasm bindings over real selfhost fixtures', () => {
   })
 
   it('looks up attribution in both directions', async () => {
-    const attribution = await read('selfhost/.napl/attribution/blame_render.yaml')
+    const attribution = await read('src/.napl/attribution/blame_render.yaml')
     const forward = attributionAtPromptLine(attribution, 38)
     expect(forward.length).toBeGreaterThan(0)
     expect(forward[0].file).toBe('blame_render/src/lib.rs')
@@ -90,7 +90,7 @@ describe('@napl/wasm bindings over real selfhost fixtures', () => {
   })
 
   it('replays blame from a real journal', async () => {
-    const journal = await read('selfhost/.napl/journal.jsonl')
+    const journal = await read('src/.napl/journal.jsonl')
     const path = '.napl/src/rust/schemas_journal/src/lib.rs'
     const lines = blameReplay(journal, path) as BlameLine[]
     expect(Array.isArray(lines)).toBe(true)
@@ -102,9 +102,9 @@ describe('@napl/wasm bindings over real selfhost fixtures', () => {
   })
 
   it('detects drift against recorded map hashes', async () => {
-    const mapJson = await read('selfhost/.napl/map.json')
+    const mapJson = await read('src/.napl/map.json')
     const cleanPath = '.napl/src/rust/extensions/Cargo.toml'
-    const cleanContent = await read(`selfhost/${cleanPath}`)
+    const cleanContent = await read(`src/${cleanPath}`)
     const contents = {
       [cleanPath]: cleanContent,
       '.napl/src/rust/extensions/src/lib.rs': 'edited by hand\n',

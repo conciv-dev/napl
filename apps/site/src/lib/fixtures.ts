@@ -1,7 +1,7 @@
 import type {RecordedSession} from '@napl/editor'
 import indexData from '../fixtures/showcase-index.json'
 
-export type FixtureCollection = 'selfhost' | 'example'
+export type FixtureCollection = 'source' | 'example'
 
 export interface ShowcaseAttribution {
   promptLines: [number, number]

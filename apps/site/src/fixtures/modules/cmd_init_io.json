@@ -1,0 +1,1189 @@
+{
+  "module": "cmd_init_io",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "cmd_init_io.napl",
+    "path": "cli/cmd_init_io.napl",
+    "content": "---\nmodule: cmd_init_io\ndeps: [guard, schemas_map, schemas_lock, targets, fsutil_io, paths_core, state_io]\ntargets: [rust]\ntests: []\n---\n# The `napl init` command\n\nThis module is the command shell for `napl init`: it scaffolds the `.napl` layout,\nwrites the lock and the empty map, drops the guard documents into each starter\ntarget directory, writes an example prompt, merges the Claude deny rules, and\ninstalls the pre-commit hook. Every function touches the real filesystem, so this\nis an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the init scenarios) and must match the\nhand-written `cmd_init.rs` byte for byte: the same printed lines, in the same order,\nand the same files written with the same contents and modes.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: an I/O failure is the I/O error's display (`to_string`), a\nmap-or-lock-write failure is the string those writers already return, with no prefix\nor wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_init_io/`: `cmd_init_io/Cargo.toml` (package name\n`cmd_init_io`) and `cmd_init_io/src/lib.rs`. Touch nothing outside `cmd_init_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`guard`** (`../guard`): the toolchain guard assets. `GUARD_DOC: &str` is the\n  guard document written into every target directory; `GUARD_FILE_NAMES: [&str; 2]`\n  is the pair of guard file names (`AGENTS.md`, `CLAUDE.md`); `PRE_COMMIT_HOOK: &str`\n  is the pre-commit hook script; `PRE_COMMIT_HOOK_LINE: &str` is the line a user adds\n  to an existing hook. `merge_claude_settings(existing: Option<&str>) ->\n  SettingsMergeResult` decides how to update `.claude/settings.json`.\n  `SettingsMergeResult` has public fields `action: SettingsMergeAction` and `content:\n  Option<String>`. `SettingsMergeAction` is an enum with variants `Create`, `Update`,\n  `Unchanged`, and `Manual`. `claude_settings_snippet() -> String` is the deny-rule\n  snippet printed for the `Manual` case.\n- **`schemas_map`** (`../schemas_map`): `empty_map() -> NaplMap` builds the empty\n  default module map.\n- **`schemas_lock`** (`../schemas_lock`): `DEFAULT_MODEL: &str` is the default model\n  string named in the lock-creation line.\n- **`targets`** (`../targets`): `starter_targets() -> Vec<&'static str>` is the set of\n  target directories `init` scaffolds, in order.\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `read_opt(path: &Path) -> std::io::Result<Option<String>>` reads a file returning\n  `Ok(None)` when absent; `write(path: &Path, content: &str) -> std::io::Result<()>`\n  writes a file creating parent directories; `set_mode(path: &Path, mode: u32) ->\n  std::io::Result<()>` sets a file's mode; `EXEC_MODE: u32` is the executable mode for\n  the hook.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths. `NaplPaths` has public fields `ir_dir: PathBuf`,\n  `src_dir: PathBuf`, `examples_dir: PathBuf`, `lock_path: PathBuf`, and `map_path:\n  PathBuf`.\n- **`state_io`** (`../state_io`): `default_lock() -> HlLock` builds the default lock;\n  `write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>` writes it;\n  `write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>` writes the map.\n\n## Path display\n\nEvery printed path is rendered by its `to_string_lossy` into an owned `String`. Call\nthis rendering `display`. All the `create` / `exists` / `update` / `note` lines below\nprint that lossy rendering of the path.\n\n## The example prompt\n\n`init` writes this exact prompt as the starter example. It is a single string\nconstant, reproduced here verbatim (it ends with a trailing newline, uses two-space\nYAML indentation, and contains no tab characters):\n\n    ---\n    module: greeting\n    deps: []\n    targets: [typescript]\n    tests:\n      - name: greets by name\n        given: { name: World }\n        expect: { message: \"Hello, World!\" }\n      - name: trims surrounding whitespace\n        given: { name: \"  Ada  \" }\n        expect: { message: \"Hello, Ada!\" }\n    ---\n    # Greeting\n\n    Expose a `greet` function that takes a person's name and returns a friendly\n    greeting message.\n\n    - The greeting has the form `Hello, <name>!`.\n    - Leading and trailing whitespace in the name is trimmed before use.\n    - An empty or whitespace-only name is rejected with an error.\n\n## The write-if-absent helper\n\nA helper writes a file only when it is missing, printing which happened. Given a\npath and contents: if the path `exists`, print one line `exists  {display}` (the word\n`exists`, two spaces, the displayed path) and do nothing else. Otherwise `write` the\ncontents (propagating an I/O error as its display string) and print one line `create\n{display}` (the word `create`, two spaces, the displayed path). In both the `exists`\nand `create` lines the label is followed by exactly two spaces.\n\n## `run(root) -> Result<i32, String>`\n\n`run(root: &std::path::Path) -> Result<i32, String>`. Scaffold the project. Resolve\nthe paths with `resolve_paths(root)`, then proceed in exactly this order, printing as\ndescribed. Return `Ok(0)` at the end. Any I/O error along the way is returned as its\ndisplay string; a lock or map write failure is returned as the string that writer\nreturns.\n\n1. **Create the base directories.** Create `ir_dir`, then `src_dir`, then\n   `examples_dir`, each with all parents. Print nothing for these.\n\n2. **The lock.** If `lock_path` `exists`, print `exists  {display(lock_path)}`.\n   Otherwise `write_lock(lock_path, &default_lock())`, then print, as a single line,\n   `create  {display(lock_path)} (model: {DEFAULT_MODEL}, backend: claude-cli)` where\n   `{DEFAULT_MODEL}` is the `guard`/lock default-model constant and `claude-cli` is\n   literal.\n\n3. **The map.** If `map_path` `exists`, print `exists  {display(map_path)}`.\n   Otherwise `write_map(map_path, &empty_map())`, then print `create\n   {display(map_path)}` (label, two spaces, path).\n\n4. **The guard documents.** For each target from `starter_targets()` in order: form\n   the target directory by joining `src_dir` with the target name and create it with\n   all parents. Then for each name in `GUARD_FILE_NAMES` in order, use the\n   write-if-absent helper to write `GUARD_DOC` to that directory joined with the name.\n\n5. **The example prompt.** Use the write-if-absent helper to write the example prompt\n   string to `examples_dir` joined with `greeting.napl`.\n\n6. **The Claude deny rules.** Form the settings path by joining `root` with `.claude`\n   then `settings.json`. Read it with `read_opt` (propagating an I/O error as its\n   display string) and call `merge_claude_settings` on its contents as an\n   `Option<&str>`. Then match the result's `action`:\n   - `Create`: if the result carries `content`, create the `.claude` directory under\n     `root` (all parents), `write` that content to the settings path, and print one\n     line `create  {display(settings_path)} (deny Edit on .napl/src/**)`.\n   - `Update`: if the result carries `content`, `write` that content to the settings\n     path and print one line `update  {display(settings_path)} (added deny rule for\n     .napl/src/**)`.\n   - `Unchanged`: print one line `exists  {display(settings_path)} already denies\n     edits to .napl/src/**`.\n   - `Manual`: print one line whose text is exactly the following (it contains an em\n     dash between `merged` and `add`), with `{display(settings_path)}` substituted for\n     the path, then print `claude_settings_snippet()` on the next line:\n\n        note: {path} exists but could not be safely merged — add this to it yourself:\n\n7. **The pre-commit hook.** Find the git directory by walking up from `root`: at each\n   directory, if joining it with `.git` is a directory, that is the git directory;\n   otherwise ascend to the parent, stopping when there is no parent or the parent\n   equals the current directory. Then:\n   - If no git directory was found, print exactly this single line (it contains an em\n     dash after `found`), and stop the hook step:\n\n        note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\n\n   - Otherwise form the hooks directory by joining the git directory with `hooks`, and\n     the hook path by joining that with `pre-commit`. If the hook path `exists`, print\n     one line of exactly this form and stop the hook step (`{PRE_COMMIT_HOOK_LINE}` is\n     the guard constant, wrapped in straight double quotes):\n\n        exists  {hook_path} — leaving it untouched; add \"{PRE_COMMIT_HOOK_LINE}\" to it to gate commits on drift\n\n     (the displayed hook path, then a space, an em dash, and the rest.) Otherwise\n     create the hooks directory (all parents), `write` `PRE_COMMIT_HOOK` to the hook\n     path, `set_mode` it to `EXEC_MODE`, and print one line `create  {hook_path} (runs\n     napl status; blocks commits on drift)`.\n\n8. **The closing lines.** Print these two lines, each a single `println!`, verbatim\n   (neither contains an em dash; the first contains straight double quotes around\n   `napl gen <target>`):\n\n        initialized. Next: edit a *.napl prompt, then run \"napl gen <target>\" (e.g. napl gen typescript).\n        gen runs a coding agent that writes the source directly, then derives the IR and attribution.\n\n   Then return `Ok(0)`.\n"
+  },
+  "promptAtGen": "# The `napl init` command\n\nThis module is the command shell for `napl init`: it scaffolds the `.napl` layout,\nwrites the lock and the empty map, drops the guard documents into each starter\ntarget directory, writes an example prompt, merges the Claude deny rules, and\ninstalls the pre-commit hook. Every function touches the real filesystem, so this\nis an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the init scenarios) and must match the\nhand-written `cmd_init.rs` byte for byte: the same printed lines, in the same order,\nand the same files written with the same contents and modes.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: an I/O failure is the I/O error's display (`to_string`), a\nmap-or-lock-write failure is the string those writers already return, with no prefix\nor wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_init_io/`: `cmd_init_io/Cargo.toml` (package name\n`cmd_init_io`) and `cmd_init_io/src/lib.rs`. Touch nothing outside `cmd_init_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`guard`** (`../guard`): the toolchain guard assets. `GUARD_DOC: &str` is the\n  guard document written into every target directory; `GUARD_FILE_NAMES: [&str; 2]`\n  is the pair of guard file names (`AGENTS.md`, `CLAUDE.md`); `PRE_COMMIT_HOOK: &str`\n  is the pre-commit hook script; `PRE_COMMIT_HOOK_LINE: &str` is the line a user adds\n  to an existing hook. `merge_claude_settings(existing: Option<&str>) ->\n  SettingsMergeResult` decides how to update `.claude/settings.json`.\n  `SettingsMergeResult` has public fields `action: SettingsMergeAction` and `content:\n  Option<String>`. `SettingsMergeAction` is an enum with variants `Create`, `Update`,\n  `Unchanged`, and `Manual`. `claude_settings_snippet() -> String` is the deny-rule\n  snippet printed for the `Manual` case.\n- **`schemas_map`** (`../schemas_map`): `empty_map() -> NaplMap` builds the empty\n  default module map.\n- **`schemas_lock`** (`../schemas_lock`): `DEFAULT_MODEL: &str` is the default model\n  string named in the lock-creation line.\n- **`targets`** (`../targets`): `starter_targets() -> Vec<&'static str>` is the set of\n  target directories `init` scaffolds, in order.\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `read_opt(path: &Path) -> std::io::Result<Option<String>>` reads a file returning\n  `Ok(None)` when absent; `write(path: &Path, content: &str) -> std::io::Result<()>`\n  writes a file creating parent directories; `set_mode(path: &Path, mode: u32) ->\n  std::io::Result<()>` sets a file's mode; `EXEC_MODE: u32` is the executable mode for\n  the hook.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths. `NaplPaths` has public fields `ir_dir: PathBuf`,\n  `src_dir: PathBuf`, `examples_dir: PathBuf`, `lock_path: PathBuf`, and `map_path:\n  PathBuf`.\n- **`state_io`** (`../state_io`): `default_lock() -> HlLock` builds the default lock;\n  `write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>` writes it;\n  `write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>` writes the map.\n\n## Path display\n\nEvery printed path is rendered by its `to_string_lossy` into an owned `String`. Call\nthis rendering `display`. All the `create` / `exists` / `update` / `note` lines below\nprint that lossy rendering of the path.\n\n## The example prompt\n\n`init` writes this exact prompt as the starter example. It is a single string\nconstant, reproduced here verbatim (it ends with a trailing newline, uses two-space\nYAML indentation, and contains no tab characters):\n\n    ---\n    module: greeting\n    deps: []\n    targets: [typescript]\n    tests:\n      - name: greets by name\n        given: { name: World }\n        expect: { message: \"Hello, World!\" }\n      - name: trims surrounding whitespace\n        given: { name: \"  Ada  \" }\n        expect: { message: \"Hello, Ada!\" }\n    ---\n    # Greeting\n\n    Expose a `greet` function that takes a person's name and returns a friendly\n    greeting message.\n\n    - The greeting has the form `Hello, <name>!`.\n    - Leading and trailing whitespace in the name is trimmed before use.\n    - An empty or whitespace-only name is rejected with an error.\n\n## The write-if-absent helper\n\nA helper writes a file only when it is missing, printing which happened. Given a\npath and contents: if the path `exists`, print one line `exists  {display}` (the word\n`exists`, two spaces, the displayed path) and do nothing else. Otherwise `write` the\ncontents (propagating an I/O error as its display string) and print one line `create\n{display}` (the word `create`, two spaces, the displayed path). In both the `exists`\nand `create` lines the label is followed by exactly two spaces.\n\n## `run(root) -> Result<i32, String>`\n\n`run(root: &std::path::Path) -> Result<i32, String>`. Scaffold the project. Resolve\nthe paths with `resolve_paths(root)`, then proceed in exactly this order, printing as\ndescribed. Return `Ok(0)` at the end. Any I/O error along the way is returned as its\ndisplay string; a lock or map write failure is returned as the string that writer\nreturns.\n\n1. **Create the base directories.** Create `ir_dir`, then `src_dir`, then\n   `examples_dir`, each with all parents. Print nothing for these.\n\n2. **The lock.** If `lock_path` `exists`, print `exists  {display(lock_path)}`.\n   Otherwise `write_lock(lock_path, &default_lock())`, then print, as a single line,\n   `create  {display(lock_path)} (model: {DEFAULT_MODEL}, backend: claude-cli)` where\n   `{DEFAULT_MODEL}` is the `guard`/lock default-model constant and `claude-cli` is\n   literal.\n\n3. **The map.** If `map_path` `exists`, print `exists  {display(map_path)}`.\n   Otherwise `write_map(map_path, &empty_map())`, then print `create\n   {display(map_path)}` (label, two spaces, path).\n\n4. **The guard documents.** For each target from `starter_targets()` in order: form\n   the target directory by joining `src_dir` with the target name and create it with\n   all parents. Then for each name in `GUARD_FILE_NAMES` in order, use the\n   write-if-absent helper to write `GUARD_DOC` to that directory joined with the name.\n\n5. **The example prompt.** Use the write-if-absent helper to write the example prompt\n   string to `examples_dir` joined with `greeting.napl`.\n\n6. **The Claude deny rules.** Form the settings path by joining `root` with `.claude`\n   then `settings.json`. Read it with `read_opt` (propagating an I/O error as its\n   display string) and call `merge_claude_settings` on its contents as an\n   `Option<&str>`. Then match the result's `action`:\n   - `Create`: if the result carries `content`, create the `.claude` directory under\n     `root` (all parents), `write` that content to the settings path, and print one\n     line `create  {display(settings_path)} (deny Edit on .napl/src/**)`.\n   - `Update`: if the result carries `content`, `write` that content to the settings\n     path and print one line `update  {display(settings_path)} (added deny rule for\n     .napl/src/**)`.\n   - `Unchanged`: print one line `exists  {display(settings_path)} already denies\n     edits to .napl/src/**`.\n   - `Manual`: print one line whose text is exactly the following (it contains an em\n     dash between `merged` and `add`), with `{display(settings_path)}` substituted for\n     the path, then print `claude_settings_snippet()` on the next line:\n\n        note: {path} exists but could not be safely merged — add this to it yourself:\n\n7. **The pre-commit hook.** Find the git directory by walking up from `root`: at each\n   directory, if joining it with `.git` is a directory, that is the git directory;\n   otherwise ascend to the parent, stopping when there is no parent or the parent\n   equals the current directory. Then:\n   - If no git directory was found, print exactly this single line (it contains an em\n     dash after `found`), and stop the hook step:\n\n        note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\n\n   - Otherwise form the hooks directory by joining the git directory with `hooks`, and\n     the hook path by joining that with `pre-commit`. If the hook path `exists`, print\n     one line of exactly this form and stop the hook step (`{PRE_COMMIT_HOOK_LINE}` is\n     the guard constant, wrapped in straight double quotes):\n\n        exists  {hook_path} — leaving it untouched; add \"{PRE_COMMIT_HOOK_LINE}\" to it to gate commits on drift\n\n     (the displayed hook path, then a space, an em dash, and the rest.) Otherwise\n     create the hooks directory (all parents), `write` `PRE_COMMIT_HOOK` to the hook\n     path, `set_mode` it to `EXEC_MODE`, and print one line `create  {hook_path} (runs\n     napl status; blocks commits on drift)`.\n\n8. **The closing lines.** Print these two lines, each a single `println!`, verbatim\n   (neither contains an em dash; the first contains straight double quotes around\n   `napl gen <target>`):\n\n        initialized. Next: edit a *.napl prompt, then run \"napl gen <target>\" (e.g. napl gen typescript).\n        gen runs a coding agent that writes the source directly, then derives the IR and attribution.\n\n   Then return `Ok(0)`.\n",
+  "summary": "The `napl init` command",
+  "files": [
+    {
+      "path": "cmd_init_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/cmd_init_io/Cargo.toml",
+      "content": "[package]\nname = \"cmd_init_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nguard = { path = \"../guard\" }\nschemas_map = { path = \"../schemas_map\" }\nschemas_lock = { path = \"../schemas_lock\" }\ntargets = { path = \"../targets\" }\nfsutil_io = { path = \"../fsutil_io\" }\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "cmd_init_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/cmd_init_io/src/lib.rs",
+      "content": "//! The `napl init` command.\n//!\n//! Scaffolds the `.napl` layout: the base directories, the lock and the empty\n//! map, the guard documents in every starter target directory, the example\n//! prompt, the Claude deny rules, and the pre-commit hook. Every function\n//! touches the real filesystem, so this is an I/O shell, not a pure module.\n\nuse std::fs;\nuse std::path::{Path, PathBuf};\n\nuse fsutil_io::{exists, read_opt, set_mode, write, EXEC_MODE};\nuse guard::{\n    claude_settings_snippet, merge_claude_settings, SettingsMergeAction, GUARD_DOC,\n    GUARD_FILE_NAMES, PRE_COMMIT_HOOK, PRE_COMMIT_HOOK_LINE,\n};\nuse paths_core::resolve_paths;\nuse schemas_lock::DEFAULT_MODEL;\nuse schemas_map::empty_map;\nuse state_io::{default_lock, write_lock, write_map};\nuse targets::starter_targets;\n\n/// The starter prompt `init` writes into the examples directory.\nconst EXAMPLE_PROMPT: &str = \"---\\nmodule: greeting\\ndeps: []\\ntargets: [typescript]\\ntests:\\n  - name: greets by name\\n    given: { name: World }\\n    expect: { message: \\\"Hello, World!\\\" }\\n  - name: trims surrounding whitespace\\n    given: { name: \\\"  Ada  \\\" }\\n    expect: { message: \\\"Hello, Ada!\\\" }\\n---\\n# Greeting\\n\\nExpose a `greet` function that takes a person's name and returns a friendly\\ngreeting message.\\n\\n- The greeting has the form `Hello, <name>!`.\\n- Leading and trailing whitespace in the name is trimmed before use.\\n- An empty or whitespace-only name is rejected with an error.\\n\";\n\n/// A path as it is printed: its lossy rendering, owned.\nfn display(path: &Path) -> String {\n    path.to_string_lossy().to_string()\n}\n\n/// Write `contents` to `path` only when it is missing, reporting which happened.\nfn write_if_absent(path: &Path, contents: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    if exists(path) {\n        emit(&format!(\"exists  {}\", display(path)));\n        return Ok(());\n    }\n    write(path, contents).map_err(|error| error.to_string())?;\n    emit(&format!(\"create  {}\", display(path)));\n    Ok(())\n}\n\n/// The git directory for `root`: the first `.git` directory found walking up.\nfn find_git_dir(root: &Path) -> Option<PathBuf> {\n    let mut current = root.to_path_buf();\n    loop {\n        let candidate = current.join(\".git\");\n        if candidate.is_dir() {\n            return Some(candidate);\n        }\n        match current.parent() {\n            None => return None,\n            Some(parent) if parent == current => return None,\n            Some(parent) => current = parent.to_path_buf(),\n        }\n    }\n}\n\n/// Merge the NAPL deny rules into `root`'s Claude settings.\nfn install_claude_settings(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    let settings_path = root.join(\".claude\").join(\"settings.json\");\n    let existing = read_opt(&settings_path).map_err(|error| error.to_string())?;\n    let merged = merge_claude_settings(existing.as_deref());\n    let path = display(&settings_path);\n    match merged.action {\n        SettingsMergeAction::Create => {\n            if let Some(content) = merged.content {\n                fs::create_dir_all(root.join(\".claude\")).map_err(|error| error.to_string())?;\n                write(&settings_path, &content).map_err(|error| error.to_string())?;\n                emit(&format!(\"create  {} (deny Edit on .napl/src/**)\", path));\n            }\n        }\n        SettingsMergeAction::Update => {\n            if let Some(content) = merged.content {\n                write(&settings_path, &content).map_err(|error| error.to_string())?;\n                emit(&format!(\n                    \"update  {} (added deny rule for .napl/src/**)\",\n                    path\n                ));\n            }\n        }\n        SettingsMergeAction::Unchanged => {\n            emit(&format!(\n                \"exists  {} already denies edits to .napl/src/**\",\n                path\n            ));\n        }\n        SettingsMergeAction::Manual => {\n            emit(&format!(\n                \"note: {} exists but could not be safely merged — add this to it yourself:\",\n                path\n            ));\n            emit(&claude_settings_snippet());\n        }\n    }\n    Ok(())\n}\n\n/// Install the drift-gating pre-commit hook, if this tree is a git repository.\nfn install_pre_commit_hook(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    let git_dir = match find_git_dir(root) {\n        None => {\n            emit(\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\");\n            return Ok(());\n        }\n        Some(git_dir) => git_dir,\n    };\n\n    let hooks_dir = git_dir.join(\"hooks\");\n    let hook_path = hooks_dir.join(\"pre-commit\");\n    if exists(&hook_path) {\n        emit(&format!(\n            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n            display(&hook_path),\n            PRE_COMMIT_HOOK_LINE\n        ));\n        return Ok(());\n    }\n\n    fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;\n    write(&hook_path, PRE_COMMIT_HOOK).map_err(|error| error.to_string())?;\n    set_mode(&hook_path, EXEC_MODE).map_err(|error| error.to_string())?;\n    emit(&format!(\n        \"create  {} (runs napl status; blocks commits on drift)\",\n        display(&hook_path)\n    ));\n    Ok(())\n}\n\n/// Scaffold the project under `root`, reporting each line to `emit` in order.\nfn scaffold(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n\n    fs::create_dir_all(&paths.ir_dir).map_err(|error| error.to_string())?;\n    fs::create_dir_all(&paths.src_dir).map_err(|error| error.to_string())?;\n    fs::create_dir_all(&paths.examples_dir).map_err(|error| error.to_string())?;\n\n    if exists(&paths.lock_path) {\n        emit(&format!(\"exists  {}\", display(&paths.lock_path)));\n    } else {\n        write_lock(&paths.lock_path, &default_lock())?;\n        emit(&format!(\n            \"create  {} (model: {}, backend: claude-cli)\",\n            display(&paths.lock_path),\n            DEFAULT_MODEL\n        ));\n    }\n\n    if exists(&paths.map_path) {\n        emit(&format!(\"exists  {}\", display(&paths.map_path)));\n    } else {\n        write_map(&paths.map_path, &empty_map())?;\n        emit(&format!(\"create  {}\", display(&paths.map_path)));\n    }\n\n    for target in starter_targets() {\n        let target_dir = paths.src_dir.join(target);\n        fs::create_dir_all(&target_dir).map_err(|error| error.to_string())?;\n        for name in GUARD_FILE_NAMES {\n            write_if_absent(&target_dir.join(name), GUARD_DOC, emit)?;\n        }\n    }\n\n    write_if_absent(\n        &paths.examples_dir.join(\"greeting.napl\"),\n        EXAMPLE_PROMPT,\n        emit,\n    )?;\n\n    install_claude_settings(root, emit)?;\n    install_pre_commit_hook(root, emit)?;\n\n    emit(\"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\");\n    emit(\"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\");\n    Ok(0)\n}\n\n/// Scaffold the `.napl` project layout under `root`. The `Err` string is the\n/// bare error message: an I/O error's display, or the string the lock or map\n/// writer returns.\npub fn run(root: &Path) -> Result<i32, String> {\n    scaffold(root, &mut |line| println!(\"{}\", line))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-init-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    /// Run the scaffolder against `root`, collecting the lines it emits.\n    fn init(root: &Path) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = scaffold(root, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    #[test]\n    fn a_fresh_root_is_scaffolded_and_returns_zero() {\n        let root = temp_root(\"fresh\");\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n\n        assert!(root.join(\".napl/ir\").is_dir());\n        assert!(root.join(\".napl/src\").is_dir());\n        assert!(root.join(\"examples\").is_dir());\n        assert!(root.join(\".napl/lock.json\").is_file());\n        assert!(root.join(\".napl/map.json\").is_file());\n        for target in starter_targets() {\n            for name in GUARD_FILE_NAMES {\n                let path = root.join(\".napl/src\").join(target).join(name);\n                assert_eq!(fs::read_to_string(&path).expect(\"guard doc\"), GUARD_DOC);\n            }\n        }\n        assert_eq!(\n            fs::read_to_string(root.join(\"examples/greeting.napl\")).expect(\"example\"),\n            EXAMPLE_PROMPT\n        );\n        assert_eq!(\n            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n            claude_settings_snippet()\n        );\n\n        assert_eq!(\n            lines[0],\n            format!(\n                \"create  {} (model: {}, backend: claude-cli)\",\n                display(&root.join(\".napl/lock.json\")),\n                DEFAULT_MODEL\n            )\n        );\n        assert_eq!(\n            lines[1],\n            format!(\"create  {}\", display(&root.join(\".napl/map.json\")))\n        );\n        assert_eq!(\n            lines[2],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/typescript/AGENTS.md\"))\n            )\n        );\n        assert_eq!(\n            lines[3],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/typescript/CLAUDE.md\"))\n            )\n        );\n        assert_eq!(\n            lines[4],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/react/AGENTS.md\"))\n            )\n        );\n        assert_eq!(\n            lines[5],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/react/CLAUDE.md\"))\n            )\n        );\n        assert_eq!(\n            lines[6],\n            format!(\"create  {}\", display(&root.join(\"examples/greeting.napl\")))\n        );\n        assert_eq!(\n            lines[7],\n            format!(\n                \"create  {} (deny Edit on .napl/src/**)\",\n                display(&root.join(\".claude/settings.json\"))\n            )\n        );\n        assert_eq!(\n            lines[lines.len() - 2],\n            \"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\"\n        );\n        assert_eq!(\n            lines[lines.len() - 1],\n            \"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\"\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_second_run_reports_every_file_as_existing_and_rewrites_nothing() {\n        let root = temp_root(\"idempotent\");\n        let (first, _) = init(&root);\n        assert_eq!(first, Ok(0));\n        fs::write(root.join(\".napl/src/react/AGENTS.md\"), \"edited\").expect(\"edit\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".napl/src/react/AGENTS.md\")).expect(\"guard doc\"),\n            \"edited\"\n        );\n        assert_eq!(\n            lines[0],\n            format!(\"exists  {}\", display(&root.join(\".napl/lock.json\")))\n        );\n        assert_eq!(\n            lines[1],\n            format!(\"exists  {}\", display(&root.join(\".napl/map.json\")))\n        );\n        assert_eq!(\n            lines[6],\n            format!(\"exists  {}\", display(&root.join(\"examples/greeting.napl\")))\n        );\n        assert_eq!(\n            lines[7],\n            format!(\n                \"exists  {} already denies edits to .napl/src/**\",\n                display(&root.join(\".claude/settings.json\"))\n            )\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn existing_settings_without_the_rule_are_updated_in_place() {\n        let root = temp_root(\"settings-update\");\n        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n        fs::write(\n            root.join(\".claude/settings.json\"),\n            \"{\\n  \\\"permissions\\\": {\\n    \\\"deny\\\": []\\n  }\\n}\\n\",\n        )\n        .expect(\"settings\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        let settings = fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\");\n        assert!(settings.contains(\"Edit(/.napl/src/**)\"));\n        assert!(lines.contains(&format!(\n            \"update  {} (added deny rule for .napl/src/**)\",\n            display(&root.join(\".claude/settings.json\"))\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn unmergeable_settings_print_the_note_and_the_snippet() {\n        let root = temp_root(\"settings-manual\");\n        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n        fs::write(root.join(\".claude/settings.json\"), \"not json at all\").expect(\"settings\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n            \"not json at all\"\n        );\n        let note = format!(\n            \"note: {} exists but could not be safely merged — add this to it yourself:\",\n            display(&root.join(\".claude/settings.json\"))\n        );\n        let index = lines.iter().position(|line| line == &note).expect(\"note\");\n        assert_eq!(lines[index + 1], claude_settings_snippet());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_hook_is_installed_executable_when_a_git_directory_is_found() {\n        let root = temp_root(\"hook\");\n        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        let hook_path = root.join(\".git/hooks/pre-commit\");\n        assert_eq!(\n            fs::read_to_string(&hook_path).expect(\"hook\"),\n            PRE_COMMIT_HOOK\n        );\n        #[cfg(unix)]\n        {\n            use std::os::unix::fs::PermissionsExt;\n            let mode = fs::metadata(&hook_path)\n                .expect(\"hook metadata\")\n                .permissions()\n                .mode();\n            assert_eq!(mode & 0o777, EXEC_MODE);\n        }\n        assert!(lines.contains(&format!(\n            \"create  {} (runs napl status; blocks commits on drift)\",\n            display(&hook_path)\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_existing_hook_is_left_untouched() {\n        let root = temp_root(\"hook-exists\");\n        fs::create_dir_all(root.join(\".git/hooks\")).expect(\"hooks dir\");\n        fs::write(root.join(\".git/hooks/pre-commit\"), \"#!/bin/sh\\nexit 0\\n\").expect(\"hook\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n            \"#!/bin/sh\\nexit 0\\n\"\n        );\n        assert!(lines.contains(&format!(\n            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n            display(&root.join(\".git/hooks/pre-commit\")),\n            PRE_COMMIT_HOOK_LINE\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_git_directory_is_found_by_walking_up_from_the_root() {\n        let root = temp_root(\"hook-parent\");\n        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n        let nested = root.join(\"packages/app\");\n        fs::create_dir_all(&nested).expect(\"nested root\");\n\n        let (code, _) = init(&nested);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n            PRE_COMMIT_HOOK\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_dot_git_that_is_a_file_is_not_a_git_directory() {\n        let root = temp_root(\"git-file\");\n        fs::write(root.join(\".git\"), \"gitdir: elsewhere\\n\").expect(\"git file\");\n        assert_ne!(find_git_dir(&root), Some(root.join(\".git\")));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_missing_git_directory_prints_the_skip_note() {\n        let root = temp_root(\"no-git\");\n        let git_dir = find_git_dir(&root);\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        if git_dir.is_none() {\n            assert!(lines.contains(\n                &\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\".to_string()\n            ));\n        }\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_io_failure_is_returned_as_the_errors_display() {\n        let root = temp_root(\"blocked\");\n        fs::write(root.join(\".napl\"), \"not a directory\").expect(\"blocker\");\n\n        let (code, lines) = init(&root);\n        let expected = fs::create_dir_all(root.join(\".napl/ir\"))\n            .expect_err(\"io failure\")\n            .to_string();\n        assert_eq!(code, Err(expected));\n        assert!(lines.is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_example_prompt_uses_two_space_yaml_indentation_and_ends_with_a_newline() {\n        assert!(EXAMPLE_PROMPT.ends_with('\\n'));\n        assert!(!EXAMPLE_PROMPT.contains('\\t'));\n        assert!(EXAMPLE_PROMPT.starts_with(\"---\\nmodule: greeting\\n\"));\n        assert!(EXAMPLE_PROMPT.contains(\"\\n  - name: greets by name\\n\"));\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        33,
+        42
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        12,
+        15
+      ],
+      "note": "imports guard assets and settings-merge API"
+    },
+    {
+      "promptLines": [
+        43,
+        44
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "imports empty_map"
+    },
+    {
+      "promptLines": [
+        45,
+        46
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports DEFAULT_MODEL"
+    },
+    {
+      "promptLines": [
+        47,
+        48
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        20,
+        20
+      ],
+      "note": "imports starter_targets"
+    },
+    {
+      "promptLines": [
+        49,
+        54
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        11,
+        11
+      ],
+      "note": "imports fsutil_io helpers"
+    },
+    {
+      "promptLines": [
+        55,
+        58
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "imports resolve_paths"
+    },
+    {
+      "promptLines": [
+        59,
+        61
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        19,
+        19
+      ],
+      "note": "imports lock and map writers"
+    },
+    {
+      "promptLines": [
+        65,
+        67
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        26,
+        28
+      ],
+      "note": "display renders path via to_string_lossy"
+    },
+    {
+      "promptLines": [
+        71,
+        94
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        22,
+        23
+      ],
+      "note": "verbatim example prompt constant"
+    },
+    {
+      "promptLines": [
+        72,
+        73
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        476,
+        481
+      ],
+      "note": "tests pin trailing newline, no tabs, two-space indent"
+    },
+    {
+      "promptLines": [
+        98,
+        103
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        31,
+        39
+      ],
+      "note": "write-if-absent helper"
+    },
+    {
+      "promptLines": [
+        99,
+        100
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        32,
+        35
+      ],
+      "note": "prints exists line and returns early"
+    },
+    {
+      "promptLines": [
+        100,
+        103
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        36,
+        38
+      ],
+      "note": "writes, maps io error to display, prints create line"
+    },
+    {
+      "promptLines": [
+        105,
+        111
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        176,
+        181
+      ],
+      "note": "public run delegating to scaffold with println emitter"
+    },
+    {
+      "promptLines": [
+        107,
+        108
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        129,
+        130
+      ],
+      "note": "scaffold resolves paths from root"
+    },
+    {
+      "promptLines": [
+        109,
+        110
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        173,
+        173
+      ],
+      "note": "returns Ok(0)"
+    },
+    {
+      "promptLines": [
+        113,
+        114
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        132,
+        134
+      ],
+      "note": "creates ir, src, examples dirs with parents, silently"
+    },
+    {
+      "promptLines": [
+        116,
+        117
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        136,
+        137
+      ],
+      "note": "existing lock prints exists line"
+    },
+    {
+      "promptLines": [
+        117,
+        120
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        138,
+        145
+      ],
+      "note": "writes default lock, prints create line with model and backend"
+    },
+    {
+      "promptLines": [
+        122,
+        122
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        147,
+        148
+      ],
+      "note": "existing map prints exists line"
+    },
+    {
+      "promptLines": [
+        123,
+        124
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        149,
+        152
+      ],
+      "note": "writes empty map and prints create line"
+    },
+    {
+      "promptLines": [
+        126,
+        129
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        154,
+        160
+      ],
+      "note": "per-target dir creation and guard docs via write-if-absent"
+    },
+    {
+      "promptLines": [
+        131,
+        132
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        162,
+        166
+      ],
+      "note": "writes example prompt to examples/greeting.napl if absent"
+    },
+    {
+      "promptLines": [
+        134,
+        137
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        58,
+        63
+      ],
+      "note": "builds settings path, reads it, merges"
+    },
+    {
+      "promptLines": [
+        138,
+        140
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        64,
+        70
+      ],
+      "note": "Create branch makes .claude dir, writes content, prints create line"
+    },
+    {
+      "promptLines": [
+        141,
+        143
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        71,
+        79
+      ],
+      "note": "Update branch writes content and prints update line"
+    },
+    {
+      "promptLines": [
+        144,
+        145
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        80,
+        85
+      ],
+      "note": "Unchanged branch prints already-denies line"
+    },
+    {
+      "promptLines": [
+        146,
+        151
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        86,
+        92
+      ],
+      "note": "Manual branch prints em-dash note then the snippet"
+    },
+    {
+      "promptLines": [
+        134,
+        148
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        168,
+        168
+      ],
+      "note": "settings step invoked in order"
+    },
+    {
+      "promptLines": [
+        152,
+        155
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        42,
+        55
+      ],
+      "note": "walks up for a .git directory, stopping at filesystem root"
+    },
+    {
+      "promptLines": [
+        156,
+        159
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        99,
+        105
+      ],
+      "note": "no git dir prints skip note and ends hook step"
+    },
+    {
+      "promptLines": [
+        161,
+        162
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        107,
+        108
+      ],
+      "note": "forms hooks dir and pre-commit path"
+    },
+    {
+      "promptLines": [
+        162,
+        168
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        109,
+        116
+      ],
+      "note": "existing hook prints untouched line and stops hook step"
+    },
+    {
+      "promptLines": [
+        168,
+        171
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        118,
+        124
+      ],
+      "note": "creates hooks dir, writes hook, sets exec mode, prints create line"
+    },
+    {
+      "promptLines": [
+        152,
+        171
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        169,
+        169
+      ],
+      "note": "hook step invoked in order"
+    },
+    {
+      "promptLines": [
+        173,
+        178
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        171,
+        172
+      ],
+      "note": "prints the two closing lines verbatim"
+    },
+    {
+      "promptLines": [
+        12,
+        17
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        176,
+        179
+      ],
+      "note": "Err string is bare io display or writer string"
+    },
+    {
+      "promptLines": [
+        12,
+        17
+      ],
+      "file": "cmd_init_io/src/lib.rs",
+      "lines": [
+        461,
+        473
+      ],
+      "note": "test pins io failure returned as error display"
+    }
+  ],
+  "attributionYaml": "module: cmd_init_io\ntarget: rust\nentries:\n  - promptLines:\n      - 33\n      - 42\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 12\n      - 15\n    note: imports guard assets and settings-merge API\n  - promptLines:\n      - 43\n      - 44\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: imports empty_map\n  - promptLines:\n      - 45\n      - 46\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports DEFAULT_MODEL\n  - promptLines:\n      - 47\n      - 48\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 20\n      - 20\n    note: imports starter_targets\n  - promptLines:\n      - 49\n      - 54\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: imports fsutil_io helpers\n  - promptLines:\n      - 55\n      - 58\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: imports resolve_paths\n  - promptLines:\n      - 59\n      - 61\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 19\n      - 19\n    note: imports lock and map writers\n  - promptLines:\n      - 65\n      - 67\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 26\n      - 28\n    note: display renders path via to_string_lossy\n  - promptLines:\n      - 71\n      - 94\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 22\n      - 23\n    note: verbatim example prompt constant\n  - promptLines:\n      - 72\n      - 73\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 476\n      - 481\n    note: tests pin trailing newline, no tabs, two-space indent\n  - promptLines:\n      - 98\n      - 103\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 31\n      - 39\n    note: write-if-absent helper\n  - promptLines:\n      - 99\n      - 100\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 32\n      - 35\n    note: prints exists line and returns early\n  - promptLines:\n      - 100\n      - 103\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 36\n      - 38\n    note: writes, maps io error to display, prints create line\n  - promptLines:\n      - 105\n      - 111\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 176\n      - 181\n    note: public run delegating to scaffold with println emitter\n  - promptLines:\n      - 107\n      - 108\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 129\n      - 130\n    note: scaffold resolves paths from root\n  - promptLines:\n      - 109\n      - 110\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 173\n      - 173\n    note: returns Ok(0)\n  - promptLines:\n      - 113\n      - 114\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 132\n      - 134\n    note: creates ir, src, examples dirs with parents, silently\n  - promptLines:\n      - 116\n      - 117\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 136\n      - 137\n    note: existing lock prints exists line\n  - promptLines:\n      - 117\n      - 120\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 138\n      - 145\n    note: writes default lock, prints create line with model and backend\n  - promptLines:\n      - 122\n      - 122\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 147\n      - 148\n    note: existing map prints exists line\n  - promptLines:\n      - 123\n      - 124\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 149\n      - 152\n    note: writes empty map and prints create line\n  - promptLines:\n      - 126\n      - 129\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 154\n      - 160\n    note: per-target dir creation and guard docs via write-if-absent\n  - promptLines:\n      - 131\n      - 132\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 162\n      - 166\n    note: writes example prompt to examples/greeting.napl if absent\n  - promptLines:\n      - 134\n      - 137\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 58\n      - 63\n    note: builds settings path, reads it, merges\n  - promptLines:\n      - 138\n      - 140\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 64\n      - 70\n    note: Create branch makes .claude dir, writes content, prints create line\n  - promptLines:\n      - 141\n      - 143\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 71\n      - 79\n    note: Update branch writes content and prints update line\n  - promptLines:\n      - 144\n      - 145\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 80\n      - 85\n    note: Unchanged branch prints already-denies line\n  - promptLines:\n      - 146\n      - 151\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 86\n      - 92\n    note: Manual branch prints em-dash note then the snippet\n  - promptLines:\n      - 134\n      - 148\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 168\n      - 168\n    note: settings step invoked in order\n  - promptLines:\n      - 152\n      - 155\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 42\n      - 55\n    note: walks up for a .git directory, stopping at filesystem root\n  - promptLines:\n      - 156\n      - 159\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 99\n      - 105\n    note: no git dir prints skip note and ends hook step\n  - promptLines:\n      - 161\n      - 162\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 107\n      - 108\n    note: forms hooks dir and pre-commit path\n  - promptLines:\n      - 162\n      - 168\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 109\n      - 116\n    note: existing hook prints untouched line and stops hook step\n  - promptLines:\n      - 168\n      - 171\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 118\n      - 124\n    note: creates hooks dir, writes hook, sets exec mode, prints create line\n  - promptLines:\n      - 152\n      - 171\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 169\n      - 169\n    note: hook step invoked in order\n  - promptLines:\n      - 173\n      - 178\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 171\n      - 172\n    note: prints the two closing lines verbatim\n  - promptLines:\n      - 12\n      - 17\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 176\n      - 179\n    note: Err string is bare io display or writer string\n  - promptLines:\n      - 12\n      - 17\n    file: cmd_init_io/src/lib.rs\n    lines:\n      - 461\n      - 473\n    note: test pins io failure returned as error display\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        181
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "Prompt body unchanged from prior compile; existing cmd_init_io already satisfies every clause, so no edits were made.",
+      "reasoning": "The agent reports the prompt diff was empty and re-verified the existing crate against all 8 steps of the spec (base dirs, lock line with DEFAULT_MODEL, map, guard docs, example prompt, Claude settings merge, git-dir walk-up + hook, closing lines, Ok(0)), plus bare-string error mapping and path-local deps. `cargo test -p cmd_init_io` passed 11 tests and full workspace tests reported 0 failures. Nothing needed changing."
+    },
+    {
+      "promptLines": [
+        117,
+        120
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`{DEFAULT_MODEL}` is called \"the `guard`/lock default-model constant\" but the module list declares it only on `schemas_lock`.",
+      "reasoning": "Line 45 states `DEFAULT_MODEL: &str` comes from `schemas_lock`; `guard` is documented as exposing only guard assets and settings-merge helpers. The phrase \"guard/lock default-model constant\" implies it might live in `guard`, which contradicts the dependency list. Resolved as `schemas_lock::DEFAULT_MODEL`.",
+      "suggestion": "…where `{DEFAULT_MODEL}` is `schemas_lock::DEFAULT_MODEL` and `claude-cli` is literal."
+    },
+    {
+      "promptLines": [
+        138,
+        143
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"if the result carries `content`\" leaves the `content: None` branch for Create/Update undefined.",
+      "reasoning": "For `Create` and `Update` the prompt only specifies behavior when `content` is `Some`. It does not say whether a `None` content should print nothing, print the line anyway, or be an error. Assumed: do nothing (no write, no print) when `content` is `None`.",
+      "suggestion": "…if the result carries `content`, … ; if `content` is `None`, write nothing and print nothing."
+    },
+    {
+      "promptLines": [
+        162,
+        166
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Hook-exists line uses `{hook_path}` while the rest of the spec uses `{display(...)}`.",
+      "reasoning": "Lines 166 and 170 interpolate `{hook_path}` bare, whereas every other line uses the explicit `display(...)` form defined in the Path display section. Line 168's parenthetical (\"the displayed hook path\") clarifies it is the lossy rendering, but the notation is inconsistent and could read as a different value. Assumed `display(hook_path)` throughout.",
+      "suggestion": "Use `{display(hook_path)}` in both the `exists` and `create` hook lines for consistency."
+    },
+    {
+      "promptLines": [
+        146,
+        151
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Em-dash and quoting details are load-bearing and easy to lose in transit.",
+      "reasoning": "Three places call out exact punctuation: an em dash in the `Manual` note (line 150), an em dash in the no-git note (line 159), and straight double quotes around `PRE_COMMIT_HOOK_LINE` (line 166) and around `napl gen <target>` (line 177). Since the module is byte-pinned against `cmd_init.rs`, any editor auto-substitution of these characters silently breaks conformance. Worth keeping the conformance suite as the guard here."
+    },
+    {
+      "promptLines": [
+        7,
+        10
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Byte-for-byte match against `cmd_init.rs` is asserted but not mechanically checkable from this prompt alone.",
+      "reasoning": "The prompt says output must match the hand-written `cmd_init.rs` exactly, yet also forbids depending on any hand-written crate (line 31). Correctness therefore rests entirely on the conformance suite's init scenarios covering every printed line and file mode. If a line is untested there, drift can go unnoticed."
+    }
+  ],
+  "maplContent": "module: cmd_init_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 181\n    kind: no-op\n    message: Prompt body unchanged from prior compile; existing cmd_init_io already satisfies every clause, so no edits were made.\n    reasoning: The agent reports the prompt diff was empty and re-verified the existing crate against all 8 steps of the spec (base dirs, lock line with DEFAULT_MODEL, map, guard docs, example prompt, Claude settings merge, git-dir walk-up + hook, closing lines, Ok(0)), plus bare-string error mapping and path-local deps. `cargo test -p cmd_init_io` passed 11 tests and full workspace tests reported 0 failures. Nothing needed changing.\n  - promptLines:\n      - 117\n      - 120\n    kind: ambiguity\n    message: '`{DEFAULT_MODEL}` is called \"the `guard`/lock default-model constant\" but the module list declares it only on `schemas_lock`.'\n    reasoning: 'Line 45 states `DEFAULT_MODEL: &str` comes from `schemas_lock`; `guard` is documented as exposing only guard assets and settings-merge helpers. The phrase \"guard/lock default-model constant\" implies it might live in `guard`, which contradicts the dependency list. Resolved as `schemas_lock::DEFAULT_MODEL`.'\n    suggestion: …where `{DEFAULT_MODEL}` is `schemas_lock::DEFAULT_MODEL` and `claude-cli` is literal.\n  - promptLines:\n      - 138\n      - 143\n    kind: ambiguity\n    message: '\"if the result carries `content`\" leaves the `content: None` branch for Create/Update undefined.'\n    reasoning: \"For `Create` and `Update` the prompt only specifies behavior when `content` is `Some`. It does not say whether a `None` content should print nothing, print the line anyway, or be an error. Assumed: do nothing (no write, no print) when `content` is `None`.\"\n    suggestion: …if the result carries `content`, … ; if `content` is `None`, write nothing and print nothing.\n  - promptLines:\n      - 162\n      - 166\n    kind: ambiguity\n    message: Hook-exists line uses `{hook_path}` while the rest of the spec uses `{display(...)}`.\n    reasoning: Lines 166 and 170 interpolate `{hook_path}` bare, whereas every other line uses the explicit `display(...)` form defined in the Path display section. Line 168's parenthetical (\"the displayed hook path\") clarifies it is the lossy rendering, but the notation is inconsistent and could read as a different value. Assumed `display(hook_path)` throughout.\n    suggestion: Use `{display(hook_path)}` in both the `exists` and `create` hook lines for consistency.\n  - promptLines:\n      - 146\n      - 151\n    kind: note\n    message: Em-dash and quoting details are load-bearing and easy to lose in transit.\n    reasoning: \"Three places call out exact punctuation: an em dash in the `Manual` note (line 150), an em dash in the no-git note (line 159), and straight double quotes around `PRE_COMMIT_HOOK_LINE` (line 166) and around `napl gen <target>` (line 177). Since the module is byte-pinned against `cmd_init.rs`, any editor auto-substitution of these characters silently breaks conformance. Worth keeping the conformance suite as the guard here.\"\n  - promptLines:\n      - 7\n      - 10\n    kind: note\n    message: Byte-for-byte match against `cmd_init.rs` is asserted but not mechanically checkable from this prompt alone.\n    reasoning: The prompt says output must match the hand-written `cmd_init.rs` exactly, yet also forbids depending on any hand-written crate (line 31). Correctness therefore rests entirely on the conformance suite's init scenarios covering every printed line and file mode. If a line is untested there, drift can go unnoticed.\n",
+  "maplFile": "cmd_init_io.mapl",
+  "journal": [
+    {
+      "gen": 125,
+      "timestamp": "2026-07-24T22:27:16.052Z",
+      "mode": "full",
+      "promptHash": "0f77f39ed1478ac57f946ff7a131a3baa3e44a1176fd641670ec7e9a685a04a8",
+      "files": [
+        {
+          "path": "cmd_init_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/cmd_init_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,13 @@\n+[package]\n+name = \"cmd_init_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+guard = { path = \"../guard\" }\n+schemas_map = { path = \"../schemas_map\" }\n+schemas_lock = { path = \"../schemas_lock\" }\n+targets = { path = \"../targets\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }"
+        },
+        {
+          "path": "cmd_init_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/cmd_init_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,482 @@\n+//! The `napl init` command.\n+//!\n+//! Scaffolds the `.napl` layout: the base directories, the lock and the empty\n+//! map, the guard documents in every starter target directory, the example\n+//! prompt, the Claude deny rules, and the pre-commit hook. Every function\n+//! touches the real filesystem, so this is an I/O shell, not a pure module.\n+\n+use std::fs;\n+use std::path::{Path, PathBuf};\n+\n+use fsutil_io::{exists, read_opt, set_mode, write, EXEC_MODE};\n+use guard::{\n+    claude_settings_snippet, merge_claude_settings, SettingsMergeAction, GUARD_DOC,\n+    GUARD_FILE_NAMES, PRE_COMMIT_HOOK, PRE_COMMIT_HOOK_LINE,\n+};\n+use paths_core::resolve_paths;\n+use schemas_lock::DEFAULT_MODEL;\n+use schemas_map::empty_map;\n+use state_io::{default_lock, write_lock, write_map};\n+use targets::starter_targets;\n+\n+/// The starter prompt `init` writes into the examples directory.\n+const EXAMPLE_PROMPT: &str = \"---\\nmodule: greeting\\ndeps: []\\ntargets: [typescript]\\ntests:\\n  - name: greets by name\\n    given: { name: World }\\n    expect: { message: \\\"Hello, World!\\\" }\\n  - name: trims surrounding whitespace\\n    given: { name: \\\"  Ada  \\\" }\\n    expect: { message: \\\"Hello, Ada!\\\" }\\n---\\n# Greeting\\n\\nExpose a `greet` function that takes a person's name and returns a friendly\\ngreeting message.\\n\\n- The greeting has the form `Hello, <name>!`.\\n- Leading and trailing whitespace in the name is trimmed before use.\\n- An empty or whitespace-only name is rejected with an error.\\n\";\n+\n+/// A path as it is printed: its lossy rendering, owned.\n+fn display(path: &Path) -> String {\n+    path.to_string_lossy().to_string()\n+}\n+\n+/// Write `contents` to `path` only when it is missing, reporting which happened.\n+fn write_if_absent(path: &Path, contents: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    if exists(path) {\n+        emit(&format!(\"exists  {}\", display(path)));\n+        return Ok(());\n+    }\n+    write(path, contents).map_err(|error| error.to_string())?;\n+    emit(&format!(\"create  {}\", display(path)));\n+    Ok(())\n+}\n+\n+/// The git directory for `root`: the first `.git` directory found walking up.\n+fn find_git_dir(root: &Path) -> Option<PathBuf> {\n+    let mut current = root.to_path_buf();\n+    loop {\n+        let candidate = current.join(\".git\");\n+        if candidate.is_dir() {\n+            return Some(candidate);\n+        }\n+        match current.parent() {\n+            None => return None,\n+            Some(parent) if parent == current => return None,\n+            Some(parent) => current = parent.to_path_buf(),\n+        }\n+    }\n+}\n+\n+/// Merge the NAPL deny rules into `root`'s Claude settings.\n+fn install_claude_settings(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    let settings_path = root.join(\".claude\").join(\"settings.json\");\n+    let existing = read_opt(&settings_path).map_err(|error| error.to_string())?;\n+    let merged = merge_claude_settings(existing.as_deref());\n+    let path = display(&settings_path);\n+    match merged.action {\n+        SettingsMergeAction::Create => {\n+            if let Some(content) = merged.content {\n+                fs::create_dir_all(root.join(\".claude\")).map_err(|error| error.to_string())?;\n+                write(&settings_path, &content).map_err(|error| error.to_string())?;\n+                emit(&format!(\"create  {} (deny Edit on .napl/src/**)\", path));\n+            }\n+        }\n+        SettingsMergeAction::Update => {\n+            if let Some(content) = merged.content {\n+                write(&settings_path, &content).map_err(|error| error.to_string())?;\n+                emit(&format!(\n+                    \"update  {} (added deny rule for .napl/src/**)\",\n+                    path\n+                ));\n+            }\n+        }\n+        SettingsMergeAction::Unchanged => {\n+            emit(&format!(\n+                \"exists  {} already denies edits to .napl/src/**\",\n+                path\n+            ));\n+        }\n+        SettingsMergeAction::Manual => {\n+            emit(&format!(\n+                \"note: {} exists but could not be safely merged — add this to it yourself:\",\n+                path\n+            ));\n+            emit(&claude_settings_snippet());\n+        }\n+    }\n+    Ok(())\n+}\n+\n+/// Install the drift-gating pre-commit hook, if this tree is a git repository.\n+fn install_pre_commit_hook(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    let git_dir = match find_git_dir(root) {\n+        None => {\n+            emit(\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\");\n+            return Ok(());\n+        }\n+        Some(git_dir) => git_dir,\n+    };\n+\n+    let hooks_dir = git_dir.join(\"hooks\");\n+    let hook_path = hooks_dir.join(\"pre-commit\");\n+    if exists(&hook_path) {\n+        emit(&format!(\n+            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n+            display(&hook_path),\n+            PRE_COMMIT_HOOK_LINE\n+        ));\n+        return Ok(());\n+    }\n+\n+    fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;\n+    write(&hook_path, PRE_COMMIT_HOOK).map_err(|error| error.to_string())?;\n+    set_mode(&hook_path, EXEC_MODE).map_err(|error| error.to_string())?;\n+    emit(&format!(\n+        \"create  {} (runs napl status; blocks commits on drift)\",\n+        display(&hook_path)\n+    ));\n+    Ok(())\n+}\n+\n+/// Scaffold the project under `root`, reporting each line to `emit` in order.\n+fn scaffold(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+\n+    fs::create_dir_all(&paths.ir_dir).map_err(|error| error.to_string())?;\n+    fs::create_dir_all(&paths.src_dir).map_err(|error| error.to_string())?;\n+    fs::create_dir_all(&paths.examples_dir).map_err(|error| error.to_string())?;\n+\n+    if exists(&paths.lock_path) {\n+        emit(&format!(\"exists  {}\", display(&paths.lock_path)));\n+    } else {\n+        write_lock(&paths.lock_path, &default_lock())?;\n+        emit(&format!(\n+            \"create  {} (model: {}, backend: claude-cli)\",\n+            display(&paths.lock_path),\n+            DEFAULT_MODEL\n+        ));\n+    }\n+\n+    if exists(&paths.map_path) {\n+        emit(&format!(\"exists  {}\", display(&paths.map_path)));\n+    } else {\n+        write_map(&paths.map_path, &empty_map())?;\n+        emit(&format!(\"create  {}\", display(&paths.map_path)));\n+    }\n+\n+    for target in starter_targets() {\n+        let target_dir = paths.src_dir.join(target);\n+        fs::create_dir_all(&target_dir).map_err(|error| error.to_string())?;\n+        for name in GUARD_FILE_NAMES {\n+            write_if_absent(&target_dir.join(name), GUARD_DOC, emit)?;\n+        }\n+    }\n+\n+    write_if_absent(\n+        &paths.examples_dir.join(\"greeting.napl\"),\n+        EXAMPLE_PROMPT,\n+        emit,\n+    )?;\n+\n+    install_claude_settings(root, emit)?;\n+    install_pre_commit_hook(root, emit)?;\n+\n+    emit(\"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\");\n+    emit(\"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\");\n+    Ok(0)\n+}\n+\n+/// Scaffold the `.napl` project layout under `root`. The `Err` string is the\n+/// bare error message: an I/O error's display, or the string the lock or map\n+/// writer returns.\n+pub fn run(root: &Path) -> Result<i32, String> {\n+    scaffold(root, &mut |line| println!(\"{}\", line))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-init-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    /// Run the scaffolder against `root`, collecting the lines it emits.\n+    fn init(root: &Path) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = scaffold(root, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    #[test]\n+    fn a_fresh_root_is_scaffolded_and_returns_zero() {\n+        let root = temp_root(\"fresh\");\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+\n+        assert!(root.join(\".napl/ir\").is_dir());\n+        assert!(root.join(\".napl/src\").is_dir());\n+        assert!(root.join(\"examples\").is_dir());\n+        assert!(root.join(\".napl/lock.json\").is_file());\n+        assert!(root.join(\".napl/map.json\").is_file());\n+        for target in starter_targets() {\n+            for name in GUARD_FILE_NAMES {\n+                let path = root.join(\".napl/src\").join(target).join(name);\n+                assert_eq!(fs::read_to_string(&path).expect(\"guard doc\"), GUARD_DOC);\n+            }\n+        }\n+        assert_eq!(\n+            fs::read_to_string(root.join(\"examples/greeting.napl\")).expect(\"example\"),\n+            EXAMPLE_PROMPT\n+        );\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n+            claude_settings_snippet()\n+        );\n+\n+        assert_eq!(\n+            lines[0],\n+            format!(\n+                \"create  {} (model: {}, backend: claude-cli)\",\n+                display(&root.join(\".napl/lock.json\")),\n+                DEFAULT_MODEL\n+            )\n+        );\n+        assert_eq!(\n+            lines[1],\n+            format!(\"create  {}\", display(&root.join(\".napl/map.json\")))\n+        );\n+        assert_eq!(\n+            lines[2],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/typescript/AGENTS.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[3],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/typescript/CLAUDE.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[4],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/react/AGENTS.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[5],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/react/CLAUDE.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[6],\n+            format!(\"create  {}\", display(&root.join(\"examples/greeting.napl\")))\n+        );\n+        assert_eq!(\n+            lines[7],\n+            format!(\n+                \"create  {} (deny Edit on .napl/src/**)\",\n+                display(&root.join(\".claude/settings.json\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[lines.len() - 2],\n+            \"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\"\n+        );\n+        assert_eq!(\n+            lines[lines.len() - 1],\n+            \"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\"\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_second_run_reports_every_file_as_existing_and_rewrites_nothing() {\n+        let root = temp_root(\"idempotent\");\n+        let (first, _) = init(&root);\n+        assert_eq!(first, Ok(0));\n+        fs::write(root.join(\".napl/src/react/AGENTS.md\"), \"edited\").expect(\"edit\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".napl/src/react/AGENTS.md\")).expect(\"guard doc\"),\n+            \"edited\"\n+        );\n+        assert_eq!(\n+            lines[0],\n+            format!(\"exists  {}\", display(&root.join(\".napl/lock.json\")))\n+        );\n+        assert_eq!(\n+            lines[1],\n+            format!(\"exists  {}\", display(&root.join(\".napl/map.json\")))\n+        );\n+        assert_eq!(\n+            lines[6],\n+            format!(\"exists  {}\", display(&root.join(\"examples/greeting.napl\")))\n+        );\n+        assert_eq!(\n+            lines[7],\n+            format!(\n+                \"exists  {} already denies edits to .napl/src/**\",\n+                display(&root.join(\".claude/settings.json\"))\n+            )\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn existing_settings_without_the_rule_are_updated_in_place() {\n+        let root = temp_root(\"settings-update\");\n+        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n+        fs::write(\n+            root.join(\".claude/settings.json\"),\n+            \"{\\n  \\\"permissions\\\": {\\n    \\\"deny\\\": []\\n  }\\n}\\n\",\n+        )\n+        .expect(\"settings\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        let settings = fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\");\n+        assert!(settings.contains(\"Edit(/.napl/src/**)\"));\n+        assert!(lines.contains(&format!(\n+            \"update  {} (added deny rule for .napl/src/**)\",\n+            display(&root.join(\".claude/settings.json\"))\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn unmergeable_settings_print_the_note_and_the_snippet() {\n+        let root = temp_root(\"settings-manual\");\n+        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n+        fs::write(root.join(\".claude/settings.json\"), \"not json at all\").expect(\"settings\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n+            \"not json at all\"\n+        );\n+        let note = format!(\n+            \"note: {} exists but could not be safely merged — add this to it yourself:\",\n+            display(&root.join(\".claude/settings.json\"))\n+        );\n+        let index = lines.iter().position(|line| line == &note).expect(\"note\");\n+        assert_eq!(lines[index + 1], claude_settings_snippet());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_hook_is_installed_executable_when_a_git_directory_is_found() {\n+        let root = temp_root(\"hook\");\n+        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        let hook_path = root.join(\".git/hooks/pre-commit\");\n+        assert_eq!(\n+            fs::read_to_string(&hook_path).expect(\"hook\"),\n+            PRE_COMMIT_HOOK\n+        );\n+        #[cfg(unix)]\n+        {\n+            use std::os::unix::fs::PermissionsExt;\n+            let mode = fs::metadata(&hook_path)\n+                .expect(\"hook metadata\")\n+                .permissions()\n+                .mode();\n+            assert_eq!(mode & 0o777, EXEC_MODE);\n+        }\n+        assert!(lines.contains(&format!(\n+            \"create  {} (runs napl status; blocks commits on drift)\",\n+            display(&hook_path)\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_existing_hook_is_left_untouched() {\n+        let root = temp_root(\"hook-exists\");\n+        fs::create_dir_all(root.join(\".git/hooks\")).expect(\"hooks dir\");\n+        fs::write(root.join(\".git/hooks/pre-commit\"), \"#!/bin/sh\\nexit 0\\n\").expect(\"hook\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n+            \"#!/bin/sh\\nexit 0\\n\"\n+        );\n+        assert!(lines.contains(&format!(\n+            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n+            display(&root.join(\".git/hooks/pre-commit\")),\n+            PRE_COMMIT_HOOK_LINE\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_git_directory_is_found_by_walking_up_from_the_root() {\n+        let root = temp_root(\"hook-parent\");\n+        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n+        let nested = root.join(\"packages/app\");\n+        fs::create_dir_all(&nested).expect(\"nested root\");\n+\n+        let (code, _) = init(&nested);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n+            PRE_COMMIT_HOOK\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_dot_git_that_is_a_file_is_not_a_git_directory() {\n+        let root = temp_root(\"git-file\");\n+        fs::write(root.join(\".git\"), \"gitdir: elsewhere\\n\").expect(\"git file\");\n+        assert_ne!(find_git_dir(&root), Some(root.join(\".git\")));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_missing_git_directory_prints_the_skip_note() {\n+        let root = temp_root(\"no-git\");\n+        let git_dir = find_git_dir(&root);\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        if git_dir.is_none() {\n+            assert!(lines.contains(\n+                &\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\".to_string()\n+            ));\n+        }\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_io_failure_is_returned_as_the_errors_display() {\n+        let root = temp_root(\"blocked\");\n+        fs::write(root.join(\".napl\"), \"not a directory\").expect(\"blocker\");\n+\n+        let (code, lines) = init(&root);\n+        let expected = fs::create_dir_all(root.join(\".napl/ir\"))\n+            .expect_err(\"io failure\")\n+            .to_string();\n+        assert_eq!(code, Err(expected));\n+        assert!(lines.is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_example_prompt_uses_two_space_yaml_indentation_and_ends_with_a_newline() {\n+        assert!(EXAMPLE_PROMPT.ends_with('\\n'));\n+        assert!(!EXAMPLE_PROMPT.contains('\\t'));\n+        assert!(EXAMPLE_PROMPT.starts_with(\"---\\nmodule: greeting\\n\"));\n+        assert!(EXAMPLE_PROMPT.contains(\"\\n  - name: greets by name\\n\"));\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 194,
+      "timestamp": "2026-07-25T07:20:40.470Z",
+      "mode": "incremental",
+      "promptHash": "0f77f39ed1478ac57f946ff7a131a3baa3e44a1176fd641670ec7e9a685a04a8",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "cmd_init_io/Cargo.toml",
+      "hash": "15ca8007da5e8db458c3280f0a6b839d198d7aacbe20f7491ef95579e8a0cb5d"
+    },
+    {
+      "path": "cmd_init_io/src/lib.rs",
+      "hash": "9f3c449d7e8c514fdba5470e809ae24ac6ebda1ba02a85695a5a4b07be7e3dad"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → cmd_init_io",
+    "files": {
+      "cmd_init_io.napl": "---\nmodule: cmd_init_io\ndeps: [guard, schemas_map, schemas_lock, targets, fsutil_io, paths_core, state_io]\ntargets: [rust]\ntests: []\n---\n# The `napl init` command\n\nThis module is the command shell for `napl init`: it scaffolds the `.napl` layout,\nwrites the lock and the empty map, drops the guard documents into each starter\ntarget directory, writes an example prompt, merges the Claude deny rules, and\ninstalls the pre-commit hook. Every function touches the real filesystem, so this\nis an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the init scenarios) and must match the\nhand-written `cmd_init.rs` byte for byte: the same printed lines, in the same order,\nand the same files written with the same contents and modes.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: an I/O failure is the I/O error's display (`to_string`), a\nmap-or-lock-write failure is the string those writers already return, with no prefix\nor wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_init_io/`: `cmd_init_io/Cargo.toml` (package name\n`cmd_init_io`) and `cmd_init_io/src/lib.rs`. Touch nothing outside `cmd_init_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`guard`** (`../guard`): the toolchain guard assets. `GUARD_DOC: &str` is the\n  guard document written into every target directory; `GUARD_FILE_NAMES: [&str; 2]`\n  is the pair of guard file names (`AGENTS.md`, `CLAUDE.md`); `PRE_COMMIT_HOOK: &str`\n  is the pre-commit hook script; `PRE_COMMIT_HOOK_LINE: &str` is the line a user adds\n  to an existing hook. `merge_claude_settings(existing: Option<&str>) ->\n  SettingsMergeResult` decides how to update `.claude/settings.json`.\n  `SettingsMergeResult` has public fields `action: SettingsMergeAction` and `content:\n  Option<String>`. `SettingsMergeAction` is an enum with variants `Create`, `Update`,\n  `Unchanged`, and `Manual`. `claude_settings_snippet() -> String` is the deny-rule\n  snippet printed for the `Manual` case.\n- **`schemas_map`** (`../schemas_map`): `empty_map() -> NaplMap` builds the empty\n  default module map.\n- **`schemas_lock`** (`../schemas_lock`): `DEFAULT_MODEL: &str` is the default model\n  string named in the lock-creation line.\n- **`targets`** (`../targets`): `starter_targets() -> Vec<&'static str>` is the set of\n  target directories `init` scaffolds, in order.\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `read_opt(path: &Path) -> std::io::Result<Option<String>>` reads a file returning\n  `Ok(None)` when absent; `write(path: &Path, content: &str) -> std::io::Result<()>`\n  writes a file creating parent directories; `set_mode(path: &Path, mode: u32) ->\n  std::io::Result<()>` sets a file's mode; `EXEC_MODE: u32` is the executable mode for\n  the hook.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths. `NaplPaths` has public fields `ir_dir: PathBuf`,\n  `src_dir: PathBuf`, `examples_dir: PathBuf`, `lock_path: PathBuf`, and `map_path:\n  PathBuf`.\n- **`state_io`** (`../state_io`): `default_lock() -> HlLock` builds the default lock;\n  `write_lock(lock_path: &Path, lock: &HlLock) -> Result<(), String>` writes it;\n  `write_map(map_path: &Path, map: &NaplMap) -> Result<(), String>` writes the map.\n\n## Path display\n\nEvery printed path is rendered by its `to_string_lossy` into an owned `String`. Call\nthis rendering `display`. All the `create` / `exists` / `update` / `note` lines below\nprint that lossy rendering of the path.\n\n## The example prompt\n\n`init` writes this exact prompt as the starter example. It is a single string\nconstant, reproduced here verbatim (it ends with a trailing newline, uses two-space\nYAML indentation, and contains no tab characters):\n\n    ---\n    module: greeting\n    deps: []\n    targets: [typescript]\n    tests:\n      - name: greets by name\n        given: { name: World }\n        expect: { message: \"Hello, World!\" }\n      - name: trims surrounding whitespace\n        given: { name: \"  Ada  \" }\n        expect: { message: \"Hello, Ada!\" }\n    ---\n    # Greeting\n\n    Expose a `greet` function that takes a person's name and returns a friendly\n    greeting message.\n\n    - The greeting has the form `Hello, <name>!`.\n    - Leading and trailing whitespace in the name is trimmed before use.\n    - An empty or whitespace-only name is rejected with an error.\n\n## The write-if-absent helper\n\nA helper writes a file only when it is missing, printing which happened. Given a\npath and contents: if the path `exists`, print one line `exists  {display}` (the word\n`exists`, two spaces, the displayed path) and do nothing else. Otherwise `write` the\ncontents (propagating an I/O error as its display string) and print one line `create\n{display}` (the word `create`, two spaces, the displayed path). In both the `exists`\nand `create` lines the label is followed by exactly two spaces.\n\n## `run(root) -> Result<i32, String>`\n\n`run(root: &std::path::Path) -> Result<i32, String>`. Scaffold the project. Resolve\nthe paths with `resolve_paths(root)`, then proceed in exactly this order, printing as\ndescribed. Return `Ok(0)` at the end. Any I/O error along the way is returned as its\ndisplay string; a lock or map write failure is returned as the string that writer\nreturns.\n\n1. **Create the base directories.** Create `ir_dir`, then `src_dir`, then\n   `examples_dir`, each with all parents. Print nothing for these.\n\n2. **The lock.** If `lock_path` `exists`, print `exists  {display(lock_path)}`.\n   Otherwise `write_lock(lock_path, &default_lock())`, then print, as a single line,\n   `create  {display(lock_path)} (model: {DEFAULT_MODEL}, backend: claude-cli)` where\n   `{DEFAULT_MODEL}` is the `guard`/lock default-model constant and `claude-cli` is\n   literal.\n\n3. **The map.** If `map_path` `exists`, print `exists  {display(map_path)}`.\n   Otherwise `write_map(map_path, &empty_map())`, then print `create\n   {display(map_path)}` (label, two spaces, path).\n\n4. **The guard documents.** For each target from `starter_targets()` in order: form\n   the target directory by joining `src_dir` with the target name and create it with\n   all parents. Then for each name in `GUARD_FILE_NAMES` in order, use the\n   write-if-absent helper to write `GUARD_DOC` to that directory joined with the name.\n\n5. **The example prompt.** Use the write-if-absent helper to write the example prompt\n   string to `examples_dir` joined with `greeting.napl`.\n\n6. **The Claude deny rules.** Form the settings path by joining `root` with `.claude`\n   then `settings.json`. Read it with `read_opt` (propagating an I/O error as its\n   display string) and call `merge_claude_settings` on its contents as an\n   `Option<&str>`. Then match the result's `action`:\n   - `Create`: if the result carries `content`, create the `.claude` directory under\n     `root` (all parents), `write` that content to the settings path, and print one\n     line `create  {display(settings_path)} (deny Edit on .napl/src/**)`.\n   - `Update`: if the result carries `content`, `write` that content to the settings\n     path and print one line `update  {display(settings_path)} (added deny rule for\n     .napl/src/**)`.\n   - `Unchanged`: print one line `exists  {display(settings_path)} already denies\n     edits to .napl/src/**`.\n   - `Manual`: print one line whose text is exactly the following (it contains an em\n     dash between `merged` and `add`), with `{display(settings_path)}` substituted for\n     the path, then print `claude_settings_snippet()` on the next line:\n\n        note: {path} exists but could not be safely merged — add this to it yourself:\n\n7. **The pre-commit hook.** Find the git directory by walking up from `root`: at each\n   directory, if joining it with `.git` is a directory, that is the git directory;\n   otherwise ascend to the parent, stopping when there is no parent or the parent\n   equals the current directory. Then:\n   - If no git directory was found, print exactly this single line (it contains an em\n     dash after `found`), and stop the hook step:\n\n        note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\n\n   - Otherwise form the hooks directory by joining the git directory with `hooks`, and\n     the hook path by joining that with `pre-commit`. If the hook path `exists`, print\n     one line of exactly this form and stop the hook step (`{PRE_COMMIT_HOOK_LINE}` is\n     the guard constant, wrapped in straight double quotes):\n\n        exists  {hook_path} — leaving it untouched; add \"{PRE_COMMIT_HOOK_LINE}\" to it to gate commits on drift\n\n     (the displayed hook path, then a space, an em dash, and the rest.) Otherwise\n     create the hooks directory (all parents), `write` `PRE_COMMIT_HOOK` to the hook\n     path, `set_mode` it to `EXEC_MODE`, and print one line `create  {hook_path} (runs\n     napl status; blocks commits on drift)`.\n\n8. **The closing lines.** Print these two lines, each a single `println!`, verbatim\n   (neither contains an em dash; the first contains straight double quotes around\n   `napl gen <target>`):\n\n        initialized. Next: edit a *.napl prompt, then run \"napl gen <target>\" (e.g. napl gen typescript).\n        gen runs a coding agent that writes the source directly, then derives the IR and attribution.\n\n   Then return `Ok(0)`.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → cmd_init_io"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_init_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,13 @@\n+[package]\n+name = \"cmd_init_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+guard = { path = \"../guard\" }\n+schemas_map = { path = \"../schemas_map\" }\n+schemas_lock = { path = \"../schemas_lock\" }\n+targets = { path = \"../targets\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_init_io/Cargo.toml",
+        "content": "[package]\nname = \"cmd_init_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nguard = { path = \"../guard\" }\nschemas_map = { path = \"../schemas_map\" }\nschemas_lock = { path = \"../schemas_lock\" }\ntargets = { path = \"../targets\" }\nfsutil_io = { path = \"../fsutil_io\" }\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_init_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,482 @@\n+//! The `napl init` command.\n+//!\n+//! Scaffolds the `.napl` layout: the base directories, the lock and the empty\n+//! map, the guard documents in every starter target directory, the example\n+//! prompt, the Claude deny rules, and the pre-commit hook. Every function\n+//! touches the real filesystem, so this is an I/O shell, not a pure module.\n+\n+use std::fs;\n+use std::path::{Path, PathBuf};\n+\n+use fsutil_io::{exists, read_opt, set_mode, write, EXEC_MODE};\n+use guard::{\n+    claude_settings_snippet, merge_claude_settings, SettingsMergeAction, GUARD_DOC,\n+    GUARD_FILE_NAMES, PRE_COMMIT_HOOK, PRE_COMMIT_HOOK_LINE,\n+};\n+use paths_core::resolve_paths;\n+use schemas_lock::DEFAULT_MODEL;\n+use schemas_map::empty_map;\n+use state_io::{default_lock, write_lock, write_map};\n+use targets::starter_targets;\n+\n+/// The starter prompt `init` writes into the examples directory.\n+const EXAMPLE_PROMPT: &str = \"---\\nmodule: greeting\\ndeps: []\\ntargets: [typescript]\\ntests:\\n  - name: greets by name\\n    given: { name: World }\\n    expect: { message: \\\"Hello, World!\\\" }\\n  - name: trims surrounding whitespace\\n    given: { name: \\\"  Ada  \\\" }\\n    expect: { message: \\\"Hello, Ada!\\\" }\\n---\\n# Greeting\\n\\nExpose a `greet` function that takes a person's name and returns a friendly\\ngreeting message.\\n\\n- The greeting has the form `Hello, <name>!`.\\n- Leading and trailing whitespace in the name is trimmed before use.\\n- An empty or whitespace-only name is rejected with an error.\\n\";\n+\n+/// A path as it is printed: its lossy rendering, owned.\n+fn display(path: &Path) -> String {\n+    path.to_string_lossy().to_string()\n+}\n+\n+/// Write `contents` to `path` only when it is missing, reporting which happened.\n+fn write_if_absent(path: &Path, contents: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    if exists(path) {\n+        emit(&format!(\"exists  {}\", display(path)));\n+        return Ok(());\n+    }\n+    write(path, contents).map_err(|error| error.to_string())?;\n+    emit(&format!(\"create  {}\", display(path)));\n+    Ok(())\n+}\n+\n+/// The git directory for `root`: the first `.git` directory found walking up.\n+fn find_git_dir(root: &Path) -> Option<PathBuf> {\n+    let mut current = root.to_path_buf();\n+    loop {\n+        let candidate = current.join(\".git\");\n+        if candidate.is_dir() {\n+            return Some(candidate);\n+        }\n+        match current.parent() {\n+            None => return None,\n+            Some(parent) if parent == current => return None,\n+            Some(parent) => current = parent.to_path_buf(),\n+        }\n+    }\n+}\n+\n+/// Merge the NAPL deny rules into `root`'s Claude settings.\n+fn install_claude_settings(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    let settings_path = root.join(\".claude\").join(\"settings.json\");\n+    let existing = read_opt(&settings_path).map_err(|error| error.to_string())?;\n+    let merged = merge_claude_settings(existing.as_deref());\n+    let path = display(&settings_path);\n+    match merged.action {\n+        SettingsMergeAction::Create => {\n+            if let Some(content) = merged.content {\n+                fs::create_dir_all(root.join(\".claude\")).map_err(|error| error.to_string())?;\n+                write(&settings_path, &content).map_err(|error| error.to_string())?;\n+                emit(&format!(\"create  {} (deny Edit on .napl/src/**)\", path));\n+            }\n+        }\n+        SettingsMergeAction::Update => {\n+            if let Some(content) = merged.content {\n+                write(&settings_path, &content).map_err(|error| error.to_string())?;\n+                emit(&format!(\n+                    \"update  {} (added deny rule for .napl/src/**)\",\n+                    path\n+                ));\n+            }\n+        }\n+        SettingsMergeAction::Unchanged => {\n+            emit(&format!(\n+                \"exists  {} already denies edits to .napl/src/**\",\n+                path\n+            ));\n+        }\n+        SettingsMergeAction::Manual => {\n+            emit(&format!(\n+                \"note: {} exists but could not be safely merged — add this to it yourself:\",\n+                path\n+            ));\n+            emit(&claude_settings_snippet());\n+        }\n+    }\n+    Ok(())\n+}\n+\n+/// Install the drift-gating pre-commit hook, if this tree is a git repository.\n+fn install_pre_commit_hook(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n+    let git_dir = match find_git_dir(root) {\n+        None => {\n+            emit(\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\");\n+            return Ok(());\n+        }\n+        Some(git_dir) => git_dir,\n+    };\n+\n+    let hooks_dir = git_dir.join(\"hooks\");\n+    let hook_path = hooks_dir.join(\"pre-commit\");\n+    if exists(&hook_path) {\n+        emit(&format!(\n+            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n+            display(&hook_path),\n+            PRE_COMMIT_HOOK_LINE\n+        ));\n+        return Ok(());\n+    }\n+\n+    fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;\n+    write(&hook_path, PRE_COMMIT_HOOK).map_err(|error| error.to_string())?;\n+    set_mode(&hook_path, EXEC_MODE).map_err(|error| error.to_string())?;\n+    emit(&format!(\n+        \"create  {} (runs napl status; blocks commits on drift)\",\n+        display(&hook_path)\n+    ));\n+    Ok(())\n+}\n+\n+/// Scaffold the project under `root`, reporting each line to `emit` in order.\n+fn scaffold(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+\n+    fs::create_dir_all(&paths.ir_dir).map_err(|error| error.to_string())?;\n+    fs::create_dir_all(&paths.src_dir).map_err(|error| error.to_string())?;\n+    fs::create_dir_all(&paths.examples_dir).map_err(|error| error.to_string())?;\n+\n+    if exists(&paths.lock_path) {\n+        emit(&format!(\"exists  {}\", display(&paths.lock_path)));\n+    } else {\n+        write_lock(&paths.lock_path, &default_lock())?;\n+        emit(&format!(\n+            \"create  {} (model: {}, backend: claude-cli)\",\n+            display(&paths.lock_path),\n+            DEFAULT_MODEL\n+        ));\n+    }\n+\n+    if exists(&paths.map_path) {\n+        emit(&format!(\"exists  {}\", display(&paths.map_path)));\n+    } else {\n+        write_map(&paths.map_path, &empty_map())?;\n+        emit(&format!(\"create  {}\", display(&paths.map_path)));\n+    }\n+\n+    for target in starter_targets() {\n+        let target_dir = paths.src_dir.join(target);\n+        fs::create_dir_all(&target_dir).map_err(|error| error.to_string())?;\n+        for name in GUARD_FILE_NAMES {\n+            write_if_absent(&target_dir.join(name), GUARD_DOC, emit)?;\n+        }\n+    }\n+\n+    write_if_absent(\n+        &paths.examples_dir.join(\"greeting.napl\"),\n+        EXAMPLE_PROMPT,\n+        emit,\n+    )?;\n+\n+    install_claude_settings(root, emit)?;\n+    install_pre_commit_hook(root, emit)?;\n+\n+    emit(\"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\");\n+    emit(\"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\");\n+    Ok(0)\n+}\n+\n+/// Scaffold the `.napl` project layout under `root`. The `Err` string is the\n+/// bare error message: an I/O error's display, or the string the lock or map\n+/// writer returns.\n+pub fn run(root: &Path) -> Result<i32, String> {\n+    scaffold(root, &mut |line| println!(\"{}\", line))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-init-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    /// Run the scaffolder against `root`, collecting the lines it emits.\n+    fn init(root: &Path) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = scaffold(root, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    #[test]\n+    fn a_fresh_root_is_scaffolded_and_returns_zero() {\n+        let root = temp_root(\"fresh\");\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+\n+        assert!(root.join(\".napl/ir\").is_dir());\n+        assert!(root.join(\".napl/src\").is_dir());\n+        assert!(root.join(\"examples\").is_dir());\n+        assert!(root.join(\".napl/lock.json\").is_file());\n+        assert!(root.join(\".napl/map.json\").is_file());\n+        for target in starter_targets() {\n+            for name in GUARD_FILE_NAMES {\n+                let path = root.join(\".napl/src\").join(target).join(name);\n+                assert_eq!(fs::read_to_string(&path).expect(\"guard doc\"), GUARD_DOC);\n+            }\n+        }\n+        assert_eq!(\n+            fs::read_to_string(root.join(\"examples/greeting.napl\")).expect(\"example\"),\n+            EXAMPLE_PROMPT\n+        );\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n+            claude_settings_snippet()\n+        );\n+\n+        assert_eq!(\n+            lines[0],\n+            format!(\n+                \"create  {} (model: {}, backend: claude-cli)\",\n+                display(&root.join(\".napl/lock.json\")),\n+                DEFAULT_MODEL\n+            )\n+        );\n+        assert_eq!(\n+            lines[1],\n+            format!(\"create  {}\", display(&root.join(\".napl/map.json\")))\n+        );\n+        assert_eq!(\n+            lines[2],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/typescript/AGENTS.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[3],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/typescript/CLAUDE.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[4],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/react/AGENTS.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[5],\n+            format!(\n+                \"create  {}\",\n+                display(&root.join(\".napl/src/react/CLAUDE.md\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[6],\n+            format!(\"create  {}\", display(&root.join(\"examples/greeting.napl\")))\n+        );\n+        assert_eq!(\n+            lines[7],\n+            format!(\n+                \"create  {} (deny Edit on .napl/src/**)\",\n+                display(&root.join(\".claude/settings.json\"))\n+            )\n+        );\n+        assert_eq!(\n+            lines[lines.len() - 2],\n+            \"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\"\n+        );\n+        assert_eq!(\n+            lines[lines.len() - 1],\n+            \"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\"\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_second_run_reports_every_file_as_existing_and_rewrites_nothing() {\n+        let root = temp_root(\"idempotent\");\n+        let (first, _) = init(&root);\n+        assert_eq!(first, Ok(0));\n+        fs::write(root.join(\".napl/src/react/AGENTS.md\"), \"edited\").expect(\"edit\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".napl/src/react/AGENTS.md\")).expect(\"guard doc\"),\n+            \"edited\"\n+        );\n+        assert_eq!(\n+            lines[0],\n+            format!(\"exists  {}\", display(&root.join(\".napl/lock.json\")))\n+        );\n+        assert_eq!(\n+            lines[1],\n+            format!(\"exists  {}\", display(&root.join(\".napl/map.json\")))\n+        );\n+        assert_eq!(\n+            lines[6],\n+            format!(\"exists  {}\", display(&root.join(\"examples/greeting.napl\")))\n+        );\n+        assert_eq!(\n+            lines[7],\n+            format!(\n+                \"exists  {} already denies edits to .napl/src/**\",\n+                display(&root.join(\".claude/settings.json\"))\n+            )\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn existing_settings_without_the_rule_are_updated_in_place() {\n+        let root = temp_root(\"settings-update\");\n+        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n+        fs::write(\n+            root.join(\".claude/settings.json\"),\n+            \"{\\n  \\\"permissions\\\": {\\n    \\\"deny\\\": []\\n  }\\n}\\n\",\n+        )\n+        .expect(\"settings\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        let settings = fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\");\n+        assert!(settings.contains(\"Edit(/.napl/src/**)\"));\n+        assert!(lines.contains(&format!(\n+            \"update  {} (added deny rule for .napl/src/**)\",\n+            display(&root.join(\".claude/settings.json\"))\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn unmergeable_settings_print_the_note_and_the_snippet() {\n+        let root = temp_root(\"settings-manual\");\n+        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n+        fs::write(root.join(\".claude/settings.json\"), \"not json at all\").expect(\"settings\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n+            \"not json at all\"\n+        );\n+        let note = format!(\n+            \"note: {} exists but could not be safely merged — add this to it yourself:\",\n+            display(&root.join(\".claude/settings.json\"))\n+        );\n+        let index = lines.iter().position(|line| line == &note).expect(\"note\");\n+        assert_eq!(lines[index + 1], claude_settings_snippet());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_hook_is_installed_executable_when_a_git_directory_is_found() {\n+        let root = temp_root(\"hook\");\n+        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        let hook_path = root.join(\".git/hooks/pre-commit\");\n+        assert_eq!(\n+            fs::read_to_string(&hook_path).expect(\"hook\"),\n+            PRE_COMMIT_HOOK\n+        );\n+        #[cfg(unix)]\n+        {\n+            use std::os::unix::fs::PermissionsExt;\n+            let mode = fs::metadata(&hook_path)\n+                .expect(\"hook metadata\")\n+                .permissions()\n+                .mode();\n+            assert_eq!(mode & 0o777, EXEC_MODE);\n+        }\n+        assert!(lines.contains(&format!(\n+            \"create  {} (runs napl status; blocks commits on drift)\",\n+            display(&hook_path)\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_existing_hook_is_left_untouched() {\n+        let root = temp_root(\"hook-exists\");\n+        fs::create_dir_all(root.join(\".git/hooks\")).expect(\"hooks dir\");\n+        fs::write(root.join(\".git/hooks/pre-commit\"), \"#!/bin/sh\\nexit 0\\n\").expect(\"hook\");\n+\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n+            \"#!/bin/sh\\nexit 0\\n\"\n+        );\n+        assert!(lines.contains(&format!(\n+            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n+            display(&root.join(\".git/hooks/pre-commit\")),\n+            PRE_COMMIT_HOOK_LINE\n+        )));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_git_directory_is_found_by_walking_up_from_the_root() {\n+        let root = temp_root(\"hook-parent\");\n+        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n+        let nested = root.join(\"packages/app\");\n+        fs::create_dir_all(&nested).expect(\"nested root\");\n+\n+        let (code, _) = init(&nested);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n+            PRE_COMMIT_HOOK\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_dot_git_that_is_a_file_is_not_a_git_directory() {\n+        let root = temp_root(\"git-file\");\n+        fs::write(root.join(\".git\"), \"gitdir: elsewhere\\n\").expect(\"git file\");\n+        assert_ne!(find_git_dir(&root), Some(root.join(\".git\")));\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_missing_git_directory_prints_the_skip_note() {\n+        let root = temp_root(\"no-git\");\n+        let git_dir = find_git_dir(&root);\n+        let (code, lines) = init(&root);\n+        assert_eq!(code, Ok(0));\n+        if git_dir.is_none() {\n+            assert!(lines.contains(\n+                &\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\".to_string()\n+            ));\n+        }\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_io_failure_is_returned_as_the_errors_display() {\n+        let root = temp_root(\"blocked\");\n+        fs::write(root.join(\".napl\"), \"not a directory\").expect(\"blocker\");\n+\n+        let (code, lines) = init(&root);\n+        let expected = fs::create_dir_all(root.join(\".napl/ir\"))\n+            .expect_err(\"io failure\")\n+            .to_string();\n+        assert_eq!(code, Err(expected));\n+        assert!(lines.is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_example_prompt_uses_two_space_yaml_indentation_and_ends_with_a_newline() {\n+        assert!(EXAMPLE_PROMPT.ends_with('\\n'));\n+        assert!(!EXAMPLE_PROMPT.contains('\\t'));\n+        assert!(EXAMPLE_PROMPT.starts_with(\"---\\nmodule: greeting\\n\"));\n+        assert!(EXAMPLE_PROMPT.contains(\"\\n  - name: greets by name\\n\"));\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_init_io/src/lib.rs",
+        "content": "//! The `napl init` command.\n//!\n//! Scaffolds the `.napl` layout: the base directories, the lock and the empty\n//! map, the guard documents in every starter target directory, the example\n//! prompt, the Claude deny rules, and the pre-commit hook. Every function\n//! touches the real filesystem, so this is an I/O shell, not a pure module.\n\nuse std::fs;\nuse std::path::{Path, PathBuf};\n\nuse fsutil_io::{exists, read_opt, set_mode, write, EXEC_MODE};\nuse guard::{\n    claude_settings_snippet, merge_claude_settings, SettingsMergeAction, GUARD_DOC,\n    GUARD_FILE_NAMES, PRE_COMMIT_HOOK, PRE_COMMIT_HOOK_LINE,\n};\nuse paths_core::resolve_paths;\nuse schemas_lock::DEFAULT_MODEL;\nuse schemas_map::empty_map;\nuse state_io::{default_lock, write_lock, write_map};\nuse targets::starter_targets;\n\n/// The starter prompt `init` writes into the examples directory.\nconst EXAMPLE_PROMPT: &str = \"---\\nmodule: greeting\\ndeps: []\\ntargets: [typescript]\\ntests:\\n  - name: greets by name\\n    given: { name: World }\\n    expect: { message: \\\"Hello, World!\\\" }\\n  - name: trims surrounding whitespace\\n    given: { name: \\\"  Ada  \\\" }\\n    expect: { message: \\\"Hello, Ada!\\\" }\\n---\\n# Greeting\\n\\nExpose a `greet` function that takes a person's name and returns a friendly\\ngreeting message.\\n\\n- The greeting has the form `Hello, <name>!`.\\n- Leading and trailing whitespace in the name is trimmed before use.\\n- An empty or whitespace-only name is rejected with an error.\\n\";\n\n/// A path as it is printed: its lossy rendering, owned.\nfn display(path: &Path) -> String {\n    path.to_string_lossy().to_string()\n}\n\n/// Write `contents` to `path` only when it is missing, reporting which happened.\nfn write_if_absent(path: &Path, contents: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    if exists(path) {\n        emit(&format!(\"exists  {}\", display(path)));\n        return Ok(());\n    }\n    write(path, contents).map_err(|error| error.to_string())?;\n    emit(&format!(\"create  {}\", display(path)));\n    Ok(())\n}\n\n/// The git directory for `root`: the first `.git` directory found walking up.\nfn find_git_dir(root: &Path) -> Option<PathBuf> {\n    let mut current = root.to_path_buf();\n    loop {\n        let candidate = current.join(\".git\");\n        if candidate.is_dir() {\n            return Some(candidate);\n        }\n        match current.parent() {\n            None => return None,\n            Some(parent) if parent == current => return None,\n            Some(parent) => current = parent.to_path_buf(),\n        }\n    }\n}\n\n/// Merge the NAPL deny rules into `root`'s Claude settings.\nfn install_claude_settings(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    let settings_path = root.join(\".claude\").join(\"settings.json\");\n    let existing = read_opt(&settings_path).map_err(|error| error.to_string())?;\n    let merged = merge_claude_settings(existing.as_deref());\n    let path = display(&settings_path);\n    match merged.action {\n        SettingsMergeAction::Create => {\n            if let Some(content) = merged.content {\n                fs::create_dir_all(root.join(\".claude\")).map_err(|error| error.to_string())?;\n                write(&settings_path, &content).map_err(|error| error.to_string())?;\n                emit(&format!(\"create  {} (deny Edit on .napl/src/**)\", path));\n            }\n        }\n        SettingsMergeAction::Update => {\n            if let Some(content) = merged.content {\n                write(&settings_path, &content).map_err(|error| error.to_string())?;\n                emit(&format!(\n                    \"update  {} (added deny rule for .napl/src/**)\",\n                    path\n                ));\n            }\n        }\n        SettingsMergeAction::Unchanged => {\n            emit(&format!(\n                \"exists  {} already denies edits to .napl/src/**\",\n                path\n            ));\n        }\n        SettingsMergeAction::Manual => {\n            emit(&format!(\n                \"note: {} exists but could not be safely merged — add this to it yourself:\",\n                path\n            ));\n            emit(&claude_settings_snippet());\n        }\n    }\n    Ok(())\n}\n\n/// Install the drift-gating pre-commit hook, if this tree is a git repository.\nfn install_pre_commit_hook(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<(), String> {\n    let git_dir = match find_git_dir(root) {\n        None => {\n            emit(\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\");\n            return Ok(());\n        }\n        Some(git_dir) => git_dir,\n    };\n\n    let hooks_dir = git_dir.join(\"hooks\");\n    let hook_path = hooks_dir.join(\"pre-commit\");\n    if exists(&hook_path) {\n        emit(&format!(\n            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n            display(&hook_path),\n            PRE_COMMIT_HOOK_LINE\n        ));\n        return Ok(());\n    }\n\n    fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;\n    write(&hook_path, PRE_COMMIT_HOOK).map_err(|error| error.to_string())?;\n    set_mode(&hook_path, EXEC_MODE).map_err(|error| error.to_string())?;\n    emit(&format!(\n        \"create  {} (runs napl status; blocks commits on drift)\",\n        display(&hook_path)\n    ));\n    Ok(())\n}\n\n/// Scaffold the project under `root`, reporting each line to `emit` in order.\nfn scaffold(root: &Path, emit: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n\n    fs::create_dir_all(&paths.ir_dir).map_err(|error| error.to_string())?;\n    fs::create_dir_all(&paths.src_dir).map_err(|error| error.to_string())?;\n    fs::create_dir_all(&paths.examples_dir).map_err(|error| error.to_string())?;\n\n    if exists(&paths.lock_path) {\n        emit(&format!(\"exists  {}\", display(&paths.lock_path)));\n    } else {\n        write_lock(&paths.lock_path, &default_lock())?;\n        emit(&format!(\n            \"create  {} (model: {}, backend: claude-cli)\",\n            display(&paths.lock_path),\n            DEFAULT_MODEL\n        ));\n    }\n\n    if exists(&paths.map_path) {\n        emit(&format!(\"exists  {}\", display(&paths.map_path)));\n    } else {\n        write_map(&paths.map_path, &empty_map())?;\n        emit(&format!(\"create  {}\", display(&paths.map_path)));\n    }\n\n    for target in starter_targets() {\n        let target_dir = paths.src_dir.join(target);\n        fs::create_dir_all(&target_dir).map_err(|error| error.to_string())?;\n        for name in GUARD_FILE_NAMES {\n            write_if_absent(&target_dir.join(name), GUARD_DOC, emit)?;\n        }\n    }\n\n    write_if_absent(\n        &paths.examples_dir.join(\"greeting.napl\"),\n        EXAMPLE_PROMPT,\n        emit,\n    )?;\n\n    install_claude_settings(root, emit)?;\n    install_pre_commit_hook(root, emit)?;\n\n    emit(\"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\");\n    emit(\"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\");\n    Ok(0)\n}\n\n/// Scaffold the `.napl` project layout under `root`. The `Err` string is the\n/// bare error message: an I/O error's display, or the string the lock or map\n/// writer returns.\npub fn run(root: &Path) -> Result<i32, String> {\n    scaffold(root, &mut |line| println!(\"{}\", line))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-init-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    /// Run the scaffolder against `root`, collecting the lines it emits.\n    fn init(root: &Path) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = scaffold(root, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    #[test]\n    fn a_fresh_root_is_scaffolded_and_returns_zero() {\n        let root = temp_root(\"fresh\");\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n\n        assert!(root.join(\".napl/ir\").is_dir());\n        assert!(root.join(\".napl/src\").is_dir());\n        assert!(root.join(\"examples\").is_dir());\n        assert!(root.join(\".napl/lock.json\").is_file());\n        assert!(root.join(\".napl/map.json\").is_file());\n        for target in starter_targets() {\n            for name in GUARD_FILE_NAMES {\n                let path = root.join(\".napl/src\").join(target).join(name);\n                assert_eq!(fs::read_to_string(&path).expect(\"guard doc\"), GUARD_DOC);\n            }\n        }\n        assert_eq!(\n            fs::read_to_string(root.join(\"examples/greeting.napl\")).expect(\"example\"),\n            EXAMPLE_PROMPT\n        );\n        assert_eq!(\n            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n            claude_settings_snippet()\n        );\n\n        assert_eq!(\n            lines[0],\n            format!(\n                \"create  {} (model: {}, backend: claude-cli)\",\n                display(&root.join(\".napl/lock.json\")),\n                DEFAULT_MODEL\n            )\n        );\n        assert_eq!(\n            lines[1],\n            format!(\"create  {}\", display(&root.join(\".napl/map.json\")))\n        );\n        assert_eq!(\n            lines[2],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/typescript/AGENTS.md\"))\n            )\n        );\n        assert_eq!(\n            lines[3],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/typescript/CLAUDE.md\"))\n            )\n        );\n        assert_eq!(\n            lines[4],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/react/AGENTS.md\"))\n            )\n        );\n        assert_eq!(\n            lines[5],\n            format!(\n                \"create  {}\",\n                display(&root.join(\".napl/src/react/CLAUDE.md\"))\n            )\n        );\n        assert_eq!(\n            lines[6],\n            format!(\"create  {}\", display(&root.join(\"examples/greeting.napl\")))\n        );\n        assert_eq!(\n            lines[7],\n            format!(\n                \"create  {} (deny Edit on .napl/src/**)\",\n                display(&root.join(\".claude/settings.json\"))\n            )\n        );\n        assert_eq!(\n            lines[lines.len() - 2],\n            \"initialized. Next: edit a *.napl prompt, then run \\\"napl gen <target>\\\" (e.g. napl gen typescript).\"\n        );\n        assert_eq!(\n            lines[lines.len() - 1],\n            \"gen runs a coding agent that writes the source directly, then derives the IR and attribution.\"\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_second_run_reports_every_file_as_existing_and_rewrites_nothing() {\n        let root = temp_root(\"idempotent\");\n        let (first, _) = init(&root);\n        assert_eq!(first, Ok(0));\n        fs::write(root.join(\".napl/src/react/AGENTS.md\"), \"edited\").expect(\"edit\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".napl/src/react/AGENTS.md\")).expect(\"guard doc\"),\n            \"edited\"\n        );\n        assert_eq!(\n            lines[0],\n            format!(\"exists  {}\", display(&root.join(\".napl/lock.json\")))\n        );\n        assert_eq!(\n            lines[1],\n            format!(\"exists  {}\", display(&root.join(\".napl/map.json\")))\n        );\n        assert_eq!(\n            lines[6],\n            format!(\"exists  {}\", display(&root.join(\"examples/greeting.napl\")))\n        );\n        assert_eq!(\n            lines[7],\n            format!(\n                \"exists  {} already denies edits to .napl/src/**\",\n                display(&root.join(\".claude/settings.json\"))\n            )\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn existing_settings_without_the_rule_are_updated_in_place() {\n        let root = temp_root(\"settings-update\");\n        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n        fs::write(\n            root.join(\".claude/settings.json\"),\n            \"{\\n  \\\"permissions\\\": {\\n    \\\"deny\\\": []\\n  }\\n}\\n\",\n        )\n        .expect(\"settings\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        let settings = fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\");\n        assert!(settings.contains(\"Edit(/.napl/src/**)\"));\n        assert!(lines.contains(&format!(\n            \"update  {} (added deny rule for .napl/src/**)\",\n            display(&root.join(\".claude/settings.json\"))\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn unmergeable_settings_print_the_note_and_the_snippet() {\n        let root = temp_root(\"settings-manual\");\n        fs::create_dir_all(root.join(\".claude\")).expect(\"claude dir\");\n        fs::write(root.join(\".claude/settings.json\"), \"not json at all\").expect(\"settings\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".claude/settings.json\")).expect(\"settings\"),\n            \"not json at all\"\n        );\n        let note = format!(\n            \"note: {} exists but could not be safely merged — add this to it yourself:\",\n            display(&root.join(\".claude/settings.json\"))\n        );\n        let index = lines.iter().position(|line| line == &note).expect(\"note\");\n        assert_eq!(lines[index + 1], claude_settings_snippet());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_hook_is_installed_executable_when_a_git_directory_is_found() {\n        let root = temp_root(\"hook\");\n        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        let hook_path = root.join(\".git/hooks/pre-commit\");\n        assert_eq!(\n            fs::read_to_string(&hook_path).expect(\"hook\"),\n            PRE_COMMIT_HOOK\n        );\n        #[cfg(unix)]\n        {\n            use std::os::unix::fs::PermissionsExt;\n            let mode = fs::metadata(&hook_path)\n                .expect(\"hook metadata\")\n                .permissions()\n                .mode();\n            assert_eq!(mode & 0o777, EXEC_MODE);\n        }\n        assert!(lines.contains(&format!(\n            \"create  {} (runs napl status; blocks commits on drift)\",\n            display(&hook_path)\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_existing_hook_is_left_untouched() {\n        let root = temp_root(\"hook-exists\");\n        fs::create_dir_all(root.join(\".git/hooks\")).expect(\"hooks dir\");\n        fs::write(root.join(\".git/hooks/pre-commit\"), \"#!/bin/sh\\nexit 0\\n\").expect(\"hook\");\n\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n            \"#!/bin/sh\\nexit 0\\n\"\n        );\n        assert!(lines.contains(&format!(\n            \"exists  {} — leaving it untouched; add \\\"{}\\\" to it to gate commits on drift\",\n            display(&root.join(\".git/hooks/pre-commit\")),\n            PRE_COMMIT_HOOK_LINE\n        )));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_git_directory_is_found_by_walking_up_from_the_root() {\n        let root = temp_root(\"hook-parent\");\n        fs::create_dir_all(root.join(\".git\")).expect(\"git dir\");\n        let nested = root.join(\"packages/app\");\n        fs::create_dir_all(&nested).expect(\"nested root\");\n\n        let (code, _) = init(&nested);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            fs::read_to_string(root.join(\".git/hooks/pre-commit\")).expect(\"hook\"),\n            PRE_COMMIT_HOOK\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_dot_git_that_is_a_file_is_not_a_git_directory() {\n        let root = temp_root(\"git-file\");\n        fs::write(root.join(\".git\"), \"gitdir: elsewhere\\n\").expect(\"git file\");\n        assert_ne!(find_git_dir(&root), Some(root.join(\".git\")));\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_missing_git_directory_prints_the_skip_note() {\n        let root = temp_root(\"no-git\");\n        let git_dir = find_git_dir(&root);\n        let (code, lines) = init(&root);\n        assert_eq!(code, Ok(0));\n        if git_dir.is_none() {\n            assert!(lines.contains(\n                &\"note: no .git directory found — skipping pre-commit hook install (run napl init again after git init)\".to_string()\n            ));\n        }\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_io_failure_is_returned_as_the_errors_display() {\n        let root = temp_root(\"blocked\");\n        fs::write(root.join(\".napl\"), \"not a directory\").expect(\"blocker\");\n\n        let (code, lines) = init(&root);\n        let expected = fs::create_dir_all(root.join(\".napl/ir\"))\n            .expect_err(\"io failure\")\n            .to_string();\n        assert_eq!(code, Err(expected));\n        assert!(lines.is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_example_prompt_uses_two_space_yaml_indentation_and_ends_with_a_newline() {\n        assert!(EXAMPLE_PROMPT.ends_with('\\n'));\n        assert!(!EXAMPLE_PROMPT.contains('\\t'));\n        assert!(EXAMPLE_PROMPT.starts_with(\"---\\nmodule: greeting\\n\"));\n        assert!(EXAMPLE_PROMPT.contains(\"\\n  - name: greets by name\\n\"));\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "cmd_init_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              33,
+              42
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              12,
+              15
+            ],
+            "note": "imports guard assets and settings-merge API"
+          },
+          {
+            "promptLines": [
+              43,
+              44
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "imports empty_map"
+          },
+          {
+            "promptLines": [
+              45,
+              46
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports DEFAULT_MODEL"
+          },
+          {
+            "promptLines": [
+              47,
+              48
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              20,
+              20
+            ],
+            "note": "imports starter_targets"
+          },
+          {
+            "promptLines": [
+              49,
+              54
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              11,
+              11
+            ],
+            "note": "imports fsutil_io helpers"
+          },
+          {
+            "promptLines": [
+              55,
+              58
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "imports resolve_paths"
+          },
+          {
+            "promptLines": [
+              59,
+              61
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              19,
+              19
+            ],
+            "note": "imports lock and map writers"
+          },
+          {
+            "promptLines": [
+              65,
+              67
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              26,
+              28
+            ],
+            "note": "display renders path via to_string_lossy"
+          },
+          {
+            "promptLines": [
+              71,
+              94
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              22,
+              23
+            ],
+            "note": "verbatim example prompt constant"
+          },
+          {
+            "promptLines": [
+              72,
+              73
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              476,
+              481
+            ],
+            "note": "tests pin trailing newline, no tabs, two-space indent"
+          },
+          {
+            "promptLines": [
+              98,
+              103
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              31,
+              39
+            ],
+            "note": "write-if-absent helper"
+          },
+          {
+            "promptLines": [
+              99,
+              100
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              32,
+              35
+            ],
+            "note": "prints exists line and returns early"
+          },
+          {
+            "promptLines": [
+              100,
+              103
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              36,
+              38
+            ],
+            "note": "writes, maps io error to display, prints create line"
+          },
+          {
+            "promptLines": [
+              105,
+              111
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              176,
+              181
+            ],
+            "note": "public run delegating to scaffold with println emitter"
+          },
+          {
+            "promptLines": [
+              107,
+              108
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              129,
+              130
+            ],
+            "note": "scaffold resolves paths from root"
+          },
+          {
+            "promptLines": [
+              109,
+              110
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              173,
+              173
+            ],
+            "note": "returns Ok(0)"
+          },
+          {
+            "promptLines": [
+              113,
+              114
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              132,
+              134
+            ],
+            "note": "creates ir, src, examples dirs with parents, silently"
+          },
+          {
+            "promptLines": [
+              116,
+              117
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              136,
+              137
+            ],
+            "note": "existing lock prints exists line"
+          },
+          {
+            "promptLines": [
+              117,
+              120
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              138,
+              145
+            ],
+            "note": "writes default lock, prints create line with model and backend"
+          },
+          {
+            "promptLines": [
+              122,
+              122
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              147,
+              148
+            ],
+            "note": "existing map prints exists line"
+          },
+          {
+            "promptLines": [
+              123,
+              124
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              149,
+              152
+            ],
+            "note": "writes empty map and prints create line"
+          },
+          {
+            "promptLines": [
+              126,
+              129
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              154,
+              160
+            ],
+            "note": "per-target dir creation and guard docs via write-if-absent"
+          },
+          {
+            "promptLines": [
+              131,
+              132
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              162,
+              166
+            ],
+            "note": "writes example prompt to examples/greeting.napl if absent"
+          },
+          {
+            "promptLines": [
+              134,
+              137
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              58,
+              63
+            ],
+            "note": "builds settings path, reads it, merges"
+          },
+          {
+            "promptLines": [
+              138,
+              140
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              64,
+              70
+            ],
+            "note": "Create branch makes .claude dir, writes content, prints create line"
+          },
+          {
+            "promptLines": [
+              141,
+              143
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              71,
+              79
+            ],
+            "note": "Update branch writes content and prints update line"
+          },
+          {
+            "promptLines": [
+              144,
+              145
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              80,
+              85
+            ],
+            "note": "Unchanged branch prints already-denies line"
+          },
+          {
+            "promptLines": [
+              146,
+              151
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              86,
+              92
+            ],
+            "note": "Manual branch prints em-dash note then the snippet"
+          },
+          {
+            "promptLines": [
+              134,
+              148
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              168,
+              168
+            ],
+            "note": "settings step invoked in order"
+          },
+          {
+            "promptLines": [
+              152,
+              155
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              42,
+              55
+            ],
+            "note": "walks up for a .git directory, stopping at filesystem root"
+          },
+          {
+            "promptLines": [
+              156,
+              159
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              99,
+              105
+            ],
+            "note": "no git dir prints skip note and ends hook step"
+          },
+          {
+            "promptLines": [
+              161,
+              162
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              107,
+              108
+            ],
+            "note": "forms hooks dir and pre-commit path"
+          },
+          {
+            "promptLines": [
+              162,
+              168
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              109,
+              116
+            ],
+            "note": "existing hook prints untouched line and stops hook step"
+          },
+          {
+            "promptLines": [
+              168,
+              171
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              118,
+              124
+            ],
+            "note": "creates hooks dir, writes hook, sets exec mode, prints create line"
+          },
+          {
+            "promptLines": [
+              152,
+              171
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              169,
+              169
+            ],
+            "note": "hook step invoked in order"
+          },
+          {
+            "promptLines": [
+              173,
+              178
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              171,
+              172
+            ],
+            "note": "prints the two closing lines verbatim"
+          },
+          {
+            "promptLines": [
+              12,
+              17
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              176,
+              179
+            ],
+            "note": "Err string is bare io display or writer string"
+          },
+          {
+            "promptLines": [
+              12,
+              17
+            ],
+            "file": "cmd_init_io/src/lib.rs",
+            "lines": [
+              461,
+              473
+            ],
+            "note": "test pins io failure returned as error display"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            181
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "Prompt body unchanged from prior compile; existing cmd_init_io already satisfies every clause, so no edits were made.",
+          "reasoning": "The agent reports the prompt diff was empty and re-verified the existing crate against all 8 steps of the spec (base dirs, lock line with DEFAULT_MODEL, map, guard docs, example prompt, Claude settings merge, git-dir walk-up + hook, closing lines, Ok(0)), plus bare-string error mapping and path-local deps. `cargo test -p cmd_init_io` passed 11 tests and full workspace tests reported 0 failures. Nothing needed changing."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            117,
+            120
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`{DEFAULT_MODEL}` is called \"the `guard`/lock default-model constant\" but the module list declares it only on `schemas_lock`.",
+          "reasoning": "Line 45 states `DEFAULT_MODEL: &str` comes from `schemas_lock`; `guard` is documented as exposing only guard assets and settings-merge helpers. The phrase \"guard/lock default-model constant\" implies it might live in `guard`, which contradicts the dependency list. Resolved as `schemas_lock::DEFAULT_MODEL`.",
+          "suggestion": "…where `{DEFAULT_MODEL}` is `schemas_lock::DEFAULT_MODEL` and `claude-cli` is literal."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            138,
+            143
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"if the result carries `content`\" leaves the `content: None` branch for Create/Update undefined.",
+          "reasoning": "For `Create` and `Update` the prompt only specifies behavior when `content` is `Some`. It does not say whether a `None` content should print nothing, print the line anyway, or be an error. Assumed: do nothing (no write, no print) when `content` is `None`.",
+          "suggestion": "…if the result carries `content`, … ; if `content` is `None`, write nothing and print nothing."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            162,
+            166
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Hook-exists line uses `{hook_path}` while the rest of the spec uses `{display(...)}`.",
+          "reasoning": "Lines 166 and 170 interpolate `{hook_path}` bare, whereas every other line uses the explicit `display(...)` form defined in the Path display section. Line 168's parenthetical (\"the displayed hook path\") clarifies it is the lossy rendering, but the notation is inconsistent and could read as a different value. Assumed `display(hook_path)` throughout.",
+          "suggestion": "Use `{display(hook_path)}` in both the `exists` and `create` hook lines for consistency."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            146,
+            151
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Em-dash and quoting details are load-bearing and easy to lose in transit.",
+          "reasoning": "Three places call out exact punctuation: an em dash in the `Manual` note (line 150), an em dash in the no-git note (line 159), and straight double quotes around `PRE_COMMIT_HOOK_LINE` (line 166) and around `napl gen <target>` (line 177). Since the module is byte-pinned against `cmd_init.rs`, any editor auto-substitution of these characters silently breaks conformance. Worth keeping the conformance suite as the guard here."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_init_io.mapl",
+        "entry": {
+          "promptLines": [
+            7,
+            10
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Byte-for-byte match against `cmd_init.rs` is asserted but not mechanically checkable from this prompt alone.",
+          "reasoning": "The prompt says output must match the hand-written `cmd_init.rs` exactly, yet also forbids depending on any hand-written crate (line 31). Correctness therefore rests entirely on the conformance suite's init scenarios covering every printed line and file mode. If a line is untested there, drift can go unnoticed."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "cmd_init_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "cmd_init_io/Cargo.toml",
+            "hash": "15ca8007da5e8db458c3280f0a6b839d198d7aacbe20f7491ef95579e8a0cb5d"
+          },
+          {
+            "path": "cmd_init_io/src/lib.rs",
+            "hash": "9f3c449d7e8c514fdba5470e809ae24ac6ebda1ba02a85695a5a4b07be7e3dad"
+          }
+        ]
+      }
+    ]
+  }
+}

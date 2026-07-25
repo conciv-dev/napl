@@ -382,7 +382,7 @@ fixtures byte-for-byte, and its own `napl-core` and `napl-cli` logic is itself
 generated from `.napl` prompts. The prompts are the source, the generated crates
 ship, and what stays hand-written is a small glue inventory (binary entry, error
 and clock seams, I/O shells, facades, the JSON-RPC server). See
-[`docs/selfhost.md`](docs/selfhost.md) and [`docs/selfhost-map.md`](docs/selfhost-map.md).
+[`docs/architecture.md`](docs/architecture.md) and [`docs/src-map.md`](docs/src-map.md).
 
 ## Development
 
@@ -416,3 +416,11 @@ packages/lsp    @napl/lsp  — the language server, depends on @napl/core
 apps/vscode     the VS Code extension (bundles the LSP server from @napl/lsp; unpublished)
 examples/       greeting.🧑 + todo-app — real projects (emoji + canonical spellings), not workspace packages
 ```
+
+### The src/ directory
+
+`src/` is the toolchain's own source: a tree of `.napl` prompt files, not a
+conventional code directory. The prompts are the source of truth. The Rust
+implementation generated from them lives under `src/.napl/` as a locked,
+committed artifact, and `src/equivalence/` replays the behavioral test corpus
+against those generated crates.

@@ -21,14 +21,14 @@ const readJson = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8')) 
 describe('generated showcase fixtures', () => {
   const index = readJson<{module: string; genCount: number}[]>(resolve(fixturesDir, 'showcase-index.json'))
 
-  it('indexes exactly the 36 self-hosted modules', () => {
-    expect(index).toHaveLength(36)
-    expect(new Set(index.map((entry) => entry.module)).size).toBe(36)
+  it('indexes exactly the 62 source modules', () => {
+    expect(index).toHaveLength(62)
+    expect(new Set(index.map((entry) => entry.module)).size).toBe(62)
   })
 
   it('parses every module fixture into a well-formed RecordedSession', () => {
     const files = readdirSync(resolve(fixturesDir, 'modules')).filter((name) => name.endsWith('.json'))
-    expect(files.length).toBeGreaterThanOrEqual(36)
+    expect(files.length).toBeGreaterThanOrEqual(63)
     for (const file of files) {
       const module = readJson<FixtureModule>(resolve(fixturesDir, 'modules', file))
       expect(module.module).toBeTruthy()

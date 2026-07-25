@@ -1,0 +1,973 @@
+{
+  "module": "cmd_status_io",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "cmd_status_io.napl",
+    "path": "cli/cmd_status_io.napl",
+    "content": "---\nmodule: cmd_status_io\ndeps: [paths_core, state_io, healing_io, paths_walk, discovery_core, statusclass_io, statusclass_render, schemas_frontmatter, schemas_map, schemas_journal, hash]\ntargets: [rust]\ntests: []\n---\n# The `napl status` command\n\nThis module is the command shell for `napl status`: it classifies every prompt in\nthe project and exits non-zero when any prompt is in a drift or unattributed state.\nBefore classifying, it heals moved generated files (a side effect that can rewrite\nthe module map on disk), then discovers the prompt files, checks for duplicate\nmodule declarations, and prints one status line per prompt. Every path reads or\nwrites the real filesystem, so this is an **I/O shell**, not a pure module: it\ndeclares no given/expect corpus. Its behavior is pinned by the conformance suite (the\nstatus scenarios) and must match the hand-written `cmd_status.rs` byte for byte: the\nsame heal-then-classify order, the same printed lines, and the same exit code.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: a map/journal read or write failure and a heal failure are the strings\nthose operations return; a directory-walk or file-read failure is the I/O error's\ndisplay (`to_string`); a duplicate-module or frontmatter failure is the exact message\ntext described below, with no prefix or wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_status_io/`: `cmd_status_io/Cargo.toml` (package name\n`cmd_status_io`) and `cmd_status_io/src/lib.rs`. Touch nothing outside\n`cmd_status_io/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies.\n\n## The clock seam\n\nThe heal step journals move entries stamped with a timestamp. The timestamp source\nis not read here; it is injected as `now: &dyn Fn() -> String`, exactly the seam the\nhealing shell already expects. This module never reads the wall clock itself; it only\nforwards `now` into the heal call.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has public fields `map_path: PathBuf`,\n  `journal_path: PathBuf`, and `lock_path: PathBuf`. `rel_to(root: &Path, path:\n  &Path) -> String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `read_map(map_path: &Path) -> Result<NaplMap,\n  String>` reads the module map; `write_map(map_path: &Path, map: &NaplMap) ->\n  Result<(), String>` writes it; `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal (its second\n  element is the skip-warnings, which this command discards); `load_prompt_aliases(\n  lock_path: &Path) -> Vec<String>` resolves the prompt-file aliases, never failing.\n- **`healing_io`** (`../healing_io`): `heal_moved_files(root: &Path, paths:\n  &NaplPaths, map: &mut NaplMap, journal: &[JournalEntry], now: &dyn Fn() -> String)\n  -> Result<Vec<HealedMove>, String>` heals moved files, mutating `map` in place and\n  appending move journal entries. The returned vector is empty when nothing moved.\n- **`paths_walk`** (`../paths_walk`): `find_prompt_files(root: &Path, aliases:\n  &[String]) -> std::io::Result<Vec<PathBuf>>` discovers every prompt file under\n  `root`, in sorted order.\n- **`discovery_core`** (`../discovery_core`): `find_duplicate_module(files: &[(String,\n  String)]) -> Option<String>` takes `(raw, rel)` pairs of prompt contents and their\n  relative paths and returns the exact duplicate-module error message when two\n  prompts declare the same module, otherwise `None`.\n- **`statusclass_io`** (`../statusclass_io`): `classify(root: &Path, rel_path: &str,\n  raw: &str, module: &str, targets: &[String], map: &NaplMap) -> Result<StatusEntry,\n  String>` classifies one prompt into a status entry.\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the classified\n  status; `line(&self) -> String` renders its one-line report and `is_error(&self) ->\n  bool` reports whether it is a drift or unattributed state.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt's frontmatter.\n  `ParsedPrompt` has a public field `frontmatter: Frontmatter`, and `Frontmatter` has\n  public fields `module: String` and `targets: Vec<String>`. `FrontmatterError` is an\n  enum whose variants are `MissingFrontmatter`, `InvalidYaml(serde_yaml::Error)`,\n  `EmptyModule`, and `InvalidTestField { test_name: String, field: &'static str }`.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map type.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n\n## The frontmatter error contract\n\n`parse_frontmatter`'s own error `Display` rewords the messages the CLI's contract\ndepends on, so this module does not print that `Display`. Instead, when\n`parse_frontmatter` fails, convert the `FrontmatterError` into exactly these message\nstrings (this is the pinned observable contract) and return it as the `Err`:\n\n- `MissingFrontmatter` becomes:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- `InvalidYaml(inner)` becomes `invalid YAML frontmatter: {inner}` where `{inner}` is\n  the inner `serde_yaml` error's `Display`.\n- `EmptyModule` becomes:\n\n        module must not be empty\n\n- `InvalidTestField { field, .. }` becomes `{field} must be a mapping` where `{field}`\n  is the variant's `field`.\n\n## `run(root, now) -> Result<i32, String>`\n\n`run(root: &std::path::Path, now: &dyn Fn() -> String) -> Result<i32, String>`. Run\nstatus classification across all prompts. Proceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`.\n\n2. Read the map with `read_map(map_path)`, returning its `Err` unchanged on failure.\n\n3. Read the journal with `read_journal(journal_path)`, returning its `Err` unchanged\n   on failure. Keep only the entries; discard the skip-warnings (this command does not\n   print them).\n\n4. Heal moved files: call `heal_moved_files(root, &paths, &mut map, &journal, now)`,\n   returning its `Err` unchanged on failure. This may mutate the map in place. If the\n   returned vector of heals is not empty, persist the mutated map with\n   `write_map(map_path, &map)`, returning its `Err` unchanged on failure. If no heals\n   were applied, do not write the map.\n\n5. Resolve the prompt aliases with `load_prompt_aliases(lock_path)`.\n\n6. Discover the prompt files with `find_prompt_files(root, &aliases)`, returning the\n   I/O error's display string on failure.\n\n7. Check for duplicate module declarations. Build a list of `(raw, rel)` pairs by\n   reading each discovered prompt file: attempt to read its contents, and when the\n   read fails, skip that file (do not error); otherwise pair its contents with its\n   path rendered relative to `root` by `rel_to`. Pass the collected pairs to\n   `find_duplicate_module`; when it returns `Some(message)`, return `Err(message)` at\n   once.\n\n8. Classify each prompt. Track whether any prompt is in an error state, starting\n   false. For each discovered prompt file, in order: render its path relative to\n   `root` with `rel_to`; read its contents, returning the I/O error's display string\n   on a read failure; parse its frontmatter with `parse_frontmatter`, converting a\n   failure into the frontmatter-error message above and returning it as `Err`;\n   classify it with `classify(root, &rel, &raw, &frontmatter.module,\n   &frontmatter.targets, &map)`, returning its `Err` unchanged on failure. If the\n   resulting entry `is_error`, set the error flag true. Print the entry's `line` on\n   its own line.\n\n9. Return `Ok(0)` when no prompt was in an error state, or `Ok(1)` when at least one\n   was (the exit code is the error flag as an `i32`, false being 0 and true being 1).\n"
+  },
+  "promptAtGen": "# The `napl status` command\n\nThis module is the command shell for `napl status`: it classifies every prompt in\nthe project and exits non-zero when any prompt is in a drift or unattributed state.\nBefore classifying, it heals moved generated files (a side effect that can rewrite\nthe module map on disk), then discovers the prompt files, checks for duplicate\nmodule declarations, and prints one status line per prompt. Every path reads or\nwrites the real filesystem, so this is an **I/O shell**, not a pure module: it\ndeclares no given/expect corpus. Its behavior is pinned by the conformance suite (the\nstatus scenarios) and must match the hand-written `cmd_status.rs` byte for byte: the\nsame heal-then-classify order, the same printed lines, and the same exit code.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: a map/journal read or write failure and a heal failure are the strings\nthose operations return; a directory-walk or file-read failure is the I/O error's\ndisplay (`to_string`); a duplicate-module or frontmatter failure is the exact message\ntext described below, with no prefix or wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_status_io/`: `cmd_status_io/Cargo.toml` (package name\n`cmd_status_io`) and `cmd_status_io/src/lib.rs`. Touch nothing outside\n`cmd_status_io/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies.\n\n## The clock seam\n\nThe heal step journals move entries stamped with a timestamp. The timestamp source\nis not read here; it is injected as `now: &dyn Fn() -> String`, exactly the seam the\nhealing shell already expects. This module never reads the wall clock itself; it only\nforwards `now` into the heal call.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has public fields `map_path: PathBuf`,\n  `journal_path: PathBuf`, and `lock_path: PathBuf`. `rel_to(root: &Path, path:\n  &Path) -> String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `read_map(map_path: &Path) -> Result<NaplMap,\n  String>` reads the module map; `write_map(map_path: &Path, map: &NaplMap) ->\n  Result<(), String>` writes it; `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal (its second\n  element is the skip-warnings, which this command discards); `load_prompt_aliases(\n  lock_path: &Path) -> Vec<String>` resolves the prompt-file aliases, never failing.\n- **`healing_io`** (`../healing_io`): `heal_moved_files(root: &Path, paths:\n  &NaplPaths, map: &mut NaplMap, journal: &[JournalEntry], now: &dyn Fn() -> String)\n  -> Result<Vec<HealedMove>, String>` heals moved files, mutating `map` in place and\n  appending move journal entries. The returned vector is empty when nothing moved.\n- **`paths_walk`** (`../paths_walk`): `find_prompt_files(root: &Path, aliases:\n  &[String]) -> std::io::Result<Vec<PathBuf>>` discovers every prompt file under\n  `root`, in sorted order.\n- **`discovery_core`** (`../discovery_core`): `find_duplicate_module(files: &[(String,\n  String)]) -> Option<String>` takes `(raw, rel)` pairs of prompt contents and their\n  relative paths and returns the exact duplicate-module error message when two\n  prompts declare the same module, otherwise `None`.\n- **`statusclass_io`** (`../statusclass_io`): `classify(root: &Path, rel_path: &str,\n  raw: &str, module: &str, targets: &[String], map: &NaplMap) -> Result<StatusEntry,\n  String>` classifies one prompt into a status entry.\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the classified\n  status; `line(&self) -> String` renders its one-line report and `is_error(&self) ->\n  bool` reports whether it is a drift or unattributed state.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt's frontmatter.\n  `ParsedPrompt` has a public field `frontmatter: Frontmatter`, and `Frontmatter` has\n  public fields `module: String` and `targets: Vec<String>`. `FrontmatterError` is an\n  enum whose variants are `MissingFrontmatter`, `InvalidYaml(serde_yaml::Error)`,\n  `EmptyModule`, and `InvalidTestField { test_name: String, field: &'static str }`.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map type.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n\n## The frontmatter error contract\n\n`parse_frontmatter`'s own error `Display` rewords the messages the CLI's contract\ndepends on, so this module does not print that `Display`. Instead, when\n`parse_frontmatter` fails, convert the `FrontmatterError` into exactly these message\nstrings (this is the pinned observable contract) and return it as the `Err`:\n\n- `MissingFrontmatter` becomes:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- `InvalidYaml(inner)` becomes `invalid YAML frontmatter: {inner}` where `{inner}` is\n  the inner `serde_yaml` error's `Display`.\n- `EmptyModule` becomes:\n\n        module must not be empty\n\n- `InvalidTestField { field, .. }` becomes `{field} must be a mapping` where `{field}`\n  is the variant's `field`.\n\n## `run(root, now) -> Result<i32, String>`\n\n`run(root: &std::path::Path, now: &dyn Fn() -> String) -> Result<i32, String>`. Run\nstatus classification across all prompts. Proceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`.\n\n2. Read the map with `read_map(map_path)`, returning its `Err` unchanged on failure.\n\n3. Read the journal with `read_journal(journal_path)`, returning its `Err` unchanged\n   on failure. Keep only the entries; discard the skip-warnings (this command does not\n   print them).\n\n4. Heal moved files: call `heal_moved_files(root, &paths, &mut map, &journal, now)`,\n   returning its `Err` unchanged on failure. This may mutate the map in place. If the\n   returned vector of heals is not empty, persist the mutated map with\n   `write_map(map_path, &map)`, returning its `Err` unchanged on failure. If no heals\n   were applied, do not write the map.\n\n5. Resolve the prompt aliases with `load_prompt_aliases(lock_path)`.\n\n6. Discover the prompt files with `find_prompt_files(root, &aliases)`, returning the\n   I/O error's display string on failure.\n\n7. Check for duplicate module declarations. Build a list of `(raw, rel)` pairs by\n   reading each discovered prompt file: attempt to read its contents, and when the\n   read fails, skip that file (do not error); otherwise pair its contents with its\n   path rendered relative to `root` by `rel_to`. Pass the collected pairs to\n   `find_duplicate_module`; when it returns `Some(message)`, return `Err(message)` at\n   once.\n\n8. Classify each prompt. Track whether any prompt is in an error state, starting\n   false. For each discovered prompt file, in order: render its path relative to\n   `root` with `rel_to`; read its contents, returning the I/O error's display string\n   on a read failure; parse its frontmatter with `parse_frontmatter`, converting a\n   failure into the frontmatter-error message above and returning it as `Err`;\n   classify it with `classify(root, &rel, &raw, &frontmatter.module,\n   &frontmatter.targets, &map)`, returning its `Err` unchanged on failure. If the\n   resulting entry `is_error`, set the error flag true. Print the entry's `line` on\n   its own line.\n\n9. Return `Ok(0)` when no prompt was in an error state, or `Ok(1)` when at least one\n   was (the exit code is the error flag as an `i32`, false being 0 and true being 1).\n",
+  "summary": "The `napl status` command",
+  "files": [
+    {
+      "path": "cmd_status_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/cmd_status_io/Cargo.toml",
+      "content": "[package]\nname = \"cmd_status_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\nhealing_io = { path = \"../healing_io\" }\npaths_walk = { path = \"../paths_walk\" }\ndiscovery_core = { path = \"../discovery_core\" }\nstatusclass_io = { path = \"../statusclass_io\" }\nstatusclass_render = { path = \"../statusclass_render\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\nschemas_journal = { path = \"../schemas_journal\" }\n\n[dev-dependencies]\nhash = { path = \"../hash\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "cmd_status_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/cmd_status_io/src/lib.rs",
+      "content": "//! The `napl status` command.\n//!\n//! The I/O shell for `napl status`: it heals moved generated files, discovers\n//! every prompt in the project, rejects duplicate module declarations, and\n//! prints one status line per prompt. The exit code is `1` when any prompt is\n//! in a drift or unattributed state and `0` otherwise. Every path reads or\n//! writes the real filesystem, so this module declares no given/expect corpus;\n//! its behavior is pinned by the conformance suite's status scenarios.\n\nuse std::path::Path;\n\nuse discovery_core::find_duplicate_module;\nuse healing_io::heal_moved_files;\nuse paths_core::{rel_to, resolve_paths};\nuse paths_walk::find_prompt_files;\nuse schemas_frontmatter::{parse_frontmatter, FrontmatterError};\nuse state_io::{load_prompt_aliases, read_journal, read_map, write_map};\nuse statusclass_io::classify;\n\n/// The message for a prompt file with no frontmatter block at all.\nconst MISSING_FRONTMATTER: &str =\n    \"missing YAML frontmatter: a prompt file must start with a --- delimited block\";\n\n/// The message for a prompt whose `module` field is present but empty.\nconst EMPTY_MODULE: &str = \"module must not be empty\";\n\n/// Render a frontmatter failure as the exact message the CLI surfaces.\n///\n/// `FrontmatterError`'s own `Display` rewords these, so it is deliberately not\n/// used here: these strings are the pinned observable contract.\nfn frontmatter_message(err: &FrontmatterError) -> String {\n    match err {\n        FrontmatterError::MissingFrontmatter => MISSING_FRONTMATTER.to_string(),\n        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n        FrontmatterError::EmptyModule => EMPTY_MODULE.to_string(),\n        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n    }\n}\n\n/// Run status classification across all prompts, emitting each line through `out`.\nfn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n    let mut map = read_map(&paths.map_path)?;\n    let (journal, _warnings) = read_journal(&paths.journal_path)?;\n\n    let heals = heal_moved_files(root, &paths, &mut map, &journal, now)?;\n    if !heals.is_empty() {\n        write_map(&paths.map_path, &map)?;\n    }\n\n    let aliases = load_prompt_aliases(&paths.lock_path);\n    let files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;\n\n    let pairs: Vec<(String, String)> = files\n        .iter()\n        .filter_map(|path| {\n            let raw = std::fs::read_to_string(path).ok()?;\n            Some((raw, rel_to(root, path)))\n        })\n        .collect();\n    if let Some(message) = find_duplicate_module(&pairs) {\n        return Err(message);\n    }\n\n    let mut has_error = false;\n    for path in &files {\n        let rel = rel_to(root, path);\n        let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;\n        let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;\n        let entry = classify(\n            root,\n            &rel,\n            &raw,\n            &parsed.frontmatter.module,\n            &parsed.frontmatter.targets,\n            &map,\n        )?;\n        if entry.is_error() {\n            has_error = true;\n        }\n        out(&entry.line());\n    }\n\n    Ok(has_error as i32)\n}\n\n/// Run `napl status` against `root`, printing each status line to standard output.\n///\n/// `now` is the timestamp source forwarded into the heal step; this module\n/// never reads the wall clock itself.\npub fn run(root: &Path, now: &dyn Fn() -> String) -> Result<i32, String> {\n    status(root, now, &mut |line| println!(\"{line}\"))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{map_to_json, parse_map, NaplMap};\n    use std::fs;\n    use std::path::PathBuf;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-status-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    fn write_file(root: &Path, rel: &str, content: &str) {\n        let path = root.join(rel);\n        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n        fs::write(&path, content).expect(\"write\");\n    }\n\n    fn prompt(module: &str) -> String {\n        format!(\"---\\nmodule: {module}\\ntargets: [rust]\\n---\\n\\nsay hello\\n\")\n    }\n\n    fn now() -> String {\n        \"2024-01-01T00:00:00.000Z\".to_string()\n    }\n\n    fn capture(root: &Path) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = status(root, &now, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    /// A map recording one rust module generated into one file with `hash`.\n    fn map_with(module: &str, prompt_hash: &str, file: &str, hash: &str) -> NaplMap {\n        let raw = format!(\n            r#\"{{\n              \"version\": 2,\n              \"prompts\": {{\n                \"{module}\": {{\n                  \"module\": \"{module}\",\n                  \"promptHash\": \"{prompt_hash}\",\n                  \"declaredTargets\": [\"rust\"],\n                  \"targets\": {{\n                    \"rust\": {{\n                      \"promptHashAtGen\": \"{prompt_hash}\",\n                      \"files\": [\"{file}\"]\n                    }}\n                  }}\n                }}\n              }},\n              \"files\": {{\n                \"{file}\": {{\n                  \"target\": \"rust\",\n                  \"hash\": \"{hash}\",\n                  \"prompts\": [\"{module}\"]\n                }}\n              }}\n            }}\"#\n        );\n        parse_map(&raw).expect(\"map fixture parses\")\n    }\n\n    fn write_map_file(root: &Path, map: &NaplMap) {\n        let path = resolve_paths(root).map_path;\n        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n        fs::write(&path, map_to_json(map)).expect(\"write map\");\n    }\n\n    #[test]\n    fn an_empty_project_prints_nothing_and_exits_zero() {\n        let root = temp_root(\"empty\");\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert!(lines.is_empty());\n    }\n\n    #[test]\n    fn an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero() {\n        let root = temp_root(\"stale\");\n        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"prompt-stale demo.napl (never generated)\"]);\n    }\n\n    #[test]\n    fn a_missing_generated_file_is_drift_and_exits_one() {\n        let root = temp_root(\"drift\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        write_map_file(\n            &root,\n            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"deadbeef\"),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines.len(), 1);\n        assert!(lines[0].starts_with(\"DRIFT        demo.napl\"));\n        assert!(lines[0].contains(\"is missing\"));\n    }\n\n    #[test]\n    fn an_edited_generated_file_is_drift() {\n        let root = temp_root(\"edited\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        write_file(&root, rel, \"fn main() {}\\n\");\n        write_map_file(\n            &root,\n            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"not-the-hash\"),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(1));\n        assert!(lines[0].contains(\"was edited\"));\n    }\n\n    #[test]\n    fn a_generated_prompt_whose_files_match_is_clean() {\n        let root = temp_root(\"clean\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        let body = \"fn main() {}\\n\";\n        write_file(&root, rel, body);\n        write_map_file(\n            &root,\n            &map_with(\n                \"demo\",\n                &hash::content_hash(&raw),\n                rel,\n                &hash::content_hash(body),\n            ),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n    }\n\n    #[test]\n    fn prompts_print_in_discovery_order() {\n        let root = temp_root(\"order\");\n        write_file(&root, \"b.napl\", &prompt(\"bee\"));\n        write_file(&root, \"a.napl\", &prompt(\"ay\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"prompt-stale a.napl (never generated)\",\n                \"prompt-stale b.napl (never generated)\",\n            ]\n        );\n    }\n\n    #[test]\n    fn a_duplicate_module_is_an_error_before_any_line_prints() {\n        let root = temp_root(\"dup\");\n        write_file(&root, \"a.napl\", &prompt(\"demo\"));\n        write_file(&root, \"b.napl\", &prompt(\"demo\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(\n            code,\n            find_duplicate_module(&[\n                (prompt(\"demo\"), \"a.napl\".to_string()),\n                (prompt(\"demo\"), \"b.napl\".to_string()),\n            ])\n            .map(Err)\n            .expect(\"duplicate detected\")\n        );\n        assert!(lines.is_empty());\n    }\n\n    #[test]\n    fn a_prompt_without_frontmatter_reports_the_pinned_message() {\n        let root = temp_root(\"nofm\");\n        write_file(&root, \"demo.napl\", \"say hello\\n\");\n        let (code, _) = capture(&root);\n        assert_eq!(code, Err(MISSING_FRONTMATTER.to_string()));\n    }\n\n    #[test]\n    fn an_empty_module_reports_the_pinned_message() {\n        let root = temp_root(\"emptymod\");\n        write_file(&root, \"demo.napl\", \"---\\nmodule: \\\"\\\"\\n---\\n\\nsay hello\\n\");\n        let (code, _) = capture(&root);\n        assert_eq!(code, Err(EMPTY_MODULE.to_string()));\n    }\n\n    #[test]\n    fn invalid_yaml_frontmatter_is_prefixed_with_its_own_wording() {\n        let root = temp_root(\"badyaml\");\n        write_file(&root, \"demo.napl\", \"---\\nmodule: [unclosed\\n---\\n\\nsay hi\\n\");\n        let message = capture(&root).0.expect_err(\"invalid yaml\");\n        assert!(\n            message.starts_with(\"invalid YAML frontmatter: \"),\n            \"unexpected message: {message}\"\n        );\n    }\n\n    #[test]\n    fn a_moved_generated_file_heals_and_rewrites_the_map() {\n        let root = temp_root(\"heal\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let old_rel = \".napl/src/rust/demo/src/lib.rs\";\n        let new_rel = \".napl/src/rust/moved/src/lib.rs\";\n        let body = \"fn main() {}\\n\";\n        write_file(&root, new_rel, body);\n        write_map_file(\n            &root,\n            &map_with(\n                \"demo\",\n                &hash::content_hash(&raw),\n                old_rel,\n                &hash::content_hash(body),\n            ),\n        );\n\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n\n        let healed = read_map(&resolve_paths(&root).map_path).expect(\"map\");\n        assert!(healed.files.get(new_rel).is_some());\n        assert!(healed.files.get(old_rel).is_none());\n    }\n\n    #[test]\n    fn no_heals_leaves_the_map_unwritten() {\n        let root = temp_root(\"nowrite\");\n        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n        let map_path = resolve_paths(&root).map_path;\n        assert!(!map_path.exists());\n        assert_eq!(capture(&root).0, Ok(0));\n        assert!(\n            !map_path.exists(),\n            \"status must not write the map when nothing healed\"\n        );\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        3,
+        11
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        1,
+        8
+      ],
+      "note": "module doc describing heal-then-classify shell and exit code"
+    },
+    {
+      "promptLines": [
+        42,
+        45
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "imports rel_to/resolve_paths from paths_core"
+    },
+    {
+      "promptLines": [
+        46,
+        51
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports state_io map/journal/alias API"
+    },
+    {
+      "promptLines": [
+        52,
+        55
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        13,
+        13
+      ],
+      "note": "imports heal_moved_files"
+    },
+    {
+      "promptLines": [
+        56,
+        58
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        15,
+        15
+      ],
+      "note": "imports find_prompt_files"
+    },
+    {
+      "promptLines": [
+        59,
+        62
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        12,
+        12
+      ],
+      "note": "imports find_duplicate_module"
+    },
+    {
+      "promptLines": [
+        63,
+        65
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "imports classify"
+    },
+    {
+      "promptLines": [
+        69,
+        74
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "imports parse_frontmatter and FrontmatterError"
+    },
+    {
+      "promptLines": [
+        80,
+        83
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        27,
+        38
+      ],
+      "note": "converts FrontmatterError to the pinned message strings instead of Display"
+    },
+    {
+      "promptLines": [
+        85,
+        87
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        21,
+        22
+      ],
+      "note": "missing-frontmatter message constant"
+    },
+    {
+      "promptLines": [
+        85,
+        87
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        33,
+        33
+      ],
+      "note": "MissingFrontmatter arm"
+    },
+    {
+      "promptLines": [
+        89,
+        90
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        34,
+        34
+      ],
+      "note": "InvalidYaml formats inner serde_yaml Display"
+    },
+    {
+      "promptLines": [
+        91,
+        93
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        25,
+        25
+      ],
+      "note": "empty-module message constant"
+    },
+    {
+      "promptLines": [
+        91,
+        93
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        35,
+        35
+      ],
+      "note": "EmptyModule arm"
+    },
+    {
+      "promptLines": [
+        95,
+        96
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        36,
+        36
+      ],
+      "note": "InvalidTestField renders \"{field} must be a mapping"
+    },
+    {
+      "promptLines": [
+        98,
+        101
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        41,
+        41
+      ],
+      "note": "status core with injected output sink"
+    },
+    {
+      "promptLines": [
+        98,
+        101
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        91,
+        93
+      ],
+      "note": "public run wraps status, printing each line to stdout"
+    },
+    {
+      "promptLines": [
+        32,
+        35
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        88,
+        92
+      ],
+      "note": "now clock seam forwarded, never read locally"
+    },
+    {
+      "promptLines": [
+        103,
+        103
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        42,
+        42
+      ],
+      "note": "resolve_paths(root)"
+    },
+    {
+      "promptLines": [
+        105,
+        105
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        43,
+        43
+      ],
+      "note": "read_map with ? propagating Err unchanged"
+    },
+    {
+      "promptLines": [
+        107,
+        109
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        44,
+        44
+      ],
+      "note": "read_journal, discarding skip-warnings"
+    },
+    {
+      "promptLines": [
+        111,
+        112
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        46,
+        46
+      ],
+      "note": "heal_moved_files mutating map in place"
+    },
+    {
+      "promptLines": [
+        112,
+        115
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        47,
+        49
+      ],
+      "note": "writes map only when heals non-empty"
+    },
+    {
+      "promptLines": [
+        117,
+        117
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        51,
+        51
+      ],
+      "note": "load_prompt_aliases(lock_path)"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        52,
+        52
+      ],
+      "note": "find_prompt_files, mapping io error to its display"
+    },
+    {
+      "promptLines": [
+        122,
+        125
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        54,
+        60
+      ],
+      "note": "builds (raw, rel) pairs, skipping unreadable files"
+    },
+    {
+      "promptLines": [
+        126,
+        127
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        61,
+        63
+      ],
+      "note": "returns duplicate-module message immediately"
+    },
+    {
+      "promptLines": [
+        129,
+        129
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        65,
+        65
+      ],
+      "note": "error flag starts false"
+    },
+    {
+      "promptLines": [
+        130,
+        131
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        66,
+        67
+      ],
+      "note": "iterates files in order, rendering rel path"
+    },
+    {
+      "promptLines": [
+        131,
+        132
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        68,
+        68
+      ],
+      "note": "reads contents, io error display on failure"
+    },
+    {
+      "promptLines": [
+        132,
+        133
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        69,
+        69
+      ],
+      "note": "parse_frontmatter with pinned message conversion"
+    },
+    {
+      "promptLines": [
+        134,
+        135
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        70,
+        77
+      ],
+      "note": "classify call with module and targets"
+    },
+    {
+      "promptLines": [
+        136,
+        136
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        78,
+        80
+      ],
+      "note": "sets error flag when entry is_error"
+    },
+    {
+      "promptLines": [
+        136,
+        137
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        81,
+        81
+      ],
+      "note": "emits entry line"
+    },
+    {
+      "promptLines": [
+        139,
+        140
+      ],
+      "file": "cmd_status_io/src/lib.rs",
+      "lines": [
+        84,
+        84
+      ],
+      "note": "returns error flag as i32 exit code"
+    }
+  ],
+  "attributionYaml": "module: cmd_status_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 11\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 1\n      - 8\n    note: module doc describing heal-then-classify shell and exit code\n  - promptLines:\n      - 42\n      - 45\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: imports rel_to/resolve_paths from paths_core\n  - promptLines:\n      - 46\n      - 51\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports state_io map/journal/alias API\n  - promptLines:\n      - 52\n      - 55\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: imports heal_moved_files\n  - promptLines:\n      - 56\n      - 58\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: imports find_prompt_files\n  - promptLines:\n      - 59\n      - 62\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: imports find_duplicate_module\n  - promptLines:\n      - 63\n      - 65\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: imports classify\n  - promptLines:\n      - 69\n      - 74\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: imports parse_frontmatter and FrontmatterError\n  - promptLines:\n      - 80\n      - 83\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 27\n      - 38\n    note: converts FrontmatterError to the pinned message strings instead of Display\n  - promptLines:\n      - 85\n      - 87\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 21\n      - 22\n    note: missing-frontmatter message constant\n  - promptLines:\n      - 85\n      - 87\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 33\n      - 33\n    note: MissingFrontmatter arm\n  - promptLines:\n      - 89\n      - 90\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 34\n      - 34\n    note: InvalidYaml formats inner serde_yaml Display\n  - promptLines:\n      - 91\n      - 93\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 25\n      - 25\n    note: empty-module message constant\n  - promptLines:\n      - 91\n      - 93\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 35\n      - 35\n    note: EmptyModule arm\n  - promptLines:\n      - 95\n      - 96\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 36\n      - 36\n    note: InvalidTestField renders \"{field} must be a mapping\"\n  - promptLines:\n      - 98\n      - 101\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 41\n      - 41\n    note: status core with injected output sink\n  - promptLines:\n      - 98\n      - 101\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: public run wraps status, printing each line to stdout\n  - promptLines:\n      - 32\n      - 35\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 88\n      - 92\n    note: now clock seam forwarded, never read locally\n  - promptLines:\n      - 103\n      - 103\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 42\n      - 42\n    note: resolve_paths(root)\n  - promptLines:\n      - 105\n      - 105\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: read_map with ? propagating Err unchanged\n  - promptLines:\n      - 107\n      - 109\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 44\n      - 44\n    note: read_journal, discarding skip-warnings\n  - promptLines:\n      - 111\n      - 112\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: heal_moved_files mutating map in place\n  - promptLines:\n      - 112\n      - 115\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 47\n      - 49\n    note: writes map only when heals non-empty\n  - promptLines:\n      - 117\n      - 117\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 51\n      - 51\n    note: load_prompt_aliases(lock_path)\n  - promptLines:\n      - 119\n      - 120\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 52\n      - 52\n    note: find_prompt_files, mapping io error to its display\n  - promptLines:\n      - 122\n      - 125\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 54\n      - 60\n    note: builds (raw, rel) pairs, skipping unreadable files\n  - promptLines:\n      - 126\n      - 127\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 61\n      - 63\n    note: returns duplicate-module message immediately\n  - promptLines:\n      - 129\n      - 129\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 65\n      - 65\n    note: error flag starts false\n  - promptLines:\n      - 130\n      - 131\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 66\n      - 67\n    note: iterates files in order, rendering rel path\n  - promptLines:\n      - 131\n      - 132\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 68\n      - 68\n    note: reads contents, io error display on failure\n  - promptLines:\n      - 132\n      - 133\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 69\n      - 69\n    note: parse_frontmatter with pinned message conversion\n  - promptLines:\n      - 134\n      - 135\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 70\n      - 77\n    note: classify call with module and targets\n  - promptLines:\n      - 136\n      - 136\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 78\n      - 80\n    note: sets error flag when entry is_error\n  - promptLines:\n      - 136\n      - 137\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 81\n      - 81\n    note: emits entry line\n  - promptLines:\n      - 139\n      - 140\n    file: cmd_status_io/src/lib.rs\n    lines:\n      - 84\n      - 84\n    note: returns error flag as i32 exit code\n",
+  "mapl": [],
+  "maplContent": "module: cmd_status_io\ntarget: rust\nentries: []\n",
+  "maplFile": "cmd_status_io.mapl",
+  "journal": [
+    {
+      "gen": 127,
+      "timestamp": "2026-07-24T22:45:07.106Z",
+      "mode": "full",
+      "promptHash": "d62600af241d33637ad486f95d275f973dcc33081a249d37f204319b762b73a9",
+      "files": [
+        {
+          "path": "cmd_status_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/cmd_status_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,19 @@\n+[package]\n+name = \"cmd_status_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }\n+healing_io = { path = \"../healing_io\" }\n+paths_walk = { path = \"../paths_walk\" }\n+discovery_core = { path = \"../discovery_core\" }\n+statusclass_io = { path = \"../statusclass_io\" }\n+statusclass_render = { path = \"../statusclass_render\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+\n+[dev-dependencies]\n+hash = { path = \"../hash\" }"
+        },
+        {
+          "path": "cmd_status_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/cmd_status_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,347 @@\n+//! The `napl status` command.\n+//!\n+//! The I/O shell for `napl status`: it heals moved generated files, discovers\n+//! every prompt in the project, rejects duplicate module declarations, and\n+//! prints one status line per prompt. The exit code is `1` when any prompt is\n+//! in a drift or unattributed state and `0` otherwise. Every path reads or\n+//! writes the real filesystem, so this module declares no given/expect corpus;\n+//! its behavior is pinned by the conformance suite's status scenarios.\n+\n+use std::path::Path;\n+\n+use discovery_core::find_duplicate_module;\n+use healing_io::heal_moved_files;\n+use paths_core::{rel_to, resolve_paths};\n+use paths_walk::find_prompt_files;\n+use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n+use state_io::{load_prompt_aliases, read_journal, read_map, write_map};\n+use statusclass_io::classify;\n+\n+/// The message for a prompt file with no frontmatter block at all.\n+const MISSING_FRONTMATTER: &str =\n+    \"missing YAML frontmatter: a prompt file must start with a --- delimited block\";\n+\n+/// The message for a prompt whose `module` field is present but empty.\n+const EMPTY_MODULE: &str = \"module must not be empty\";\n+\n+/// Render a frontmatter failure as the exact message the CLI surfaces.\n+///\n+/// `FrontmatterError`'s own `Display` rewords these, so it is deliberately not\n+/// used here: these strings are the pinned observable contract.\n+fn frontmatter_message(err: &FrontmatterError) -> String {\n+    match err {\n+        FrontmatterError::MissingFrontmatter => MISSING_FRONTMATTER.to_string(),\n+        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n+        FrontmatterError::EmptyModule => EMPTY_MODULE.to_string(),\n+        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n+    }\n+}\n+\n+/// Run status classification across all prompts, emitting each line through `out`.\n+fn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+    let mut map = read_map(&paths.map_path)?;\n+    let (journal, _warnings) = read_journal(&paths.journal_path)?;\n+\n+    let heals = heal_moved_files(root, &paths, &mut map, &journal, now)?;\n+    if !heals.is_empty() {\n+        write_map(&paths.map_path, &map)?;\n+    }\n+\n+    let aliases = load_prompt_aliases(&paths.lock_path);\n+    let files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;\n+\n+    let pairs: Vec<(String, String)> = files\n+        .iter()\n+        .filter_map(|path| {\n+            let raw = std::fs::read_to_string(path).ok()?;\n+            Some((raw, rel_to(root, path)))\n+        })\n+        .collect();\n+    if let Some(message) = find_duplicate_module(&pairs) {\n+        return Err(message);\n+    }\n+\n+    let mut has_error = false;\n+    for path in &files {\n+        let rel = rel_to(root, path);\n+        let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;\n+        let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;\n+        let entry = classify(\n+            root,\n+            &rel,\n+            &raw,\n+            &parsed.frontmatter.module,\n+            &parsed.frontmatter.targets,\n+            &map,\n+        )?;\n+        if entry.is_error() {\n+            has_error = true;\n+        }\n+        out(&entry.line());\n+    }\n+\n+    Ok(has_error as i32)\n+}\n+\n+/// Run `napl status` against `root`, printing each status line to standard output.\n+///\n+/// `now` is the timestamp source forwarded into the heal step; this module\n+/// never reads the wall clock itself.\n+pub fn run(root: &Path, now: &dyn Fn() -> String) -> Result<i32, String> {\n+    status(root, now, &mut |line| println!(\"{line}\"))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{map_to_json, parse_map, NaplMap};\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-status-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    fn write_file(root: &Path, rel: &str, content: &str) {\n+        let path = root.join(rel);\n+        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n+        fs::write(&path, content).expect(\"write\");\n+    }\n+\n+    fn prompt(module: &str) -> String {\n+        format!(\"---\\nmodule: {module}\\ntargets: [rust]\\n---\\n\\nsay hello\\n\")\n+    }\n+\n+    fn now() -> String {\n+        \"2024-01-01T00:00:00.000Z\".to_string()\n+    }\n+\n+    fn capture(root: &Path) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = status(root, &now, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    /// A map recording one rust module generated into one file with `hash`.\n+    fn map_with(module: &str, prompt_hash: &str, file: &str, hash: &str) -> NaplMap {\n+        let raw = format!(\n+            r#\"{{\n+              \"version\": 2,\n+              \"prompts\": {{\n+                \"{module}\": {{\n+                  \"module\": \"{module}\",\n+                  \"promptHash\": \"{prompt_hash}\",\n+                  \"declaredTargets\": [\"rust\"],\n+                  \"targets\": {{\n+                    \"rust\": {{\n+                      \"promptHashAtGen\": \"{prompt_hash}\",\n+                      \"files\": [\"{file}\"]\n+                    }}\n+                  }}\n+                }}\n+              }},\n+              \"files\": {{\n+                \"{file}\": {{\n+                  \"target\": \"rust\",\n+                  \"hash\": \"{hash}\",\n+                  \"prompts\": [\"{module}\"]\n+                }}\n+              }}\n+            }}\"#\n+        );\n+        parse_map(&raw).expect(\"map fixture parses\")\n+    }\n+\n+    fn write_map_file(root: &Path, map: &NaplMap) {\n+        let path = resolve_paths(root).map_path;\n+        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n+        fs::write(&path, map_to_json(map)).expect(\"write map\");\n+    }\n+\n+    #[test]\n+    fn an_empty_project_prints_nothing_and_exits_zero() {\n+        let root = temp_root(\"empty\");\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert!(lines.is_empty());\n+    }\n+\n+    #[test]\n+    fn an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero() {\n+        let root = temp_root(\"stale\");\n+        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"prompt-stale demo.napl (never generated)\"]);\n+    }\n+\n+    #[test]\n+    fn a_missing_generated_file_is_drift_and_exits_one() {\n+        let root = temp_root(\"drift\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        write_map_file(\n+            &root,\n+            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"deadbeef\"),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines.len(), 1);\n+        assert!(lines[0].starts_with(\"DRIFT        demo.napl\"));\n+        assert!(lines[0].contains(\"is missing\"));\n+    }\n+\n+    #[test]\n+    fn an_edited_generated_file_is_drift() {\n+        let root = temp_root(\"edited\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        write_file(&root, rel, \"fn main() {}\\n\");\n+        write_map_file(\n+            &root,\n+            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"not-the-hash\"),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(1));\n+        assert!(lines[0].contains(\"was edited\"));\n+    }\n+\n+    #[test]\n+    fn a_generated_prompt_whose_files_match_is_clean() {\n+        let root = temp_root(\"clean\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        let body = \"fn main() {}\\n\";\n+        write_file(&root, rel, body);\n+        write_map_file(\n+            &root,\n+            &map_with(\n+                \"demo\",\n+                &hash::content_hash(&raw),\n+                rel,\n+                &hash::content_hash(body),\n+            ),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n+    }\n+\n+    #[test]\n+    fn prompts_print_in_discovery_order() {\n+        let root = temp_root(\"order\");\n+        write_file(&root, \"b.napl\", &prompt(\"bee\"));\n+        write_file(&root, \"a.napl\", &prompt(\"ay\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"prompt-stale a.napl (never generated)\",\n+                \"prompt-stale b.napl (never generated)\",\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_duplicate_module_is_an_error_before_any_line_prints() {\n+        let root = temp_root(\"dup\");\n+        write_file(&root, \"a.napl\", &prompt(\"demo\"));\n+        write_file(&root, \"b.napl\", &prompt(\"demo\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(\n+            code,\n+            find_duplicate_module(&[\n+                (prompt(\"demo\"), \"a.napl\".to_string()),\n+                (prompt(\"demo\"), \"b.napl\".to_string()),\n+            ])\n+            .map(Err)\n+            .expect(\"duplicate detected\")\n+        );\n+        assert!(lines.is_empty());\n+    }\n+\n+    #[test]\n+    fn a_prompt_without_frontmatter_reports_the_pinned_message() {\n+        let root = temp_root(\"nofm\");\n+        write_file(&root, \"demo.napl\", \"say hello\\n\");\n+        let (code, _) = capture(&root);\n+        assert_eq!(code, Err(MISSING_FRONTMATTER.to_string()));\n+    }\n+\n+    #[test]\n+    fn an_empty_module_reports_the_pinned_message() {\n+        let root = temp_root(\"emptymod\");\n+        write_file(&root, \"demo.napl\", \"---\\nmodule: \\\"\\\"\\n---\\n\\nsay hello\\n\");\n+        let (code, _) = capture(&root);\n+        assert_eq!(code, Err(EMPTY_MODULE.to_string()));\n+    }\n+\n+    #[test]\n+    fn invalid_yaml_frontmatter_is_prefixed_with_its_own_wording() {\n+        let root = temp_root(\"badyaml\");\n+        write_file(&root, \"demo.napl\", \"---\\nmodule: [unclosed\\n---\\n\\nsay hi\\n\");\n+        let message = capture(&root).0.expect_err(\"invalid yaml\");\n+        assert!(\n+            message.starts_with(\"invalid YAML frontmatter: \"),\n+            \"unexpected message: {message}\"\n+        );\n+    }\n+\n+    #[test]\n+    fn a_moved_generated_file_heals_and_rewrites_the_map() {\n+        let root = temp_root(\"heal\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let old_rel = \".napl/src/rust/demo/src/lib.rs\";\n+        let new_rel = \".napl/src/rust/moved/src/lib.rs\";\n+        let body = \"fn main() {}\\n\";\n+        write_file(&root, new_rel, body);\n+        write_map_file(\n+            &root,\n+            &map_with(\n+                \"demo\",\n+                &hash::content_hash(&raw),\n+                old_rel,\n+                &hash::content_hash(body),\n+            ),\n+        );\n+\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n+\n+        let healed = read_map(&resolve_paths(&root).map_path).expect(\"map\");\n+        assert!(healed.files.get(new_rel).is_some());\n+        assert!(healed.files.get(old_rel).is_none());\n+    }\n+\n+    #[test]\n+    fn no_heals_leaves_the_map_unwritten() {\n+        let root = temp_root(\"nowrite\");\n+        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n+        let map_path = resolve_paths(&root).map_path;\n+        assert!(!map_path.exists());\n+        assert_eq!(capture(&root).0, Ok(0));\n+        assert!(\n+            !map_path.exists(),\n+            \"status must not write the map when nothing healed\"\n+        );\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 130,
+      "timestamp": "2026-07-24T23:31:29.360Z",
+      "mode": "incremental",
+      "promptHash": "f6179113102c9029473a8617a68914f85589b7fbafaebc1ee3d8aadd8eacd6eb",
+      "files": []
+    },
+    {
+      "gen": 196,
+      "timestamp": "2026-07-25T07:26:37.027Z",
+      "mode": "incremental",
+      "promptHash": "f6179113102c9029473a8617a68914f85589b7fbafaebc1ee3d8aadd8eacd6eb",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "cmd_status_io/Cargo.toml",
+      "hash": "311d54707eef55b325d966abc50f34df2a90c65ae8efb2338591c2d8c1b0f925"
+    },
+    {
+      "path": "cmd_status_io/src/lib.rs",
+      "hash": "aea886b2fecbec30e1ac65766f0bb326e49ec7524c1cc3cbca8da94c4c5f1d28"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → cmd_status_io",
+    "files": {
+      "cmd_status_io.napl": "---\nmodule: cmd_status_io\ndeps: [paths_core, state_io, healing_io, paths_walk, discovery_core, statusclass_io, statusclass_render, schemas_frontmatter, schemas_map, schemas_journal, hash]\ntargets: [rust]\ntests: []\n---\n# The `napl status` command\n\nThis module is the command shell for `napl status`: it classifies every prompt in\nthe project and exits non-zero when any prompt is in a drift or unattributed state.\nBefore classifying, it heals moved generated files (a side effect that can rewrite\nthe module map on disk), then discovers the prompt files, checks for duplicate\nmodule declarations, and prints one status line per prompt. Every path reads or\nwrites the real filesystem, so this is an **I/O shell**, not a pure module: it\ndeclares no given/expect corpus. Its behavior is pinned by the conformance suite (the\nstatus scenarios) and must match the hand-written `cmd_status.rs` byte for byte: the\nsame heal-then-classify order, the same printed lines, and the same exit code.\n\nThe error-carrying operations return `Result<i32, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged, so it must be byte-identical to what the CLI already\nsurfaces: a map/journal read or write failure and a heal failure are the strings\nthose operations return; a directory-walk or file-read failure is the I/O error's\ndisplay (`to_string`); a duplicate-module or frontmatter failure is the exact message\ntext described below, with no prefix or wrapping.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_status_io/`: `cmd_status_io/Cargo.toml` (package name\n`cmd_status_io`) and `cmd_status_io/src/lib.rs`. Touch nothing outside\n`cmd_status_io/`. Ensure `cargo test` passes from the workspace root before\nfinishing. Add no external dependencies.\n\n## The clock seam\n\nThe heal step journals move entries stamped with a timestamp. The timestamp source\nis not read here; it is injected as `now: &dyn Fn() -> String`, exactly the seam the\nhealing shell already expects. This module never reads the wall clock itself; it only\nforwards `now` into the heal call.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has public fields `map_path: PathBuf`,\n  `journal_path: PathBuf`, and `lock_path: PathBuf`. `rel_to(root: &Path, path:\n  &Path) -> String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `read_map(map_path: &Path) -> Result<NaplMap,\n  String>` reads the module map; `write_map(map_path: &Path, map: &NaplMap) ->\n  Result<(), String>` writes it; `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal (its second\n  element is the skip-warnings, which this command discards); `load_prompt_aliases(\n  lock_path: &Path) -> Vec<String>` resolves the prompt-file aliases, never failing.\n- **`healing_io`** (`../healing_io`): `heal_moved_files(root: &Path, paths:\n  &NaplPaths, map: &mut NaplMap, journal: &[JournalEntry], now: &dyn Fn() -> String)\n  -> Result<Vec<HealedMove>, String>` heals moved files, mutating `map` in place and\n  appending move journal entries. The returned vector is empty when nothing moved.\n- **`paths_walk`** (`../paths_walk`): `find_prompt_files(root: &Path, aliases:\n  &[String]) -> std::io::Result<Vec<PathBuf>>` discovers every prompt file under\n  `root`, in sorted order.\n- **`discovery_core`** (`../discovery_core`): `find_duplicate_module(files: &[(String,\n  String)]) -> Option<String>` takes `(raw, rel)` pairs of prompt contents and their\n  relative paths and returns the exact duplicate-module error message when two\n  prompts declare the same module, otherwise `None`.\n- **`statusclass_io`** (`../statusclass_io`): `classify(root: &Path, rel_path: &str,\n  raw: &str, module: &str, targets: &[String], map: &NaplMap) -> Result<StatusEntry,\n  String>` classifies one prompt into a status entry.\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the classified\n  status; `line(&self) -> String` renders its one-line report and `is_error(&self) ->\n  bool` reports whether it is a drift or unattributed state.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt's frontmatter.\n  `ParsedPrompt` has a public field `frontmatter: Frontmatter`, and `Frontmatter` has\n  public fields `module: String` and `targets: Vec<String>`. `FrontmatterError` is an\n  enum whose variants are `MissingFrontmatter`, `InvalidYaml(serde_yaml::Error)`,\n  `EmptyModule`, and `InvalidTestField { test_name: String, field: &'static str }`.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map type.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n\n## The frontmatter error contract\n\n`parse_frontmatter`'s own error `Display` rewords the messages the CLI's contract\ndepends on, so this module does not print that `Display`. Instead, when\n`parse_frontmatter` fails, convert the `FrontmatterError` into exactly these message\nstrings (this is the pinned observable contract) and return it as the `Err`:\n\n- `MissingFrontmatter` becomes:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- `InvalidYaml(inner)` becomes `invalid YAML frontmatter: {inner}` where `{inner}` is\n  the inner `serde_yaml` error's `Display`.\n- `EmptyModule` becomes:\n\n        module must not be empty\n\n- `InvalidTestField { field, .. }` becomes `{field} must be a mapping` where `{field}`\n  is the variant's `field`.\n\n## `run(root, now) -> Result<i32, String>`\n\n`run(root: &std::path::Path, now: &dyn Fn() -> String) -> Result<i32, String>`. Run\nstatus classification across all prompts. Proceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`.\n\n2. Read the map with `read_map(map_path)`, returning its `Err` unchanged on failure.\n\n3. Read the journal with `read_journal(journal_path)`, returning its `Err` unchanged\n   on failure. Keep only the entries; discard the skip-warnings (this command does not\n   print them).\n\n4. Heal moved files: call `heal_moved_files(root, &paths, &mut map, &journal, now)`,\n   returning its `Err` unchanged on failure. This may mutate the map in place. If the\n   returned vector of heals is not empty, persist the mutated map with\n   `write_map(map_path, &map)`, returning its `Err` unchanged on failure. If no heals\n   were applied, do not write the map.\n\n5. Resolve the prompt aliases with `load_prompt_aliases(lock_path)`.\n\n6. Discover the prompt files with `find_prompt_files(root, &aliases)`, returning the\n   I/O error's display string on failure.\n\n7. Check for duplicate module declarations. Build a list of `(raw, rel)` pairs by\n   reading each discovered prompt file: attempt to read its contents, and when the\n   read fails, skip that file (do not error); otherwise pair its contents with its\n   path rendered relative to `root` by `rel_to`. Pass the collected pairs to\n   `find_duplicate_module`; when it returns `Some(message)`, return `Err(message)` at\n   once.\n\n8. Classify each prompt. Track whether any prompt is in an error state, starting\n   false. For each discovered prompt file, in order: render its path relative to\n   `root` with `rel_to`; read its contents, returning the I/O error's display string\n   on a read failure; parse its frontmatter with `parse_frontmatter`, converting a\n   failure into the frontmatter-error message above and returning it as `Err`;\n   classify it with `classify(root, &rel, &raw, &frontmatter.module,\n   &frontmatter.targets, &map)`, returning its `Err` unchanged on failure. If the\n   resulting entry `is_error`, set the error flag true. Print the entry's `line` on\n   its own line.\n\n9. Return `Ok(0)` when no prompt was in an error state, or `Ok(1)` when at least one\n   was (the exit code is the error flag as an `i32`, false being 0 and true being 1).\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → cmd_status_io"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_status_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,19 @@\n+[package]\n+name = \"cmd_status_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }\n+healing_io = { path = \"../healing_io\" }\n+paths_walk = { path = \"../paths_walk\" }\n+discovery_core = { path = \"../discovery_core\" }\n+statusclass_io = { path = \"../statusclass_io\" }\n+statusclass_render = { path = \"../statusclass_render\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+\n+[dev-dependencies]\n+hash = { path = \"../hash\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_status_io/Cargo.toml",
+        "content": "[package]\nname = \"cmd_status_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\nhealing_io = { path = \"../healing_io\" }\npaths_walk = { path = \"../paths_walk\" }\ndiscovery_core = { path = \"../discovery_core\" }\nstatusclass_io = { path = \"../statusclass_io\" }\nstatusclass_render = { path = \"../statusclass_render\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\nschemas_journal = { path = \"../schemas_journal\" }\n\n[dev-dependencies]\nhash = { path = \"../hash\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_status_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,347 @@\n+//! The `napl status` command.\n+//!\n+//! The I/O shell for `napl status`: it heals moved generated files, discovers\n+//! every prompt in the project, rejects duplicate module declarations, and\n+//! prints one status line per prompt. The exit code is `1` when any prompt is\n+//! in a drift or unattributed state and `0` otherwise. Every path reads or\n+//! writes the real filesystem, so this module declares no given/expect corpus;\n+//! its behavior is pinned by the conformance suite's status scenarios.\n+\n+use std::path::Path;\n+\n+use discovery_core::find_duplicate_module;\n+use healing_io::heal_moved_files;\n+use paths_core::{rel_to, resolve_paths};\n+use paths_walk::find_prompt_files;\n+use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n+use state_io::{load_prompt_aliases, read_journal, read_map, write_map};\n+use statusclass_io::classify;\n+\n+/// The message for a prompt file with no frontmatter block at all.\n+const MISSING_FRONTMATTER: &str =\n+    \"missing YAML frontmatter: a prompt file must start with a --- delimited block\";\n+\n+/// The message for a prompt whose `module` field is present but empty.\n+const EMPTY_MODULE: &str = \"module must not be empty\";\n+\n+/// Render a frontmatter failure as the exact message the CLI surfaces.\n+///\n+/// `FrontmatterError`'s own `Display` rewords these, so it is deliberately not\n+/// used here: these strings are the pinned observable contract.\n+fn frontmatter_message(err: &FrontmatterError) -> String {\n+    match err {\n+        FrontmatterError::MissingFrontmatter => MISSING_FRONTMATTER.to_string(),\n+        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n+        FrontmatterError::EmptyModule => EMPTY_MODULE.to_string(),\n+        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n+    }\n+}\n+\n+/// Run status classification across all prompts, emitting each line through `out`.\n+fn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+    let mut map = read_map(&paths.map_path)?;\n+    let (journal, _warnings) = read_journal(&paths.journal_path)?;\n+\n+    let heals = heal_moved_files(root, &paths, &mut map, &journal, now)?;\n+    if !heals.is_empty() {\n+        write_map(&paths.map_path, &map)?;\n+    }\n+\n+    let aliases = load_prompt_aliases(&paths.lock_path);\n+    let files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;\n+\n+    let pairs: Vec<(String, String)> = files\n+        .iter()\n+        .filter_map(|path| {\n+            let raw = std::fs::read_to_string(path).ok()?;\n+            Some((raw, rel_to(root, path)))\n+        })\n+        .collect();\n+    if let Some(message) = find_duplicate_module(&pairs) {\n+        return Err(message);\n+    }\n+\n+    let mut has_error = false;\n+    for path in &files {\n+        let rel = rel_to(root, path);\n+        let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;\n+        let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;\n+        let entry = classify(\n+            root,\n+            &rel,\n+            &raw,\n+            &parsed.frontmatter.module,\n+            &parsed.frontmatter.targets,\n+            &map,\n+        )?;\n+        if entry.is_error() {\n+            has_error = true;\n+        }\n+        out(&entry.line());\n+    }\n+\n+    Ok(has_error as i32)\n+}\n+\n+/// Run `napl status` against `root`, printing each status line to standard output.\n+///\n+/// `now` is the timestamp source forwarded into the heal step; this module\n+/// never reads the wall clock itself.\n+pub fn run(root: &Path, now: &dyn Fn() -> String) -> Result<i32, String> {\n+    status(root, now, &mut |line| println!(\"{line}\"))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{map_to_json, parse_map, NaplMap};\n+    use std::fs;\n+    use std::path::PathBuf;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-status-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    fn write_file(root: &Path, rel: &str, content: &str) {\n+        let path = root.join(rel);\n+        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n+        fs::write(&path, content).expect(\"write\");\n+    }\n+\n+    fn prompt(module: &str) -> String {\n+        format!(\"---\\nmodule: {module}\\ntargets: [rust]\\n---\\n\\nsay hello\\n\")\n+    }\n+\n+    fn now() -> String {\n+        \"2024-01-01T00:00:00.000Z\".to_string()\n+    }\n+\n+    fn capture(root: &Path) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = status(root, &now, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    /// A map recording one rust module generated into one file with `hash`.\n+    fn map_with(module: &str, prompt_hash: &str, file: &str, hash: &str) -> NaplMap {\n+        let raw = format!(\n+            r#\"{{\n+              \"version\": 2,\n+              \"prompts\": {{\n+                \"{module}\": {{\n+                  \"module\": \"{module}\",\n+                  \"promptHash\": \"{prompt_hash}\",\n+                  \"declaredTargets\": [\"rust\"],\n+                  \"targets\": {{\n+                    \"rust\": {{\n+                      \"promptHashAtGen\": \"{prompt_hash}\",\n+                      \"files\": [\"{file}\"]\n+                    }}\n+                  }}\n+                }}\n+              }},\n+              \"files\": {{\n+                \"{file}\": {{\n+                  \"target\": \"rust\",\n+                  \"hash\": \"{hash}\",\n+                  \"prompts\": [\"{module}\"]\n+                }}\n+              }}\n+            }}\"#\n+        );\n+        parse_map(&raw).expect(\"map fixture parses\")\n+    }\n+\n+    fn write_map_file(root: &Path, map: &NaplMap) {\n+        let path = resolve_paths(root).map_path;\n+        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n+        fs::write(&path, map_to_json(map)).expect(\"write map\");\n+    }\n+\n+    #[test]\n+    fn an_empty_project_prints_nothing_and_exits_zero() {\n+        let root = temp_root(\"empty\");\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert!(lines.is_empty());\n+    }\n+\n+    #[test]\n+    fn an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero() {\n+        let root = temp_root(\"stale\");\n+        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"prompt-stale demo.napl (never generated)\"]);\n+    }\n+\n+    #[test]\n+    fn a_missing_generated_file_is_drift_and_exits_one() {\n+        let root = temp_root(\"drift\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        write_map_file(\n+            &root,\n+            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"deadbeef\"),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines.len(), 1);\n+        assert!(lines[0].starts_with(\"DRIFT        demo.napl\"));\n+        assert!(lines[0].contains(\"is missing\"));\n+    }\n+\n+    #[test]\n+    fn an_edited_generated_file_is_drift() {\n+        let root = temp_root(\"edited\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        write_file(&root, rel, \"fn main() {}\\n\");\n+        write_map_file(\n+            &root,\n+            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"not-the-hash\"),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(1));\n+        assert!(lines[0].contains(\"was edited\"));\n+    }\n+\n+    #[test]\n+    fn a_generated_prompt_whose_files_match_is_clean() {\n+        let root = temp_root(\"clean\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let rel = \".napl/src/rust/demo/src/lib.rs\";\n+        let body = \"fn main() {}\\n\";\n+        write_file(&root, rel, body);\n+        write_map_file(\n+            &root,\n+            &map_with(\n+                \"demo\",\n+                &hash::content_hash(&raw),\n+                rel,\n+                &hash::content_hash(body),\n+            ),\n+        );\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n+    }\n+\n+    #[test]\n+    fn prompts_print_in_discovery_order() {\n+        let root = temp_root(\"order\");\n+        write_file(&root, \"b.napl\", &prompt(\"bee\"));\n+        write_file(&root, \"a.napl\", &prompt(\"ay\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"prompt-stale a.napl (never generated)\",\n+                \"prompt-stale b.napl (never generated)\",\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_duplicate_module_is_an_error_before_any_line_prints() {\n+        let root = temp_root(\"dup\");\n+        write_file(&root, \"a.napl\", &prompt(\"demo\"));\n+        write_file(&root, \"b.napl\", &prompt(\"demo\"));\n+        let (code, lines) = capture(&root);\n+        assert_eq!(\n+            code,\n+            find_duplicate_module(&[\n+                (prompt(\"demo\"), \"a.napl\".to_string()),\n+                (prompt(\"demo\"), \"b.napl\".to_string()),\n+            ])\n+            .map(Err)\n+            .expect(\"duplicate detected\")\n+        );\n+        assert!(lines.is_empty());\n+    }\n+\n+    #[test]\n+    fn a_prompt_without_frontmatter_reports_the_pinned_message() {\n+        let root = temp_root(\"nofm\");\n+        write_file(&root, \"demo.napl\", \"say hello\\n\");\n+        let (code, _) = capture(&root);\n+        assert_eq!(code, Err(MISSING_FRONTMATTER.to_string()));\n+    }\n+\n+    #[test]\n+    fn an_empty_module_reports_the_pinned_message() {\n+        let root = temp_root(\"emptymod\");\n+        write_file(&root, \"demo.napl\", \"---\\nmodule: \\\"\\\"\\n---\\n\\nsay hello\\n\");\n+        let (code, _) = capture(&root);\n+        assert_eq!(code, Err(EMPTY_MODULE.to_string()));\n+    }\n+\n+    #[test]\n+    fn invalid_yaml_frontmatter_is_prefixed_with_its_own_wording() {\n+        let root = temp_root(\"badyaml\");\n+        write_file(&root, \"demo.napl\", \"---\\nmodule: [unclosed\\n---\\n\\nsay hi\\n\");\n+        let message = capture(&root).0.expect_err(\"invalid yaml\");\n+        assert!(\n+            message.starts_with(\"invalid YAML frontmatter: \"),\n+            \"unexpected message: {message}\"\n+        );\n+    }\n+\n+    #[test]\n+    fn a_moved_generated_file_heals_and_rewrites_the_map() {\n+        let root = temp_root(\"heal\");\n+        let raw = prompt(\"demo\");\n+        write_file(&root, \"demo.napl\", &raw);\n+        let old_rel = \".napl/src/rust/demo/src/lib.rs\";\n+        let new_rel = \".napl/src/rust/moved/src/lib.rs\";\n+        let body = \"fn main() {}\\n\";\n+        write_file(&root, new_rel, body);\n+        write_map_file(\n+            &root,\n+            &map_with(\n+                \"demo\",\n+                &hash::content_hash(&raw),\n+                old_rel,\n+                &hash::content_hash(body),\n+            ),\n+        );\n+\n+        let (code, lines) = capture(&root);\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n+\n+        let healed = read_map(&resolve_paths(&root).map_path).expect(\"map\");\n+        assert!(healed.files.get(new_rel).is_some());\n+        assert!(healed.files.get(old_rel).is_none());\n+    }\n+\n+    #[test]\n+    fn no_heals_leaves_the_map_unwritten() {\n+        let root = temp_root(\"nowrite\");\n+        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n+        let map_path = resolve_paths(&root).map_path;\n+        assert!(!map_path.exists());\n+        assert_eq!(capture(&root).0, Ok(0));\n+        assert!(\n+            !map_path.exists(),\n+            \"status must not write the map when nothing healed\"\n+        );\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_status_io/src/lib.rs",
+        "content": "//! The `napl status` command.\n//!\n//! The I/O shell for `napl status`: it heals moved generated files, discovers\n//! every prompt in the project, rejects duplicate module declarations, and\n//! prints one status line per prompt. The exit code is `1` when any prompt is\n//! in a drift or unattributed state and `0` otherwise. Every path reads or\n//! writes the real filesystem, so this module declares no given/expect corpus;\n//! its behavior is pinned by the conformance suite's status scenarios.\n\nuse std::path::Path;\n\nuse discovery_core::find_duplicate_module;\nuse healing_io::heal_moved_files;\nuse paths_core::{rel_to, resolve_paths};\nuse paths_walk::find_prompt_files;\nuse schemas_frontmatter::{parse_frontmatter, FrontmatterError};\nuse state_io::{load_prompt_aliases, read_journal, read_map, write_map};\nuse statusclass_io::classify;\n\n/// The message for a prompt file with no frontmatter block at all.\nconst MISSING_FRONTMATTER: &str =\n    \"missing YAML frontmatter: a prompt file must start with a --- delimited block\";\n\n/// The message for a prompt whose `module` field is present but empty.\nconst EMPTY_MODULE: &str = \"module must not be empty\";\n\n/// Render a frontmatter failure as the exact message the CLI surfaces.\n///\n/// `FrontmatterError`'s own `Display` rewords these, so it is deliberately not\n/// used here: these strings are the pinned observable contract.\nfn frontmatter_message(err: &FrontmatterError) -> String {\n    match err {\n        FrontmatterError::MissingFrontmatter => MISSING_FRONTMATTER.to_string(),\n        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n        FrontmatterError::EmptyModule => EMPTY_MODULE.to_string(),\n        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n    }\n}\n\n/// Run status classification across all prompts, emitting each line through `out`.\nfn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n    let mut map = read_map(&paths.map_path)?;\n    let (journal, _warnings) = read_journal(&paths.journal_path)?;\n\n    let heals = heal_moved_files(root, &paths, &mut map, &journal, now)?;\n    if !heals.is_empty() {\n        write_map(&paths.map_path, &map)?;\n    }\n\n    let aliases = load_prompt_aliases(&paths.lock_path);\n    let files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;\n\n    let pairs: Vec<(String, String)> = files\n        .iter()\n        .filter_map(|path| {\n            let raw = std::fs::read_to_string(path).ok()?;\n            Some((raw, rel_to(root, path)))\n        })\n        .collect();\n    if let Some(message) = find_duplicate_module(&pairs) {\n        return Err(message);\n    }\n\n    let mut has_error = false;\n    for path in &files {\n        let rel = rel_to(root, path);\n        let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;\n        let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;\n        let entry = classify(\n            root,\n            &rel,\n            &raw,\n            &parsed.frontmatter.module,\n            &parsed.frontmatter.targets,\n            &map,\n        )?;\n        if entry.is_error() {\n            has_error = true;\n        }\n        out(&entry.line());\n    }\n\n    Ok(has_error as i32)\n}\n\n/// Run `napl status` against `root`, printing each status line to standard output.\n///\n/// `now` is the timestamp source forwarded into the heal step; this module\n/// never reads the wall clock itself.\npub fn run(root: &Path, now: &dyn Fn() -> String) -> Result<i32, String> {\n    status(root, now, &mut |line| println!(\"{line}\"))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{map_to_json, parse_map, NaplMap};\n    use std::fs;\n    use std::path::PathBuf;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-status-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    fn write_file(root: &Path, rel: &str, content: &str) {\n        let path = root.join(rel);\n        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n        fs::write(&path, content).expect(\"write\");\n    }\n\n    fn prompt(module: &str) -> String {\n        format!(\"---\\nmodule: {module}\\ntargets: [rust]\\n---\\n\\nsay hello\\n\")\n    }\n\n    fn now() -> String {\n        \"2024-01-01T00:00:00.000Z\".to_string()\n    }\n\n    fn capture(root: &Path) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = status(root, &now, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    /// A map recording one rust module generated into one file with `hash`.\n    fn map_with(module: &str, prompt_hash: &str, file: &str, hash: &str) -> NaplMap {\n        let raw = format!(\n            r#\"{{\n              \"version\": 2,\n              \"prompts\": {{\n                \"{module}\": {{\n                  \"module\": \"{module}\",\n                  \"promptHash\": \"{prompt_hash}\",\n                  \"declaredTargets\": [\"rust\"],\n                  \"targets\": {{\n                    \"rust\": {{\n                      \"promptHashAtGen\": \"{prompt_hash}\",\n                      \"files\": [\"{file}\"]\n                    }}\n                  }}\n                }}\n              }},\n              \"files\": {{\n                \"{file}\": {{\n                  \"target\": \"rust\",\n                  \"hash\": \"{hash}\",\n                  \"prompts\": [\"{module}\"]\n                }}\n              }}\n            }}\"#\n        );\n        parse_map(&raw).expect(\"map fixture parses\")\n    }\n\n    fn write_map_file(root: &Path, map: &NaplMap) {\n        let path = resolve_paths(root).map_path;\n        fs::create_dir_all(path.parent().expect(\"parent\")).expect(\"mkdir\");\n        fs::write(&path, map_to_json(map)).expect(\"write map\");\n    }\n\n    #[test]\n    fn an_empty_project_prints_nothing_and_exits_zero() {\n        let root = temp_root(\"empty\");\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert!(lines.is_empty());\n    }\n\n    #[test]\n    fn an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero() {\n        let root = temp_root(\"stale\");\n        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"prompt-stale demo.napl (never generated)\"]);\n    }\n\n    #[test]\n    fn a_missing_generated_file_is_drift_and_exits_one() {\n        let root = temp_root(\"drift\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        write_map_file(\n            &root,\n            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"deadbeef\"),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines.len(), 1);\n        assert!(lines[0].starts_with(\"DRIFT        demo.napl\"));\n        assert!(lines[0].contains(\"is missing\"));\n    }\n\n    #[test]\n    fn an_edited_generated_file_is_drift() {\n        let root = temp_root(\"edited\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        write_file(&root, rel, \"fn main() {}\\n\");\n        write_map_file(\n            &root,\n            &map_with(\"demo\", &hash::content_hash(&raw), rel, \"not-the-hash\"),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(1));\n        assert!(lines[0].contains(\"was edited\"));\n    }\n\n    #[test]\n    fn a_generated_prompt_whose_files_match_is_clean() {\n        let root = temp_root(\"clean\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let rel = \".napl/src/rust/demo/src/lib.rs\";\n        let body = \"fn main() {}\\n\";\n        write_file(&root, rel, body);\n        write_map_file(\n            &root,\n            &map_with(\n                \"demo\",\n                &hash::content_hash(&raw),\n                rel,\n                &hash::content_hash(body),\n            ),\n        );\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n    }\n\n    #[test]\n    fn prompts_print_in_discovery_order() {\n        let root = temp_root(\"order\");\n        write_file(&root, \"b.napl\", &prompt(\"bee\"));\n        write_file(&root, \"a.napl\", &prompt(\"ay\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"prompt-stale a.napl (never generated)\",\n                \"prompt-stale b.napl (never generated)\",\n            ]\n        );\n    }\n\n    #[test]\n    fn a_duplicate_module_is_an_error_before_any_line_prints() {\n        let root = temp_root(\"dup\");\n        write_file(&root, \"a.napl\", &prompt(\"demo\"));\n        write_file(&root, \"b.napl\", &prompt(\"demo\"));\n        let (code, lines) = capture(&root);\n        assert_eq!(\n            code,\n            find_duplicate_module(&[\n                (prompt(\"demo\"), \"a.napl\".to_string()),\n                (prompt(\"demo\"), \"b.napl\".to_string()),\n            ])\n            .map(Err)\n            .expect(\"duplicate detected\")\n        );\n        assert!(lines.is_empty());\n    }\n\n    #[test]\n    fn a_prompt_without_frontmatter_reports_the_pinned_message() {\n        let root = temp_root(\"nofm\");\n        write_file(&root, \"demo.napl\", \"say hello\\n\");\n        let (code, _) = capture(&root);\n        assert_eq!(code, Err(MISSING_FRONTMATTER.to_string()));\n    }\n\n    #[test]\n    fn an_empty_module_reports_the_pinned_message() {\n        let root = temp_root(\"emptymod\");\n        write_file(&root, \"demo.napl\", \"---\\nmodule: \\\"\\\"\\n---\\n\\nsay hello\\n\");\n        let (code, _) = capture(&root);\n        assert_eq!(code, Err(EMPTY_MODULE.to_string()));\n    }\n\n    #[test]\n    fn invalid_yaml_frontmatter_is_prefixed_with_its_own_wording() {\n        let root = temp_root(\"badyaml\");\n        write_file(&root, \"demo.napl\", \"---\\nmodule: [unclosed\\n---\\n\\nsay hi\\n\");\n        let message = capture(&root).0.expect_err(\"invalid yaml\");\n        assert!(\n            message.starts_with(\"invalid YAML frontmatter: \"),\n            \"unexpected message: {message}\"\n        );\n    }\n\n    #[test]\n    fn a_moved_generated_file_heals_and_rewrites_the_map() {\n        let root = temp_root(\"heal\");\n        let raw = prompt(\"demo\");\n        write_file(&root, \"demo.napl\", &raw);\n        let old_rel = \".napl/src/rust/demo/src/lib.rs\";\n        let new_rel = \".napl/src/rust/moved/src/lib.rs\";\n        let body = \"fn main() {}\\n\";\n        write_file(&root, new_rel, body);\n        write_map_file(\n            &root,\n            &map_with(\n                \"demo\",\n                &hash::content_hash(&raw),\n                old_rel,\n                &hash::content_hash(body),\n            ),\n        );\n\n        let (code, lines) = capture(&root);\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"clean        demo.napl\"]);\n\n        let healed = read_map(&resolve_paths(&root).map_path).expect(\"map\");\n        assert!(healed.files.get(new_rel).is_some());\n        assert!(healed.files.get(old_rel).is_none());\n    }\n\n    #[test]\n    fn no_heals_leaves_the_map_unwritten() {\n        let root = temp_root(\"nowrite\");\n        write_file(&root, \"demo.napl\", &prompt(\"demo\"));\n        let map_path = resolve_paths(&root).map_path;\n        assert!(!map_path.exists());\n        assert_eq!(capture(&root).0, Ok(0));\n        assert!(\n            !map_path.exists(),\n            \"status must not write the map when nothing healed\"\n        );\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "cmd_status_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              3,
+              11
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              1,
+              8
+            ],
+            "note": "module doc describing heal-then-classify shell and exit code"
+          },
+          {
+            "promptLines": [
+              42,
+              45
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "imports rel_to/resolve_paths from paths_core"
+          },
+          {
+            "promptLines": [
+              46,
+              51
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports state_io map/journal/alias API"
+          },
+          {
+            "promptLines": [
+              52,
+              55
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              13,
+              13
+            ],
+            "note": "imports heal_moved_files"
+          },
+          {
+            "promptLines": [
+              56,
+              58
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              15,
+              15
+            ],
+            "note": "imports find_prompt_files"
+          },
+          {
+            "promptLines": [
+              59,
+              62
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              12,
+              12
+            ],
+            "note": "imports find_duplicate_module"
+          },
+          {
+            "promptLines": [
+              63,
+              65
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "imports classify"
+          },
+          {
+            "promptLines": [
+              69,
+              74
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "imports parse_frontmatter and FrontmatterError"
+          },
+          {
+            "promptLines": [
+              80,
+              83
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              27,
+              38
+            ],
+            "note": "converts FrontmatterError to the pinned message strings instead of Display"
+          },
+          {
+            "promptLines": [
+              85,
+              87
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              21,
+              22
+            ],
+            "note": "missing-frontmatter message constant"
+          },
+          {
+            "promptLines": [
+              85,
+              87
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              33,
+              33
+            ],
+            "note": "MissingFrontmatter arm"
+          },
+          {
+            "promptLines": [
+              89,
+              90
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              34,
+              34
+            ],
+            "note": "InvalidYaml formats inner serde_yaml Display"
+          },
+          {
+            "promptLines": [
+              91,
+              93
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              25,
+              25
+            ],
+            "note": "empty-module message constant"
+          },
+          {
+            "promptLines": [
+              91,
+              93
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              35,
+              35
+            ],
+            "note": "EmptyModule arm"
+          },
+          {
+            "promptLines": [
+              95,
+              96
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              36,
+              36
+            ],
+            "note": "InvalidTestField renders \"{field} must be a mapping"
+          },
+          {
+            "promptLines": [
+              98,
+              101
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              41,
+              41
+            ],
+            "note": "status core with injected output sink"
+          },
+          {
+            "promptLines": [
+              98,
+              101
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              91,
+              93
+            ],
+            "note": "public run wraps status, printing each line to stdout"
+          },
+          {
+            "promptLines": [
+              32,
+              35
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              88,
+              92
+            ],
+            "note": "now clock seam forwarded, never read locally"
+          },
+          {
+            "promptLines": [
+              103,
+              103
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              42,
+              42
+            ],
+            "note": "resolve_paths(root)"
+          },
+          {
+            "promptLines": [
+              105,
+              105
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              43,
+              43
+            ],
+            "note": "read_map with ? propagating Err unchanged"
+          },
+          {
+            "promptLines": [
+              107,
+              109
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              44,
+              44
+            ],
+            "note": "read_journal, discarding skip-warnings"
+          },
+          {
+            "promptLines": [
+              111,
+              112
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              46,
+              46
+            ],
+            "note": "heal_moved_files mutating map in place"
+          },
+          {
+            "promptLines": [
+              112,
+              115
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              47,
+              49
+            ],
+            "note": "writes map only when heals non-empty"
+          },
+          {
+            "promptLines": [
+              117,
+              117
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              51,
+              51
+            ],
+            "note": "load_prompt_aliases(lock_path)"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              52,
+              52
+            ],
+            "note": "find_prompt_files, mapping io error to its display"
+          },
+          {
+            "promptLines": [
+              122,
+              125
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              54,
+              60
+            ],
+            "note": "builds (raw, rel) pairs, skipping unreadable files"
+          },
+          {
+            "promptLines": [
+              126,
+              127
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              61,
+              63
+            ],
+            "note": "returns duplicate-module message immediately"
+          },
+          {
+            "promptLines": [
+              129,
+              129
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              65,
+              65
+            ],
+            "note": "error flag starts false"
+          },
+          {
+            "promptLines": [
+              130,
+              131
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              66,
+              67
+            ],
+            "note": "iterates files in order, rendering rel path"
+          },
+          {
+            "promptLines": [
+              131,
+              132
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              68,
+              68
+            ],
+            "note": "reads contents, io error display on failure"
+          },
+          {
+            "promptLines": [
+              132,
+              133
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              69,
+              69
+            ],
+            "note": "parse_frontmatter with pinned message conversion"
+          },
+          {
+            "promptLines": [
+              134,
+              135
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              70,
+              77
+            ],
+            "note": "classify call with module and targets"
+          },
+          {
+            "promptLines": [
+              136,
+              136
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              78,
+              80
+            ],
+            "note": "sets error flag when entry is_error"
+          },
+          {
+            "promptLines": [
+              136,
+              137
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              81,
+              81
+            ],
+            "note": "emits entry line"
+          },
+          {
+            "promptLines": [
+              139,
+              140
+            ],
+            "file": "cmd_status_io/src/lib.rs",
+            "lines": [
+              84,
+              84
+            ],
+            "note": "returns error flag as i32 exit code"
+          }
+        ]
+      },
+      {
+        "type": "lock",
+        "module": "cmd_status_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "cmd_status_io/Cargo.toml",
+            "hash": "311d54707eef55b325d966abc50f34df2a90c65ae8efb2338591c2d8c1b0f925"
+          },
+          {
+            "path": "cmd_status_io/src/lib.rs",
+            "hash": "aea886b2fecbec30e1ac65766f0bb326e49ec7524c1cc3cbca8da94c4c5f1d28"
+          }
+        ]
+      }
+    ]
+  }
+}

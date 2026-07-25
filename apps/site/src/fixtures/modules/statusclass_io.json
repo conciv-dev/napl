@@ -1,6 +1,6 @@
 {
   "module": "statusclass_io",
-  "collection": "selfhost",
+  "collection": "source",
   "target": "rust",
   "targets": [
     "rust"
@@ -8,9 +8,9 @@
   "prompt": {
     "file": "statusclass_io.napl",
     "path": "cli/statusclass_io.napl",
-    "content": "---\nmodule: statusclass_io\ndeps: [hash, schemas_map, statusclass_render]\ntargets: [rust]\ntests: []\n---\n# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n"
+    "content": "---\nmodule: statusclass_io\ndeps: [hash, schemas_map, statusclass_render]\ntargets: [rust]\ntests: []\n---\n# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe generated Rust carries zero ordinary code comments: no `//` line comments and\nno `/* */` block comments anywhere, in runtime code or tests. The code must be\nself-explanatory. Where a note earns its place it is a `///` doc-comment on a\npublic item only, matching the workspace convention; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n"
   },
-  "promptAtGen": "# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n",
+  "promptAtGen": "# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe generated Rust carries zero ordinary code comments: no `//` line comments and\nno `/* */` block comments anywhere, in runtime code or tests. The code must be\nself-explanatory. Where a note earns its place it is a `///` doc-comment on a\npublic item only, matching the workspace convention; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n",
   "summary": "Per-prompt status classification: reading generated files off disk",
   "files": [
     {
@@ -22,7 +22,7 @@
     {
       "path": "statusclass_io/src/lib.rs",
       "journalPath": ".napl/src/rust/statusclass_io/src/lib.rs",
-      "content": "//! Per-prompt status classification: reading generated files off disk.\n//!\n//! Given one prompt's frontmatter identity and the recorded module map, this\n//! reads the prompt's generated files off disk and decides the prompt's status\n//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it\n//! reads generated files to compare their hashes — so it declares no\n//! given/expect corpus; its behavior is pinned by the conformance suite (the\n//! status scenarios) and by its own tests. The status enum and its one-line\n//! rendering live in `statusclass_render`; the frontmatter parse stays in the\n//! caller, which passes the already-parsed `module` and declared `targets`.\n\nuse hash::content_hash;\nuse schemas_map::NaplMap;\nuse statusclass_render::{FileStatus, StatusEntry};\nuse std::fs;\nuse std::path::Path;\n\n/// Classify one prompt against the map and the generated files on disk.\n///\n/// `rel_path` is the prompt path relative to the project root and becomes the\n/// entry's `file`; `raw` is the prompt's whole text, whose hash is compared\n/// against the hash recorded at generation. The `Err` string is the bare I/O\n/// error message, which the CLI shell maps into its own error type unchanged.\npub fn classify(\n    root: &Path,\n    rel_path: &str,\n    raw: &str,\n    module: &str,\n    targets: &[String],\n    map: &NaplMap,\n) -> Result<StatusEntry, String> {\n    let prompt_hash = content_hash(raw);\n    let Some(record) = map.prompts.get(module) else {\n        // No record at all: the prompt has never been generated.\n        return Ok(entry(rel_path, FileStatus::PromptStale, \"never generated\"));\n    };\n\n    // Drift wins over everything else: an edited or deleted generated file is\n    // the most urgent thing to report.\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n        for file_path in &target_record.files {\n            let absolute = root.join(file_path);\n            if !absolute.exists() {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} is missing\"),\n                ));\n            }\n            let content = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;\n            let recorded = map.files.get(file_path).map(|file| file.hash.as_str());\n            if recorded != Some(content_hash(&content).as_str()) {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} was edited\"),\n                ));\n            }\n        }\n    }\n\n    // Attribution next: generated files that were never mapped back to prompt\n    // lines need a forced regeneration.\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::Unattributed,\n                &format!(\"generated files lack prompt attribution — run napl gen {target} --force\"),\n            ));\n        }\n    }\n\n    // Finally the declared targets: a target never generated, or one generated\n    // from an older prompt, makes the prompt stale.\n    for target in targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                &format!(\"{target}: not generated\"),\n            ));\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prompt_hash.as_str()) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                \"prompt changed since gen\",\n            ));\n        }\n    }\n\n    Ok(entry(rel_path, FileStatus::Clean, \"\"))\n}\n\nfn entry(rel_path: &str, status: FileStatus, detail: &str) -> StatusEntry {\n    StatusEntry {\n        file: rel_path.to_string(),\n        status,\n        detail: detail.to_string(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, FileRecord, PromptRecord, PromptTargetRecord};\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            // pid + a per-tag suffix keeps concurrent tests from colliding.\n            path.push(format!(\"statusclass_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            fs::create_dir_all(target.parent().unwrap()).unwrap();\n            fs::write(&target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    const RAW: &str = \"# greeting\\n\\nSay hello.\\n\";\n    const GENERATED: &str = \"export const greet = () => 'hi';\\n\";\n    const FILE_PATH: &str = \"src/ts/greeting.ts\";\n\n    fn target_record(\n        files: &[&str],\n        unattributed: Option<bool>,\n        hash_at_gen: &str,\n    ) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(hash_at_gen.to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    /// A map recording one prompt with one `ts` target holding one file.\n    fn map_with(target: PromptTargetRecord, file_hash: Option<&str>) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        record.targets.insert(\"ts\".to_string(), target);\n        map.prompts.insert(\"greeting\".to_string(), record);\n        if let Some(hash) = file_hash {\n            map.files.insert(\n                FILE_PATH.to_string(),\n                FileRecord {\n                    target: \"ts\".to_string(),\n                    hash: hash.to_string(),\n                    prompts: vec![\"greeting\".to_string()],\n                },\n            );\n        }\n        map\n    }\n\n    fn classify_in(dir: &TmpDir, map: &NaplMap) -> StatusEntry {\n        classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            map,\n        )\n        .unwrap()\n    }\n\n    #[test]\n    fn unknown_module_is_never_generated() {\n        let entry = classify(\n            Path::new(\"/nonexistent-root\"),\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &empty_map(),\n        )\n        .unwrap();\n        assert_eq!(entry.file, \"examples/greeting.napl\");\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"never generated\");\n    }\n\n    #[test]\n    fn matching_hashes_are_clean() {\n        let dir = TmpDir::new(\"clean\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Clean);\n        assert_eq!(entry.detail, \"\");\n    }\n\n    #[test]\n    fn missing_generated_file_is_drift() {\n        let dir = TmpDir::new(\"missing\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts is missing\");\n    }\n\n    #[test]\n    fn edited_generated_file_is_drift() {\n        let dir = TmpDir::new(\"edited\");\n        dir.write(FILE_PATH, \"export const greet = () => 'edited';\\n\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unrecorded_generated_file_is_drift() {\n        let dir = TmpDir::new(\"unrecorded\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(target_record(&[FILE_PATH], None, &content_hash(RAW)), None);\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unattributed_target_skips_the_drift_check_and_reports_attribution() {\n        let dir = TmpDir::new(\"unattributed\");\n        // The file is absent and unrecorded, yet drift is not reported: the\n        // unattributed flag takes the target out of the hash comparison.\n        let map = map_with(\n            target_record(&[FILE_PATH], Some(true), &content_hash(RAW)),\n            None,\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Unattributed);\n        assert_eq!(\n            entry.detail,\n            \"generated files lack prompt attribution — run napl gen ts --force\"\n        );\n    }\n\n    #[test]\n    fn changed_prompt_is_stale() {\n        let dir = TmpDir::new(\"stale\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(\"# greeting\\n\\nSay hi.\\n\")),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"prompt changed since gen\");\n    }\n\n    #[test]\n    fn declared_target_absent_from_the_record_is_stale() {\n        let dir = TmpDir::new(\"not-generated\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string(), \"rust\".to_string()],\n            &map,\n        )\n        .unwrap();\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"rust: not generated\");\n    }\n\n    #[test]\n    fn drift_wins_over_a_changed_prompt() {\n        let dir = TmpDir::new(\"drift-precedence\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, \"some-older-prompt-hash\"),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n    }\n\n    #[test]\n    fn io_error_is_propagated_as_its_display_string() {\n        let dir = TmpDir::new(\"io-error\");\n        // A directory where a file is expected: it exists, so the read is\n        // attempted and fails.\n        fs::create_dir_all(dir.path.join(FILE_PATH)).unwrap();\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let err = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &map,\n        )\n        .unwrap_err();\n        assert!(!err.is_empty());\n    }\n}\n",
+      "content": "//! Per-prompt status classification: reading generated files off disk.\n//!\n//! Given one prompt's frontmatter identity and the recorded module map, this\n//! reads the prompt's generated files off disk and decides the prompt's status\n//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it\n//! reads generated files to compare their hashes — so it declares no\n//! given/expect corpus; its behavior is pinned by the conformance suite (the\n//! status scenarios) and by its own tests. The status enum and its one-line\n//! rendering live in `statusclass_render`; the frontmatter parse stays in the\n//! caller, which passes the already-parsed `module` and declared `targets`.\n\nuse hash::content_hash;\nuse schemas_map::NaplMap;\nuse statusclass_render::{FileStatus, StatusEntry};\nuse std::fs;\nuse std::path::Path;\n\n/// Classify one prompt against the map and the generated files on disk.\n///\n/// `rel_path` is the prompt path relative to the project root and becomes the\n/// entry's `file`; `raw` is the prompt's whole text, whose hash is compared\n/// against the hash recorded at generation. The `Err` string is the bare I/O\n/// error message, which the CLI shell maps into its own error type unchanged.\npub fn classify(\n    root: &Path,\n    rel_path: &str,\n    raw: &str,\n    module: &str,\n    targets: &[String],\n    map: &NaplMap,\n) -> Result<StatusEntry, String> {\n    let prompt_hash = content_hash(raw);\n    let Some(record) = map.prompts.get(module) else {\n        return Ok(entry(rel_path, FileStatus::PromptStale, \"never generated\"));\n    };\n\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n        for file_path in &target_record.files {\n            let absolute = root.join(file_path);\n            if !absolute.exists() {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} is missing\"),\n                ));\n            }\n            let content = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;\n            let recorded = map.files.get(file_path).map(|file| file.hash.as_str());\n            if recorded != Some(content_hash(&content).as_str()) {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} was edited\"),\n                ));\n            }\n        }\n    }\n\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::Unattributed,\n                &format!(\"generated files lack prompt attribution — run napl gen {target} --force\"),\n            ));\n        }\n    }\n\n    for target in targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                &format!(\"{target}: not generated\"),\n            ));\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prompt_hash.as_str()) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                \"prompt changed since gen\",\n            ));\n        }\n    }\n\n    Ok(entry(rel_path, FileStatus::Clean, \"\"))\n}\n\nfn entry(rel_path: &str, status: FileStatus, detail: &str) -> StatusEntry {\n    StatusEntry {\n        file: rel_path.to_string(),\n        status,\n        detail: detail.to_string(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, FileRecord, PromptRecord, PromptTargetRecord};\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            path.push(format!(\"statusclass_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            fs::create_dir_all(target.parent().unwrap()).unwrap();\n            fs::write(&target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    const RAW: &str = \"# greeting\\n\\nSay hello.\\n\";\n    const GENERATED: &str = \"export const greet = () => 'hi';\\n\";\n    const FILE_PATH: &str = \"src/ts/greeting.ts\";\n\n    fn target_record(\n        files: &[&str],\n        unattributed: Option<bool>,\n        hash_at_gen: &str,\n    ) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(hash_at_gen.to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    fn map_with(target: PromptTargetRecord, file_hash: Option<&str>) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        record.targets.insert(\"ts\".to_string(), target);\n        map.prompts.insert(\"greeting\".to_string(), record);\n        if let Some(hash) = file_hash {\n            map.files.insert(\n                FILE_PATH.to_string(),\n                FileRecord {\n                    target: \"ts\".to_string(),\n                    hash: hash.to_string(),\n                    prompts: vec![\"greeting\".to_string()],\n                },\n            );\n        }\n        map\n    }\n\n    fn classify_in(dir: &TmpDir, map: &NaplMap) -> StatusEntry {\n        classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            map,\n        )\n        .unwrap()\n    }\n\n    #[test]\n    fn unknown_module_is_never_generated() {\n        let entry = classify(\n            Path::new(\"/nonexistent-root\"),\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &empty_map(),\n        )\n        .unwrap();\n        assert_eq!(entry.file, \"examples/greeting.napl\");\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"never generated\");\n    }\n\n    #[test]\n    fn matching_hashes_are_clean() {\n        let dir = TmpDir::new(\"clean\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Clean);\n        assert_eq!(entry.detail, \"\");\n    }\n\n    #[test]\n    fn missing_generated_file_is_drift() {\n        let dir = TmpDir::new(\"missing\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts is missing\");\n    }\n\n    #[test]\n    fn edited_generated_file_is_drift() {\n        let dir = TmpDir::new(\"edited\");\n        dir.write(FILE_PATH, \"export const greet = () => 'edited';\\n\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unrecorded_generated_file_is_drift() {\n        let dir = TmpDir::new(\"unrecorded\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(target_record(&[FILE_PATH], None, &content_hash(RAW)), None);\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unattributed_target_skips_the_drift_check_and_reports_attribution() {\n        let dir = TmpDir::new(\"unattributed\");\n        let map = map_with(\n            target_record(&[FILE_PATH], Some(true), &content_hash(RAW)),\n            None,\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Unattributed);\n        assert_eq!(\n            entry.detail,\n            \"generated files lack prompt attribution — run napl gen ts --force\"\n        );\n    }\n\n    #[test]\n    fn changed_prompt_is_stale() {\n        let dir = TmpDir::new(\"stale\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(\"# greeting\\n\\nSay hi.\\n\")),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"prompt changed since gen\");\n    }\n\n    #[test]\n    fn declared_target_absent_from_the_record_is_stale() {\n        let dir = TmpDir::new(\"not-generated\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string(), \"rust\".to_string()],\n            &map,\n        )\n        .unwrap();\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"rust: not generated\");\n    }\n\n    #[test]\n    fn drift_wins_over_a_changed_prompt() {\n        let dir = TmpDir::new(\"drift-precedence\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, \"some-older-prompt-hash\"),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n    }\n\n    #[test]\n    fn io_error_is_propagated_as_its_display_string() {\n        let dir = TmpDir::new(\"io-error\");\n        fs::create_dir_all(dir.path.join(FILE_PATH)).unwrap();\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let err = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &map,\n        )\n        .unwrap_err();\n        assert!(!err.is_empty());\n    }\n}\n",
       "language": "rust"
     }
   ],
@@ -37,19 +37,7 @@
         24,
         31
       ],
-      "note": "classify entry point signature"
-    },
-    {
-      "promptLines": [
-        10,
-        11
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        28,
-        29
-      ],
-      "note": "receives already-parsed module and targets"
+      "note": "classify entrypoint: identity + map in, status out"
     },
     {
       "promptLines": [
@@ -61,24 +49,24 @@
         31,
         31
       ],
-      "note": "returns Result of StatusEntry or String"
+      "note": "returns Result<StatusEntry, String> with bare I/O message"
     },
     {
       "promptLines": [
-        13,
-        15
+        26,
+        30
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        53,
-        53
+        1,
+        23
       ],
-      "note": "IO error mapped to display string"
+      "note": "only //! and /// doc comments, no ordinary comments"
     },
     {
       "promptLines": [
-        31,
-        32
+        37,
+        38
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
@@ -89,8 +77,8 @@
     },
     {
       "promptLines": [
-        33,
-        41
+        39,
+        47
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
@@ -101,135 +89,27 @@
     },
     {
       "promptLines": [
-        33,
-        36
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        33,
-        33
-      ],
-      "note": "prompts map lookup by module name"
-    },
-    {
-      "promptLines": [
-        34,
-        36
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        54,
-        54
-      ],
-      "note": "files map lookup and recorded hash field"
-    },
-    {
-      "promptLines": [
-        36,
-        39
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        40,
-        44
-      ],
-      "note": "iterates targets, reads files and unattributed"
-    },
-    {
-      "promptLines": [
-        40,
-        41
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        110,
-        110
-      ],
-      "note": "imports empty_map for tests"
-    },
-    {
-      "promptLines": [
-        42,
-        45
+        48,
+        51
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
         14,
         14
       ],
-      "note": "imports StatusEntry and FileStatus"
+      "note": "imports FileStatus and StatusEntry"
     },
     {
       "promptLines": [
-        42,
-        45
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        99,
-        105
-      ],
-      "note": "constructs StatusEntry with file, status, detail"
-    },
-    {
-      "promptLines": [
-        49,
-        50
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        24,
-        31
-      ],
-      "note": "exact classify signature"
-    },
-    {
-      "promptLines": [
-        51,
+        48,
         51
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        101,
-        101
+        92,
+        98
       ],
-      "note": "every entry file set to rel_path"
-    },
-    {
-      "promptLines": [
-        51,
-        52
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        32,
-        32
-      ],
-      "note": "prompt hash from content_hash of raw"
-    },
-    {
-      "promptLines": [
-        52,
-        53
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        33,
-        36
-      ],
-      "note": "record lookup with early return"
-    },
-    {
-      "promptLines": [
-        55,
-        57
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        40,
-        44
-      ],
-      "note": "ordered walk of targets then files"
+      "note": "constructs StatusEntry directly with file/status/detail"
     },
     {
       "promptLines": [
@@ -238,10 +118,22 @@
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        45,
-        45
+        94,
+        94
       ],
-      "note": "resolves file path against root by join"
+      "note": "every entry's file is rel_path"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        32,
+        32
+      ],
+      "note": "prompt hash = content_hash(raw)"
     },
     {
       "promptLines": [
@@ -250,82 +142,34 @@
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        46,
-        52
+        33,
+        33
       ],
-      "note": "missing file yields Drift is-missing detail"
+      "note": "look up prompt record by module"
     },
     {
       "promptLines": [
-        59,
-        60
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        53,
-        53
-      ],
-      "note": "reads file to string propagating IO error"
-    },
-    {
-      "promptLines": [
-        60,
+        61,
         62
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        54,
-        55
+        37,
+        37
       ],
-      "note": "hashes content and compares recorded hash"
+      "note": "walk record targets in order (drift check first)"
     },
     {
       "promptLines": [
         62,
-        64
+        63
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        55,
-        61
+        38,
+        40
       ],
-      "note": "mismatch or absent record yields Drift was-edited"
-    },
-    {
-      "promptLines": [
-        64,
-        65
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        41,
-        43
-      ],
-      "note": "skips unattributed targets in drift check"
-    },
-    {
-      "promptLines": [
-        66,
-        67
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        67,
-        67
-      ],
-      "note": "second ordered pass over targets for attribution"
-    },
-    {
-      "promptLines": [
-        67,
-        69
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        68,
-        74
-      ],
-      "note": "unattributed true yields Unattributed entry detail"
+      "note": "skip targets flagged unattributed = true"
     },
     {
       "promptLines": [
@@ -334,10 +178,82 @@
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        33,
-        36
+        38,
+        40
       ],
-      "note": "absent record yields PromptStale never generated"
+      "note": "unattributed target skipped in drift check"
+    },
+    {
+      "promptLines": [
+        63,
+        63
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        41,
+        41
+      ],
+      "note": "walk target's files in order"
+    },
+    {
+      "promptLines": [
+        63,
+        64
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        42,
+        42
+      ],
+      "note": "resolve file path against root"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        43,
+        49
+      ],
+      "note": "missing file → Drift '{target}: {file_path} is missing'"
+    },
+    {
+      "promptLines": [
+        65,
+        66
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        50,
+        50
+      ],
+      "note": "read file, propagate I/O error as display string"
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        51,
+        52
+      ],
+      "note": "hash content and compare against recorded file hash"
+    },
+    {
+      "promptLines": [
+        68,
+        70
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        52,
+        58
+      ],
+      "note": "mismatch or unrecorded → Drift '{target}: {file_path} was edited'"
     },
     {
       "promptLines": [
@@ -346,10 +262,10 @@
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        79,
-        79
+        62,
+        62
       ],
-      "note": "walks declared targets in order"
+      "note": "second pass over targets for attribution"
     },
     {
       "promptLines": [
@@ -358,176 +274,193 @@
       ],
       "file": "statusclass_io/src/lib.rs",
       "lines": [
-        80,
-        86
+        63,
+        69
       ],
-      "note": "declared target missing from record yields not generated"
-    },
-    {
-      "promptLines": [
-        75,
-        77
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        87,
-        93
-      ],
-      "note": "prompt_hash_at_gen mismatch yields prompt changed since gen"
-    },
-    {
-      "promptLines": [
-        78,
-        78
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        96,
-        96
-      ],
-      "note": "Clean entry with empty detail"
-    },
-    {
-      "promptLines": [
-        82,
-        84
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        193,
-        207
-      ],
-      "note": "test unknown module in empty_map gives never generated"
-    },
-    {
-      "promptLines": [
-        82,
-        84
-      ],
-      "file": "statusclass_io/src/lib.rs",
-      "lines": [
-        107,
-        112
-      ],
-      "note": "cfg test module setup"
-    }
-  ],
-  "attributionYaml": "module: statusclass_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 6\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 24\n      - 31\n    note: classify entry point signature\n  - promptLines:\n      - 10\n      - 11\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 28\n      - 29\n    note: receives already-parsed module and targets\n  - promptLines:\n      - 13\n      - 15\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 31\n      - 31\n    note: returns Result of StatusEntry or String\n  - promptLines:\n      - 13\n      - 15\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 53\n      - 53\n    note: IO error mapped to display string\n  - promptLines:\n      - 31\n      - 32\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: imports content_hash from hash crate\n  - promptLines:\n      - 33\n      - 41\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: imports NaplMap from schemas_map\n  - promptLines:\n      - 33\n      - 36\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 33\n      - 33\n    note: prompts map lookup by module name\n  - promptLines:\n      - 34\n      - 36\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 54\n      - 54\n    note: files map lookup and recorded hash field\n  - promptLines:\n      - 36\n      - 39\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 40\n      - 44\n    note: iterates targets, reads files and unattributed\n  - promptLines:\n      - 40\n      - 41\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 110\n      - 110\n    note: imports empty_map for tests\n  - promptLines:\n      - 42\n      - 45\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: imports StatusEntry and FileStatus\n  - promptLines:\n      - 42\n      - 45\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 99\n      - 105\n    note: constructs StatusEntry with file, status, detail\n  - promptLines:\n      - 49\n      - 50\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 24\n      - 31\n    note: exact classify signature\n  - promptLines:\n      - 51\n      - 51\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 101\n      - 101\n    note: every entry file set to rel_path\n  - promptLines:\n      - 51\n      - 52\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 32\n      - 32\n    note: prompt hash from content_hash of raw\n  - promptLines:\n      - 52\n      - 53\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 33\n      - 36\n    note: record lookup with early return\n  - promptLines:\n      - 55\n      - 57\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 40\n      - 44\n    note: ordered walk of targets then files\n  - promptLines:\n      - 57\n      - 57\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 45\n      - 45\n    note: resolves file path against root by join\n  - promptLines:\n      - 58\n      - 59\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 46\n      - 52\n    note: missing file yields Drift is-missing detail\n  - promptLines:\n      - 59\n      - 60\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 53\n      - 53\n    note: reads file to string propagating IO error\n  - promptLines:\n      - 60\n      - 62\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 54\n      - 55\n    note: hashes content and compares recorded hash\n  - promptLines:\n      - 62\n      - 64\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 55\n      - 61\n    note: mismatch or absent record yields Drift was-edited\n  - promptLines:\n      - 64\n      - 65\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 41\n      - 43\n    note: skips unattributed targets in drift check\n  - promptLines:\n      - 66\n      - 67\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 67\n      - 67\n    note: second ordered pass over targets for attribution\n  - promptLines:\n      - 67\n      - 69\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 68\n      - 74\n    note: unattributed true yields Unattributed entry detail\n  - promptLines:\n      - 70\n      - 71\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 33\n      - 36\n    note: absent record yields PromptStale never generated\n  - promptLines:\n      - 72\n      - 73\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 79\n      - 79\n    note: walks declared targets in order\n  - promptLines:\n      - 73\n      - 75\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 80\n      - 86\n    note: declared target missing from record yields not generated\n  - promptLines:\n      - 75\n      - 77\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 87\n      - 93\n    note: prompt_hash_at_gen mismatch yields prompt changed since gen\n  - promptLines:\n      - 78\n      - 78\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 96\n      - 96\n    note: Clean entry with empty detail\n  - promptLines:\n      - 82\n      - 84\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 193\n      - 207\n    note: test unknown module in empty_map gives never generated\n  - promptLines:\n      - 82\n      - 84\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 107\n      - 112\n    note: cfg test module setup\n",
-  "mapl": [
-    {
-      "promptLines": [
-        52,
-        53
-      ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "Step order in prose contradicts the numbered list — record-absent case is checked first in code, listed third.",
-      "reasoning": "The list says \"in this exact order\" but step 1 and 2 are conditioned on \"if the record exists\" while step 3 handles \"record does not exist\". A literal reading of the ordering is unsatisfiable as written; the agent hoisted the missing-record check to the top (before drift), which is the only consistent reading. Behavior matches, but the stated order does not match execution order.",
-      "suggestion": "Then, in this exact order: 1. If the record does not exist, return PromptStale with detail `never generated`. 2. Check drift. 3. Check attribution. 4. Check prompt-staleness. 5. Otherwise clean."
-    },
-    {
-      "promptLines": [
-        72,
-        72
-      ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "\"Otherwise\" on step 4 is unreachable as literally worded after step 3. ",
-      "reasoning": "Step 3 returns unconditionally when the record is absent, so \"Otherwise\" on step 4 reads as \"record exists, no drift, no unattributed\". The agent read it that way. But the word chains off step 3 rather than step 2, making the condition ambiguous on first read."
-    },
-    {
-      "promptLines": [
-        59,
-        64
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "Drift returns on the first offending file rather than collecting all.",
-      "reasoning": "Prompt says \"return a Drift entry\" per file check but never says whether iteration continues. Agent returns immediately on the first missing/edited file, so the entry reports only the first offender in target/file order. Consistent with single-StatusEntry return type."
-    },
-    {
-      "promptLines": [
-        61,
-        63
-      ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "Missing file-map record is compared as \"no recorded hash\", producing \"was edited\".",
-      "reasoning": "Prompt explicitly states the unrecorded case is drift with the \"was edited\" detail. Agent implemented it as `Option<&str> != Some(hash)`, which also covers it. Called out only because \"was edited\" is a misleading message for a file that was never recorded — consider a distinct detail string."
-    },
-    {
-      "promptLines": [
-        64,
-        64
-      ],
-      "kind": "note",
-      "severity": "info",
-      "message": "An `unattributed = true` target is exempt from drift even when its files are missing on disk.",
-      "reasoning": "The skip is explicit in the prompt, so the agent honored it — an unattributed target with deleted generated files reports Unattributed, not Drift. Test `unattributed_target_skips_the_drift_check_and_reports_attribution` pins this. Worth confirming this is intended, since a deleted file is arguably the more urgent signal."
+      "note": "unattributed = true → Unattributed entry with gen --force detail"
     },
     {
       "promptLines": [
         76,
         77
       ],
-      "kind": "ambiguity",
-      "severity": "error",
-      "message": "Detail for a stale prompt hash omits the `{target}:` prefix that every other per-target detail carries.",
-      "reasoning": "Steps 1, 2, and the first half of 4 all prefix or interpolate the target name; `prompt changed since gen` alone does not, despite being produced inside a per-target loop. Agent emitted the bare string verbatim as specced. May be intentional (the prompt hash is prompt-wide, not per-target) or an omission.",
-      "suggestion": "For a declared target whose record entry's `prompt_hash_at_gen` is not exactly the current prompt hash, return a `PromptStale` entry with detail `prompt changed since gen` (no target prefix — intentional, since the hash is prompt-wide)."
-    },
-    {
-      "promptLines": [
-        39,
-        39
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        33,
+        35
       ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "`prompt_hash_at_gen` is an `Option<String>`; absent is treated as not-matching.",
-      "reasoning": "Prompt describes it as \"the prompt hash recorded at generation\" without saying it is optional. The actual `schemas_map` type is optional, so the agent compared `as_deref() != Some(hash)`, meaning `None` yields `prompt changed since gen`. Same treatment as `unattributed`, where \"not exactly true\" was specced explicitly."
+      "note": "missing record → PromptStale 'never generated"
     },
     {
       "promptLines": [
-        64,
-        64
+        78,
+        79
       ],
-      "kind": "assumption",
-      "severity": "warning",
-      "message": "\"not exactly `true`\" implemented as `unattributed == Some(true)` — `None` and `Some(false)` both count as attributed.",
-      "reasoning": "The \"not exactly true\" phrasing signals a tri-state, which matches the `Option<bool>` field. Agent treated only `Some(true)` as unattributed in both the drift skip and the attribution check."
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        72,
+        72
+      ],
+      "note": "walk declared targets in order"
     },
     {
       "promptLines": [
-        82,
+        79,
+        81
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        73,
+        79
+      ],
+      "note": "declared target absent from record → PromptStale '{target}: not generated'"
+    },
+    {
+      "promptLines": [
+        81,
+        83
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        80,
+        86
+      ],
+      "note": "prompt_hash_at_gen mismatch → PromptStale 'prompt changed since gen"
+    },
+    {
+      "promptLines": [
+        84,
         84
       ],
-      "kind": "note",
-      "severity": "info",
-      "message": "Agent wrote 10 tests where the prompt required one.",
-      "reasoning": "Only the `empty_map()` / `never generated` case was mandated. The agent added nine more (clean, missing, edited, unrecorded, unattributed-skips-drift, stale, declared-target-absent, drift precedence, I/O error) plus a hand-rolled `TmpDir` helper using pid+tag naming and `Drop` cleanup to avoid a new external dependency. Extra coverage is beyond the specced scope — flagging in case scope discipline matters here."
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        89,
+        89
+      ],
+      "note": "Clean entry with empty detail"
     },
     {
       "promptLines": [
-        19,
-        24
+        88,
+        90
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        184,
+        198
+      ],
+      "note": "test: unknown module in empty_map → PromptStale 'never generated', file = rel_path"
+    },
+    {
+      "promptLines": [
+        46,
+        47
+      ],
+      "file": "statusclass_io/src/lib.rs",
+      "lines": [
+        192,
+        192
+      ],
+      "note": "empty_map() used by the test"
+    }
+  ],
+  "attributionYaml": "module: statusclass_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 6\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 24\n      - 31\n    note: \"classify entrypoint: identity + map in, status out\"\n  - promptLines:\n      - 13\n      - 15\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 31\n      - 31\n    note: returns Result<StatusEntry, String> with bare I/O message\n  - promptLines:\n      - 26\n      - 30\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 1\n      - 23\n    note: only //! and /// doc comments, no ordinary comments\n  - promptLines:\n      - 37\n      - 38\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: imports content_hash from hash crate\n  - promptLines:\n      - 39\n      - 47\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: imports NaplMap from schemas_map\n  - promptLines:\n      - 48\n      - 51\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: imports FileStatus and StatusEntry\n  - promptLines:\n      - 48\n      - 51\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 92\n      - 98\n    note: constructs StatusEntry directly with file/status/detail\n  - promptLines:\n      - 57\n      - 57\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 94\n      - 94\n    note: every entry's file is rel_path\n  - promptLines:\n      - 57\n      - 58\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 32\n      - 32\n    note: prompt hash = content_hash(raw)\n  - promptLines:\n      - 58\n      - 59\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 33\n      - 33\n    note: look up prompt record by module\n  - promptLines:\n      - 61\n      - 62\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 37\n      - 37\n    note: walk record targets in order (drift check first)\n  - promptLines:\n      - 62\n      - 63\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 38\n      - 40\n    note: skip targets flagged unattributed = true\n  - promptLines:\n      - 70\n      - 71\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 38\n      - 40\n    note: unattributed target skipped in drift check\n  - promptLines:\n      - 63\n      - 63\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 41\n      - 41\n    note: walk target's files in order\n  - promptLines:\n      - 63\n      - 64\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 42\n      - 42\n    note: resolve file path against root\n  - promptLines:\n      - 64\n      - 65\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 43\n      - 49\n    note: \"missing file → Drift '{target}: {file_path} is missing'\"\n  - promptLines:\n      - 65\n      - 66\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 50\n      - 50\n    note: read file, propagate I/O error as display string\n  - promptLines:\n      - 66\n      - 68\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 51\n      - 52\n    note: hash content and compare against recorded file hash\n  - promptLines:\n      - 68\n      - 70\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 52\n      - 58\n    note: \"mismatch or unrecorded → Drift '{target}: {file_path} was edited'\"\n  - promptLines:\n      - 72\n      - 73\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 62\n      - 62\n    note: second pass over targets for attribution\n  - promptLines:\n      - 73\n      - 75\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 63\n      - 69\n    note: unattributed = true → Unattributed entry with gen --force detail\n  - promptLines:\n      - 76\n      - 77\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 33\n      - 35\n    note: missing record → PromptStale 'never generated'\n  - promptLines:\n      - 78\n      - 79\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 72\n      - 72\n    note: walk declared targets in order\n  - promptLines:\n      - 79\n      - 81\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 73\n      - 79\n    note: \"declared target absent from record → PromptStale '{target}: not generated'\"\n  - promptLines:\n      - 81\n      - 83\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 80\n      - 86\n    note: prompt_hash_at_gen mismatch → PromptStale 'prompt changed since gen'\n  - promptLines:\n      - 84\n      - 84\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 89\n      - 89\n    note: Clean entry with empty detail\n  - promptLines:\n      - 88\n      - 90\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 184\n      - 198\n    note: \"test: unknown module in empty_map → PromptStale 'never generated', file = rel_path\"\n  - promptLines:\n      - 46\n      - 47\n    file: statusclass_io/src/lib.rs\n    lines:\n      - 192\n      - 192\n    note: empty_map() used by the test\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        91
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes: agent reports existing statusclass_io crate already matches full prompt body.",
+      "reasoning": "Changes were \"NO CHANGES\". Agent says prompt diff was empty and existing code already satisfies every requirement — classify signature, the five-step ordering (drift → unattributed → never-generated → prompt-stale → clean), zero `//` comments, and the required `never generated` test. It reports `cargo test` green (10/10 in statusclass_io, workspace green). Nothing verifiable was produced this compile, so no source-level evidence backs the claim beyond the test run."
+    },
+    {
+      "promptLines": [
+        59,
+        84
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Step numbering is not a real sequence: step 3 (record missing) can never be reached after steps 1-2 guard on \"record exists\".",
+      "reasoning": "Steps say \"in this exact order\" but steps 1 and 2 are conditioned on the record existing while step 3 handles the record not existing, and step 4 begins with \"Otherwise\". A literal in-order read means the missing-record case is checked third, after two no-op branches — harmless but the ordering is fiction. Implementation almost certainly branches on record presence first, then drift → unattributed → staleness → clean.",
+      "suggestion": "Restructure as: if no record → PromptStale `never generated`. Otherwise, in order: (a) drift check, (b) attribution check, (c) prompt-staleness against declared targets, (d) Clean."
+    },
+    {
+      "promptLines": [
+        78,
+        83
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Two PromptStale details in step 4 are inconsistent in shape: one is `{target}: not generated`, the other is bare `prompt changed since gen` with no target prefix.",
+      "reasoning": "Within the same loop over declared targets, the missing-target message is target-prefixed but the stale-hash message is not. Asymmetric by the letter of the prompt; could be intentional (matching some fixture) or a drafting slip. Implemented literally as written.",
+      "suggestion": "State explicitly whether the stale-hash detail is bare `prompt changed since gen` or `{target}: prompt changed since gen`."
+    },
+    {
+      "promptLines": [
+        61,
+        62
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"unattributed flag is not exactly `true`\" — \"exactly\" left undefined for an Option<bool>.",
+      "reasoning": "`unattributed` is an optional flag, so states are None / Some(false) / Some(true). \"not exactly true\" and \"exactly true\" presumably mean `== Some(true)`, treating None and Some(false) alike as attributed. The word \"exactly\" is repeated three times (lines 62, 73, 82) without ever defining what inexact would be.",
+      "suggestion": "Say `unattributed == Some(true)`; None and Some(false) both count as attributed."
+    },
+    {
+      "promptLines": [
+        66,
+        69
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Missing-file drift and edited-file drift both return on first hit; no accumulation across targets.",
+      "reasoning": "Prompt says \"return a Drift entry\" per condition, implying early return on the first offending file in target-then-file iteration order. Assumed no collection of all drifted files — the first one wins and its target/path go into the detail."
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Missing map record for a file path treated as drift (\"was edited\"), not as a distinct error.",
+      "reasoning": "Line 68-70 says differing hashes — \"including when the map has no record for that path\" — yield the `was edited` detail. Assumed that phrasing means an absent FileRecord reuses the same `was edited` wording rather than getting a separate message, even though \"edited\" is a semantically odd label for \"never recorded\"."
+    },
+    {
+      "promptLines": [
+        74,
+        75
       ],
       "kind": "note",
       "severity": "info",
-      "message": "Workspace root manifest already listed `statusclass_io` as a member; nothing outside the crate dir was touched.",
-      "reasoning": "Prompt forbids touching the root manifest but also requires `cargo test` to pass from the root, which normally needs a `members` entry. The agent reports the entry already existed, so no conflict arose. If a future compile lands in a workspace lacking the entry, these two instructions collide."
+      "message": "Unattributed detail contains a literal em dash and a `napl gen {target} --force` command; exact spacing/dash is load-bearing for conformance.",
+      "reasoning": "The detail string spans a line break in the prompt (`prompt\\nattribution — run napl gen {target} --force`), so whether the break is a single space and whether the dash is U+2014 must be inferred. Assumed single space and em dash. Conformance status scenarios pin this, so a mismatch would surface there rather than in the crate's own test."
     },
     {
       "promptLines": [
-        7,
+        6,
         8
       ],
       "kind": "note",
       "severity": "info",
-      "message": "\"declares no given/expect corpus\" produced only a doc-comment statement, not any machine-checked artifact.",
-      "reasoning": "The phrase describes the absence of something rather than a requirement to emit anything, so the agent restated it in the module doc comment. No file, attribute, or test enforces it. If the toolchain expects an explicit marker for corpus-less modules, that is not present."
+      "message": "Module declares no given/expect corpus; correctness rests on the external conformance suite plus one in-crate test.",
+      "reasoning": "Only one behavior (unknown module → `never generated`) is pinned by the crate's own required test. Drift detection, attribution, and hash-staleness paths have no prompt-specified tests, so regressions there are only caught by the separate conformance status scenarios. The agent reports 10 tests present, so the implementer added coverage beyond the prompt's one requirement."
+    },
+    {
+      "promptLines": [
+        23,
+        24
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "\"Ensure cargo test passes from workspace root\" was verified only by the agent's own report; no diff to inspect.",
+      "reasoning": "With NO CHANGES, the sole evidence this compile is the agent's assertion that the workspace is green. Worth an independent `cargo test` run if this compile's result is being trusted downstream."
     }
   ],
-  "maplContent": "module: statusclass_io\ntarget: rust\nentries:\n  - promptLines:\n      - 52\n      - 53\n    kind: ambiguity\n    message: Step order in prose contradicts the numbered list — record-absent case is checked first in code, listed third.\n    reasoning: The list says \"in this exact order\" but step 1 and 2 are conditioned on \"if the record exists\" while step 3 handles \"record does not exist\". A literal reading of the ordering is unsatisfiable as written; the agent hoisted the missing-record check to the top (before drift), which is the only consistent reading. Behavior matches, but the stated order does not match execution order.\n    suggestion: \"Then, in this exact order: 1. If the record does not exist, return PromptStale with detail `never generated`. 2. Check drift. 3. Check attribution. 4. Check prompt-staleness. 5. Otherwise clean.\"\n  - promptLines:\n      - 72\n      - 72\n    kind: ambiguity\n    message: '\"Otherwise\" on step 4 is unreachable as literally worded after step 3. '\n    reasoning: Step 3 returns unconditionally when the record is absent, so \"Otherwise\" on step 4 reads as \"record exists, no drift, no unattributed\". The agent read it that way. But the word chains off step 3 rather than step 2, making the condition ambiguous on first read.\n  - promptLines:\n      - 59\n      - 64\n    kind: assumption\n    message: Drift returns on the first offending file rather than collecting all.\n    reasoning: Prompt says \"return a Drift entry\" per file check but never says whether iteration continues. Agent returns immediately on the first missing/edited file, so the entry reports only the first offender in target/file order. Consistent with single-StatusEntry return type.\n  - promptLines:\n      - 61\n      - 63\n    kind: assumption\n    message: Missing file-map record is compared as \"no recorded hash\", producing \"was edited\".\n    reasoning: Prompt explicitly states the unrecorded case is drift with the \"was edited\" detail. Agent implemented it as `Option<&str> != Some(hash)`, which also covers it. Called out only because \"was edited\" is a misleading message for a file that was never recorded — consider a distinct detail string.\n  - promptLines:\n      - 64\n      - 64\n    kind: note\n    message: An `unattributed = true` target is exempt from drift even when its files are missing on disk.\n    reasoning: The skip is explicit in the prompt, so the agent honored it — an unattributed target with deleted generated files reports Unattributed, not Drift. Test `unattributed_target_skips_the_drift_check_and_reports_attribution` pins this. Worth confirming this is intended, since a deleted file is arguably the more urgent signal.\n  - promptLines:\n      - 76\n      - 77\n    kind: ambiguity\n    message: Detail for a stale prompt hash omits the `{target}:` prefix that every other per-target detail carries.\n    reasoning: Steps 1, 2, and the first half of 4 all prefix or interpolate the target name; `prompt changed since gen` alone does not, despite being produced inside a per-target loop. Agent emitted the bare string verbatim as specced. May be intentional (the prompt hash is prompt-wide, not per-target) or an omission.\n    suggestion: For a declared target whose record entry's `prompt_hash_at_gen` is not exactly the current prompt hash, return a `PromptStale` entry with detail `prompt changed since gen` (no target prefix — intentional, since the hash is prompt-wide).\n  - promptLines:\n      - 39\n      - 39\n    kind: assumption\n    message: \"`prompt_hash_at_gen` is an `Option<String>`; absent is treated as not-matching.\"\n    reasoning: Prompt describes it as \"the prompt hash recorded at generation\" without saying it is optional. The actual `schemas_map` type is optional, so the agent compared `as_deref() != Some(hash)`, meaning `None` yields `prompt changed since gen`. Same treatment as `unattributed`, where \"not exactly true\" was specced explicitly.\n  - promptLines:\n      - 64\n      - 64\n    kind: assumption\n    message: '\"not exactly `true`\" implemented as `unattributed == Some(true)` — `None` and `Some(false)` both count as attributed.'\n    reasoning: The \"not exactly true\" phrasing signals a tri-state, which matches the `Option<bool>` field. Agent treated only `Some(true)` as unattributed in both the drift skip and the attribution check.\n  - promptLines:\n      - 82\n      - 84\n    kind: note\n    message: Agent wrote 10 tests where the prompt required one.\n    reasoning: Only the `empty_map()` / `never generated` case was mandated. The agent added nine more (clean, missing, edited, unrecorded, unattributed-skips-drift, stale, declared-target-absent, drift precedence, I/O error) plus a hand-rolled `TmpDir` helper using pid+tag naming and `Drop` cleanup to avoid a new external dependency. Extra coverage is beyond the specced scope — flagging in case scope discipline matters here.\n  - promptLines:\n      - 19\n      - 24\n    kind: note\n    message: Workspace root manifest already listed `statusclass_io` as a member; nothing outside the crate dir was touched.\n    reasoning: Prompt forbids touching the root manifest but also requires `cargo test` to pass from the root, which normally needs a `members` entry. The agent reports the entry already existed, so no conflict arose. If a future compile lands in a workspace lacking the entry, these two instructions collide.\n  - promptLines:\n      - 7\n      - 8\n    kind: note\n    message: '\"declares no given/expect corpus\" produced only a doc-comment statement, not any machine-checked artifact.'\n    reasoning: The phrase describes the absence of something rather than a requirement to emit anything, so the agent restated it in the module doc comment. No file, attribute, or test enforces it. If the toolchain expects an explicit marker for corpus-less modules, that is not present.\n",
+  "maplContent": "module: statusclass_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 91\n    kind: no-op\n    message: \"No changes: agent reports existing statusclass_io crate already matches full prompt body.\"\n    reasoning: Changes were \"NO CHANGES\". Agent says prompt diff was empty and existing code already satisfies every requirement — classify signature, the five-step ordering (drift → unattributed → never-generated → prompt-stale → clean), zero `//` comments, and the required `never generated` test. It reports `cargo test` green (10/10 in statusclass_io, workspace green). Nothing verifiable was produced this compile, so no source-level evidence backs the claim beyond the test run.\n  - promptLines:\n      - 59\n      - 84\n    kind: ambiguity\n    message: 'Step numbering is not a real sequence: step 3 (record missing) can never be reached after steps 1-2 guard on \"record exists\".'\n    reasoning: Steps say \"in this exact order\" but steps 1 and 2 are conditioned on the record existing while step 3 handles the record not existing, and step 4 begins with \"Otherwise\". A literal in-order read means the missing-record case is checked third, after two no-op branches — harmless but the ordering is fiction. Implementation almost certainly branches on record presence first, then drift → unattributed → staleness → clean.\n    suggestion: \"Restructure as: if no record → PromptStale `never generated`. Otherwise, in order: (a) drift check, (b) attribution check, (c) prompt-staleness against declared targets, (d) Clean.\"\n  - promptLines:\n      - 78\n      - 83\n    kind: ambiguity\n    message: \"Two PromptStale details in step 4 are inconsistent in shape: one is `{target}: not generated`, the other is bare `prompt changed since gen` with no target prefix.\"\n    reasoning: Within the same loop over declared targets, the missing-target message is target-prefixed but the stale-hash message is not. Asymmetric by the letter of the prompt; could be intentional (matching some fixture) or a drafting slip. Implemented literally as written.\n    suggestion: \"State explicitly whether the stale-hash detail is bare `prompt changed since gen` or `{target}: prompt changed since gen`.\"\n  - promptLines:\n      - 61\n      - 62\n    kind: ambiguity\n    message: '\"unattributed flag is not exactly `true`\" — \"exactly\" left undefined for an Option<bool>.'\n    reasoning: '`unattributed` is an optional flag, so states are None / Some(false) / Some(true). \"not exactly true\" and \"exactly true\" presumably mean `== Some(true)`, treating None and Some(false) alike as attributed. The word \"exactly\" is repeated three times (lines 62, 73, 82) without ever defining what inexact would be.'\n    suggestion: Say `unattributed == Some(true)`; None and Some(false) both count as attributed.\n  - promptLines:\n      - 66\n      - 69\n    kind: assumption\n    message: Missing-file drift and edited-file drift both return on first hit; no accumulation across targets.\n    reasoning: Prompt says \"return a Drift entry\" per condition, implying early return on the first offending file in target-then-file iteration order. Assumed no collection of all drifted files — the first one wins and its target/path go into the detail.\n  - promptLines:\n      - 66\n      - 68\n    kind: assumption\n    message: Missing map record for a file path treated as drift (\"was edited\"), not as a distinct error.\n    reasoning: Line 68-70 says differing hashes — \"including when the map has no record for that path\" — yield the `was edited` detail. Assumed that phrasing means an absent FileRecord reuses the same `was edited` wording rather than getting a separate message, even though \"edited\" is a semantically odd label for \"never recorded\".\n  - promptLines:\n      - 74\n      - 75\n    kind: note\n    message: Unattributed detail contains a literal em dash and a `napl gen {target} --force` command; exact spacing/dash is load-bearing for conformance.\n    reasoning: The detail string spans a line break in the prompt (`prompt\\nattribution — run napl gen {target} --force`), so whether the break is a single space and whether the dash is U+2014 must be inferred. Assumed single space and em dash. Conformance status scenarios pin this, so a mismatch would surface there rather than in the crate's own test.\n  - promptLines:\n      - 6\n      - 8\n    kind: note\n    message: Module declares no given/expect corpus; correctness rests on the external conformance suite plus one in-crate test.\n    reasoning: Only one behavior (unknown module → `never generated`) is pinned by the crate's own required test. Drift detection, attribution, and hash-staleness paths have no prompt-specified tests, so regressions there are only caught by the separate conformance status scenarios. The agent reports 10 tests present, so the implementer added coverage beyond the prompt's one requirement.\n  - promptLines:\n      - 23\n      - 24\n    kind: note\n    message: \"\\\"Ensure cargo test passes from workspace root\\\" was verified only by the agent's own report; no diff to inspect.\"\n    reasoning: With NO CHANGES, the sole evidence this compile is the agent's assertion that the workspace is green. Worth an independent `cargo test` run if this compile's result is being trusted downstream.\n",
   "maplFile": "statusclass_io.mapl",
   "journal": [
     {
@@ -547,6 +480,20 @@
           "patch": "@@ -0,0 +1,340 @@\n+//! Per-prompt status classification: reading generated files off disk.\n+//!\n+//! Given one prompt's frontmatter identity and the recorded module map, this\n+//! reads the prompt's generated files off disk and decides the prompt's status\n+//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it\n+//! reads generated files to compare their hashes — so it declares no\n+//! given/expect corpus; its behavior is pinned by the conformance suite (the\n+//! status scenarios) and by its own tests. The status enum and its one-line\n+//! rendering live in `statusclass_render`; the frontmatter parse stays in the\n+//! caller, which passes the already-parsed `module` and declared `targets`.\n+\n+use hash::content_hash;\n+use schemas_map::NaplMap;\n+use statusclass_render::{FileStatus, StatusEntry};\n+use std::fs;\n+use std::path::Path;\n+\n+/// Classify one prompt against the map and the generated files on disk.\n+///\n+/// `rel_path` is the prompt path relative to the project root and becomes the\n+/// entry's `file`; `raw` is the prompt's whole text, whose hash is compared\n+/// against the hash recorded at generation. The `Err` string is the bare I/O\n+/// error message, which the CLI shell maps into its own error type unchanged.\n+pub fn classify(\n+    root: &Path,\n+    rel_path: &str,\n+    raw: &str,\n+    module: &str,\n+    targets: &[String],\n+    map: &NaplMap,\n+) -> Result<StatusEntry, String> {\n+    let prompt_hash = content_hash(raw);\n+    let Some(record) = map.prompts.get(module) else {\n+        // No record at all: the prompt has never been generated.\n+        return Ok(entry(rel_path, FileStatus::PromptStale, \"never generated\"));\n+    };\n+\n+    // Drift wins over everything else: an edited or deleted generated file is\n+    // the most urgent thing to report.\n+    for (target, target_record) in record.targets.iter() {\n+        if target_record.unattributed == Some(true) {\n+            continue;\n+        }\n+        for file_path in &target_record.files {\n+            let absolute = root.join(file_path);\n+            if !absolute.exists() {\n+                return Ok(entry(\n+                    rel_path,\n+                    FileStatus::Drift,\n+                    &format!(\"{target}: {file_path} is missing\"),\n+                ));\n+            }\n+            let content = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;\n+            let recorded = map.files.get(file_path).map(|file| file.hash.as_str());\n+            if recorded != Some(content_hash(&content).as_str()) {\n+                return Ok(entry(\n+                    rel_path,\n+                    FileStatus::Drift,\n+                    &format!(\"{target}: {file_path} was edited\"),\n+                ));\n+            }\n+        }\n+    }\n+\n+    // Attribution next: generated files that were never mapped back to prompt\n+    // lines need a forced regeneration.\n+    for (target, target_record) in record.targets.iter() {\n+        if target_record.unattributed == Some(true) {\n+            return Ok(entry(\n+                rel_path,\n+                FileStatus::Unattributed,\n+                &format!(\"generated files lack prompt attribution — run napl gen {target} --force\"),\n+            ));\n+        }\n+    }\n+\n+    // Finally the declared targets: a target never generated, or one generated\n+    // from an older prompt, makes the prompt stale.\n+    for target in targets {\n+        let Some(target_record) = record.targets.get(target) else {\n+            return Ok(entry(\n+                rel_path,\n+                FileStatus::PromptStale,\n+                &format!(\"{target}: not generated\"),\n+            ));\n+        };\n+        if target_record.prompt_hash_at_gen.as_deref() != Some(prompt_hash.as_str()) {\n+            return Ok(entry(\n+                rel_path,\n+                FileStatus::PromptStale,\n+                \"prompt changed since gen\",\n+            ));\n+        }\n+    }\n+\n+    Ok(entry(rel_path, FileStatus::Clean, \"\"))\n+}\n+\n+fn entry(rel_path: &str, status: FileStatus, detail: &str) -> StatusEntry {\n+    StatusEntry {\n+        file: rel_path.to_string(),\n+        status,\n+        detail: detail.to_string(),\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{empty_map, FileRecord, PromptRecord, PromptTargetRecord};\n+    use std::path::PathBuf;\n+    use std::process;\n+\n+    struct TmpDir {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpDir {\n+        fn new(tag: &str) -> TmpDir {\n+            let mut path = std::env::temp_dir();\n+            // pid + a per-tag suffix keeps concurrent tests from colliding.\n+            path.push(format!(\"statusclass_io-{}-{}\", process::id(), tag));\n+            let _ = fs::remove_dir_all(&path);\n+            fs::create_dir_all(&path).unwrap();\n+            TmpDir { path }\n+        }\n+\n+        fn write(&self, rel: &str, content: &str) {\n+            let target = self.path.join(rel);\n+            fs::create_dir_all(target.parent().unwrap()).unwrap();\n+            fs::write(&target, content).unwrap();\n+        }\n+    }\n+\n+    impl Drop for TmpDir {\n+        fn drop(&mut self) {\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    const RAW: &str = \"# greeting\\n\\nSay hello.\\n\";\n+    const GENERATED: &str = \"export const greet = () => 'hi';\\n\";\n+    const FILE_PATH: &str = \"src/ts/greeting.ts\";\n+\n+    fn target_record(\n+        files: &[&str],\n+        unattributed: Option<bool>,\n+        hash_at_gen: &str,\n+    ) -> PromptTargetRecord {\n+        PromptTargetRecord {\n+            prompt_hash_at_gen: Some(hash_at_gen.to_string()),\n+            files: files.iter().map(|f| f.to_string()).collect(),\n+            unattributed,\n+        }\n+    }\n+\n+    /// A map recording one prompt with one `ts` target holding one file.\n+    fn map_with(target: PromptTargetRecord, file_hash: Option<&str>) -> NaplMap {\n+        let mut map = empty_map();\n+        let mut record = PromptRecord {\n+            module: \"greeting\".to_string(),\n+            prompt_hash: content_hash(RAW),\n+            declared_targets: vec![\"ts\".to_string()],\n+            targets: Default::default(),\n+        };\n+        record.targets.insert(\"ts\".to_string(), target);\n+        map.prompts.insert(\"greeting\".to_string(), record);\n+        if let Some(hash) = file_hash {\n+            map.files.insert(\n+                FILE_PATH.to_string(),\n+                FileRecord {\n+                    target: \"ts\".to_string(),\n+                    hash: hash.to_string(),\n+                    prompts: vec![\"greeting\".to_string()],\n+                },\n+            );\n+        }\n+        map\n+    }\n+\n+    fn classify_in(dir: &TmpDir, map: &NaplMap) -> StatusEntry {\n+        classify(\n+            &dir.path,\n+            \"examples/greeting.napl\",\n+            RAW,\n+            \"greeting\",\n+            &[\"ts\".to_string()],\n+            map,\n+        )\n+        .unwrap()\n+    }\n+\n+    #[test]\n+    fn unknown_module_is_never_generated() {\n+        let entry = classify(\n+            Path::new(\"/nonexistent-root\"),\n+            \"examples/greeting.napl\",\n+            RAW,\n+            \"greeting\",\n+            &[\"ts\".to_string()],\n+            &empty_map(),\n+        )\n+        .unwrap();\n+        assert_eq!(entry.file, \"examples/greeting.napl\");\n+        assert_eq!(entry.status, FileStatus::PromptStale);\n+        assert_eq!(entry.detail, \"never generated\");\n+    }\n+\n+    #[test]\n+    fn matching_hashes_are_clean() {\n+        let dir = TmpDir::new(\"clean\");\n+        dir.write(FILE_PATH, GENERATED);\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Clean);\n+        assert_eq!(entry.detail, \"\");\n+    }\n+\n+    #[test]\n+    fn missing_generated_file_is_drift() {\n+        let dir = TmpDir::new(\"missing\");\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Drift);\n+        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts is missing\");\n+    }\n+\n+    #[test]\n+    fn edited_generated_file_is_drift() {\n+        let dir = TmpDir::new(\"edited\");\n+        dir.write(FILE_PATH, \"export const greet = () => 'edited';\\n\");\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Drift);\n+        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n+    }\n+\n+    #[test]\n+    fn unrecorded_generated_file_is_drift() {\n+        let dir = TmpDir::new(\"unrecorded\");\n+        dir.write(FILE_PATH, GENERATED);\n+        let map = map_with(target_record(&[FILE_PATH], None, &content_hash(RAW)), None);\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Drift);\n+        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n+    }\n+\n+    #[test]\n+    fn unattributed_target_skips_the_drift_check_and_reports_attribution() {\n+        let dir = TmpDir::new(\"unattributed\");\n+        // The file is absent and unrecorded, yet drift is not reported: the\n+        // unattributed flag takes the target out of the hash comparison.\n+        let map = map_with(\n+            target_record(&[FILE_PATH], Some(true), &content_hash(RAW)),\n+            None,\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Unattributed);\n+        assert_eq!(\n+            entry.detail,\n+            \"generated files lack prompt attribution — run napl gen ts --force\"\n+        );\n+    }\n+\n+    #[test]\n+    fn changed_prompt_is_stale() {\n+        let dir = TmpDir::new(\"stale\");\n+        dir.write(FILE_PATH, GENERATED);\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(\"# greeting\\n\\nSay hi.\\n\")),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::PromptStale);\n+        assert_eq!(entry.detail, \"prompt changed since gen\");\n+    }\n+\n+    #[test]\n+    fn declared_target_absent_from_the_record_is_stale() {\n+        let dir = TmpDir::new(\"not-generated\");\n+        dir.write(FILE_PATH, GENERATED);\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify(\n+            &dir.path,\n+            \"examples/greeting.napl\",\n+            RAW,\n+            \"greeting\",\n+            &[\"ts\".to_string(), \"rust\".to_string()],\n+            &map,\n+        )\n+        .unwrap();\n+        assert_eq!(entry.status, FileStatus::PromptStale);\n+        assert_eq!(entry.detail, \"rust: not generated\");\n+    }\n+\n+    #[test]\n+    fn drift_wins_over_a_changed_prompt() {\n+        let dir = TmpDir::new(\"drift-precedence\");\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, \"some-older-prompt-hash\"),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let entry = classify_in(&dir, &map);\n+        assert_eq!(entry.status, FileStatus::Drift);\n+    }\n+\n+    #[test]\n+    fn io_error_is_propagated_as_its_display_string() {\n+        let dir = TmpDir::new(\"io-error\");\n+        // A directory where a file is expected: it exists, so the read is\n+        // attempted and fails.\n+        fs::create_dir_all(dir.path.join(FILE_PATH)).unwrap();\n+        let map = map_with(\n+            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n+            Some(&content_hash(GENERATED)),\n+        );\n+        let err = classify(\n+            &dir.path,\n+            \"examples/greeting.napl\",\n+            RAW,\n+            \"greeting\",\n+            &[\"ts\".to_string()],\n+            &map,\n+        )\n+        .unwrap_err();\n+        assert!(!err.is_empty());\n+    }\n+}"
         }
       ]
+    },
+    {
+      "gen": 120,
+      "timestamp": "2026-07-24T21:26:53.266Z",
+      "mode": "incremental",
+      "promptHash": "17910f1f627a162844b4c708b0fb48307e9171f4752512b8195b1c7dadf9a7a9",
+      "files": []
+    },
+    {
+      "gen": 189,
+      "timestamp": "2026-07-25T07:02:45.493Z",
+      "mode": "incremental",
+      "promptHash": "17910f1f627a162844b4c708b0fb48307e9171f4752512b8195b1c7dadf9a7a9",
+      "files": []
     }
   ],
   "lock": [
@@ -556,13 +503,13 @@
     },
     {
       "path": "statusclass_io/src/lib.rs",
-      "hash": "168124c6037edae6c854b720c6c47a0ae32d780529e2e736ddf81e9017105ab1"
+      "hash": "1783689f89cf8ed94815ed11ddaa29c78a9ebdded35ab0229d7deda3a26fbe92"
     }
   ],
   "session": {
     "task": "napl gen rust → statusclass_io",
     "files": {
-      "statusclass_io.napl": "---\nmodule: statusclass_io\ndeps: [hash, schemas_map, statusclass_render]\ntargets: [rust]\ntests: []\n---\n# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n"
+      "statusclass_io.napl": "---\nmodule: statusclass_io\ndeps: [hash, schemas_map, statusclass_render]\ntargets: [rust]\ntests: []\n---\n# Per-prompt status classification: reading generated files off disk\n\nThis module is the CLI's status classifier: given one prompt's frontmatter\nidentity and the recorded module map, it reads that prompt's generated files off\ndisk and decides the prompt's status — clean, drifted, unattributed, or\nprompt-stale. It is an **I/O shell**, not a pure module — it reads generated files\nto compare their hashes — so it declares no given/expect corpus; its behavior is\npinned by the conformance suite (the status scenarios) and by its own tests. The\npure status enum and one-line rendering live in a separate crate and are not part\nof this module. The frontmatter parse (and its error text) stays in the caller;\nthis module receives the already-parsed `module` name and declared `targets`.\n\nThe function returns `Result<StatusEntry, String>` where the `String` is the bare\nI/O error message; the CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain — leave it alone. Create this module as its own member\ncrate in a subdirectory named `statusclass_io/`: `statusclass_io/Cargo.toml`\n(package name `statusclass_io`) and `statusclass_io/src/lib.rs`. Touch nothing\noutside `statusclass_io/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe generated Rust carries zero ordinary code comments: no `//` line comments and\nno `/* */` block comments anywhere, in runtime code or tests. The code must be\nself-explanatory. Where a note earns its place it is a `///` doc-comment on a\npublic item only, matching the workspace convention; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n\n## Builds on three modules of this workspace\n\nUse each module's public API — do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` is the hash used\n  to compare a prompt and its generated files against what the map recorded.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map, with an ordered\n  `prompts` map (keyed by module name, values `PromptRecord`) and an ordered\n  `files` map (keyed by file path, values `FileRecord` whose `hash` field is the\n  recorded content hash). A `PromptRecord` has an ordered `targets` map (keyed by\n  target name, values `PromptTargetRecord`); a `PromptTargetRecord` has `files`\n  (the generated file paths), `unattributed` (an optional flag), and\n  `prompt_hash_at_gen` (the prompt hash recorded at generation). Look up keys and\n  iterate these maps through their public API. `empty_map() -> NaplMap` builds an\n  empty map (used by the test).\n- **`statusclass_render`** (`../statusclass_render`): `StatusEntry` is the result,\n  with public `file: String`, `status: FileStatus`, and `detail: String` fields;\n  `FileStatus` is the status enum with variants `Clean`, `PromptStale`, `Drift`,\n  and `Unattributed`. Construct these directly.\n\n## `classify(root, rel_path, raw, module, targets, map)`\n\n`classify(root: &std::path::Path, rel_path: &str, raw: &str, module: &str, targets:\n&[String], map: &NaplMap) -> Result<StatusEntry, String>`: classify one prompt.\nEvery returned `StatusEntry` has `file` set to `rel_path`. Compute the prompt hash\nas `content_hash(raw)`. Look up the prompt's record in `map`'s `prompts` by\n`module`. Then, in this exact order:\n\n1. **If the record exists, check for drift first.** Walk the record's `targets` in\n   order; for each target whose `unattributed` flag is not exactly `true`, walk its\n   `files` in order. For each file path, resolve it against `root` (join). If that\n   path does **not** exist on disk, the prompt has drifted: return a `Drift` entry\n   with detail `{target}: {file_path} is missing`. Otherwise read the file to a\n   string (propagating any I/O error as its display string), hash it with\n   `content_hash`, and compare against the hash recorded for that file path in\n   `map`'s `files` map. If they differ (including when the map has no record for\n   that path), the prompt has drifted: return a `Drift` entry with detail\n   `{target}: {file_path} was edited`. A target flagged `unattributed = true` is\n   skipped in this drift check.\n2. **If the record exists and did not drift, check attribution.** Walk the record's\n   `targets` in order; if any target's `unattributed` flag is exactly `true`,\n   return an `Unattributed` entry with detail `generated files lack prompt\n   attribution — run napl gen {target} --force`.\n3. **If the record does not exist**, the prompt was never generated: return a\n   `PromptStale` entry with detail `never generated`.\n4. **Otherwise check prompt-staleness against the declared targets.** Walk\n   `targets` (the prompt's declared target list) in order. For a declared target\n   with no entry in the record's `targets`, return a `PromptStale` entry with detail\n   `{target}: not generated`. For a declared target whose record entry's\n   `prompt_hash_at_gen` is not exactly the current prompt hash, return a\n   `PromptStale` entry with detail `prompt changed since gen`.\n5. **Otherwise the prompt is clean**: return a `Clean` entry with an empty detail.\n\n## Test to include\n\nWrite the crate's own `#[cfg(test)]` test: classifying any prompt whose `module` is\nnot present in an `empty_map()` returns a `PromptStale` entry whose `detail` is\nexactly `never generated` and whose `file` is the given `rel_path`.\n"
     },
     "events": [
       {
@@ -587,7 +534,7 @@
       {
         "type": "file-edit",
         "path": "statusclass_io/src/lib.rs",
-        "content": "//! Per-prompt status classification: reading generated files off disk.\n//!\n//! Given one prompt's frontmatter identity and the recorded module map, this\n//! reads the prompt's generated files off disk and decides the prompt's status\n//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it\n//! reads generated files to compare their hashes — so it declares no\n//! given/expect corpus; its behavior is pinned by the conformance suite (the\n//! status scenarios) and by its own tests. The status enum and its one-line\n//! rendering live in `statusclass_render`; the frontmatter parse stays in the\n//! caller, which passes the already-parsed `module` and declared `targets`.\n\nuse hash::content_hash;\nuse schemas_map::NaplMap;\nuse statusclass_render::{FileStatus, StatusEntry};\nuse std::fs;\nuse std::path::Path;\n\n/// Classify one prompt against the map and the generated files on disk.\n///\n/// `rel_path` is the prompt path relative to the project root and becomes the\n/// entry's `file`; `raw` is the prompt's whole text, whose hash is compared\n/// against the hash recorded at generation. The `Err` string is the bare I/O\n/// error message, which the CLI shell maps into its own error type unchanged.\npub fn classify(\n    root: &Path,\n    rel_path: &str,\n    raw: &str,\n    module: &str,\n    targets: &[String],\n    map: &NaplMap,\n) -> Result<StatusEntry, String> {\n    let prompt_hash = content_hash(raw);\n    let Some(record) = map.prompts.get(module) else {\n        // No record at all: the prompt has never been generated.\n        return Ok(entry(rel_path, FileStatus::PromptStale, \"never generated\"));\n    };\n\n    // Drift wins over everything else: an edited or deleted generated file is\n    // the most urgent thing to report.\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n        for file_path in &target_record.files {\n            let absolute = root.join(file_path);\n            if !absolute.exists() {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} is missing\"),\n                ));\n            }\n            let content = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;\n            let recorded = map.files.get(file_path).map(|file| file.hash.as_str());\n            if recorded != Some(content_hash(&content).as_str()) {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} was edited\"),\n                ));\n            }\n        }\n    }\n\n    // Attribution next: generated files that were never mapped back to prompt\n    // lines need a forced regeneration.\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::Unattributed,\n                &format!(\"generated files lack prompt attribution — run napl gen {target} --force\"),\n            ));\n        }\n    }\n\n    // Finally the declared targets: a target never generated, or one generated\n    // from an older prompt, makes the prompt stale.\n    for target in targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                &format!(\"{target}: not generated\"),\n            ));\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prompt_hash.as_str()) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                \"prompt changed since gen\",\n            ));\n        }\n    }\n\n    Ok(entry(rel_path, FileStatus::Clean, \"\"))\n}\n\nfn entry(rel_path: &str, status: FileStatus, detail: &str) -> StatusEntry {\n    StatusEntry {\n        file: rel_path.to_string(),\n        status,\n        detail: detail.to_string(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, FileRecord, PromptRecord, PromptTargetRecord};\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            // pid + a per-tag suffix keeps concurrent tests from colliding.\n            path.push(format!(\"statusclass_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            fs::create_dir_all(target.parent().unwrap()).unwrap();\n            fs::write(&target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    const RAW: &str = \"# greeting\\n\\nSay hello.\\n\";\n    const GENERATED: &str = \"export const greet = () => 'hi';\\n\";\n    const FILE_PATH: &str = \"src/ts/greeting.ts\";\n\n    fn target_record(\n        files: &[&str],\n        unattributed: Option<bool>,\n        hash_at_gen: &str,\n    ) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(hash_at_gen.to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    /// A map recording one prompt with one `ts` target holding one file.\n    fn map_with(target: PromptTargetRecord, file_hash: Option<&str>) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        record.targets.insert(\"ts\".to_string(), target);\n        map.prompts.insert(\"greeting\".to_string(), record);\n        if let Some(hash) = file_hash {\n            map.files.insert(\n                FILE_PATH.to_string(),\n                FileRecord {\n                    target: \"ts\".to_string(),\n                    hash: hash.to_string(),\n                    prompts: vec![\"greeting\".to_string()],\n                },\n            );\n        }\n        map\n    }\n\n    fn classify_in(dir: &TmpDir, map: &NaplMap) -> StatusEntry {\n        classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            map,\n        )\n        .unwrap()\n    }\n\n    #[test]\n    fn unknown_module_is_never_generated() {\n        let entry = classify(\n            Path::new(\"/nonexistent-root\"),\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &empty_map(),\n        )\n        .unwrap();\n        assert_eq!(entry.file, \"examples/greeting.napl\");\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"never generated\");\n    }\n\n    #[test]\n    fn matching_hashes_are_clean() {\n        let dir = TmpDir::new(\"clean\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Clean);\n        assert_eq!(entry.detail, \"\");\n    }\n\n    #[test]\n    fn missing_generated_file_is_drift() {\n        let dir = TmpDir::new(\"missing\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts is missing\");\n    }\n\n    #[test]\n    fn edited_generated_file_is_drift() {\n        let dir = TmpDir::new(\"edited\");\n        dir.write(FILE_PATH, \"export const greet = () => 'edited';\\n\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unrecorded_generated_file_is_drift() {\n        let dir = TmpDir::new(\"unrecorded\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(target_record(&[FILE_PATH], None, &content_hash(RAW)), None);\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unattributed_target_skips_the_drift_check_and_reports_attribution() {\n        let dir = TmpDir::new(\"unattributed\");\n        // The file is absent and unrecorded, yet drift is not reported: the\n        // unattributed flag takes the target out of the hash comparison.\n        let map = map_with(\n            target_record(&[FILE_PATH], Some(true), &content_hash(RAW)),\n            None,\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Unattributed);\n        assert_eq!(\n            entry.detail,\n            \"generated files lack prompt attribution — run napl gen ts --force\"\n        );\n    }\n\n    #[test]\n    fn changed_prompt_is_stale() {\n        let dir = TmpDir::new(\"stale\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(\"# greeting\\n\\nSay hi.\\n\")),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"prompt changed since gen\");\n    }\n\n    #[test]\n    fn declared_target_absent_from_the_record_is_stale() {\n        let dir = TmpDir::new(\"not-generated\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string(), \"rust\".to_string()],\n            &map,\n        )\n        .unwrap();\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"rust: not generated\");\n    }\n\n    #[test]\n    fn drift_wins_over_a_changed_prompt() {\n        let dir = TmpDir::new(\"drift-precedence\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, \"some-older-prompt-hash\"),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n    }\n\n    #[test]\n    fn io_error_is_propagated_as_its_display_string() {\n        let dir = TmpDir::new(\"io-error\");\n        // A directory where a file is expected: it exists, so the read is\n        // attempted and fails.\n        fs::create_dir_all(dir.path.join(FILE_PATH)).unwrap();\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let err = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &map,\n        )\n        .unwrap_err();\n        assert!(!err.is_empty());\n    }\n}\n"
+        "content": "//! Per-prompt status classification: reading generated files off disk.\n//!\n//! Given one prompt's frontmatter identity and the recorded module map, this\n//! reads the prompt's generated files off disk and decides the prompt's status\n//! — clean, drifted, unattributed, or prompt-stale. This is an I/O shell — it\n//! reads generated files to compare their hashes — so it declares no\n//! given/expect corpus; its behavior is pinned by the conformance suite (the\n//! status scenarios) and by its own tests. The status enum and its one-line\n//! rendering live in `statusclass_render`; the frontmatter parse stays in the\n//! caller, which passes the already-parsed `module` and declared `targets`.\n\nuse hash::content_hash;\nuse schemas_map::NaplMap;\nuse statusclass_render::{FileStatus, StatusEntry};\nuse std::fs;\nuse std::path::Path;\n\n/// Classify one prompt against the map and the generated files on disk.\n///\n/// `rel_path` is the prompt path relative to the project root and becomes the\n/// entry's `file`; `raw` is the prompt's whole text, whose hash is compared\n/// against the hash recorded at generation. The `Err` string is the bare I/O\n/// error message, which the CLI shell maps into its own error type unchanged.\npub fn classify(\n    root: &Path,\n    rel_path: &str,\n    raw: &str,\n    module: &str,\n    targets: &[String],\n    map: &NaplMap,\n) -> Result<StatusEntry, String> {\n    let prompt_hash = content_hash(raw);\n    let Some(record) = map.prompts.get(module) else {\n        return Ok(entry(rel_path, FileStatus::PromptStale, \"never generated\"));\n    };\n\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            continue;\n        }\n        for file_path in &target_record.files {\n            let absolute = root.join(file_path);\n            if !absolute.exists() {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} is missing\"),\n                ));\n            }\n            let content = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;\n            let recorded = map.files.get(file_path).map(|file| file.hash.as_str());\n            if recorded != Some(content_hash(&content).as_str()) {\n                return Ok(entry(\n                    rel_path,\n                    FileStatus::Drift,\n                    &format!(\"{target}: {file_path} was edited\"),\n                ));\n            }\n        }\n    }\n\n    for (target, target_record) in record.targets.iter() {\n        if target_record.unattributed == Some(true) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::Unattributed,\n                &format!(\"generated files lack prompt attribution — run napl gen {target} --force\"),\n            ));\n        }\n    }\n\n    for target in targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                &format!(\"{target}: not generated\"),\n            ));\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prompt_hash.as_str()) {\n            return Ok(entry(\n                rel_path,\n                FileStatus::PromptStale,\n                \"prompt changed since gen\",\n            ));\n        }\n    }\n\n    Ok(entry(rel_path, FileStatus::Clean, \"\"))\n}\n\nfn entry(rel_path: &str, status: FileStatus, detail: &str) -> StatusEntry {\n    StatusEntry {\n        file: rel_path.to_string(),\n        status,\n        detail: detail.to_string(),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, FileRecord, PromptRecord, PromptTargetRecord};\n    use std::path::PathBuf;\n    use std::process;\n\n    struct TmpDir {\n        path: PathBuf,\n    }\n\n    impl TmpDir {\n        fn new(tag: &str) -> TmpDir {\n            let mut path = std::env::temp_dir();\n            path.push(format!(\"statusclass_io-{}-{}\", process::id(), tag));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpDir { path }\n        }\n\n        fn write(&self, rel: &str, content: &str) {\n            let target = self.path.join(rel);\n            fs::create_dir_all(target.parent().unwrap()).unwrap();\n            fs::write(&target, content).unwrap();\n        }\n    }\n\n    impl Drop for TmpDir {\n        fn drop(&mut self) {\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    const RAW: &str = \"# greeting\\n\\nSay hello.\\n\";\n    const GENERATED: &str = \"export const greet = () => 'hi';\\n\";\n    const FILE_PATH: &str = \"src/ts/greeting.ts\";\n\n    fn target_record(\n        files: &[&str],\n        unattributed: Option<bool>,\n        hash_at_gen: &str,\n    ) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: Some(hash_at_gen.to_string()),\n            files: files.iter().map(|f| f.to_string()).collect(),\n            unattributed,\n        }\n    }\n\n    fn map_with(target: PromptTargetRecord, file_hash: Option<&str>) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        record.targets.insert(\"ts\".to_string(), target);\n        map.prompts.insert(\"greeting\".to_string(), record);\n        if let Some(hash) = file_hash {\n            map.files.insert(\n                FILE_PATH.to_string(),\n                FileRecord {\n                    target: \"ts\".to_string(),\n                    hash: hash.to_string(),\n                    prompts: vec![\"greeting\".to_string()],\n                },\n            );\n        }\n        map\n    }\n\n    fn classify_in(dir: &TmpDir, map: &NaplMap) -> StatusEntry {\n        classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            map,\n        )\n        .unwrap()\n    }\n\n    #[test]\n    fn unknown_module_is_never_generated() {\n        let entry = classify(\n            Path::new(\"/nonexistent-root\"),\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &empty_map(),\n        )\n        .unwrap();\n        assert_eq!(entry.file, \"examples/greeting.napl\");\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"never generated\");\n    }\n\n    #[test]\n    fn matching_hashes_are_clean() {\n        let dir = TmpDir::new(\"clean\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Clean);\n        assert_eq!(entry.detail, \"\");\n    }\n\n    #[test]\n    fn missing_generated_file_is_drift() {\n        let dir = TmpDir::new(\"missing\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts is missing\");\n    }\n\n    #[test]\n    fn edited_generated_file_is_drift() {\n        let dir = TmpDir::new(\"edited\");\n        dir.write(FILE_PATH, \"export const greet = () => 'edited';\\n\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unrecorded_generated_file_is_drift() {\n        let dir = TmpDir::new(\"unrecorded\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(target_record(&[FILE_PATH], None, &content_hash(RAW)), None);\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n        assert_eq!(entry.detail, \"ts: src/ts/greeting.ts was edited\");\n    }\n\n    #[test]\n    fn unattributed_target_skips_the_drift_check_and_reports_attribution() {\n        let dir = TmpDir::new(\"unattributed\");\n        let map = map_with(\n            target_record(&[FILE_PATH], Some(true), &content_hash(RAW)),\n            None,\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Unattributed);\n        assert_eq!(\n            entry.detail,\n            \"generated files lack prompt attribution — run napl gen ts --force\"\n        );\n    }\n\n    #[test]\n    fn changed_prompt_is_stale() {\n        let dir = TmpDir::new(\"stale\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(\"# greeting\\n\\nSay hi.\\n\")),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"prompt changed since gen\");\n    }\n\n    #[test]\n    fn declared_target_absent_from_the_record_is_stale() {\n        let dir = TmpDir::new(\"not-generated\");\n        dir.write(FILE_PATH, GENERATED);\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string(), \"rust\".to_string()],\n            &map,\n        )\n        .unwrap();\n        assert_eq!(entry.status, FileStatus::PromptStale);\n        assert_eq!(entry.detail, \"rust: not generated\");\n    }\n\n    #[test]\n    fn drift_wins_over_a_changed_prompt() {\n        let dir = TmpDir::new(\"drift-precedence\");\n        let map = map_with(\n            target_record(&[FILE_PATH], None, \"some-older-prompt-hash\"),\n            Some(&content_hash(GENERATED)),\n        );\n        let entry = classify_in(&dir, &map);\n        assert_eq!(entry.status, FileStatus::Drift);\n    }\n\n    #[test]\n    fn io_error_is_propagated_as_its_display_string() {\n        let dir = TmpDir::new(\"io-error\");\n        fs::create_dir_all(dir.path.join(FILE_PATH)).unwrap();\n        let map = map_with(\n            target_record(&[FILE_PATH], None, &content_hash(RAW)),\n            Some(&content_hash(GENERATED)),\n        );\n        let err = classify(\n            &dir.path,\n            \"examples/greeting.napl\",\n            RAW,\n            \"greeting\",\n            &[\"ts\".to_string()],\n            &map,\n        )\n        .unwrap_err();\n        assert!(!err.is_empty());\n    }\n}\n"
       },
       {
         "type": "attribution",
@@ -604,19 +551,7 @@
               24,
               31
             ],
-            "note": "classify entry point signature"
-          },
-          {
-            "promptLines": [
-              10,
-              11
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              28,
-              29
-            ],
-            "note": "receives already-parsed module and targets"
+            "note": "classify entrypoint: identity + map in, status out"
           },
           {
             "promptLines": [
@@ -628,24 +563,24 @@
               31,
               31
             ],
-            "note": "returns Result of StatusEntry or String"
+            "note": "returns Result<StatusEntry, String> with bare I/O message"
           },
           {
             "promptLines": [
-              13,
-              15
+              26,
+              30
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              53,
-              53
+              1,
+              23
             ],
-            "note": "IO error mapped to display string"
+            "note": "only //! and /// doc comments, no ordinary comments"
           },
           {
             "promptLines": [
-              31,
-              32
+              37,
+              38
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
@@ -656,8 +591,8 @@
           },
           {
             "promptLines": [
-              33,
-              41
+              39,
+              47
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
@@ -668,135 +603,27 @@
           },
           {
             "promptLines": [
-              33,
-              36
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              33,
-              33
-            ],
-            "note": "prompts map lookup by module name"
-          },
-          {
-            "promptLines": [
-              34,
-              36
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              54,
-              54
-            ],
-            "note": "files map lookup and recorded hash field"
-          },
-          {
-            "promptLines": [
-              36,
-              39
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              40,
-              44
-            ],
-            "note": "iterates targets, reads files and unattributed"
-          },
-          {
-            "promptLines": [
-              40,
-              41
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              110,
-              110
-            ],
-            "note": "imports empty_map for tests"
-          },
-          {
-            "promptLines": [
-              42,
-              45
+              48,
+              51
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
               14,
               14
             ],
-            "note": "imports StatusEntry and FileStatus"
+            "note": "imports FileStatus and StatusEntry"
           },
           {
             "promptLines": [
-              42,
-              45
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              99,
-              105
-            ],
-            "note": "constructs StatusEntry with file, status, detail"
-          },
-          {
-            "promptLines": [
-              49,
-              50
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              24,
-              31
-            ],
-            "note": "exact classify signature"
-          },
-          {
-            "promptLines": [
-              51,
+              48,
               51
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              101,
-              101
+              92,
+              98
             ],
-            "note": "every entry file set to rel_path"
-          },
-          {
-            "promptLines": [
-              51,
-              52
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              32,
-              32
-            ],
-            "note": "prompt hash from content_hash of raw"
-          },
-          {
-            "promptLines": [
-              52,
-              53
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              33,
-              36
-            ],
-            "note": "record lookup with early return"
-          },
-          {
-            "promptLines": [
-              55,
-              57
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              40,
-              44
-            ],
-            "note": "ordered walk of targets then files"
+            "note": "constructs StatusEntry directly with file/status/detail"
           },
           {
             "promptLines": [
@@ -805,10 +632,22 @@
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              45,
-              45
+              94,
+              94
             ],
-            "note": "resolves file path against root by join"
+            "note": "every entry's file is rel_path"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              32,
+              32
+            ],
+            "note": "prompt hash = content_hash(raw)"
           },
           {
             "promptLines": [
@@ -817,82 +656,34 @@
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              46,
-              52
+              33,
+              33
             ],
-            "note": "missing file yields Drift is-missing detail"
+            "note": "look up prompt record by module"
           },
           {
             "promptLines": [
-              59,
-              60
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              53,
-              53
-            ],
-            "note": "reads file to string propagating IO error"
-          },
-          {
-            "promptLines": [
-              60,
+              61,
               62
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              54,
-              55
+              37,
+              37
             ],
-            "note": "hashes content and compares recorded hash"
+            "note": "walk record targets in order (drift check first)"
           },
           {
             "promptLines": [
               62,
-              64
+              63
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              55,
-              61
+              38,
+              40
             ],
-            "note": "mismatch or absent record yields Drift was-edited"
-          },
-          {
-            "promptLines": [
-              64,
-              65
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              41,
-              43
-            ],
-            "note": "skips unattributed targets in drift check"
-          },
-          {
-            "promptLines": [
-              66,
-              67
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              67,
-              67
-            ],
-            "note": "second ordered pass over targets for attribution"
-          },
-          {
-            "promptLines": [
-              67,
-              69
-            ],
-            "file": "statusclass_io/src/lib.rs",
-            "lines": [
-              68,
-              74
-            ],
-            "note": "unattributed true yields Unattributed entry detail"
+            "note": "skip targets flagged unattributed = true"
           },
           {
             "promptLines": [
@@ -901,10 +692,82 @@
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              33,
-              36
+              38,
+              40
             ],
-            "note": "absent record yields PromptStale never generated"
+            "note": "unattributed target skipped in drift check"
+          },
+          {
+            "promptLines": [
+              63,
+              63
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              41,
+              41
+            ],
+            "note": "walk target's files in order"
+          },
+          {
+            "promptLines": [
+              63,
+              64
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              42,
+              42
+            ],
+            "note": "resolve file path against root"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              43,
+              49
+            ],
+            "note": "missing file → Drift '{target}: {file_path} is missing'"
+          },
+          {
+            "promptLines": [
+              65,
+              66
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              50,
+              50
+            ],
+            "note": "read file, propagate I/O error as display string"
+          },
+          {
+            "promptLines": [
+              66,
+              68
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              51,
+              52
+            ],
+            "note": "hash content and compare against recorded file hash"
+          },
+          {
+            "promptLines": [
+              68,
+              70
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              52,
+              58
+            ],
+            "note": "mismatch or unrecorded → Drift '{target}: {file_path} was edited'"
           },
           {
             "promptLines": [
@@ -913,10 +776,10 @@
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              79,
-              79
+              62,
+              62
             ],
-            "note": "walks declared targets in order"
+            "note": "second pass over targets for attribution"
           },
           {
             "promptLines": [
@@ -925,58 +788,94 @@
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              80,
-              86
+              63,
+              69
             ],
-            "note": "declared target missing from record yields not generated"
+            "note": "unattributed = true → Unattributed entry with gen --force detail"
           },
           {
             "promptLines": [
-              75,
+              76,
               77
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              87,
-              93
+              33,
+              35
             ],
-            "note": "prompt_hash_at_gen mismatch yields prompt changed since gen"
+            "note": "missing record → PromptStale 'never generated"
           },
           {
             "promptLines": [
               78,
-              78
+              79
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              96,
-              96
+              72,
+              72
+            ],
+            "note": "walk declared targets in order"
+          },
+          {
+            "promptLines": [
+              79,
+              81
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              73,
+              79
+            ],
+            "note": "declared target absent from record → PromptStale '{target}: not generated'"
+          },
+          {
+            "promptLines": [
+              81,
+              83
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              80,
+              86
+            ],
+            "note": "prompt_hash_at_gen mismatch → PromptStale 'prompt changed since gen"
+          },
+          {
+            "promptLines": [
+              84,
+              84
+            ],
+            "file": "statusclass_io/src/lib.rs",
+            "lines": [
+              89,
+              89
             ],
             "note": "Clean entry with empty detail"
           },
           {
             "promptLines": [
-              82,
-              84
+              88,
+              90
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              193,
-              207
+              184,
+              198
             ],
-            "note": "test unknown module in empty_map gives never generated"
+            "note": "test: unknown module in empty_map → PromptStale 'never generated', file = rel_path"
           },
           {
             "promptLines": [
-              82,
-              84
+              46,
+              47
             ],
             "file": "statusclass_io/src/lib.rs",
             "lines": [
-              107,
-              112
+              192,
+              192
             ],
-            "note": "cfg test module setup"
+            "note": "empty_map() used by the test"
           }
         ]
       },
@@ -985,28 +884,13 @@
         "path": "statusclass_io.mapl",
         "entry": {
           "promptLines": [
-            52,
-            53
+            1,
+            91
           ],
-          "kind": "ambiguity",
-          "severity": "error",
-          "message": "Step order in prose contradicts the numbered list — record-absent case is checked first in code, listed third.",
-          "reasoning": "The list says \"in this exact order\" but step 1 and 2 are conditioned on \"if the record exists\" while step 3 handles \"record does not exist\". A literal reading of the ordering is unsatisfiable as written; the agent hoisted the missing-record check to the top (before drift), which is the only consistent reading. Behavior matches, but the stated order does not match execution order.",
-          "suggestion": "Then, in this exact order: 1. If the record does not exist, return PromptStale with detail `never generated`. 2. Check drift. 3. Check attribution. 4. Check prompt-staleness. 5. Otherwise clean."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "statusclass_io.mapl",
-        "entry": {
-          "promptLines": [
-            72,
-            72
-          ],
-          "kind": "ambiguity",
-          "severity": "error",
-          "message": "\"Otherwise\" on step 4 is unreachable as literally worded after step 3. ",
-          "reasoning": "Step 3 returns unconditionally when the record is absent, so \"Otherwise\" on step 4 reads as \"record exists, no drift, no unattributed\". The agent read it that way. But the word chains off step 3 rather than step 2, making the condition ambiguous on first read."
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes: agent reports existing statusclass_io crate already matches full prompt body.",
+          "reasoning": "Changes were \"NO CHANGES\". Agent says prompt diff was empty and existing code already satisfies every requirement — classify signature, the five-step ordering (drift → unattributed → never-generated → prompt-stale → clean), zero `//` comments, and the required `never generated` test. It reports `cargo test` green (10/10 in statusclass_io, workspace green). Nothing verifiable was produced this compile, so no source-level evidence backs the claim beyond the test run."
         }
       },
       {
@@ -1015,12 +899,28 @@
         "entry": {
           "promptLines": [
             59,
-            64
+            84
           ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "Drift returns on the first offending file rather than collecting all.",
-          "reasoning": "Prompt says \"return a Drift entry\" per file check but never says whether iteration continues. Agent returns immediately on the first missing/edited file, so the entry reports only the first offender in target/file order. Consistent with single-StatusEntry return type."
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Step numbering is not a real sequence: step 3 (record missing) can never be reached after steps 1-2 guard on \"record exists\".",
+          "reasoning": "Steps say \"in this exact order\" but steps 1 and 2 are conditioned on the record existing while step 3 handles the record not existing, and step 4 begins with \"Otherwise\". A literal in-order read means the missing-record case is checked third, after two no-op branches — harmless but the ordering is fiction. Implementation almost certainly branches on record presence first, then drift → unattributed → staleness → clean.",
+          "suggestion": "Restructure as: if no record → PromptStale `never generated`. Otherwise, in order: (a) drift check, (b) attribution check, (c) prompt-staleness against declared targets, (d) Clean."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "statusclass_io.mapl",
+        "entry": {
+          "promptLines": [
+            78,
+            83
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Two PromptStale details in step 4 are inconsistent in shape: one is `{target}: not generated`, the other is bare `prompt changed since gen` with no target prefix.",
+          "reasoning": "Within the same loop over declared targets, the missing-target message is target-prefixed but the stale-hash message is not. Asymmetric by the letter of the prompt; could be intentional (matching some fixture) or a drafting slip. Implemented literally as written.",
+          "suggestion": "State explicitly whether the stale-hash detail is bare `prompt changed since gen` or `{target}: prompt changed since gen`."
         }
       },
       {
@@ -1029,41 +929,13 @@
         "entry": {
           "promptLines": [
             61,
-            63
-          ],
-          "kind": "assumption",
-          "severity": "warning",
-          "message": "Missing file-map record is compared as \"no recorded hash\", producing \"was edited\".",
-          "reasoning": "Prompt explicitly states the unrecorded case is drift with the \"was edited\" detail. Agent implemented it as `Option<&str> != Some(hash)`, which also covers it. Called out only because \"was edited\" is a misleading message for a file that was never recorded — consider a distinct detail string."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "statusclass_io.mapl",
-        "entry": {
-          "promptLines": [
-            64,
-            64
-          ],
-          "kind": "note",
-          "severity": "info",
-          "message": "An `unattributed = true` target is exempt from drift even when its files are missing on disk.",
-          "reasoning": "The skip is explicit in the prompt, so the agent honored it — an unattributed target with deleted generated files reports Unattributed, not Drift. Test `unattributed_target_skips_the_drift_check_and_reports_attribution` pins this. Worth confirming this is intended, since a deleted file is arguably the more urgent signal."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "statusclass_io.mapl",
-        "entry": {
-          "promptLines": [
-            76,
-            77
+            62
           ],
           "kind": "ambiguity",
           "severity": "error",
-          "message": "Detail for a stale prompt hash omits the `{target}:` prefix that every other per-target detail carries.",
-          "reasoning": "Steps 1, 2, and the first half of 4 all prefix or interpolate the target name; `prompt changed since gen` alone does not, despite being produced inside a per-target loop. Agent emitted the bare string verbatim as specced. May be intentional (the prompt hash is prompt-wide, not per-target) or an omission.",
-          "suggestion": "For a declared target whose record entry's `prompt_hash_at_gen` is not exactly the current prompt hash, return a `PromptStale` entry with detail `prompt changed since gen` (no target prefix — intentional, since the hash is prompt-wide)."
+          "message": "\"unattributed flag is not exactly `true`\" — \"exactly\" left undefined for an Option<bool>.",
+          "reasoning": "`unattributed` is an optional flag, so states are None / Some(false) / Some(true). \"not exactly true\" and \"exactly true\" presumably mean `== Some(true)`, treating None and Some(false) alike as attributed. The word \"exactly\" is repeated three times (lines 62, 73, 82) without ever defining what inexact would be.",
+          "suggestion": "Say `unattributed == Some(true)`; None and Some(false) both count as attributed."
         }
       },
       {
@@ -1071,13 +943,13 @@
         "path": "statusclass_io.mapl",
         "entry": {
           "promptLines": [
-            39,
-            39
+            66,
+            69
           ],
           "kind": "assumption",
           "severity": "warning",
-          "message": "`prompt_hash_at_gen` is an `Option<String>`; absent is treated as not-matching.",
-          "reasoning": "Prompt describes it as \"the prompt hash recorded at generation\" without saying it is optional. The actual `schemas_map` type is optional, so the agent compared `as_deref() != Some(hash)`, meaning `None` yields `prompt changed since gen`. Same treatment as `unattributed`, where \"not exactly true\" was specced explicitly."
+          "message": "Missing-file drift and edited-file drift both return on first hit; no accumulation across targets.",
+          "reasoning": "Prompt says \"return a Drift entry\" per condition, implying early return on the first offending file in target-then-file iteration order. Assumed no collection of all drifted files — the first one wins and its target/path go into the detail."
         }
       },
       {
@@ -1085,13 +957,13 @@
         "path": "statusclass_io.mapl",
         "entry": {
           "promptLines": [
-            64,
-            64
+            66,
+            68
           ],
           "kind": "assumption",
           "severity": "warning",
-          "message": "\"not exactly `true`\" implemented as `unattributed == Some(true)` — `None` and `Some(false)` both count as attributed.",
-          "reasoning": "The \"not exactly true\" phrasing signals a tri-state, which matches the `Option<bool>` field. Agent treated only `Some(true)` as unattributed in both the drift skip and the attribution check."
+          "message": "Missing map record for a file path treated as drift (\"was edited\"), not as a distinct error.",
+          "reasoning": "Line 68-70 says differing hashes — \"including when the map has no record for that path\" — yield the `was edited` detail. Assumed that phrasing means an absent FileRecord reuses the same `was edited` wording rather than getting a separate message, even though \"edited\" is a semantically odd label for \"never recorded\"."
         }
       },
       {
@@ -1099,13 +971,13 @@
         "path": "statusclass_io.mapl",
         "entry": {
           "promptLines": [
-            82,
-            84
+            74,
+            75
           ],
           "kind": "note",
           "severity": "info",
-          "message": "Agent wrote 10 tests where the prompt required one.",
-          "reasoning": "Only the `empty_map()` / `never generated` case was mandated. The agent added nine more (clean, missing, edited, unrecorded, unattributed-skips-drift, stale, declared-target-absent, drift precedence, I/O error) plus a hand-rolled `TmpDir` helper using pid+tag naming and `Drop` cleanup to avoid a new external dependency. Extra coverage is beyond the specced scope — flagging in case scope discipline matters here."
+          "message": "Unattributed detail contains a literal em dash and a `napl gen {target} --force` command; exact spacing/dash is load-bearing for conformance.",
+          "reasoning": "The detail string spans a line break in the prompt (`prompt\\nattribution — run napl gen {target} --force`), so whether the break is a single space and whether the dash is U+2014 must be inferred. Assumed single space and em dash. Conformance status scenarios pin this, so a mismatch would surface there rather than in the crate's own test."
         }
       },
       {
@@ -1113,27 +985,27 @@
         "path": "statusclass_io.mapl",
         "entry": {
           "promptLines": [
-            19,
-            24
-          ],
-          "kind": "note",
-          "severity": "info",
-          "message": "Workspace root manifest already listed `statusclass_io` as a member; nothing outside the crate dir was touched.",
-          "reasoning": "Prompt forbids touching the root manifest but also requires `cargo test` to pass from the root, which normally needs a `members` entry. The agent reports the entry already existed, so no conflict arose. If a future compile lands in a workspace lacking the entry, these two instructions collide."
-        }
-      },
-      {
-        "type": "mapl-entry",
-        "path": "statusclass_io.mapl",
-        "entry": {
-          "promptLines": [
-            7,
+            6,
             8
           ],
           "kind": "note",
           "severity": "info",
-          "message": "\"declares no given/expect corpus\" produced only a doc-comment statement, not any machine-checked artifact.",
-          "reasoning": "The phrase describes the absence of something rather than a requirement to emit anything, so the agent restated it in the module doc comment. No file, attribute, or test enforces it. If the toolchain expects an explicit marker for corpus-less modules, that is not present."
+          "message": "Module declares no given/expect corpus; correctness rests on the external conformance suite plus one in-crate test.",
+          "reasoning": "Only one behavior (unknown module → `never generated`) is pinned by the crate's own required test. Drift detection, attribution, and hash-staleness paths have no prompt-specified tests, so regressions there are only caught by the separate conformance status scenarios. The agent reports 10 tests present, so the implementer added coverage beyond the prompt's one requirement."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "statusclass_io.mapl",
+        "entry": {
+          "promptLines": [
+            23,
+            24
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "\"Ensure cargo test passes from workspace root\" was verified only by the agent's own report; no diff to inspect.",
+          "reasoning": "With NO CHANGES, the sole evidence this compile is the agent's assertion that the workspace is green. Worth an independent `cargo test` run if this compile's result is being trusted downstream."
         }
       },
       {
@@ -1147,7 +1019,7 @@
           },
           {
             "path": "statusclass_io/src/lib.rs",
-            "hash": "168124c6037edae6c854b720c6c47a0ae32d780529e2e736ddf81e9017105ab1"
+            "hash": "1783689f89cf8ed94815ed11ddaa29c78a9ebdded35ab0229d7deda3a26fbe92"
           }
         ]
       }

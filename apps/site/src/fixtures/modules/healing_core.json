@@ -1,0 +1,1025 @@
+{
+  "module": "healing_core",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "healing_core.napl",
+    "path": "core/healing_core.napl",
+    "content": "---\nmodule: healing_core\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: lcs_len of two identical three-line slices is three\n    given: { a: [\"x\", \"y\", \"z\"], b: [\"x\", \"y\", \"z\"] }\n    expect: { lcs_len: 3 }\n  - name: lcs_len keeps only the common subsequence in order\n    given: { a: [\"a\", \"b\", \"c\"], b: [\"a\", \"c\"] }\n    expect: { lcs_len: 2 }\n  - name: lcs_len of a slice against an empty slice is zero\n    given: { a: [], b: [\"a\"] }\n    expect: { lcs_len: 0 }\n  - name: lcs_len is zero when no line is shared\n    given: { a: [\"a\", \"b\"], b: [\"c\", \"d\"] }\n    expect: { lcs_len: 0 }\n  - name: a single exact-hash candidate is a clean move\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"H\", content: \"irrelevant body\" }]\n      claimed: []\n    expect: { verdict: \"clean\", new_path: \"src/moved/greet.ts\" }\n  - name: two exact-hash candidates are ambiguous by identical content\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates:\n        - { path: \"src/one/greet.ts\", hash: \"H\", content: \"a\" }\n        - { path: \"src/two/greet.ts\", hash: \"H\", content: \"a\" }\n      claimed: []\n    expect:\n      verdict: \"ambiguous\"\n      message: \"cannot heal moved file 'src/greet.ts' (typescript): 2 untracked files have identical content (src/one/greet.ts, src/two/greet.ts). Rename or remove the duplicate so the move is unambiguous.\"\n  - name: a single line-similar candidate is a drifted move\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"DIFFERENT\", content: \"alpha\\nbeta\\ngamma\\nDELTA-EDITED\\n\" }]\n      claimed: []\n    expect: { verdict: \"drifted\", new_path: \"src/moved/greet.ts\" }\n  - name: neither hash nor similarity yields no match\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"DIFFERENT\", content: \"zeta\\n\" }]\n      claimed: []\n    expect: { verdict: \"no_match\" }\n  - name: two line-similar candidates are ambiguous by similarity\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates:\n        - { path: \"src/one/greet.ts\", hash: \"A\", content: \"alpha\\nbeta\\ngamma\\nDELTA-EDITED\\n\" }\n        - { path: \"src/two/greet.ts\", hash: \"B\", content: \"alpha\\nbeta\\ngamma\\nDELTA-CHANGED\\n\" }\n      claimed: []\n    expect:\n      verdict: \"ambiguous\"\n      message: \"cannot heal moved file 'src/greet.ts' (typescript): 2 untracked files are similar candidates (src/one/greet.ts, src/two/greet.ts). Rename or remove the duplicate so the move is unambiguous.\"\n  - name: a claimed exact candidate is skipped\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"H\", content: \"body\" }]\n      claimed: [\"src/moved/greet.ts\"]\n    expect: { verdict: \"no_match\" }\n---\n# The move-match verdict: healing decisions without any I/O\n\nWhen the module map records a generated file at a path that no longer exists on\ndisk, a hand `mv` or an editor rename most likely relocated it. The toolchain\nheals rather than reporting a false deletion: it finds the untracked file that\ncarries the moved content and rewrites the path in the map. This module is the\n**pure decision** at the heart of that heal. Given one lost file and the pool of\nuntracked candidate files in its target, it decides whether the move is a clean\nrelocation, a moved-and-drifted file, no move at all, or an ambiguous case that\nmust be refused. It is pure: no filesystem, no process spawning, no environment.\nThe I/O shell walks the filesystem, reconstructs baselines, reads hashes, and\nmutates the map and journal around this verdict.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `healing_core/`: `healing_core/Cargo.toml` (package\nname `healing_core`) and `healing_core/src/lib.rs`. Touch nothing outside\n`healing_core/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `text_diff` module of this workspace\n\n- **`text_diff`** (`../text_diff`): exposes `to_lines(text: &str) -> Vec<String>`,\n  which splits text into lines by stripping a single trailing line terminator and\n  then splitting on newlines (normalizing away a carriage return on each line).\n  Use its public API for the line split. Do not reimplement its logic, and do not\n  depend on any hand-written crate. The similarity threshold is byte-sensitive, so\n  the line split must be exactly the one `to_lines` performs.\n\n## `lcs_len(a: &[String], b: &[String]) -> usize`\n\nThe length of the longest common subsequence of two slices of lines, comparing\nlines by value. When either slice is empty the result is 0. This is the classic\nlongest-common-subsequence length computed with a rolling two-row table so it uses\nmemory proportional to the shorter dimension, but only the returned length is\nobservable. Examples: two identical three-line slices give 3; `[\"a\", \"b\", \"c\"]`\nagainst `[\"a\", \"c\"]` gives 2; anything against an empty slice gives 0; two slices\nwith no shared line give 0.\n\n## Line similarity (internal)\n\nA private helper decides whether two file contents are line-similar at a threshold\nof at least 50 percent: the longest common subsequence of their lines covers at\nleast half of the longer file. Split both `before` and `current` into lines with\n`text_diff::to_lines`. Let `denom` be the larger of the two line counts. If\n`denom` is 0 (both are empty) the two are similar. Otherwise they are similar when\n`lcs_len(before_lines, current_lines) * 2 >= denom`. Keep this as integer\narithmetic so the threshold is exact; do not convert to floating point.\n\n## The candidate and the verdict\n\nA candidate is one untracked file that might be where the lost file moved to:\n\n    pub struct MoveCandidate {\n        pub path: String,\n        pub hash: String,\n        pub content: String,\n    }\n\n`path` is the candidate's path (as the shell keys it), `hash` is its content hash,\nand `content` is its current bytes. The verdict is one of four outcomes:\n\n    pub enum MoveVerdict {\n        Clean(String),\n        Drifted(String),\n        NoMatch,\n        Ambiguous(String),\n    }\n\n`Clean(new_path)` is an exact-content relocation: the file moved unchanged and the\nshell relocks it. `Drifted(new_path)` is a moved-and-drifted file: the content\nalso changed, so the shell heals the path and lets the normal drift machinery\nreport the change. `NoMatch` means no candidate is the move. `Ambiguous(message)`\nmeans the move cannot be decided without guessing, and `message` is the exact\nerror text the shell surfaces.\n\n## `move_verdict(old_path, target, old_hash, baseline, candidates, claimed) -> MoveVerdict`\n\n`move_verdict(old_path: &str, target: &str, old_hash: &str, baseline: &str,\ncandidates: &[MoveCandidate], claimed: &std::collections::BTreeSet<String>) ->\nMoveVerdict`. Decide the fate of the lost file `old_path` (which belongs to\n`target`, had content hash `old_hash`, and whose last-generated baseline content\nis `baseline`) against the ordered `candidates` pool, ignoring any candidate whose\n`path` is in `claimed` (already taken by an earlier heal). Decide in two passes,\nexact first, and preserve the candidate order throughout.\n\n**Exact pass.** Collect, in order, every candidate whose `hash` equals `old_hash`\nand whose `path` is not in `claimed`.\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files have identical content ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of exact matches and `{list}` is their paths\n  joined by `, ` (a comma and a space) in candidate order.\n- If exactly one qualifies, the move is `Clean` carrying that candidate's `path`.\n- If none qualifies, fall through to the similar pass.\n\n**Similar pass.** Collect, in order, every candidate whose `path` is not in\n`claimed` and whose `content` is line-similar to `baseline` (per the helper\nabove).\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files are similar candidates ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of similar matches and `{list}` is their paths\n  joined by `, ` in candidate order.\n- If exactly one qualifies, the move is `Drifted` carrying that candidate's\n  `path`.\n- If none qualifies, the move is `NoMatch`.\n\nThe two messages differ only in the phrase `have identical content` versus `are\nsimilar candidates`; both are byte-load-bearing and the conformance suite pins the\nidentical-content form. A clean exact match always wins over similarity: the\nsimilar pass runs only when the exact pass found nothing.\n"
+  },
+  "promptAtGen": "# The move-match verdict: healing decisions without any I/O\n\nWhen the module map records a generated file at a path that no longer exists on\ndisk, a hand `mv` or an editor rename most likely relocated it. The toolchain\nheals rather than reporting a false deletion: it finds the untracked file that\ncarries the moved content and rewrites the path in the map. This module is the\n**pure decision** at the heart of that heal. Given one lost file and the pool of\nuntracked candidate files in its target, it decides whether the move is a clean\nrelocation, a moved-and-drifted file, no move at all, or an ambiguous case that\nmust be refused. It is pure: no filesystem, no process spawning, no environment.\nThe I/O shell walks the filesystem, reconstructs baselines, reads hashes, and\nmutates the map and journal around this verdict.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `healing_core/`: `healing_core/Cargo.toml` (package\nname `healing_core`) and `healing_core/src/lib.rs`. Touch nothing outside\n`healing_core/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `text_diff` module of this workspace\n\n- **`text_diff`** (`../text_diff`): exposes `to_lines(text: &str) -> Vec<String>`,\n  which splits text into lines by stripping a single trailing line terminator and\n  then splitting on newlines (normalizing away a carriage return on each line).\n  Use its public API for the line split. Do not reimplement its logic, and do not\n  depend on any hand-written crate. The similarity threshold is byte-sensitive, so\n  the line split must be exactly the one `to_lines` performs.\n\n## `lcs_len(a: &[String], b: &[String]) -> usize`\n\nThe length of the longest common subsequence of two slices of lines, comparing\nlines by value. When either slice is empty the result is 0. This is the classic\nlongest-common-subsequence length computed with a rolling two-row table so it uses\nmemory proportional to the shorter dimension, but only the returned length is\nobservable. Examples: two identical three-line slices give 3; `[\"a\", \"b\", \"c\"]`\nagainst `[\"a\", \"c\"]` gives 2; anything against an empty slice gives 0; two slices\nwith no shared line give 0.\n\n## Line similarity (internal)\n\nA private helper decides whether two file contents are line-similar at a threshold\nof at least 50 percent: the longest common subsequence of their lines covers at\nleast half of the longer file. Split both `before` and `current` into lines with\n`text_diff::to_lines`. Let `denom` be the larger of the two line counts. If\n`denom` is 0 (both are empty) the two are similar. Otherwise they are similar when\n`lcs_len(before_lines, current_lines) * 2 >= denom`. Keep this as integer\narithmetic so the threshold is exact; do not convert to floating point.\n\n## The candidate and the verdict\n\nA candidate is one untracked file that might be where the lost file moved to:\n\n    pub struct MoveCandidate {\n        pub path: String,\n        pub hash: String,\n        pub content: String,\n    }\n\n`path` is the candidate's path (as the shell keys it), `hash` is its content hash,\nand `content` is its current bytes. The verdict is one of four outcomes:\n\n    pub enum MoveVerdict {\n        Clean(String),\n        Drifted(String),\n        NoMatch,\n        Ambiguous(String),\n    }\n\n`Clean(new_path)` is an exact-content relocation: the file moved unchanged and the\nshell relocks it. `Drifted(new_path)` is a moved-and-drifted file: the content\nalso changed, so the shell heals the path and lets the normal drift machinery\nreport the change. `NoMatch` means no candidate is the move. `Ambiguous(message)`\nmeans the move cannot be decided without guessing, and `message` is the exact\nerror text the shell surfaces.\n\n## `move_verdict(old_path, target, old_hash, baseline, candidates, claimed) -> MoveVerdict`\n\n`move_verdict(old_path: &str, target: &str, old_hash: &str, baseline: &str,\ncandidates: &[MoveCandidate], claimed: &std::collections::BTreeSet<String>) ->\nMoveVerdict`. Decide the fate of the lost file `old_path` (which belongs to\n`target`, had content hash `old_hash`, and whose last-generated baseline content\nis `baseline`) against the ordered `candidates` pool, ignoring any candidate whose\n`path` is in `claimed` (already taken by an earlier heal). Decide in two passes,\nexact first, and preserve the candidate order throughout.\n\n**Exact pass.** Collect, in order, every candidate whose `hash` equals `old_hash`\nand whose `path` is not in `claimed`.\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files have identical content ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of exact matches and `{list}` is their paths\n  joined by `, ` (a comma and a space) in candidate order.\n- If exactly one qualifies, the move is `Clean` carrying that candidate's `path`.\n- If none qualifies, fall through to the similar pass.\n\n**Similar pass.** Collect, in order, every candidate whose `path` is not in\n`claimed` and whose `content` is line-similar to `baseline` (per the helper\nabove).\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files are similar candidates ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of similar matches and `{list}` is their paths\n  joined by `, ` in candidate order.\n- If exactly one qualifies, the move is `Drifted` carrying that candidate's\n  `path`.\n- If none qualifies, the move is `NoMatch`.\n\nThe two messages differ only in the phrase `have identical content` versus `are\nsimilar candidates`; both are byte-load-bearing and the conformance suite pins the\nidentical-content form. A clean exact match always wins over similarity: the\nsimilar pass runs only when the exact pass found nothing.\n",
+  "summary": "The move-match verdict: healing decisions without any I/O",
+  "files": [
+    {
+      "path": "healing_core/Cargo.toml",
+      "journalPath": ".napl/src/rust/healing_core/Cargo.toml",
+      "content": "[package]\nname = \"healing_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntext_diff = { path = \"../text_diff\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "healing_core/src/lib.rs",
+      "journalPath": ".napl/src/rust/healing_core/src/lib.rs",
+      "content": "//! The move-match verdict: healing decisions without any I/O.\n//!\n//! When the module map records a generated file at a path that no longer exists\n//! on disk, a hand `mv` or an editor rename most likely relocated it. Given one\n//! lost file and the pool of untracked candidate files in its target, this\n//! module decides whether the move is a clean relocation, a moved-and-drifted\n//! file, no move at all, or an ambiguous case that must be refused.\n\nuse std::collections::BTreeSet;\n\n/// The length of the longest common subsequence of two slices of lines.\n///\n/// Computed with a rolling two-row table so memory is proportional to the\n/// shorter dimension.\npub fn lcs_len(a: &[String], b: &[String]) -> usize {\n    if a.is_empty() || b.is_empty() {\n        return 0;\n    }\n\n    // Iterate over the longer slice so the rows stay proportional to the\n    // shorter dimension. The LCS length is symmetric, so the swap is free.\n    let (outer, inner) = if a.len() >= b.len() { (a, b) } else { (b, a) };\n\n    let mut prev = vec![0usize; inner.len() + 1];\n    let mut curr = vec![0usize; inner.len() + 1];\n\n    for outer_line in outer {\n        for (j, inner_line) in inner.iter().enumerate() {\n            curr[j + 1] = if outer_line == inner_line {\n                prev[j] + 1\n            } else {\n                prev[j + 1].max(curr[j])\n            };\n        }\n        std::mem::swap(&mut prev, &mut curr);\n    }\n\n    prev[inner.len()]\n}\n\n/// Whether two file contents are line-similar: their longest common\n/// subsequence covers at least half of the longer file.\nfn is_similar(before: &str, current: &str) -> bool {\n    let before_lines = text_diff::to_lines(before);\n    let current_lines = text_diff::to_lines(current);\n    let denom = before_lines.len().max(current_lines.len());\n    if denom == 0 {\n        return true;\n    }\n    lcs_len(&before_lines, &current_lines) * 2 >= denom\n}\n\n/// One untracked file that might be where the lost file moved to.\npub struct MoveCandidate {\n    pub path: String,\n    pub hash: String,\n    pub content: String,\n}\n\n/// The fate of a lost file.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum MoveVerdict {\n    /// An exact-content relocation: the shell relocks the file at this path.\n    Clean(String),\n    /// A moved-and-drifted file: the shell heals the path, drift machinery\n    /// reports the change.\n    Drifted(String),\n    /// No candidate is the move.\n    NoMatch,\n    /// The move cannot be decided without guessing; carries the exact error\n    /// text the shell surfaces.\n    Ambiguous(String),\n}\n\n/// Decide the fate of the lost file `old_path` against the candidate pool,\n/// ignoring any candidate already claimed by an earlier heal.\npub fn move_verdict(\n    old_path: &str,\n    target: &str,\n    old_hash: &str,\n    baseline: &str,\n    candidates: &[MoveCandidate],\n    claimed: &BTreeSet<String>,\n) -> MoveVerdict {\n    let available = || {\n        candidates\n            .iter()\n            .filter(|candidate| !claimed.contains(&candidate.path))\n    };\n\n    let exact: Vec<&MoveCandidate> = available()\n        .filter(|candidate| candidate.hash == old_hash)\n        .collect();\n\n    match exact.len() {\n        1 => return MoveVerdict::Clean(exact[0].path.clone()),\n        0 => {}\n        _ => {\n            return MoveVerdict::Ambiguous(ambiguous_message(\n                old_path,\n                target,\n                \"have identical content\",\n                &exact,\n            ))\n        }\n    }\n\n    let similar: Vec<&MoveCandidate> = available()\n        .filter(|candidate| is_similar(baseline, &candidate.content))\n        .collect();\n\n    match similar.len() {\n        1 => MoveVerdict::Drifted(similar[0].path.clone()),\n        0 => MoveVerdict::NoMatch,\n        _ => MoveVerdict::Ambiguous(ambiguous_message(\n            old_path,\n            target,\n            \"are similar candidates\",\n            &similar,\n        )),\n    }\n}\n\nfn ambiguous_message(\n    old_path: &str,\n    target: &str,\n    phrase: &str,\n    matches: &[&MoveCandidate],\n) -> String {\n    let list = matches\n        .iter()\n        .map(|candidate| candidate.path.as_str())\n        .collect::<Vec<_>>()\n        .join(\", \");\n    format!(\n        \"cannot heal moved file '{old_path}' ({target}): {count} untracked files {phrase} ({list}). Rename or remove the duplicate so the move is unambiguous.\",\n        count = matches.len()\n    )\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    fn lines(items: &[&str]) -> Vec<String> {\n        items.iter().map(|s| s.to_string()).collect()\n    }\n\n    fn candidate(path: &str, hash: &str, content: &str) -> MoveCandidate {\n        MoveCandidate {\n            path: path.to_string(),\n            hash: hash.to_string(),\n            content: content.to_string(),\n        }\n    }\n\n    fn claimed(items: &[&str]) -> BTreeSet<String> {\n        items.iter().map(|s| s.to_string()).collect()\n    }\n\n    #[test]\n    fn lcs_of_identical_slices_is_the_length() {\n        let a = lines(&[\"a\", \"b\", \"c\"]);\n        assert_eq!(lcs_len(&a, &a), 3);\n    }\n\n    #[test]\n    fn lcs_skips_missing_lines() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"a\", \"c\"])), 2);\n        assert_eq!(lcs_len(&lines(&[\"a\", \"c\"]), &lines(&[\"a\", \"b\", \"c\"])), 2);\n    }\n\n    #[test]\n    fn lcs_with_an_empty_slice_is_zero() {\n        assert_eq!(lcs_len(&lines(&[\"a\"]), &[]), 0);\n        assert_eq!(lcs_len(&[], &lines(&[\"a\"])), 0);\n        assert_eq!(lcs_len(&[], &[]), 0);\n    }\n\n    #[test]\n    fn lcs_with_nothing_shared_is_zero() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\"]), &lines(&[\"x\", \"y\", \"z\"])), 0);\n    }\n\n    #[test]\n    fn lcs_respects_subsequence_order() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"c\", \"b\", \"a\"])), 1);\n    }\n\n    #[test]\n    fn empty_contents_are_similar() {\n        assert!(is_similar(\"\", \"\"));\n    }\n\n    #[test]\n    fn similarity_is_at_least_half_of_the_longer_file() {\n        // 4 lines vs 2 shared out of 4 -> exactly half, similar.\n        assert!(is_similar(\"a\\nb\\nc\\nd\\n\", \"a\\nb\\n\"));\n        // 5 lines, 2 shared -> below half.\n        assert!(!is_similar(\"a\\nb\\nc\\nd\\ne\\n\", \"a\\nb\\n\"));\n    }\n\n    #[test]\n    fn similarity_ignores_carriage_returns_like_to_lines() {\n        assert!(is_similar(\"a\\r\\nb\\r\\n\", \"a\\nb\\n\"));\n    }\n\n    #[test]\n    fn a_single_exact_hash_match_is_clean() {\n        let candidates = vec![\n            candidate(\"src/other.rs\", \"hash-other\", \"other\"),\n            candidate(\"src/moved.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Clean(\"src/moved.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn exact_match_wins_over_similarity() {\n        let candidates = vec![\n            candidate(\"src/similar.rs\", \"hash-similar\", \"a\\nb\\nc\\n\"),\n            candidate(\"src/exact.rs\", \"hash-old\", \"a\\nb\\nc\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Clean(\"src/exact.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn duplicate_exact_matches_are_ambiguous() {\n        let candidates = vec![\n            candidate(\"src/b.rs\", \"hash-old\", \"same\"),\n            candidate(\"src/a.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Ambiguous(\n                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files have identical content (src/b.rs, src/a.rs). Rename or remove the duplicate so the move is unambiguous.\"\n                    .to_string()\n            )\n        );\n    }\n\n    #[test]\n    fn a_single_similar_candidate_is_drifted() {\n        let candidates = vec![\n            candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\"),\n            candidate(\"src/near.rs\", \"hash-near\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Drifted(\"src/near.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn duplicate_similar_candidates_are_ambiguous() {\n        let candidates = vec![\n            candidate(\"src/one.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n            candidate(\"src/two.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Ambiguous(\n                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files are similar candidates (src/one.rs, src/two.rs). Rename or remove the duplicate so the move is unambiguous.\"\n                    .to_string()\n            )\n        );\n    }\n\n    #[test]\n    fn no_candidate_matches() {\n        let candidates = vec![candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\")];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::NoMatch\n        );\n    }\n\n    #[test]\n    fn an_empty_pool_is_no_match() {\n        assert_eq!(\n            move_verdict(\"src/old.rs\", \"rust\", \"h\", \"a\\n\", &[], &BTreeSet::new()),\n            MoveVerdict::NoMatch\n        );\n    }\n\n    #[test]\n    fn claimed_candidates_are_skipped_in_the_exact_pass() {\n        let candidates = vec![\n            candidate(\"src/taken.rs\", \"hash-old\", \"same\"),\n            candidate(\"src/free.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &claimed(&[\"src/taken.rs\"])\n            ),\n            MoveVerdict::Clean(\"src/free.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn claimed_candidates_are_skipped_in_the_similar_pass() {\n        let candidates = vec![\n            candidate(\"src/taken.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n            candidate(\"src/free.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &claimed(&[\"src/taken.rs\"])\n            ),\n            MoveVerdict::Drifted(\"src/free.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn the_ambiguous_list_preserves_candidate_order() {\n        let candidates = vec![\n            candidate(\"z.rs\", \"hash-old\", \"same\"),\n            candidate(\"m.rs\", \"hash-old\", \"same\"),\n            candidate(\"a.rs\", \"hash-old\", \"same\"),\n        ];\n        let MoveVerdict::Ambiguous(message) = move_verdict(\n            \"src/old.rs\",\n            \"rust\",\n            \"hash-old\",\n            \"same\",\n            &candidates,\n            &BTreeSet::new(),\n        ) else {\n            panic!(\"expected an ambiguous verdict\");\n        };\n        assert!(message.contains(\"3 untracked files have identical content (z.rs, m.rs, a.rs)\"));\n    }\n\n    #[test]\n    fn an_empty_baseline_is_similar_only_to_empty_content() {\n        let candidates = vec![candidate(\"src/empty.rs\", \"h\", \"\")];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Drifted(\"src/empty.rs\".to_string())\n        );\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        25,
+        30
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        44,
+        45
+      ],
+      "note": "uses text_diff::to_lines for the line split"
+    },
+    {
+      "promptLines": [
+        32,
+        35
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        15,
+        18
+      ],
+      "note": "lcs_len signature; empty slice yields 0"
+    },
+    {
+      "promptLines": [
+        36,
+        37
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        22,
+        26
+      ],
+      "note": "swap so rows track the shorter dimension; two rolling rows"
+    },
+    {
+      "promptLines": [
+        34,
+        38
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        27,
+        38
+      ],
+      "note": "LCS DP by line value, returns length only"
+    },
+    {
+      "promptLines": [
+        38,
+        40
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        161,
+        183
+      ],
+      "note": "tests for identical, skipped-line, empty, and disjoint LCS cases"
+    },
+    {
+      "promptLines": [
+        44,
+        46
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        43,
+        45
+      ],
+      "note": "private line-similarity helper splitting both texts into lines"
+    },
+    {
+      "promptLines": [
+        46,
+        47
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        46,
+        46
+      ],
+      "note": "denom is the larger line count"
+    },
+    {
+      "promptLines": [
+        47,
+        48
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        47,
+        49
+      ],
+      "note": "both empty means similar"
+    },
+    {
+      "promptLines": [
+        49,
+        50
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        50,
+        50
+      ],
+      "note": "integer 50% threshold check"
+    },
+    {
+      "promptLines": [
+        44,
+        50
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        190,
+        206
+      ],
+      "note": "similarity threshold and CR-normalization tests"
+    },
+    {
+      "promptLines": [
+        54,
+        60
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        53,
+        58
+      ],
+      "note": "MoveCandidate struct with path, hash, content"
+    },
+    {
+      "promptLines": [
+        63,
+        70
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        61,
+        73
+      ],
+      "note": "MoveVerdict enum with four outcomes"
+    },
+    {
+      "promptLines": [
+        72,
+        77
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        63,
+        72
+      ],
+      "note": "doc comments describing each verdict's meaning"
+    },
+    {
+      "promptLines": [
+        79,
+        86
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        77,
+        84
+      ],
+      "note": "move_verdict signature with old_path, target, old_hash, baseline, candidates, claimed"
+    },
+    {
+      "promptLines": [
+        85,
+        86
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        85,
+        89
+      ],
+      "note": "filters out claimed candidate paths, preserving order"
+    },
+    {
+      "promptLines": [
+        89,
+        90
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        91,
+        93
+      ],
+      "note": "exact pass collects hash-equal unclaimed candidates in order"
+    },
+    {
+      "promptLines": [
+        92,
+        94
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        98,
+        105
+      ],
+      "note": "more than one exact match yields Ambiguous with identical-content phrasing"
+    },
+    {
+      "promptLines": [
+        94,
+        97
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        130,
+        138
+      ],
+      "note": "builds message with count and comma-space joined paths in order"
+    },
+    {
+      "promptLines": [
+        98,
+        98
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        96,
+        96
+      ],
+      "note": "single exact match returns Clean(path)"
+    },
+    {
+      "promptLines": [
+        99,
+        99
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        97,
+        97
+      ],
+      "note": "zero exact matches falls through to the similar pass"
+    },
+    {
+      "promptLines": [
+        101,
+        103
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        108,
+        110
+      ],
+      "note": "similar pass collects unclaimed candidates line-similar to baseline"
+    },
+    {
+      "promptLines": [
+        105,
+        107
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        115,
+        120
+      ],
+      "note": "multiple similar matches yield Ambiguous with similar-candidates phrasing"
+    },
+    {
+      "promptLines": [
+        111,
+        112
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        113,
+        113
+      ],
+      "note": "single similar match returns Drifted(path)"
+    },
+    {
+      "promptLines": [
+        113,
+        113
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        114,
+        114
+      ],
+      "note": "no similar match returns NoMatch"
+    },
+    {
+      "promptLines": [
+        115,
+        117
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        124,
+        129
+      ],
+      "note": "shared message builder parameterized only by the differing phrase"
+    },
+    {
+      "promptLines": [
+        117,
+        118
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        227,
+        244
+      ],
+      "note": "test that an exact match wins over a similar candidate"
+    },
+    {
+      "promptLines": [
+        92,
+        97
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        246,
+        266
+      ],
+      "note": "test pinning the identical-content ambiguous message bytes"
+    },
+    {
+      "promptLines": [
+        105,
+        110
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        287,
+        307
+      ],
+      "note": "test pinning the similar-candidates ambiguous message bytes"
+    },
+    {
+      "promptLines": [
+        86,
+        87
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        333,
+        369
+      ],
+      "note": "tests that claimed paths are skipped in both passes"
+    },
+    {
+      "promptLines": [
+        87,
+        87
+      ],
+      "file": "healing_core/src/lib.rs",
+      "lines": [
+        371,
+        389
+      ],
+      "note": "test that the ambiguous list preserves candidate order"
+    }
+  ],
+  "attributionYaml": "module: healing_core\ntarget: rust\nentries:\n  - promptLines:\n      - 25\n      - 30\n    file: healing_core/src/lib.rs\n    lines:\n      - 44\n      - 45\n    note: uses text_diff::to_lines for the line split\n  - promptLines:\n      - 32\n      - 35\n    file: healing_core/src/lib.rs\n    lines:\n      - 15\n      - 18\n    note: lcs_len signature; empty slice yields 0\n  - promptLines:\n      - 36\n      - 37\n    file: healing_core/src/lib.rs\n    lines:\n      - 22\n      - 26\n    note: swap so rows track the shorter dimension; two rolling rows\n  - promptLines:\n      - 34\n      - 38\n    file: healing_core/src/lib.rs\n    lines:\n      - 27\n      - 38\n    note: LCS DP by line value, returns length only\n  - promptLines:\n      - 38\n      - 40\n    file: healing_core/src/lib.rs\n    lines:\n      - 161\n      - 183\n    note: tests for identical, skipped-line, empty, and disjoint LCS cases\n  - promptLines:\n      - 44\n      - 46\n    file: healing_core/src/lib.rs\n    lines:\n      - 43\n      - 45\n    note: private line-similarity helper splitting both texts into lines\n  - promptLines:\n      - 46\n      - 47\n    file: healing_core/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: denom is the larger line count\n  - promptLines:\n      - 47\n      - 48\n    file: healing_core/src/lib.rs\n    lines:\n      - 47\n      - 49\n    note: both empty means similar\n  - promptLines:\n      - 49\n      - 50\n    file: healing_core/src/lib.rs\n    lines:\n      - 50\n      - 50\n    note: integer 50% threshold check\n  - promptLines:\n      - 44\n      - 50\n    file: healing_core/src/lib.rs\n    lines:\n      - 190\n      - 206\n    note: similarity threshold and CR-normalization tests\n  - promptLines:\n      - 54\n      - 60\n    file: healing_core/src/lib.rs\n    lines:\n      - 53\n      - 58\n    note: MoveCandidate struct with path, hash, content\n  - promptLines:\n      - 63\n      - 70\n    file: healing_core/src/lib.rs\n    lines:\n      - 61\n      - 73\n    note: MoveVerdict enum with four outcomes\n  - promptLines:\n      - 72\n      - 77\n    file: healing_core/src/lib.rs\n    lines:\n      - 63\n      - 72\n    note: doc comments describing each verdict's meaning\n  - promptLines:\n      - 79\n      - 86\n    file: healing_core/src/lib.rs\n    lines:\n      - 77\n      - 84\n    note: move_verdict signature with old_path, target, old_hash, baseline, candidates, claimed\n  - promptLines:\n      - 85\n      - 86\n    file: healing_core/src/lib.rs\n    lines:\n      - 85\n      - 89\n    note: filters out claimed candidate paths, preserving order\n  - promptLines:\n      - 89\n      - 90\n    file: healing_core/src/lib.rs\n    lines:\n      - 91\n      - 93\n    note: exact pass collects hash-equal unclaimed candidates in order\n  - promptLines:\n      - 92\n      - 94\n    file: healing_core/src/lib.rs\n    lines:\n      - 98\n      - 105\n    note: more than one exact match yields Ambiguous with identical-content phrasing\n  - promptLines:\n      - 94\n      - 97\n    file: healing_core/src/lib.rs\n    lines:\n      - 130\n      - 138\n    note: builds message with count and comma-space joined paths in order\n  - promptLines:\n      - 98\n      - 98\n    file: healing_core/src/lib.rs\n    lines:\n      - 96\n      - 96\n    note: single exact match returns Clean(path)\n  - promptLines:\n      - 99\n      - 99\n    file: healing_core/src/lib.rs\n    lines:\n      - 97\n      - 97\n    note: zero exact matches falls through to the similar pass\n  - promptLines:\n      - 101\n      - 103\n    file: healing_core/src/lib.rs\n    lines:\n      - 108\n      - 110\n    note: similar pass collects unclaimed candidates line-similar to baseline\n  - promptLines:\n      - 105\n      - 107\n    file: healing_core/src/lib.rs\n    lines:\n      - 115\n      - 120\n    note: multiple similar matches yield Ambiguous with similar-candidates phrasing\n  - promptLines:\n      - 111\n      - 112\n    file: healing_core/src/lib.rs\n    lines:\n      - 113\n      - 113\n    note: single similar match returns Drifted(path)\n  - promptLines:\n      - 113\n      - 113\n    file: healing_core/src/lib.rs\n    lines:\n      - 114\n      - 114\n    note: no similar match returns NoMatch\n  - promptLines:\n      - 115\n      - 117\n    file: healing_core/src/lib.rs\n    lines:\n      - 124\n      - 129\n    note: shared message builder parameterized only by the differing phrase\n  - promptLines:\n      - 117\n      - 118\n    file: healing_core/src/lib.rs\n    lines:\n      - 227\n      - 244\n    note: test that an exact match wins over a similar candidate\n  - promptLines:\n      - 92\n      - 97\n    file: healing_core/src/lib.rs\n    lines:\n      - 246\n      - 266\n    note: test pinning the identical-content ambiguous message bytes\n  - promptLines:\n      - 105\n      - 110\n    file: healing_core/src/lib.rs\n    lines:\n      - 287\n      - 307\n    note: test pinning the similar-candidates ambiguous message bytes\n  - promptLines:\n      - 86\n      - 87\n    file: healing_core/src/lib.rs\n    lines:\n      - 333\n      - 369\n    note: tests that claimed paths are skipped in both passes\n  - promptLines:\n      - 87\n      - 87\n    file: healing_core/src/lib.rs\n    lines:\n      - 371\n      - 389\n    note: test that the ambiguous list preserves candidate order\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        119
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — existing healing_core already matches every clause of prompt.",
+      "reasoning": "Agent reported prompt diff empty and verified existing source satisfies spec — lcs_len rolling two-row LCS (lib.rs:15), private is_similar integer 50% threshold over text_diff::to_lines (lib.rs:43), MoveCandidate/MoveVerdict shapes, and exact-then-similar move_verdict with claimed filtering and byte-exact ambiguous messages (lib.rs:77). cargo test green (19 in healing_core, 0 failures workspace-wide). Nothing to emit."
+    },
+    {
+      "promptLines": [
+        115,
+        117
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"both are byte-load-bearing\" but only identical-content form said to be pinned by conformance suite.",
+      "reasoning": "Line 116-117 claims both messages are byte-load-bearing, then says only the identical-content form is pinned by the conformance suite. Unclear whether the similar-candidates string is actually verified anywhere, or whether it is free to drift. Implementation kept both byte-exact as written, but the asymmetry reads like a leftover note rather than a requirement.",
+      "suggestion": "Both messages are byte-exact requirements. (Note: the conformance suite currently pins only the identical-content form; the similar-candidates form is pinned by this module's own tests.)"
+    },
+    {
+      "promptLines": [
+        92,
+        97
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Ambiguous message says \"the duplicate\" (singular) though count may exceed 2.",
+      "reasoning": "Both ambiguity messages end \"Rename or remove the duplicate so the move is unambiguous.\" With {count} of 3+ there is more than one duplicate, so the singular phrasing is wrong-sounding. Kept verbatim since the text is declared byte-load-bearing, but flagging in case the wording was unintended.",
+      "suggestion": "End both messages with \"Rename or remove the duplicates so the move is unambiguous.\" — or state explicitly that the singular form is intentional and pinned."
+    },
+    {
+      "promptLines": [
+        36,
+        38
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Rolling two-row table demanded, then declared unobservable — untestable constraint.",
+      "reasoning": "The prompt mandates a specific internal representation (rolling two-row, memory proportional to the shorter dimension) while stating only the returned length is observable. That makes the memory constraint unverifiable by tests, and \"proportional to the shorter dimension\" additionally requires orienting the rows to the shorter slice, which the prose does not say outright. Existing code uses a two-row table; no orientation swap was added or checked.",
+      "suggestion": "Compute with a rolling two-row table (rows sized to the shorter slice) so memory is O(min(a.len(), b.len())). Only the returned length is observable; the table shape is an implementation guideline, not a tested property."
+    },
+    {
+      "promptLines": [
+        62,
+        63
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`content` described as \"current bytes\" but typed `String` (UTF-8 only).",
+      "reasoning": "The field is a `String`, which cannot hold arbitrary bytes. If the shell may encounter non-UTF-8 untracked files, the type forces lossy conversion or a panic upstream. Assumed candidate contents are always valid UTF-8, matching the existing struct.",
+      "suggestion": "`content` is the candidate's current text (valid UTF-8; the shell is responsible for skipping or lossily converting binary files)."
+    },
+    {
+      "promptLines": [
+        20,
+        21
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Verification ran but produced no diff; `cargo test` used as the only completion gate.",
+      "reasoning": "Agent ran `cargo test` from workspace root as instructed — 19 tests pass in healing_core, 124 test-result groups ok workspace-wide, 0 failures. Recording that the gate was exercised even though no code was written."
+    },
+    {
+      "promptLines": [
+        86,
+        87
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "\"preserve the candidate order throughout\" taken to mean input slice order, not sorted.",
+      "reasoning": "The prompt says candidates are \"ordered\" and order must be preserved in the `{list}` join, but never defines the ordering (the shell may hand over a filesystem-walk order, which is platform-dependent). Assumed the slice's given order is authoritative and no sorting is applied inside this module.",
+      "suggestion": "…against the `candidates` pool in the exact slice order given (this module never re-sorts; the shell is responsible for supplying a deterministic order)."
+    }
+  ],
+  "maplContent": "module: healing_core\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 119\n    kind: no-op\n    message: No changes — existing healing_core already matches every clause of prompt.\n    reasoning: Agent reported prompt diff empty and verified existing source satisfies spec — lcs_len rolling two-row LCS (lib.rs:15), private is_similar integer 50% threshold over text_diff::to_lines (lib.rs:43), MoveCandidate/MoveVerdict shapes, and exact-then-similar move_verdict with claimed filtering and byte-exact ambiguous messages (lib.rs:77). cargo test green (19 in healing_core, 0 failures workspace-wide). Nothing to emit.\n  - promptLines:\n      - 115\n      - 117\n    kind: ambiguity\n    message: '\"both are byte-load-bearing\" but only identical-content form said to be pinned by conformance suite.'\n    reasoning: Line 116-117 claims both messages are byte-load-bearing, then says only the identical-content form is pinned by the conformance suite. Unclear whether the similar-candidates string is actually verified anywhere, or whether it is free to drift. Implementation kept both byte-exact as written, but the asymmetry reads like a leftover note rather than a requirement.\n    suggestion: \"Both messages are byte-exact requirements. (Note: the conformance suite currently pins only the identical-content form; the similar-candidates form is pinned by this module's own tests.)\"\n  - promptLines:\n      - 92\n      - 97\n    kind: ambiguity\n    message: Ambiguous message says \"the duplicate\" (singular) though count may exceed 2.\n    reasoning: Both ambiguity messages end \"Rename or remove the duplicate so the move is unambiguous.\" With {count} of 3+ there is more than one duplicate, so the singular phrasing is wrong-sounding. Kept verbatim since the text is declared byte-load-bearing, but flagging in case the wording was unintended.\n    suggestion: End both messages with \"Rename or remove the duplicates so the move is unambiguous.\" — or state explicitly that the singular form is intentional and pinned.\n  - promptLines:\n      - 36\n      - 38\n    kind: ambiguity\n    message: Rolling two-row table demanded, then declared unobservable — untestable constraint.\n    reasoning: The prompt mandates a specific internal representation (rolling two-row, memory proportional to the shorter dimension) while stating only the returned length is observable. That makes the memory constraint unverifiable by tests, and \"proportional to the shorter dimension\" additionally requires orienting the rows to the shorter slice, which the prose does not say outright. Existing code uses a two-row table; no orientation swap was added or checked.\n    suggestion: Compute with a rolling two-row table (rows sized to the shorter slice) so memory is O(min(a.len(), b.len())). Only the returned length is observable; the table shape is an implementation guideline, not a tested property.\n  - promptLines:\n      - 62\n      - 63\n    kind: ambiguity\n    message: '`content` described as \"current bytes\" but typed `String` (UTF-8 only).'\n    reasoning: The field is a `String`, which cannot hold arbitrary bytes. If the shell may encounter non-UTF-8 untracked files, the type forces lossy conversion or a panic upstream. Assumed candidate contents are always valid UTF-8, matching the existing struct.\n    suggestion: \"`content` is the candidate's current text (valid UTF-8; the shell is responsible for skipping or lossily converting binary files).\"\n  - promptLines:\n      - 20\n      - 21\n    kind: note\n    message: Verification ran but produced no diff; `cargo test` used as the only completion gate.\n    reasoning: Agent ran `cargo test` from workspace root as instructed — 19 tests pass in healing_core, 124 test-result groups ok workspace-wide, 0 failures. Recording that the gate was exercised even though no code was written.\n  - promptLines:\n      - 86\n      - 87\n    kind: assumption\n    message: '\"preserve the candidate order throughout\" taken to mean input slice order, not sorted.'\n    reasoning: The prompt says candidates are \"ordered\" and order must be preserved in the `{list}` join, but never defines the ordering (the shell may hand over a filesystem-walk order, which is platform-dependent). Assumed the slice's given order is authoritative and no sorting is applied inside this module.\n    suggestion: …against the `candidates` pool in the exact slice order given (this module never re-sorts; the shell is responsible for supplying a deterministic order).\n",
+  "maplFile": "healing_core.mapl",
+  "journal": [
+    {
+      "gen": 122,
+      "timestamp": "2026-07-24T21:51:00.605Z",
+      "mode": "full",
+      "promptHash": "d0a978d55bd63feca520daaa2833d21b18cdbd0b2b54d958b3840ee1a8171635",
+      "files": [
+        {
+          "path": "healing_core/Cargo.toml",
+          "journalPath": ".napl/src/rust/healing_core/Cargo.toml",
+          "patch": "@@ -0,0 +1,7 @@\n+[package]\n+name = \"healing_core\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+text_diff = { path = \"../text_diff\" }"
+        },
+        {
+          "path": "healing_core/src/lib.rs",
+          "journalPath": ".napl/src/rust/healing_core/src/lib.rs",
+          "patch": "@@ -0,0 +1,406 @@\n+//! The move-match verdict: healing decisions without any I/O.\n+//!\n+//! When the module map records a generated file at a path that no longer exists\n+//! on disk, a hand `mv` or an editor rename most likely relocated it. Given one\n+//! lost file and the pool of untracked candidate files in its target, this\n+//! module decides whether the move is a clean relocation, a moved-and-drifted\n+//! file, no move at all, or an ambiguous case that must be refused.\n+\n+use std::collections::BTreeSet;\n+\n+/// The length of the longest common subsequence of two slices of lines.\n+///\n+/// Computed with a rolling two-row table so memory is proportional to the\n+/// shorter dimension.\n+pub fn lcs_len(a: &[String], b: &[String]) -> usize {\n+    if a.is_empty() || b.is_empty() {\n+        return 0;\n+    }\n+\n+    // Iterate over the longer slice so the rows stay proportional to the\n+    // shorter dimension. The LCS length is symmetric, so the swap is free.\n+    let (outer, inner) = if a.len() >= b.len() { (a, b) } else { (b, a) };\n+\n+    let mut prev = vec![0usize; inner.len() + 1];\n+    let mut curr = vec![0usize; inner.len() + 1];\n+\n+    for outer_line in outer {\n+        for (j, inner_line) in inner.iter().enumerate() {\n+            curr[j + 1] = if outer_line == inner_line {\n+                prev[j] + 1\n+            } else {\n+                prev[j + 1].max(curr[j])\n+            };\n+        }\n+        std::mem::swap(&mut prev, &mut curr);\n+    }\n+\n+    prev[inner.len()]\n+}\n+\n+/// Whether two file contents are line-similar: their longest common\n+/// subsequence covers at least half of the longer file.\n+fn is_similar(before: &str, current: &str) -> bool {\n+    let before_lines = text_diff::to_lines(before);\n+    let current_lines = text_diff::to_lines(current);\n+    let denom = before_lines.len().max(current_lines.len());\n+    if denom == 0 {\n+        return true;\n+    }\n+    lcs_len(&before_lines, &current_lines) * 2 >= denom\n+}\n+\n+/// One untracked file that might be where the lost file moved to.\n+pub struct MoveCandidate {\n+    pub path: String,\n+    pub hash: String,\n+    pub content: String,\n+}\n+\n+/// The fate of a lost file.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub enum MoveVerdict {\n+    /// An exact-content relocation: the shell relocks the file at this path.\n+    Clean(String),\n+    /// A moved-and-drifted file: the shell heals the path, drift machinery\n+    /// reports the change.\n+    Drifted(String),\n+    /// No candidate is the move.\n+    NoMatch,\n+    /// The move cannot be decided without guessing; carries the exact error\n+    /// text the shell surfaces.\n+    Ambiguous(String),\n+}\n+\n+/// Decide the fate of the lost file `old_path` against the candidate pool,\n+/// ignoring any candidate already claimed by an earlier heal.\n+pub fn move_verdict(\n+    old_path: &str,\n+    target: &str,\n+    old_hash: &str,\n+    baseline: &str,\n+    candidates: &[MoveCandidate],\n+    claimed: &BTreeSet<String>,\n+) -> MoveVerdict {\n+    let available = || {\n+        candidates\n+            .iter()\n+            .filter(|candidate| !claimed.contains(&candidate.path))\n+    };\n+\n+    let exact: Vec<&MoveCandidate> = available()\n+        .filter(|candidate| candidate.hash == old_hash)\n+        .collect();\n+\n+    match exact.len() {\n+        1 => return MoveVerdict::Clean(exact[0].path.clone()),\n+        0 => {}\n+        _ => {\n+            return MoveVerdict::Ambiguous(ambiguous_message(\n+                old_path,\n+                target,\n+                \"have identical content\",\n+                &exact,\n+            ))\n+        }\n+    }\n+\n+    let similar: Vec<&MoveCandidate> = available()\n+        .filter(|candidate| is_similar(baseline, &candidate.content))\n+        .collect();\n+\n+    match similar.len() {\n+        1 => MoveVerdict::Drifted(similar[0].path.clone()),\n+        0 => MoveVerdict::NoMatch,\n+        _ => MoveVerdict::Ambiguous(ambiguous_message(\n+            old_path,\n+            target,\n+            \"are similar candidates\",\n+            &similar,\n+        )),\n+    }\n+}\n+\n+fn ambiguous_message(\n+    old_path: &str,\n+    target: &str,\n+    phrase: &str,\n+    matches: &[&MoveCandidate],\n+) -> String {\n+    let list = matches\n+        .iter()\n+        .map(|candidate| candidate.path.as_str())\n+        .collect::<Vec<_>>()\n+        .join(\", \");\n+    format!(\n+        \"cannot heal moved file '{old_path}' ({target}): {count} untracked files {phrase} ({list}). Rename or remove the duplicate so the move is unambiguous.\",\n+        count = matches.len()\n+    )\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    fn lines(items: &[&str]) -> Vec<String> {\n+        items.iter().map(|s| s.to_string()).collect()\n+    }\n+\n+    fn candidate(path: &str, hash: &str, content: &str) -> MoveCandidate {\n+        MoveCandidate {\n+            path: path.to_string(),\n+            hash: hash.to_string(),\n+            content: content.to_string(),\n+        }\n+    }\n+\n+    fn claimed(items: &[&str]) -> BTreeSet<String> {\n+        items.iter().map(|s| s.to_string()).collect()\n+    }\n+\n+    #[test]\n+    fn lcs_of_identical_slices_is_the_length() {\n+        let a = lines(&[\"a\", \"b\", \"c\"]);\n+        assert_eq!(lcs_len(&a, &a), 3);\n+    }\n+\n+    #[test]\n+    fn lcs_skips_missing_lines() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"a\", \"c\"])), 2);\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"c\"]), &lines(&[\"a\", \"b\", \"c\"])), 2);\n+    }\n+\n+    #[test]\n+    fn lcs_with_an_empty_slice_is_zero() {\n+        assert_eq!(lcs_len(&lines(&[\"a\"]), &[]), 0);\n+        assert_eq!(lcs_len(&[], &lines(&[\"a\"])), 0);\n+        assert_eq!(lcs_len(&[], &[]), 0);\n+    }\n+\n+    #[test]\n+    fn lcs_with_nothing_shared_is_zero() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\"]), &lines(&[\"x\", \"y\", \"z\"])), 0);\n+    }\n+\n+    #[test]\n+    fn lcs_respects_subsequence_order() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"c\", \"b\", \"a\"])), 1);\n+    }\n+\n+    #[test]\n+    fn empty_contents_are_similar() {\n+        assert!(is_similar(\"\", \"\"));\n+    }\n+\n+    #[test]\n+    fn similarity_is_at_least_half_of_the_longer_file() {\n+        // 4 lines vs 2 shared out of 4 -> exactly half, similar.\n+        assert!(is_similar(\"a\\nb\\nc\\nd\\n\", \"a\\nb\\n\"));\n+        // 5 lines, 2 shared -> below half.\n+        assert!(!is_similar(\"a\\nb\\nc\\nd\\ne\\n\", \"a\\nb\\n\"));\n+    }\n+\n+    #[test]\n+    fn similarity_ignores_carriage_returns_like_to_lines() {\n+        assert!(is_similar(\"a\\r\\nb\\r\\n\", \"a\\nb\\n\"));\n+    }\n+\n+    #[test]\n+    fn a_single_exact_hash_match_is_clean() {\n+        let candidates = vec![\n+            candidate(\"src/other.rs\", \"hash-other\", \"other\"),\n+            candidate(\"src/moved.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Clean(\"src/moved.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn exact_match_wins_over_similarity() {\n+        let candidates = vec![\n+            candidate(\"src/similar.rs\", \"hash-similar\", \"a\\nb\\nc\\n\"),\n+            candidate(\"src/exact.rs\", \"hash-old\", \"a\\nb\\nc\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Clean(\"src/exact.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn duplicate_exact_matches_are_ambiguous() {\n+        let candidates = vec![\n+            candidate(\"src/b.rs\", \"hash-old\", \"same\"),\n+            candidate(\"src/a.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Ambiguous(\n+                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files have identical content (src/b.rs, src/a.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+                    .to_string()\n+            )\n+        );\n+    }\n+\n+    #[test]\n+    fn a_single_similar_candidate_is_drifted() {\n+        let candidates = vec![\n+            candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\"),\n+            candidate(\"src/near.rs\", \"hash-near\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Drifted(\"src/near.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn duplicate_similar_candidates_are_ambiguous() {\n+        let candidates = vec![\n+            candidate(\"src/one.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n+            candidate(\"src/two.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Ambiguous(\n+                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files are similar candidates (src/one.rs, src/two.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+                    .to_string()\n+            )\n+        );\n+    }\n+\n+    #[test]\n+    fn no_candidate_matches() {\n+        let candidates = vec![candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\")];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::NoMatch\n+        );\n+    }\n+\n+    #[test]\n+    fn an_empty_pool_is_no_match() {\n+        assert_eq!(\n+            move_verdict(\"src/old.rs\", \"rust\", \"h\", \"a\\n\", &[], &BTreeSet::new()),\n+            MoveVerdict::NoMatch\n+        );\n+    }\n+\n+    #[test]\n+    fn claimed_candidates_are_skipped_in_the_exact_pass() {\n+        let candidates = vec![\n+            candidate(\"src/taken.rs\", \"hash-old\", \"same\"),\n+            candidate(\"src/free.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &claimed(&[\"src/taken.rs\"])\n+            ),\n+            MoveVerdict::Clean(\"src/free.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn claimed_candidates_are_skipped_in_the_similar_pass() {\n+        let candidates = vec![\n+            candidate(\"src/taken.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n+            candidate(\"src/free.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &claimed(&[\"src/taken.rs\"])\n+            ),\n+            MoveVerdict::Drifted(\"src/free.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn the_ambiguous_list_preserves_candidate_order() {\n+        let candidates = vec![\n+            candidate(\"z.rs\", \"hash-old\", \"same\"),\n+            candidate(\"m.rs\", \"hash-old\", \"same\"),\n+            candidate(\"a.rs\", \"hash-old\", \"same\"),\n+        ];\n+        let MoveVerdict::Ambiguous(message) = move_verdict(\n+            \"src/old.rs\",\n+            \"rust\",\n+            \"hash-old\",\n+            \"same\",\n+            &candidates,\n+            &BTreeSet::new(),\n+        ) else {\n+            panic!(\"expected an ambiguous verdict\");\n+        };\n+        assert!(message.contains(\"3 untracked files have identical content (z.rs, m.rs, a.rs)\"));\n+    }\n+\n+    #[test]\n+    fn an_empty_baseline_is_similar_only_to_empty_content() {\n+        let candidates = vec![candidate(\"src/empty.rs\", \"h\", \"\")];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Drifted(\"src/empty.rs\".to_string())\n+        );\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 191,
+      "timestamp": "2026-07-25T07:07:49.925Z",
+      "mode": "incremental",
+      "promptHash": "d0a978d55bd63feca520daaa2833d21b18cdbd0b2b54d958b3840ee1a8171635",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "healing_core/Cargo.toml",
+      "hash": "fff62cec01614e1171eb4ce33ffa10df5c768ffd55e2e60ed705f0a125e65a46"
+    },
+    {
+      "path": "healing_core/src/lib.rs",
+      "hash": "96adfd69a06492f0c67c91f1952a41d0d1c5b67e9fedc9a426ce42007ae526c3"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → healing_core",
+    "files": {
+      "healing_core.napl": "---\nmodule: healing_core\ndeps: [text_diff]\ntargets: [rust]\ntests:\n  - name: lcs_len of two identical three-line slices is three\n    given: { a: [\"x\", \"y\", \"z\"], b: [\"x\", \"y\", \"z\"] }\n    expect: { lcs_len: 3 }\n  - name: lcs_len keeps only the common subsequence in order\n    given: { a: [\"a\", \"b\", \"c\"], b: [\"a\", \"c\"] }\n    expect: { lcs_len: 2 }\n  - name: lcs_len of a slice against an empty slice is zero\n    given: { a: [], b: [\"a\"] }\n    expect: { lcs_len: 0 }\n  - name: lcs_len is zero when no line is shared\n    given: { a: [\"a\", \"b\"], b: [\"c\", \"d\"] }\n    expect: { lcs_len: 0 }\n  - name: a single exact-hash candidate is a clean move\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"H\", content: \"irrelevant body\" }]\n      claimed: []\n    expect: { verdict: \"clean\", new_path: \"src/moved/greet.ts\" }\n  - name: two exact-hash candidates are ambiguous by identical content\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates:\n        - { path: \"src/one/greet.ts\", hash: \"H\", content: \"a\" }\n        - { path: \"src/two/greet.ts\", hash: \"H\", content: \"a\" }\n      claimed: []\n    expect:\n      verdict: \"ambiguous\"\n      message: \"cannot heal moved file 'src/greet.ts' (typescript): 2 untracked files have identical content (src/one/greet.ts, src/two/greet.ts). Rename or remove the duplicate so the move is unambiguous.\"\n  - name: a single line-similar candidate is a drifted move\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"DIFFERENT\", content: \"alpha\\nbeta\\ngamma\\nDELTA-EDITED\\n\" }]\n      claimed: []\n    expect: { verdict: \"drifted\", new_path: \"src/moved/greet.ts\" }\n  - name: neither hash nor similarity yields no match\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"DIFFERENT\", content: \"zeta\\n\" }]\n      claimed: []\n    expect: { verdict: \"no_match\" }\n  - name: two line-similar candidates are ambiguous by similarity\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"alpha\\nbeta\\ngamma\\ndelta\\n\"\n      candidates:\n        - { path: \"src/one/greet.ts\", hash: \"A\", content: \"alpha\\nbeta\\ngamma\\nDELTA-EDITED\\n\" }\n        - { path: \"src/two/greet.ts\", hash: \"B\", content: \"alpha\\nbeta\\ngamma\\nDELTA-CHANGED\\n\" }\n      claimed: []\n    expect:\n      verdict: \"ambiguous\"\n      message: \"cannot heal moved file 'src/greet.ts' (typescript): 2 untracked files are similar candidates (src/one/greet.ts, src/two/greet.ts). Rename or remove the duplicate so the move is unambiguous.\"\n  - name: a claimed exact candidate is skipped\n    given:\n      old_path: \"src/greet.ts\"\n      target: \"typescript\"\n      old_hash: \"H\"\n      baseline: \"\"\n      candidates: [{ path: \"src/moved/greet.ts\", hash: \"H\", content: \"body\" }]\n      claimed: [\"src/moved/greet.ts\"]\n    expect: { verdict: \"no_match\" }\n---\n# The move-match verdict: healing decisions without any I/O\n\nWhen the module map records a generated file at a path that no longer exists on\ndisk, a hand `mv` or an editor rename most likely relocated it. The toolchain\nheals rather than reporting a false deletion: it finds the untracked file that\ncarries the moved content and rewrites the path in the map. This module is the\n**pure decision** at the heart of that heal. Given one lost file and the pool of\nuntracked candidate files in its target, it decides whether the move is a clean\nrelocation, a moved-and-drifted file, no move at all, or an ambiguous case that\nmust be refused. It is pure: no filesystem, no process spawning, no environment.\nThe I/O shell walks the filesystem, reconstructs baselines, reads hashes, and\nmutates the map and journal around this verdict.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `healing_core/`: `healing_core/Cargo.toml` (package\nname `healing_core`) and `healing_core/src/lib.rs`. Touch nothing outside\n`healing_core/`. Ensure `cargo test` passes from the workspace root before\nfinishing.\n\n## Builds on the `text_diff` module of this workspace\n\n- **`text_diff`** (`../text_diff`): exposes `to_lines(text: &str) -> Vec<String>`,\n  which splits text into lines by stripping a single trailing line terminator and\n  then splitting on newlines (normalizing away a carriage return on each line).\n  Use its public API for the line split. Do not reimplement its logic, and do not\n  depend on any hand-written crate. The similarity threshold is byte-sensitive, so\n  the line split must be exactly the one `to_lines` performs.\n\n## `lcs_len(a: &[String], b: &[String]) -> usize`\n\nThe length of the longest common subsequence of two slices of lines, comparing\nlines by value. When either slice is empty the result is 0. This is the classic\nlongest-common-subsequence length computed with a rolling two-row table so it uses\nmemory proportional to the shorter dimension, but only the returned length is\nobservable. Examples: two identical three-line slices give 3; `[\"a\", \"b\", \"c\"]`\nagainst `[\"a\", \"c\"]` gives 2; anything against an empty slice gives 0; two slices\nwith no shared line give 0.\n\n## Line similarity (internal)\n\nA private helper decides whether two file contents are line-similar at a threshold\nof at least 50 percent: the longest common subsequence of their lines covers at\nleast half of the longer file. Split both `before` and `current` into lines with\n`text_diff::to_lines`. Let `denom` be the larger of the two line counts. If\n`denom` is 0 (both are empty) the two are similar. Otherwise they are similar when\n`lcs_len(before_lines, current_lines) * 2 >= denom`. Keep this as integer\narithmetic so the threshold is exact; do not convert to floating point.\n\n## The candidate and the verdict\n\nA candidate is one untracked file that might be where the lost file moved to:\n\n    pub struct MoveCandidate {\n        pub path: String,\n        pub hash: String,\n        pub content: String,\n    }\n\n`path` is the candidate's path (as the shell keys it), `hash` is its content hash,\nand `content` is its current bytes. The verdict is one of four outcomes:\n\n    pub enum MoveVerdict {\n        Clean(String),\n        Drifted(String),\n        NoMatch,\n        Ambiguous(String),\n    }\n\n`Clean(new_path)` is an exact-content relocation: the file moved unchanged and the\nshell relocks it. `Drifted(new_path)` is a moved-and-drifted file: the content\nalso changed, so the shell heals the path and lets the normal drift machinery\nreport the change. `NoMatch` means no candidate is the move. `Ambiguous(message)`\nmeans the move cannot be decided without guessing, and `message` is the exact\nerror text the shell surfaces.\n\n## `move_verdict(old_path, target, old_hash, baseline, candidates, claimed) -> MoveVerdict`\n\n`move_verdict(old_path: &str, target: &str, old_hash: &str, baseline: &str,\ncandidates: &[MoveCandidate], claimed: &std::collections::BTreeSet<String>) ->\nMoveVerdict`. Decide the fate of the lost file `old_path` (which belongs to\n`target`, had content hash `old_hash`, and whose last-generated baseline content\nis `baseline`) against the ordered `candidates` pool, ignoring any candidate whose\n`path` is in `claimed` (already taken by an earlier heal). Decide in two passes,\nexact first, and preserve the candidate order throughout.\n\n**Exact pass.** Collect, in order, every candidate whose `hash` equals `old_hash`\nand whose `path` is not in `claimed`.\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files have identical content ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of exact matches and `{list}` is their paths\n  joined by `, ` (a comma and a space) in candidate order.\n- If exactly one qualifies, the move is `Clean` carrying that candidate's `path`.\n- If none qualifies, fall through to the similar pass.\n\n**Similar pass.** Collect, in order, every candidate whose `path` is not in\n`claimed` and whose `content` is line-similar to `baseline` (per the helper\nabove).\n\n- If more than one qualifies, the move is `Ambiguous`. Its message is:\n\n      cannot heal moved file '{old_path}' ({target}): {count} untracked files are similar candidates ({list}). Rename or remove the duplicate so the move is unambiguous.\n\n  where `{count}` is the number of similar matches and `{list}` is their paths\n  joined by `, ` in candidate order.\n- If exactly one qualifies, the move is `Drifted` carrying that candidate's\n  `path`.\n- If none qualifies, the move is `NoMatch`.\n\nThe two messages differ only in the phrase `have identical content` versus `are\nsimilar candidates`; both are byte-load-bearing and the conformance suite pins the\nidentical-content form. A clean exact match always wins over similarity: the\nsimilar pass runs only when the exact pass found nothing.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → healing_core"
+      },
+      {
+        "type": "diff",
+        "path": "healing_core/Cargo.toml",
+        "patch": "@@ -0,0 +1,7 @@\n+[package]\n+name = \"healing_core\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+text_diff = { path = \"../text_diff\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "healing_core/Cargo.toml",
+        "content": "[package]\nname = \"healing_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntext_diff = { path = \"../text_diff\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "healing_core/src/lib.rs",
+        "patch": "@@ -0,0 +1,406 @@\n+//! The move-match verdict: healing decisions without any I/O.\n+//!\n+//! When the module map records a generated file at a path that no longer exists\n+//! on disk, a hand `mv` or an editor rename most likely relocated it. Given one\n+//! lost file and the pool of untracked candidate files in its target, this\n+//! module decides whether the move is a clean relocation, a moved-and-drifted\n+//! file, no move at all, or an ambiguous case that must be refused.\n+\n+use std::collections::BTreeSet;\n+\n+/// The length of the longest common subsequence of two slices of lines.\n+///\n+/// Computed with a rolling two-row table so memory is proportional to the\n+/// shorter dimension.\n+pub fn lcs_len(a: &[String], b: &[String]) -> usize {\n+    if a.is_empty() || b.is_empty() {\n+        return 0;\n+    }\n+\n+    // Iterate over the longer slice so the rows stay proportional to the\n+    // shorter dimension. The LCS length is symmetric, so the swap is free.\n+    let (outer, inner) = if a.len() >= b.len() { (a, b) } else { (b, a) };\n+\n+    let mut prev = vec![0usize; inner.len() + 1];\n+    let mut curr = vec![0usize; inner.len() + 1];\n+\n+    for outer_line in outer {\n+        for (j, inner_line) in inner.iter().enumerate() {\n+            curr[j + 1] = if outer_line == inner_line {\n+                prev[j] + 1\n+            } else {\n+                prev[j + 1].max(curr[j])\n+            };\n+        }\n+        std::mem::swap(&mut prev, &mut curr);\n+    }\n+\n+    prev[inner.len()]\n+}\n+\n+/// Whether two file contents are line-similar: their longest common\n+/// subsequence covers at least half of the longer file.\n+fn is_similar(before: &str, current: &str) -> bool {\n+    let before_lines = text_diff::to_lines(before);\n+    let current_lines = text_diff::to_lines(current);\n+    let denom = before_lines.len().max(current_lines.len());\n+    if denom == 0 {\n+        return true;\n+    }\n+    lcs_len(&before_lines, &current_lines) * 2 >= denom\n+}\n+\n+/// One untracked file that might be where the lost file moved to.\n+pub struct MoveCandidate {\n+    pub path: String,\n+    pub hash: String,\n+    pub content: String,\n+}\n+\n+/// The fate of a lost file.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub enum MoveVerdict {\n+    /// An exact-content relocation: the shell relocks the file at this path.\n+    Clean(String),\n+    /// A moved-and-drifted file: the shell heals the path, drift machinery\n+    /// reports the change.\n+    Drifted(String),\n+    /// No candidate is the move.\n+    NoMatch,\n+    /// The move cannot be decided without guessing; carries the exact error\n+    /// text the shell surfaces.\n+    Ambiguous(String),\n+}\n+\n+/// Decide the fate of the lost file `old_path` against the candidate pool,\n+/// ignoring any candidate already claimed by an earlier heal.\n+pub fn move_verdict(\n+    old_path: &str,\n+    target: &str,\n+    old_hash: &str,\n+    baseline: &str,\n+    candidates: &[MoveCandidate],\n+    claimed: &BTreeSet<String>,\n+) -> MoveVerdict {\n+    let available = || {\n+        candidates\n+            .iter()\n+            .filter(|candidate| !claimed.contains(&candidate.path))\n+    };\n+\n+    let exact: Vec<&MoveCandidate> = available()\n+        .filter(|candidate| candidate.hash == old_hash)\n+        .collect();\n+\n+    match exact.len() {\n+        1 => return MoveVerdict::Clean(exact[0].path.clone()),\n+        0 => {}\n+        _ => {\n+            return MoveVerdict::Ambiguous(ambiguous_message(\n+                old_path,\n+                target,\n+                \"have identical content\",\n+                &exact,\n+            ))\n+        }\n+    }\n+\n+    let similar: Vec<&MoveCandidate> = available()\n+        .filter(|candidate| is_similar(baseline, &candidate.content))\n+        .collect();\n+\n+    match similar.len() {\n+        1 => MoveVerdict::Drifted(similar[0].path.clone()),\n+        0 => MoveVerdict::NoMatch,\n+        _ => MoveVerdict::Ambiguous(ambiguous_message(\n+            old_path,\n+            target,\n+            \"are similar candidates\",\n+            &similar,\n+        )),\n+    }\n+}\n+\n+fn ambiguous_message(\n+    old_path: &str,\n+    target: &str,\n+    phrase: &str,\n+    matches: &[&MoveCandidate],\n+) -> String {\n+    let list = matches\n+        .iter()\n+        .map(|candidate| candidate.path.as_str())\n+        .collect::<Vec<_>>()\n+        .join(\", \");\n+    format!(\n+        \"cannot heal moved file '{old_path}' ({target}): {count} untracked files {phrase} ({list}). Rename or remove the duplicate so the move is unambiguous.\",\n+        count = matches.len()\n+    )\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    fn lines(items: &[&str]) -> Vec<String> {\n+        items.iter().map(|s| s.to_string()).collect()\n+    }\n+\n+    fn candidate(path: &str, hash: &str, content: &str) -> MoveCandidate {\n+        MoveCandidate {\n+            path: path.to_string(),\n+            hash: hash.to_string(),\n+            content: content.to_string(),\n+        }\n+    }\n+\n+    fn claimed(items: &[&str]) -> BTreeSet<String> {\n+        items.iter().map(|s| s.to_string()).collect()\n+    }\n+\n+    #[test]\n+    fn lcs_of_identical_slices_is_the_length() {\n+        let a = lines(&[\"a\", \"b\", \"c\"]);\n+        assert_eq!(lcs_len(&a, &a), 3);\n+    }\n+\n+    #[test]\n+    fn lcs_skips_missing_lines() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"a\", \"c\"])), 2);\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"c\"]), &lines(&[\"a\", \"b\", \"c\"])), 2);\n+    }\n+\n+    #[test]\n+    fn lcs_with_an_empty_slice_is_zero() {\n+        assert_eq!(lcs_len(&lines(&[\"a\"]), &[]), 0);\n+        assert_eq!(lcs_len(&[], &lines(&[\"a\"])), 0);\n+        assert_eq!(lcs_len(&[], &[]), 0);\n+    }\n+\n+    #[test]\n+    fn lcs_with_nothing_shared_is_zero() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\"]), &lines(&[\"x\", \"y\", \"z\"])), 0);\n+    }\n+\n+    #[test]\n+    fn lcs_respects_subsequence_order() {\n+        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"c\", \"b\", \"a\"])), 1);\n+    }\n+\n+    #[test]\n+    fn empty_contents_are_similar() {\n+        assert!(is_similar(\"\", \"\"));\n+    }\n+\n+    #[test]\n+    fn similarity_is_at_least_half_of_the_longer_file() {\n+        // 4 lines vs 2 shared out of 4 -> exactly half, similar.\n+        assert!(is_similar(\"a\\nb\\nc\\nd\\n\", \"a\\nb\\n\"));\n+        // 5 lines, 2 shared -> below half.\n+        assert!(!is_similar(\"a\\nb\\nc\\nd\\ne\\n\", \"a\\nb\\n\"));\n+    }\n+\n+    #[test]\n+    fn similarity_ignores_carriage_returns_like_to_lines() {\n+        assert!(is_similar(\"a\\r\\nb\\r\\n\", \"a\\nb\\n\"));\n+    }\n+\n+    #[test]\n+    fn a_single_exact_hash_match_is_clean() {\n+        let candidates = vec![\n+            candidate(\"src/other.rs\", \"hash-other\", \"other\"),\n+            candidate(\"src/moved.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Clean(\"src/moved.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn exact_match_wins_over_similarity() {\n+        let candidates = vec![\n+            candidate(\"src/similar.rs\", \"hash-similar\", \"a\\nb\\nc\\n\"),\n+            candidate(\"src/exact.rs\", \"hash-old\", \"a\\nb\\nc\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Clean(\"src/exact.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn duplicate_exact_matches_are_ambiguous() {\n+        let candidates = vec![\n+            candidate(\"src/b.rs\", \"hash-old\", \"same\"),\n+            candidate(\"src/a.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Ambiguous(\n+                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files have identical content (src/b.rs, src/a.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+                    .to_string()\n+            )\n+        );\n+    }\n+\n+    #[test]\n+    fn a_single_similar_candidate_is_drifted() {\n+        let candidates = vec![\n+            candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\"),\n+            candidate(\"src/near.rs\", \"hash-near\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Drifted(\"src/near.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn duplicate_similar_candidates_are_ambiguous() {\n+        let candidates = vec![\n+            candidate(\"src/one.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n+            candidate(\"src/two.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Ambiguous(\n+                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files are similar candidates (src/one.rs, src/two.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+                    .to_string()\n+            )\n+        );\n+    }\n+\n+    #[test]\n+    fn no_candidate_matches() {\n+        let candidates = vec![candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\")];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::NoMatch\n+        );\n+    }\n+\n+    #[test]\n+    fn an_empty_pool_is_no_match() {\n+        assert_eq!(\n+            move_verdict(\"src/old.rs\", \"rust\", \"h\", \"a\\n\", &[], &BTreeSet::new()),\n+            MoveVerdict::NoMatch\n+        );\n+    }\n+\n+    #[test]\n+    fn claimed_candidates_are_skipped_in_the_exact_pass() {\n+        let candidates = vec![\n+            candidate(\"src/taken.rs\", \"hash-old\", \"same\"),\n+            candidate(\"src/free.rs\", \"hash-old\", \"same\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"same\",\n+                &candidates,\n+                &claimed(&[\"src/taken.rs\"])\n+            ),\n+            MoveVerdict::Clean(\"src/free.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn claimed_candidates_are_skipped_in_the_similar_pass() {\n+        let candidates = vec![\n+            candidate(\"src/taken.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n+            candidate(\"src/free.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n+        ];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"a\\nb\\nc\\nd\\n\",\n+                &candidates,\n+                &claimed(&[\"src/taken.rs\"])\n+            ),\n+            MoveVerdict::Drifted(\"src/free.rs\".to_string())\n+        );\n+    }\n+\n+    #[test]\n+    fn the_ambiguous_list_preserves_candidate_order() {\n+        let candidates = vec![\n+            candidate(\"z.rs\", \"hash-old\", \"same\"),\n+            candidate(\"m.rs\", \"hash-old\", \"same\"),\n+            candidate(\"a.rs\", \"hash-old\", \"same\"),\n+        ];\n+        let MoveVerdict::Ambiguous(message) = move_verdict(\n+            \"src/old.rs\",\n+            \"rust\",\n+            \"hash-old\",\n+            \"same\",\n+            &candidates,\n+            &BTreeSet::new(),\n+        ) else {\n+            panic!(\"expected an ambiguous verdict\");\n+        };\n+        assert!(message.contains(\"3 untracked files have identical content (z.rs, m.rs, a.rs)\"));\n+    }\n+\n+    #[test]\n+    fn an_empty_baseline_is_similar_only_to_empty_content() {\n+        let candidates = vec![candidate(\"src/empty.rs\", \"h\", \"\")];\n+        assert_eq!(\n+            move_verdict(\n+                \"src/old.rs\",\n+                \"rust\",\n+                \"hash-old\",\n+                \"\",\n+                &candidates,\n+                &BTreeSet::new()\n+            ),\n+            MoveVerdict::Drifted(\"src/empty.rs\".to_string())\n+        );\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "healing_core/src/lib.rs",
+        "content": "//! The move-match verdict: healing decisions without any I/O.\n//!\n//! When the module map records a generated file at a path that no longer exists\n//! on disk, a hand `mv` or an editor rename most likely relocated it. Given one\n//! lost file and the pool of untracked candidate files in its target, this\n//! module decides whether the move is a clean relocation, a moved-and-drifted\n//! file, no move at all, or an ambiguous case that must be refused.\n\nuse std::collections::BTreeSet;\n\n/// The length of the longest common subsequence of two slices of lines.\n///\n/// Computed with a rolling two-row table so memory is proportional to the\n/// shorter dimension.\npub fn lcs_len(a: &[String], b: &[String]) -> usize {\n    if a.is_empty() || b.is_empty() {\n        return 0;\n    }\n\n    // Iterate over the longer slice so the rows stay proportional to the\n    // shorter dimension. The LCS length is symmetric, so the swap is free.\n    let (outer, inner) = if a.len() >= b.len() { (a, b) } else { (b, a) };\n\n    let mut prev = vec![0usize; inner.len() + 1];\n    let mut curr = vec![0usize; inner.len() + 1];\n\n    for outer_line in outer {\n        for (j, inner_line) in inner.iter().enumerate() {\n            curr[j + 1] = if outer_line == inner_line {\n                prev[j] + 1\n            } else {\n                prev[j + 1].max(curr[j])\n            };\n        }\n        std::mem::swap(&mut prev, &mut curr);\n    }\n\n    prev[inner.len()]\n}\n\n/// Whether two file contents are line-similar: their longest common\n/// subsequence covers at least half of the longer file.\nfn is_similar(before: &str, current: &str) -> bool {\n    let before_lines = text_diff::to_lines(before);\n    let current_lines = text_diff::to_lines(current);\n    let denom = before_lines.len().max(current_lines.len());\n    if denom == 0 {\n        return true;\n    }\n    lcs_len(&before_lines, &current_lines) * 2 >= denom\n}\n\n/// One untracked file that might be where the lost file moved to.\npub struct MoveCandidate {\n    pub path: String,\n    pub hash: String,\n    pub content: String,\n}\n\n/// The fate of a lost file.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum MoveVerdict {\n    /// An exact-content relocation: the shell relocks the file at this path.\n    Clean(String),\n    /// A moved-and-drifted file: the shell heals the path, drift machinery\n    /// reports the change.\n    Drifted(String),\n    /// No candidate is the move.\n    NoMatch,\n    /// The move cannot be decided without guessing; carries the exact error\n    /// text the shell surfaces.\n    Ambiguous(String),\n}\n\n/// Decide the fate of the lost file `old_path` against the candidate pool,\n/// ignoring any candidate already claimed by an earlier heal.\npub fn move_verdict(\n    old_path: &str,\n    target: &str,\n    old_hash: &str,\n    baseline: &str,\n    candidates: &[MoveCandidate],\n    claimed: &BTreeSet<String>,\n) -> MoveVerdict {\n    let available = || {\n        candidates\n            .iter()\n            .filter(|candidate| !claimed.contains(&candidate.path))\n    };\n\n    let exact: Vec<&MoveCandidate> = available()\n        .filter(|candidate| candidate.hash == old_hash)\n        .collect();\n\n    match exact.len() {\n        1 => return MoveVerdict::Clean(exact[0].path.clone()),\n        0 => {}\n        _ => {\n            return MoveVerdict::Ambiguous(ambiguous_message(\n                old_path,\n                target,\n                \"have identical content\",\n                &exact,\n            ))\n        }\n    }\n\n    let similar: Vec<&MoveCandidate> = available()\n        .filter(|candidate| is_similar(baseline, &candidate.content))\n        .collect();\n\n    match similar.len() {\n        1 => MoveVerdict::Drifted(similar[0].path.clone()),\n        0 => MoveVerdict::NoMatch,\n        _ => MoveVerdict::Ambiguous(ambiguous_message(\n            old_path,\n            target,\n            \"are similar candidates\",\n            &similar,\n        )),\n    }\n}\n\nfn ambiguous_message(\n    old_path: &str,\n    target: &str,\n    phrase: &str,\n    matches: &[&MoveCandidate],\n) -> String {\n    let list = matches\n        .iter()\n        .map(|candidate| candidate.path.as_str())\n        .collect::<Vec<_>>()\n        .join(\", \");\n    format!(\n        \"cannot heal moved file '{old_path}' ({target}): {count} untracked files {phrase} ({list}). Rename or remove the duplicate so the move is unambiguous.\",\n        count = matches.len()\n    )\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    fn lines(items: &[&str]) -> Vec<String> {\n        items.iter().map(|s| s.to_string()).collect()\n    }\n\n    fn candidate(path: &str, hash: &str, content: &str) -> MoveCandidate {\n        MoveCandidate {\n            path: path.to_string(),\n            hash: hash.to_string(),\n            content: content.to_string(),\n        }\n    }\n\n    fn claimed(items: &[&str]) -> BTreeSet<String> {\n        items.iter().map(|s| s.to_string()).collect()\n    }\n\n    #[test]\n    fn lcs_of_identical_slices_is_the_length() {\n        let a = lines(&[\"a\", \"b\", \"c\"]);\n        assert_eq!(lcs_len(&a, &a), 3);\n    }\n\n    #[test]\n    fn lcs_skips_missing_lines() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"a\", \"c\"])), 2);\n        assert_eq!(lcs_len(&lines(&[\"a\", \"c\"]), &lines(&[\"a\", \"b\", \"c\"])), 2);\n    }\n\n    #[test]\n    fn lcs_with_an_empty_slice_is_zero() {\n        assert_eq!(lcs_len(&lines(&[\"a\"]), &[]), 0);\n        assert_eq!(lcs_len(&[], &lines(&[\"a\"])), 0);\n        assert_eq!(lcs_len(&[], &[]), 0);\n    }\n\n    #[test]\n    fn lcs_with_nothing_shared_is_zero() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\"]), &lines(&[\"x\", \"y\", \"z\"])), 0);\n    }\n\n    #[test]\n    fn lcs_respects_subsequence_order() {\n        assert_eq!(lcs_len(&lines(&[\"a\", \"b\", \"c\"]), &lines(&[\"c\", \"b\", \"a\"])), 1);\n    }\n\n    #[test]\n    fn empty_contents_are_similar() {\n        assert!(is_similar(\"\", \"\"));\n    }\n\n    #[test]\n    fn similarity_is_at_least_half_of_the_longer_file() {\n        // 4 lines vs 2 shared out of 4 -> exactly half, similar.\n        assert!(is_similar(\"a\\nb\\nc\\nd\\n\", \"a\\nb\\n\"));\n        // 5 lines, 2 shared -> below half.\n        assert!(!is_similar(\"a\\nb\\nc\\nd\\ne\\n\", \"a\\nb\\n\"));\n    }\n\n    #[test]\n    fn similarity_ignores_carriage_returns_like_to_lines() {\n        assert!(is_similar(\"a\\r\\nb\\r\\n\", \"a\\nb\\n\"));\n    }\n\n    #[test]\n    fn a_single_exact_hash_match_is_clean() {\n        let candidates = vec![\n            candidate(\"src/other.rs\", \"hash-other\", \"other\"),\n            candidate(\"src/moved.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Clean(\"src/moved.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn exact_match_wins_over_similarity() {\n        let candidates = vec![\n            candidate(\"src/similar.rs\", \"hash-similar\", \"a\\nb\\nc\\n\"),\n            candidate(\"src/exact.rs\", \"hash-old\", \"a\\nb\\nc\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Clean(\"src/exact.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn duplicate_exact_matches_are_ambiguous() {\n        let candidates = vec![\n            candidate(\"src/b.rs\", \"hash-old\", \"same\"),\n            candidate(\"src/a.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Ambiguous(\n                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files have identical content (src/b.rs, src/a.rs). Rename or remove the duplicate so the move is unambiguous.\"\n                    .to_string()\n            )\n        );\n    }\n\n    #[test]\n    fn a_single_similar_candidate_is_drifted() {\n        let candidates = vec![\n            candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\"),\n            candidate(\"src/near.rs\", \"hash-near\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Drifted(\"src/near.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn duplicate_similar_candidates_are_ambiguous() {\n        let candidates = vec![\n            candidate(\"src/one.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n            candidate(\"src/two.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Ambiguous(\n                \"cannot heal moved file 'src/old.rs' (rust): 2 untracked files are similar candidates (src/one.rs, src/two.rs). Rename or remove the duplicate so the move is unambiguous.\"\n                    .to_string()\n            )\n        );\n    }\n\n    #[test]\n    fn no_candidate_matches() {\n        let candidates = vec![candidate(\"src/far.rs\", \"hash-far\", \"x\\ny\\nz\\nw\\n\")];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::NoMatch\n        );\n    }\n\n    #[test]\n    fn an_empty_pool_is_no_match() {\n        assert_eq!(\n            move_verdict(\"src/old.rs\", \"rust\", \"h\", \"a\\n\", &[], &BTreeSet::new()),\n            MoveVerdict::NoMatch\n        );\n    }\n\n    #[test]\n    fn claimed_candidates_are_skipped_in_the_exact_pass() {\n        let candidates = vec![\n            candidate(\"src/taken.rs\", \"hash-old\", \"same\"),\n            candidate(\"src/free.rs\", \"hash-old\", \"same\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"same\",\n                &candidates,\n                &claimed(&[\"src/taken.rs\"])\n            ),\n            MoveVerdict::Clean(\"src/free.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn claimed_candidates_are_skipped_in_the_similar_pass() {\n        let candidates = vec![\n            candidate(\"src/taken.rs\", \"h1\", \"a\\nb\\nc\\nd1\\n\"),\n            candidate(\"src/free.rs\", \"h2\", \"a\\nb\\nc\\nd2\\n\"),\n        ];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"a\\nb\\nc\\nd\\n\",\n                &candidates,\n                &claimed(&[\"src/taken.rs\"])\n            ),\n            MoveVerdict::Drifted(\"src/free.rs\".to_string())\n        );\n    }\n\n    #[test]\n    fn the_ambiguous_list_preserves_candidate_order() {\n        let candidates = vec![\n            candidate(\"z.rs\", \"hash-old\", \"same\"),\n            candidate(\"m.rs\", \"hash-old\", \"same\"),\n            candidate(\"a.rs\", \"hash-old\", \"same\"),\n        ];\n        let MoveVerdict::Ambiguous(message) = move_verdict(\n            \"src/old.rs\",\n            \"rust\",\n            \"hash-old\",\n            \"same\",\n            &candidates,\n            &BTreeSet::new(),\n        ) else {\n            panic!(\"expected an ambiguous verdict\");\n        };\n        assert!(message.contains(\"3 untracked files have identical content (z.rs, m.rs, a.rs)\"));\n    }\n\n    #[test]\n    fn an_empty_baseline_is_similar_only_to_empty_content() {\n        let candidates = vec![candidate(\"src/empty.rs\", \"h\", \"\")];\n        assert_eq!(\n            move_verdict(\n                \"src/old.rs\",\n                \"rust\",\n                \"hash-old\",\n                \"\",\n                &candidates,\n                &BTreeSet::new()\n            ),\n            MoveVerdict::Drifted(\"src/empty.rs\".to_string())\n        );\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "healing_core",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              25,
+              30
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              44,
+              45
+            ],
+            "note": "uses text_diff::to_lines for the line split"
+          },
+          {
+            "promptLines": [
+              32,
+              35
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              15,
+              18
+            ],
+            "note": "lcs_len signature; empty slice yields 0"
+          },
+          {
+            "promptLines": [
+              36,
+              37
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              22,
+              26
+            ],
+            "note": "swap so rows track the shorter dimension; two rolling rows"
+          },
+          {
+            "promptLines": [
+              34,
+              38
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              27,
+              38
+            ],
+            "note": "LCS DP by line value, returns length only"
+          },
+          {
+            "promptLines": [
+              38,
+              40
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              161,
+              183
+            ],
+            "note": "tests for identical, skipped-line, empty, and disjoint LCS cases"
+          },
+          {
+            "promptLines": [
+              44,
+              46
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              43,
+              45
+            ],
+            "note": "private line-similarity helper splitting both texts into lines"
+          },
+          {
+            "promptLines": [
+              46,
+              47
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              46,
+              46
+            ],
+            "note": "denom is the larger line count"
+          },
+          {
+            "promptLines": [
+              47,
+              48
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              47,
+              49
+            ],
+            "note": "both empty means similar"
+          },
+          {
+            "promptLines": [
+              49,
+              50
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              50,
+              50
+            ],
+            "note": "integer 50% threshold check"
+          },
+          {
+            "promptLines": [
+              44,
+              50
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              190,
+              206
+            ],
+            "note": "similarity threshold and CR-normalization tests"
+          },
+          {
+            "promptLines": [
+              54,
+              60
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              53,
+              58
+            ],
+            "note": "MoveCandidate struct with path, hash, content"
+          },
+          {
+            "promptLines": [
+              63,
+              70
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              61,
+              73
+            ],
+            "note": "MoveVerdict enum with four outcomes"
+          },
+          {
+            "promptLines": [
+              72,
+              77
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              63,
+              72
+            ],
+            "note": "doc comments describing each verdict's meaning"
+          },
+          {
+            "promptLines": [
+              79,
+              86
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              77,
+              84
+            ],
+            "note": "move_verdict signature with old_path, target, old_hash, baseline, candidates, claimed"
+          },
+          {
+            "promptLines": [
+              85,
+              86
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              85,
+              89
+            ],
+            "note": "filters out claimed candidate paths, preserving order"
+          },
+          {
+            "promptLines": [
+              89,
+              90
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              91,
+              93
+            ],
+            "note": "exact pass collects hash-equal unclaimed candidates in order"
+          },
+          {
+            "promptLines": [
+              92,
+              94
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              98,
+              105
+            ],
+            "note": "more than one exact match yields Ambiguous with identical-content phrasing"
+          },
+          {
+            "promptLines": [
+              94,
+              97
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              130,
+              138
+            ],
+            "note": "builds message with count and comma-space joined paths in order"
+          },
+          {
+            "promptLines": [
+              98,
+              98
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              96,
+              96
+            ],
+            "note": "single exact match returns Clean(path)"
+          },
+          {
+            "promptLines": [
+              99,
+              99
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              97,
+              97
+            ],
+            "note": "zero exact matches falls through to the similar pass"
+          },
+          {
+            "promptLines": [
+              101,
+              103
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              108,
+              110
+            ],
+            "note": "similar pass collects unclaimed candidates line-similar to baseline"
+          },
+          {
+            "promptLines": [
+              105,
+              107
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              115,
+              120
+            ],
+            "note": "multiple similar matches yield Ambiguous with similar-candidates phrasing"
+          },
+          {
+            "promptLines": [
+              111,
+              112
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              113,
+              113
+            ],
+            "note": "single similar match returns Drifted(path)"
+          },
+          {
+            "promptLines": [
+              113,
+              113
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              114,
+              114
+            ],
+            "note": "no similar match returns NoMatch"
+          },
+          {
+            "promptLines": [
+              115,
+              117
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              124,
+              129
+            ],
+            "note": "shared message builder parameterized only by the differing phrase"
+          },
+          {
+            "promptLines": [
+              117,
+              118
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              227,
+              244
+            ],
+            "note": "test that an exact match wins over a similar candidate"
+          },
+          {
+            "promptLines": [
+              92,
+              97
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              246,
+              266
+            ],
+            "note": "test pinning the identical-content ambiguous message bytes"
+          },
+          {
+            "promptLines": [
+              105,
+              110
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              287,
+              307
+            ],
+            "note": "test pinning the similar-candidates ambiguous message bytes"
+          },
+          {
+            "promptLines": [
+              86,
+              87
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              333,
+              369
+            ],
+            "note": "tests that claimed paths are skipped in both passes"
+          },
+          {
+            "promptLines": [
+              87,
+              87
+            ],
+            "file": "healing_core/src/lib.rs",
+            "lines": [
+              371,
+              389
+            ],
+            "note": "test that the ambiguous list preserves candidate order"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            119
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — existing healing_core already matches every clause of prompt.",
+          "reasoning": "Agent reported prompt diff empty and verified existing source satisfies spec — lcs_len rolling two-row LCS (lib.rs:15), private is_similar integer 50% threshold over text_diff::to_lines (lib.rs:43), MoveCandidate/MoveVerdict shapes, and exact-then-similar move_verdict with claimed filtering and byte-exact ambiguous messages (lib.rs:77). cargo test green (19 in healing_core, 0 failures workspace-wide). Nothing to emit."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            115,
+            117
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"both are byte-load-bearing\" but only identical-content form said to be pinned by conformance suite.",
+          "reasoning": "Line 116-117 claims both messages are byte-load-bearing, then says only the identical-content form is pinned by the conformance suite. Unclear whether the similar-candidates string is actually verified anywhere, or whether it is free to drift. Implementation kept both byte-exact as written, but the asymmetry reads like a leftover note rather than a requirement.",
+          "suggestion": "Both messages are byte-exact requirements. (Note: the conformance suite currently pins only the identical-content form; the similar-candidates form is pinned by this module's own tests.)"
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            92,
+            97
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Ambiguous message says \"the duplicate\" (singular) though count may exceed 2.",
+          "reasoning": "Both ambiguity messages end \"Rename or remove the duplicate so the move is unambiguous.\" With {count} of 3+ there is more than one duplicate, so the singular phrasing is wrong-sounding. Kept verbatim since the text is declared byte-load-bearing, but flagging in case the wording was unintended.",
+          "suggestion": "End both messages with \"Rename or remove the duplicates so the move is unambiguous.\" — or state explicitly that the singular form is intentional and pinned."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            36,
+            38
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Rolling two-row table demanded, then declared unobservable — untestable constraint.",
+          "reasoning": "The prompt mandates a specific internal representation (rolling two-row, memory proportional to the shorter dimension) while stating only the returned length is observable. That makes the memory constraint unverifiable by tests, and \"proportional to the shorter dimension\" additionally requires orienting the rows to the shorter slice, which the prose does not say outright. Existing code uses a two-row table; no orientation swap was added or checked.",
+          "suggestion": "Compute with a rolling two-row table (rows sized to the shorter slice) so memory is O(min(a.len(), b.len())). Only the returned length is observable; the table shape is an implementation guideline, not a tested property."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            62,
+            63
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`content` described as \"current bytes\" but typed `String` (UTF-8 only).",
+          "reasoning": "The field is a `String`, which cannot hold arbitrary bytes. If the shell may encounter non-UTF-8 untracked files, the type forces lossy conversion or a panic upstream. Assumed candidate contents are always valid UTF-8, matching the existing struct.",
+          "suggestion": "`content` is the candidate's current text (valid UTF-8; the shell is responsible for skipping or lossily converting binary files)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            20,
+            21
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Verification ran but produced no diff; `cargo test` used as the only completion gate.",
+          "reasoning": "Agent ran `cargo test` from workspace root as instructed — 19 tests pass in healing_core, 124 test-result groups ok workspace-wide, 0 failures. Recording that the gate was exercised even though no code was written."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_core.mapl",
+        "entry": {
+          "promptLines": [
+            86,
+            87
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "\"preserve the candidate order throughout\" taken to mean input slice order, not sorted.",
+          "reasoning": "The prompt says candidates are \"ordered\" and order must be preserved in the `{list}` join, but never defines the ordering (the shell may hand over a filesystem-walk order, which is platform-dependent). Assumed the slice's given order is authoritative and no sorting is applied inside this module.",
+          "suggestion": "…against the `candidates` pool in the exact slice order given (this module never re-sorts; the shell is responsible for supplying a deterministic order)."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "healing_core",
+        "target": "rust",
+        "files": [
+          {
+            "path": "healing_core/Cargo.toml",
+            "hash": "fff62cec01614e1171eb4ce33ffa10df5c768ffd55e2e60ed705f0a125e65a46"
+          },
+          {
+            "path": "healing_core/src/lib.rs",
+            "hash": "96adfd69a06492f0c67c91f1952a41d0d1c5b67e9fedc9a426ce42007ae526c3"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -9,7 +9,7 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as SelfhostRouteImport } from './routes/selfhost'
+import { Route as SourceRouteImport } from './routes/source'
 import { Route as ReplayHarnessRouteImport } from './routes/replay-harness'
 import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
 import { Route as LlmsFullDottxtRouteImport } from './routes/llms-full[.]txt'
@@ -20,9 +20,9 @@ import { Route as DocsChar123Char125DotmdRouteImport } from './routes/docs/{$}[.
 import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as ApiSearchRouteImport } from './routes/api/search'
 
-const SelfhostRoute = SelfhostRouteImport.update({
-  id: '/selfhost',
-  path: '/selfhost',
+const SourceRoute = SourceRouteImport.update({
+  id: '/source',
+  path: '/source',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ReplayHarnessRoute = ReplayHarnessRouteImport.update({
@@ -76,7 +76,7 @@ export interface FileRoutesByFullPath {
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/replay-harness': typeof ReplayHarnessRoute
-  '/selfhost': typeof SelfhostRoute
+  '/source': typeof SourceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -88,7 +88,7 @@ export interface FileRoutesByTo {
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/replay-harness': typeof ReplayHarnessRoute
-  '/selfhost': typeof SelfhostRoute
+  '/source': typeof SourceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -101,7 +101,7 @@ export interface FileRoutesById {
   '/llms-full.txt': typeof LlmsFullDottxtRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/replay-harness': typeof ReplayHarnessRoute
-  '/selfhost': typeof SelfhostRoute
+  '/source': typeof SourceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -115,7 +115,7 @@ export interface FileRouteTypes {
     | '/llms-full.txt'
     | '/llms.txt'
     | '/replay-harness'
-    | '/selfhost'
+    | '/source'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -127,7 +127,7 @@ export interface FileRouteTypes {
     | '/llms-full.txt'
     | '/llms.txt'
     | '/replay-harness'
-    | '/selfhost'
+    | '/source'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -139,7 +139,7 @@ export interface FileRouteTypes {
     | '/llms-full.txt'
     | '/llms.txt'
     | '/replay-harness'
-    | '/selfhost'
+    | '/source'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -152,7 +152,7 @@ export interface RootRouteChildren {
   LlmsFullDottxtRoute: typeof LlmsFullDottxtRoute
   LlmsDottxtRoute: typeof LlmsDottxtRoute
   ReplayHarnessRoute: typeof ReplayHarnessRoute
-  SelfhostRoute: typeof SelfhostRoute
+  SourceRoute: typeof SourceRoute
   ApiSearchRoute: typeof ApiSearchRoute
   DocsSplatRoute: typeof DocsSplatRoute
   DocsChar123Char125DotmdRoute: typeof DocsChar123Char125DotmdRoute
@@ -162,11 +162,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/selfhost': {
-      id: '/selfhost'
-      path: '/selfhost'
-      fullPath: '/selfhost'
-      preLoaderRoute: typeof SelfhostRouteImport
+    '/source': {
+      id: '/source'
+      path: '/source'
+      fullPath: '/source'
+      preLoaderRoute: typeof SourceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/replay-harness': {
@@ -240,7 +240,7 @@ const rootRouteChildren: RootRouteChildren = {
   LlmsFullDottxtRoute: LlmsFullDottxtRoute,
   LlmsDottxtRoute: LlmsDottxtRoute,
   ReplayHarnessRoute: ReplayHarnessRoute,
-  SelfhostRoute: SelfhostRoute,
+  SourceRoute: SourceRoute,
   ApiSearchRoute: ApiSearchRoute,
   DocsSplatRoute: DocsSplatRoute,
   DocsChar123Char125DotmdRoute: DocsChar123Char125DotmdRoute,

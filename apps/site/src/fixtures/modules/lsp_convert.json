@@ -1,0 +1,1073 @@
+{
+  "module": "lsp_convert",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "lsp_convert.napl",
+    "path": "lsp/lsp_convert.napl",
+    "content": "---\nmodule: lsp_convert\ndeps: [scanner]\ntargets: [rust]\ntests:\n  - name: utf16_len counts one unit per ASCII character\n    given: { s: \"hello\" }\n    expect: { len: 5 }\n  - name: utf16_len of the empty string is zero\n    given: { s: \"\" }\n    expect: { len: 0 }\n  - name: utf16_len counts a BMP character as one unit\n    given: { s: \"café\" }\n    expect: { len: 4 }\n  - name: utf16_len counts an astral character as two units\n    given: { s: \"a\\U0001F9D1b\" }\n    expect: { len: 4 }\n  - name: split_lines splits on the newline\n    given: { text: \"a\\nb\\nc\" }\n    expect: { lines: [\"a\", \"b\", \"c\"] }\n  - name: split_lines strips a trailing carriage return per line\n    given: { text: \"a\\r\\nb\" }\n    expect: { lines: [\"a\", \"b\"] }\n  - name: split_lines strips a carriage return on the final line\n    given: { text: \"a\\r\" }\n    expect: { lines: [\"a\"] }\n  - name: split_lines of the empty string yields one empty line\n    given: { text: \"\" }\n    expect: { lines: [\"\"] }\n  - name: split_lines keeps a trailing empty line after a final newline\n    given: { text: \"a\\n\" }\n    expect: { lines: [\"a\", \"\"] }\n  - name: position builds an lsp position from line and character\n    given: { line: 3, character: 5 }\n    expect: { position: [3, 5] }\n  - name: range builds an lsp range from its four bounds\n    given: { bounds: [1, 2, 3, 4] }\n    expect: { range: [1, 2, 3, 4] }\n  - name: uri_for_path encodes an absolute path as a file uri\n    given: { path: \"/tmp/foo.napl\" }\n    expect: { uri: \"file:///tmp/foo.napl\" }\n  - name: uri_for_path rejects a relative path\n    given: { path: \"relative/foo.napl\" }\n    expect: { uri: null }\n---\n# Position, range, and URI conversions for the language server\n\nThis module is the **pure** conversion core between NAPL's internal position model\nand the Language Server Protocol's own types, plus two small text helpers. It is\npure: no filesystem access, no process spawning, no global state. NAPL positions\nare already zero-based and measured in UTF-16 code units, which is exactly what the\nprotocol expects, so every conversion here is a direct structural mapping with no\narithmetic on the coordinates.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_convert/`: `lsp_convert/Cargo.toml` (package name\n`lsp_convert`) and `lsp_convert/src/lib.rs`. Touch nothing outside `lsp_convert/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with its\n`proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Position`, `Range`, and `Uri` types this module\nproduces. Add no other external dependency. The internal position types come from\nthe declared `scanner` sibling dependency; use its public API and do not reimplement\nits types.\n\n## The two text helpers\n\n### `utf16_len(s: &str) -> usize`\n\nThe number of UTF-16 code units in `s`, matching a JavaScript `string.length`. A\ncharacter in the Basic Multilingual Plane counts as one unit; a character outside it\n(an astral character, encoded as a surrogate pair) counts as two. `\"hello\"` is `5`,\nthe empty string is `0`, `\"café\"` is `4`, and `\"a\\u{1F9D1}b\"` is `4` (the middle\nastral character contributes two units).\n\n### `split_lines(text: &str) -> Vec<&str>`\n\nSplit the document text into lines on the newline character, and drop a single\ntrailing carriage return from each resulting segment so that Windows line endings\ncollapse cleanly. The returned slices borrow from `text`. Splitting is on `\\n` only,\nso a document with `N` newlines yields `N + 1` segments: the empty string yields one\nempty line, a string ending in a newline keeps a trailing empty final line, and a\nlone `\"a\\r\"` yields a single `\"a\"`.\n\n## The position conversions\n\nThe protocol `Position` carries a zero-based `line` and a zero-based UTF-16\n`character`, both 32-bit unsigned integers. The functions here accept `usize`\ncoordinates and produce the protocol type.\n\n### `position(line: usize, character: usize) -> Position`\n\nBuild a protocol `Position` from a zero-based line and a zero-based UTF-16 character,\nconverting each coordinate to the 32-bit field.\n\n### `range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range`\n\nBuild a protocol `Range` whose `start` is `position(start_line, start_char)` and\nwhose `end` is `position(end_line, end_char)`.\n\n### `scan_position(p: ScanPosition) -> Position`\n\nConvert a scanner position (the `scanner` crate's `Position`, whose `line` and\n`character` are `usize`) into a protocol `Position` by mapping its two coordinates\nthrough `position`.\n\n### `scan_span(span: ScanSpan) -> Range`\n\nConvert a scanner span (the `scanner` crate's `Span`, a `start` and an `end` scanner\nposition) into a protocol `Range` whose `start` is `scan_position(span.start)` and\nwhose `end` is `scan_position(span.end)`.\n\n## The path conversion\n\n### `uri_for_path(path: &Path) -> Option<Uri>`\n\nThe `file://` URI for a filesystem path, or `None` when the path cannot be encoded as\none. Absolute paths encode: `/tmp/foo.napl` becomes the URI whose string form is\nexactly `file:///tmp/foo.napl`. A relative path such as `relative/foo.napl` cannot be\nencoded and yields `None`. Obtain this from the protocol `Uri` type's construction\nfrom a filesystem path; do not build the URI string by hand.\n\n## Public surface and comments\n\nEvery function above is public. Where the workspace convention earns a note, it is a\n`///` doc-comment on a public item only. The generated Rust carries zero ordinary\ncode comments: no `//` line comments and no `/* */` block comments anywhere, in\nruntime code or tests. The code must be self-explanatory; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n"
+  },
+  "promptAtGen": "# Position, range, and URI conversions for the language server\n\nThis module is the **pure** conversion core between NAPL's internal position model\nand the Language Server Protocol's own types, plus two small text helpers. It is\npure: no filesystem access, no process spawning, no global state. NAPL positions\nare already zero-based and measured in UTF-16 code units, which is exactly what the\nprotocol expects, so every conversion here is a direct structural mapping with no\narithmetic on the coordinates.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_convert/`: `lsp_convert/Cargo.toml` (package name\n`lsp_convert`) and `lsp_convert/src/lib.rs`. Touch nothing outside `lsp_convert/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with its\n`proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Position`, `Range`, and `Uri` types this module\nproduces. Add no other external dependency. The internal position types come from\nthe declared `scanner` sibling dependency; use its public API and do not reimplement\nits types.\n\n## The two text helpers\n\n### `utf16_len(s: &str) -> usize`\n\nThe number of UTF-16 code units in `s`, matching a JavaScript `string.length`. A\ncharacter in the Basic Multilingual Plane counts as one unit; a character outside it\n(an astral character, encoded as a surrogate pair) counts as two. `\"hello\"` is `5`,\nthe empty string is `0`, `\"café\"` is `4`, and `\"a\\u{1F9D1}b\"` is `4` (the middle\nastral character contributes two units).\n\n### `split_lines(text: &str) -> Vec<&str>`\n\nSplit the document text into lines on the newline character, and drop a single\ntrailing carriage return from each resulting segment so that Windows line endings\ncollapse cleanly. The returned slices borrow from `text`. Splitting is on `\\n` only,\nso a document with `N` newlines yields `N + 1` segments: the empty string yields one\nempty line, a string ending in a newline keeps a trailing empty final line, and a\nlone `\"a\\r\"` yields a single `\"a\"`.\n\n## The position conversions\n\nThe protocol `Position` carries a zero-based `line` and a zero-based UTF-16\n`character`, both 32-bit unsigned integers. The functions here accept `usize`\ncoordinates and produce the protocol type.\n\n### `position(line: usize, character: usize) -> Position`\n\nBuild a protocol `Position` from a zero-based line and a zero-based UTF-16 character,\nconverting each coordinate to the 32-bit field.\n\n### `range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range`\n\nBuild a protocol `Range` whose `start` is `position(start_line, start_char)` and\nwhose `end` is `position(end_line, end_char)`.\n\n### `scan_position(p: ScanPosition) -> Position`\n\nConvert a scanner position (the `scanner` crate's `Position`, whose `line` and\n`character` are `usize`) into a protocol `Position` by mapping its two coordinates\nthrough `position`.\n\n### `scan_span(span: ScanSpan) -> Range`\n\nConvert a scanner span (the `scanner` crate's `Span`, a `start` and an `end` scanner\nposition) into a protocol `Range` whose `start` is `scan_position(span.start)` and\nwhose `end` is `scan_position(span.end)`.\n\n## The path conversion\n\n### `uri_for_path(path: &Path) -> Option<Uri>`\n\nThe `file://` URI for a filesystem path, or `None` when the path cannot be encoded as\none. Absolute paths encode: `/tmp/foo.napl` becomes the URI whose string form is\nexactly `file:///tmp/foo.napl`. A relative path such as `relative/foo.napl` cannot be\nencoded and yields `None`. Obtain this from the protocol `Uri` type's construction\nfrom a filesystem path; do not build the URI string by hand.\n\n## Public surface and comments\n\nEvery function above is public. Where the workspace convention earns a note, it is a\n`///` doc-comment on a public item only. The generated Rust carries zero ordinary\ncode comments: no `//` line comments and no `/* */` block comments anywhere, in\nruntime code or tests. The code must be self-explanatory; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n",
+  "summary": "Position, range, and URI conversions for the language server",
+  "files": [
+    {
+      "path": "lsp_convert/Cargo.toml",
+      "journalPath": ".napl/src/rust/lsp_convert/Cargo.toml",
+      "content": "[package]\nname = \"lsp_convert\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nscanner = { path = \"../scanner\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n",
+      "language": "toml"
+    },
+    {
+      "path": "lsp_convert/src/lib.rs",
+      "journalPath": ".napl/src/rust/lsp_convert/src/lib.rs",
+      "content": "use std::path::Path;\n\nuse scanner::{Position as ScanPosition, Span as ScanSpan};\nuse tower_lsp_server::ls_types::{Position, Range, Uri};\n\n/// The number of UTF-16 code units in `s`, matching a JavaScript `string.length`.\npub fn utf16_len(s: &str) -> usize {\n    s.chars().map(char::len_utf16).sum()\n}\n\n/// Document text split on `\\n`, with a single trailing `\\r` dropped from each segment.\npub fn split_lines(text: &str) -> Vec<&str> {\n    text.split('\\n')\n        .map(|line| line.strip_suffix('\\r').unwrap_or(line))\n        .collect()\n}\n\n/// A protocol position from a zero-based line and zero-based UTF-16 character.\npub fn position(line: usize, character: usize) -> Position {\n    Position {\n        line: line as u32,\n        character: character as u32,\n    }\n}\n\n/// A protocol range from zero-based start and end coordinates.\npub fn range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range {\n    Range {\n        start: position(start_line, start_char),\n        end: position(end_line, end_char),\n    }\n}\n\n/// The protocol position for a scanner position.\npub fn scan_position(p: ScanPosition) -> Position {\n    position(p.line, p.character)\n}\n\n/// The protocol range for a scanner span.\npub fn scan_span(span: ScanSpan) -> Range {\n    Range {\n        start: scan_position(span.start),\n        end: scan_position(span.end),\n    }\n}\n\n/// The `file://` URI for a filesystem path, or `None` when the path cannot be encoded as one.\npub fn uri_for_path(path: &Path) -> Option<Uri> {\n    Uri::from_file_path(path)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn utf16_len_counts_bmp_characters_as_one_unit() {\n        assert_eq!(utf16_len(\"hello\"), 5);\n        assert_eq!(utf16_len(\"\"), 0);\n        assert_eq!(utf16_len(\"café\"), 4);\n    }\n\n    #[test]\n    fn utf16_len_counts_astral_characters_as_two_units() {\n        assert_eq!(utf16_len(\"a\\u{1F9D1}b\"), 4);\n        assert_eq!(utf16_len(\"\\u{1F9D1}\"), 2);\n    }\n\n    #[test]\n    fn split_lines_yields_one_more_segment_than_newlines() {\n        assert_eq!(split_lines(\"\"), vec![\"\"]);\n        assert_eq!(split_lines(\"a\\nb\"), vec![\"a\", \"b\"]);\n        assert_eq!(split_lines(\"a\\n\"), vec![\"a\", \"\"]);\n        assert_eq!(split_lines(\"\\n\\n\"), vec![\"\", \"\", \"\"]);\n    }\n\n    #[test]\n    fn split_lines_drops_a_single_trailing_carriage_return() {\n        assert_eq!(split_lines(\"a\\r\"), vec![\"a\"]);\n        assert_eq!(split_lines(\"a\\r\\nb\\r\\n\"), vec![\"a\", \"b\", \"\"]);\n        assert_eq!(split_lines(\"a\\r\\r\\nb\"), vec![\"a\\r\", \"b\"]);\n    }\n\n    #[test]\n    fn position_maps_coordinates_to_the_protocol_type() {\n        let p = position(3, 7);\n        assert_eq!(p.line, 3);\n        assert_eq!(p.character, 7);\n    }\n\n    #[test]\n    fn range_builds_start_and_end_positions() {\n        let r = range(1, 2, 3, 4);\n        assert_eq!(r.start, position(1, 2));\n        assert_eq!(r.end, position(3, 4));\n    }\n\n    #[test]\n    fn scan_position_maps_the_scanner_position() {\n        let p = scan_position(ScanPosition {\n            line: 5,\n            character: 11,\n        });\n        assert_eq!(p, position(5, 11));\n    }\n\n    #[test]\n    fn scan_span_maps_both_ends_of_the_scanner_span() {\n        let span = ScanSpan {\n            start: ScanPosition {\n                line: 2,\n                character: 0,\n            },\n            end: ScanPosition {\n                line: 2,\n                character: 9,\n            },\n        };\n        assert_eq!(scan_span(span), range(2, 0, 2, 9));\n    }\n\n    #[test]\n    fn uri_for_path_encodes_an_absolute_path() {\n        let uri = uri_for_path(Path::new(\"/tmp/foo.napl\")).expect(\"absolute path encodes\");\n        assert_eq!(uri.as_str(), \"file:///tmp/foo.napl\");\n    }\n\n    #[test]\n    fn uri_for_path_rejects_a_relative_path() {\n        assert!(uri_for_path(Path::new(\"relative/foo.napl\")).is_none());\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        18,
+        21
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        4,
+        4
+      ],
+      "note": "imports Position, Range, Uri from tower-lsp-server ls_types"
+    },
+    {
+      "promptLines": [
+        21,
+        23
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        3,
+        3
+      ],
+      "note": "imports scanner Position/Span under local aliases"
+    },
+    {
+      "promptLines": [
+        74,
+        74
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        1,
+        1
+      ],
+      "note": "std::path::Path import for path conversion"
+    },
+    {
+      "promptLines": [
+        27,
+        33
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        7,
+        9
+      ],
+      "note": "utf16_len sums per-char UTF-16 unit lengths"
+    },
+    {
+      "promptLines": [
+        29,
+        31
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        6,
+        6
+      ],
+      "note": "doc-comment for utf16_len"
+    },
+    {
+      "promptLines": [
+        31,
+        32
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        57,
+        61
+      ],
+      "note": "tests BMP counts for hello, empty string, cafe"
+    },
+    {
+      "promptLines": [
+        32,
+        33
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        63,
+        67
+      ],
+      "note": "tests astral char counts as two units"
+    },
+    {
+      "promptLines": [
+        35,
+        39
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        12,
+        16
+      ],
+      "note": "split_lines splits on newline and strips one trailing CR"
+    },
+    {
+      "promptLines": [
+        37,
+        39
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        11,
+        11
+      ],
+      "note": "doc-comment for split_lines"
+    },
+    {
+      "promptLines": [
+        37,
+        39
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "drops single trailing carriage return per segment"
+    },
+    {
+      "promptLines": [
+        39,
+        39
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        15,
+        15
+      ],
+      "note": "collects borrowed slices into a vector"
+    },
+    {
+      "promptLines": [
+        39,
+        41
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        69,
+        75
+      ],
+      "note": "tests N newlines yield N+1 segments"
+    },
+    {
+      "promptLines": [
+        42,
+        42
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        77,
+        82
+      ],
+      "note": "tests lone CR case and single-CR-only stripping"
+    },
+    {
+      "promptLines": [
+        46,
+        48
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        20,
+        23
+      ],
+      "note": "usize coordinates cast into u32 protocol fields"
+    },
+    {
+      "promptLines": [
+        50,
+        53
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        19,
+        24
+      ],
+      "note": "position builds protocol Position"
+    },
+    {
+      "promptLines": [
+        52,
+        53
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "doc-comment for position"
+    },
+    {
+      "promptLines": [
+        52,
+        53
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        84,
+        89
+      ],
+      "note": "tests position maps line and character"
+    },
+    {
+      "promptLines": [
+        55,
+        58
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        27,
+        32
+      ],
+      "note": "range builds start and end via position"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        26,
+        26
+      ],
+      "note": "doc-comment for range"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        91,
+        96
+      ],
+      "note": "tests range start and end equal position results"
+    },
+    {
+      "promptLines": [
+        60,
+        64
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        35,
+        37
+      ],
+      "note": "scan_position maps scanner coords through position"
+    },
+    {
+      "promptLines": [
+        62,
+        64
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        34,
+        34
+      ],
+      "note": "doc-comment for scan_position"
+    },
+    {
+      "promptLines": [
+        62,
+        64
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        98,
+        105
+      ],
+      "note": "tests scan_position on usize scanner position"
+    },
+    {
+      "promptLines": [
+        66,
+        70
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        40,
+        45
+      ],
+      "note": "scan_span maps span start and end via scan_position"
+    },
+    {
+      "promptLines": [
+        68,
+        70
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        39,
+        39
+      ],
+      "note": "doc-comment for scan_span"
+    },
+    {
+      "promptLines": [
+        68,
+        70
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        107,
+        120
+      ],
+      "note": "tests scan_span equals equivalent range"
+    },
+    {
+      "promptLines": [
+        74,
+        80
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        48,
+        50
+      ],
+      "note": "uri_for_path delegates to Uri::from_file_path"
+    },
+    {
+      "promptLines": [
+        76,
+        77
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        47,
+        47
+      ],
+      "note": "doc-comment for uri_for_path"
+    },
+    {
+      "promptLines": [
+        77,
+        78
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        122,
+        126
+      ],
+      "note": "tests absolute path encodes to file URI string"
+    },
+    {
+      "promptLines": [
+        78,
+        79
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        128,
+        131
+      ],
+      "note": "tests relative path yields None"
+    },
+    {
+      "promptLines": [
+        83,
+        83
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        7,
+        50
+      ],
+      "note": "all conversion functions declared public"
+    },
+    {
+      "promptLines": [
+        84,
+        88
+      ],
+      "file": "lsp_convert/src/lib.rs",
+      "lines": [
+        1,
+        132
+      ],
+      "note": "only doc-comments on public items, no ordinary comments"
+    }
+  ],
+  "attributionYaml": "module: lsp_convert\ntarget: rust\nentries:\n  - promptLines:\n      - 18\n      - 21\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 4\n      - 4\n    note: imports Position, Range, Uri from tower-lsp-server ls_types\n  - promptLines:\n      - 21\n      - 23\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 3\n      - 3\n    note: imports scanner Position/Span under local aliases\n  - promptLines:\n      - 74\n      - 74\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 1\n      - 1\n    note: std::path::Path import for path conversion\n  - promptLines:\n      - 27\n      - 33\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 7\n      - 9\n    note: utf16_len sums per-char UTF-16 unit lengths\n  - promptLines:\n      - 29\n      - 31\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: doc-comment for utf16_len\n  - promptLines:\n      - 31\n      - 32\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 57\n      - 61\n    note: tests BMP counts for hello, empty string, cafe\n  - promptLines:\n      - 32\n      - 33\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 63\n      - 67\n    note: tests astral char counts as two units\n  - promptLines:\n      - 35\n      - 39\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 12\n      - 16\n    note: split_lines splits on newline and strips one trailing CR\n  - promptLines:\n      - 37\n      - 39\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: doc-comment for split_lines\n  - promptLines:\n      - 37\n      - 39\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: drops single trailing carriage return per segment\n  - promptLines:\n      - 39\n      - 39\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: collects borrowed slices into a vector\n  - promptLines:\n      - 39\n      - 41\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 69\n      - 75\n    note: tests N newlines yield N+1 segments\n  - promptLines:\n      - 42\n      - 42\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 77\n      - 82\n    note: tests lone CR case and single-CR-only stripping\n  - promptLines:\n      - 46\n      - 48\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 20\n      - 23\n    note: usize coordinates cast into u32 protocol fields\n  - promptLines:\n      - 50\n      - 53\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 19\n      - 24\n    note: position builds protocol Position\n  - promptLines:\n      - 52\n      - 53\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: doc-comment for position\n  - promptLines:\n      - 52\n      - 53\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 84\n      - 89\n    note: tests position maps line and character\n  - promptLines:\n      - 55\n      - 58\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 27\n      - 32\n    note: range builds start and end via position\n  - promptLines:\n      - 57\n      - 58\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 26\n      - 26\n    note: doc-comment for range\n  - promptLines:\n      - 57\n      - 58\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 91\n      - 96\n    note: tests range start and end equal position results\n  - promptLines:\n      - 60\n      - 64\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 35\n      - 37\n    note: scan_position maps scanner coords through position\n  - promptLines:\n      - 62\n      - 64\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 34\n      - 34\n    note: doc-comment for scan_position\n  - promptLines:\n      - 62\n      - 64\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 98\n      - 105\n    note: tests scan_position on usize scanner position\n  - promptLines:\n      - 66\n      - 70\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 40\n      - 45\n    note: scan_span maps span start and end via scan_position\n  - promptLines:\n      - 68\n      - 70\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 39\n      - 39\n    note: doc-comment for scan_span\n  - promptLines:\n      - 68\n      - 70\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 107\n      - 120\n    note: tests scan_span equals equivalent range\n  - promptLines:\n      - 74\n      - 80\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 48\n      - 50\n    note: uri_for_path delegates to Uri::from_file_path\n  - promptLines:\n      - 76\n      - 77\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 47\n      - 47\n    note: doc-comment for uri_for_path\n  - promptLines:\n      - 77\n      - 78\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 122\n      - 126\n    note: tests absolute path encodes to file URI string\n  - promptLines:\n      - 78\n      - 79\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 128\n      - 131\n    note: tests relative path yields None\n  - promptLines:\n      - 83\n      - 83\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 7\n      - 50\n    note: all conversion functions declared public\n  - promptLines:\n      - 84\n      - 88\n    file: lsp_convert/src/lib.rs\n    lines:\n      - 1\n      - 132\n    note: only doc-comments on public items, no ordinary comments\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        89
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — existing lsp_convert crate already satisfies every requirement.",
+      "reasoning": "Agent reported the prompt diff was empty and `lsp_convert/src/lib.rs` already contains all seven public functions (`utf16_len`, `split_lines`, `position`, `range`, `scan_position`, `scan_span`, `uri_for_path`), doc-comments only with zero `//` or `/* */` comments, and dependencies limited to `scanner` plus `tower-lsp-server 0.23` with the `proposed` feature. `cargo test -p lsp_convert` passed 10 tests and `cargo test --workspace` had no failures. Nothing to write."
+    },
+    {
+      "promptLines": [
+        18,
+        21
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Crate `tower-lsp-server` is said to expose protocol types under an `ls_types` module.",
+      "reasoning": "The conventional module name in the tower-lsp / tower-lsp-server family is `lsp_types`, not `ls_types`. `ls_types` reads like a typo. It also is not stated why the `proposed` feature is required, since none of `Position`, `Range`, or `Uri` are proposed-only types. No change was made, so the discrepancy was never forced to resolve against the compiler.",
+      "suggestion": "\"The protocol types come from `tower-lsp-server` (version `0.23`); its `lsp_types` module provides `Position`, `Range`, and `Uri`. The `proposed` feature is enabled because <reason>.\""
+    },
+    {
+      "promptLines": [
+        37,
+        42
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"drop a single trailing carriage return\" — unclear whether `\"a\\r\\r\"` keeps one `\\r`.",
+      "reasoning": "\"A single trailing carriage return\" implies exactly one `\\r` is stripped even when several are present, so `\"a\\r\\r\"` becomes `\"a\\r\"`. That is stated only by implication; the worked examples (`\"\"`, trailing-newline, `\"a\\r\"`) never cover the repeated-`\\r` case. Existing code was left as-is, so its behaviour on that input is unverified against the prompt.",
+      "suggestion": "Add an explicit example: \"`\\\"a\\\\r\\\\r\\\"` yields `\\\"a\\\\r\\\"` — at most one trailing `\\r` is removed per segment.\""
+    },
+    {
+      "promptLines": [
+        46,
+        53
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "No stated behavior when a `usize` coordinate exceeds `u32::MAX`.",
+      "reasoning": "`position` takes `usize` and writes into 32-bit protocol fields. On 64-bit targets an input above `u32::MAX` must either truncate, saturate, or panic. The prompt says only \"converting each coordinate to the 32-bit field\" and claims \"no arithmetic on the coordinates,\" which does not settle the overflow policy. Nothing was changed, so whatever the existing code does (likely `as u32` truncation) stands unreviewed.",
+      "suggestion": "\"…converting each coordinate to the 32-bit field; coordinates above `u32::MAX` are <truncated / saturated / a panic> — this is not expected in practice.\""
+    },
+    {
+      "promptLines": [
+        74,
+        80
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`Option<Uri>` return with no enumeration of failure cases beyond relative paths.",
+      "reasoning": "Only one `None` case is given (relative paths). Non-UTF-8 paths, paths with interior NUL, UNC/Windows paths, and empty paths are unspecified. The instruction to \"obtain this from the protocol `Uri` type's construction from a filesystem path\" defers the policy to the upstream crate, which is a reasonable reading but means the observable contract is whatever `tower-lsp-server` does.",
+      "suggestion": "\"…or `None` whenever the protocol `Uri` type's from-file-path constructor fails; the notable case is a relative path such as `relative/foo.napl`.\""
+    },
+    {
+      "promptLines": [
+        82,
+        88
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"Where the workspace convention earns a note\" is a subjective doc-comment trigger.",
+      "reasoning": "The prompt bans all `//` and `/* */` comments outright but gives only a vague condition for when a `///` doc-comment should exist. There is no rule for which of the seven public functions must carry one. Since no code was written, the existing distribution of doc-comments was accepted as satisfying this.",
+      "suggestion": "\"Every public function carries a `///` doc-comment. No `//` or `/* */` comments appear anywhere, in runtime code or tests.\""
+    },
+    {
+      "promptLines": [
+        12,
+        16
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Verification ran at workspace scope as instructed; no files outside `lsp_convert/` were touched.",
+      "reasoning": "The \"touch nothing outside `lsp_convert/`\" and \"leave the root manifest alone\" constraints were trivially satisfied by making no edits. The agent did run `cargo test --workspace` from the root as required and reported no failures."
+    }
+  ],
+  "maplContent": "module: lsp_convert\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 89\n    kind: no-op\n    message: No changes — existing lsp_convert crate already satisfies every requirement.\n    reasoning: Agent reported the prompt diff was empty and `lsp_convert/src/lib.rs` already contains all seven public functions (`utf16_len`, `split_lines`, `position`, `range`, `scan_position`, `scan_span`, `uri_for_path`), doc-comments only with zero `//` or `/* */` comments, and dependencies limited to `scanner` plus `tower-lsp-server 0.23` with the `proposed` feature. `cargo test -p lsp_convert` passed 10 tests and `cargo test --workspace` had no failures. Nothing to write.\n  - promptLines:\n      - 18\n      - 21\n    kind: ambiguity\n    message: Crate `tower-lsp-server` is said to expose protocol types under an `ls_types` module.\n    reasoning: The conventional module name in the tower-lsp / tower-lsp-server family is `lsp_types`, not `ls_types`. `ls_types` reads like a typo. It also is not stated why the `proposed` feature is required, since none of `Position`, `Range`, or `Uri` are proposed-only types. No change was made, so the discrepancy was never forced to resolve against the compiler.\n    suggestion: '\"The protocol types come from `tower-lsp-server` (version `0.23`); its `lsp_types` module provides `Position`, `Range`, and `Uri`. The `proposed` feature is enabled because <reason>.\"'\n  - promptLines:\n      - 37\n      - 42\n    kind: ambiguity\n    message: '\"drop a single trailing carriage return\" — unclear whether `\"a\\r\\r\"` keeps one `\\r`.'\n    reasoning: '\"A single trailing carriage return\" implies exactly one `\\r` is stripped even when several are present, so `\"a\\r\\r\"` becomes `\"a\\r\"`. That is stated only by implication; the worked examples (`\"\"`, trailing-newline, `\"a\\r\"`) never cover the repeated-`\\r` case. Existing code was left as-is, so its behaviour on that input is unverified against the prompt.'\n    suggestion: 'Add an explicit example: \"`\\\"a\\\\r\\\\r\\\"` yields `\\\"a\\\\r\\\"` — at most one trailing `\\r` is removed per segment.\"'\n  - promptLines:\n      - 46\n      - 53\n    kind: ambiguity\n    message: No stated behavior when a `usize` coordinate exceeds `u32::MAX`.\n    reasoning: '`position` takes `usize` and writes into 32-bit protocol fields. On 64-bit targets an input above `u32::MAX` must either truncate, saturate, or panic. The prompt says only \"converting each coordinate to the 32-bit field\" and claims \"no arithmetic on the coordinates,\" which does not settle the overflow policy. Nothing was changed, so whatever the existing code does (likely `as u32` truncation) stands unreviewed.'\n    suggestion: '\"…converting each coordinate to the 32-bit field; coordinates above `u32::MAX` are <truncated / saturated / a panic> — this is not expected in practice.\"'\n  - promptLines:\n      - 74\n      - 80\n    kind: ambiguity\n    message: \"`Option<Uri>` return with no enumeration of failure cases beyond relative paths.\"\n    reasoning: Only one `None` case is given (relative paths). Non-UTF-8 paths, paths with interior NUL, UNC/Windows paths, and empty paths are unspecified. The instruction to \"obtain this from the protocol `Uri` type's construction from a filesystem path\" defers the policy to the upstream crate, which is a reasonable reading but means the observable contract is whatever `tower-lsp-server` does.\n    suggestion: \"\\\"…or `None` whenever the protocol `Uri` type's from-file-path constructor fails; the notable case is a relative path such as `relative/foo.napl`.\\\"\"\n  - promptLines:\n      - 82\n      - 88\n    kind: ambiguity\n    message: '\"Where the workspace convention earns a note\" is a subjective doc-comment trigger.'\n    reasoning: The prompt bans all `//` and `/* */` comments outright but gives only a vague condition for when a `///` doc-comment should exist. There is no rule for which of the seven public functions must carry one. Since no code was written, the existing distribution of doc-comments was accepted as satisfying this.\n    suggestion: '\"Every public function carries a `///` doc-comment. No `//` or `/* */` comments appear anywhere, in runtime code or tests.\"'\n  - promptLines:\n      - 12\n      - 16\n    kind: note\n    message: Verification ran at workspace scope as instructed; no files outside `lsp_convert/` were touched.\n    reasoning: The \"touch nothing outside `lsp_convert/`\" and \"leave the root manifest alone\" constraints were trivially satisfied by making no edits. The agent did run `cargo test --workspace` from the root as required and reported no failures.\n",
+  "maplFile": "lsp_convert.mapl",
+  "journal": [
+    {
+      "gen": 134,
+      "timestamp": "2026-07-25T02:17:32.386Z",
+      "mode": "full",
+      "promptHash": "c1bc7bc4170b62f031f9fa123c834ddf3039635f72f25bac33752c65b3e73376",
+      "files": [
+        {
+          "path": "lsp_convert/Cargo.toml",
+          "journalPath": ".napl/src/rust/lsp_convert/Cargo.toml",
+          "patch": "@@ -0,0 +1,8 @@\n+[package]\n+name = \"lsp_convert\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+scanner = { path = \"../scanner\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }"
+        },
+        {
+          "path": "lsp_convert/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_convert/src/lib.rs",
+          "patch": "@@ -0,0 +1,132 @@\n+use std::path::Path;\n+\n+use scanner::{Position as ScanPosition, Span as ScanSpan};\n+use tower_lsp_server::ls_types::{Position, Range, Uri};\n+\n+/// The number of UTF-16 code units in `s`, matching a JavaScript `string.length`.\n+pub fn utf16_len(s: &str) -> usize {\n+    s.chars().map(char::len_utf16).sum()\n+}\n+\n+/// Document text split on `\\n`, with a single trailing `\\r` dropped from each segment.\n+pub fn split_lines(text: &str) -> Vec<&str> {\n+    text.split('\\n')\n+        .map(|line| line.strip_suffix('\\r').unwrap_or(line))\n+        .collect()\n+}\n+\n+/// A protocol position from a zero-based line and zero-based UTF-16 character.\n+pub fn position(line: usize, character: usize) -> Position {\n+    Position {\n+        line: line as u32,\n+        character: character as u32,\n+    }\n+}\n+\n+/// A protocol range from zero-based start and end coordinates.\n+pub fn range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range {\n+    Range {\n+        start: position(start_line, start_char),\n+        end: position(end_line, end_char),\n+    }\n+}\n+\n+/// The protocol position for a scanner position.\n+pub fn scan_position(p: ScanPosition) -> Position {\n+    position(p.line, p.character)\n+}\n+\n+/// The protocol range for a scanner span.\n+pub fn scan_span(span: ScanSpan) -> Range {\n+    Range {\n+        start: scan_position(span.start),\n+        end: scan_position(span.end),\n+    }\n+}\n+\n+/// The `file://` URI for a filesystem path, or `None` when the path cannot be encoded as one.\n+pub fn uri_for_path(path: &Path) -> Option<Uri> {\n+    Uri::from_file_path(path)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn utf16_len_counts_bmp_characters_as_one_unit() {\n+        assert_eq!(utf16_len(\"hello\"), 5);\n+        assert_eq!(utf16_len(\"\"), 0);\n+        assert_eq!(utf16_len(\"café\"), 4);\n+    }\n+\n+    #[test]\n+    fn utf16_len_counts_astral_characters_as_two_units() {\n+        assert_eq!(utf16_len(\"a\\u{1F9D1}b\"), 4);\n+        assert_eq!(utf16_len(\"\\u{1F9D1}\"), 2);\n+    }\n+\n+    #[test]\n+    fn split_lines_yields_one_more_segment_than_newlines() {\n+        assert_eq!(split_lines(\"\"), vec![\"\"]);\n+        assert_eq!(split_lines(\"a\\nb\"), vec![\"a\", \"b\"]);\n+        assert_eq!(split_lines(\"a\\n\"), vec![\"a\", \"\"]);\n+        assert_eq!(split_lines(\"\\n\\n\"), vec![\"\", \"\", \"\"]);\n+    }\n+\n+    #[test]\n+    fn split_lines_drops_a_single_trailing_carriage_return() {\n+        assert_eq!(split_lines(\"a\\r\"), vec![\"a\"]);\n+        assert_eq!(split_lines(\"a\\r\\nb\\r\\n\"), vec![\"a\", \"b\", \"\"]);\n+        assert_eq!(split_lines(\"a\\r\\r\\nb\"), vec![\"a\\r\", \"b\"]);\n+    }\n+\n+    #[test]\n+    fn position_maps_coordinates_to_the_protocol_type() {\n+        let p = position(3, 7);\n+        assert_eq!(p.line, 3);\n+        assert_eq!(p.character, 7);\n+    }\n+\n+    #[test]\n+    fn range_builds_start_and_end_positions() {\n+        let r = range(1, 2, 3, 4);\n+        assert_eq!(r.start, position(1, 2));\n+        assert_eq!(r.end, position(3, 4));\n+    }\n+\n+    #[test]\n+    fn scan_position_maps_the_scanner_position() {\n+        let p = scan_position(ScanPosition {\n+            line: 5,\n+            character: 11,\n+        });\n+        assert_eq!(p, position(5, 11));\n+    }\n+\n+    #[test]\n+    fn scan_span_maps_both_ends_of_the_scanner_span() {\n+        let span = ScanSpan {\n+            start: ScanPosition {\n+                line: 2,\n+                character: 0,\n+            },\n+            end: ScanPosition {\n+                line: 2,\n+                character: 9,\n+            },\n+        };\n+        assert_eq!(scan_span(span), range(2, 0, 2, 9));\n+    }\n+\n+    #[test]\n+    fn uri_for_path_encodes_an_absolute_path() {\n+        let uri = uri_for_path(Path::new(\"/tmp/foo.napl\")).expect(\"absolute path encodes\");\n+        assert_eq!(uri.as_str(), \"file:///tmp/foo.napl\");\n+    }\n+\n+    #[test]\n+    fn uri_for_path_rejects_a_relative_path() {\n+        assert!(uri_for_path(Path::new(\"relative/foo.napl\")).is_none());\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 200,
+      "timestamp": "2026-07-25T07:37:43.666Z",
+      "mode": "incremental",
+      "promptHash": "c1bc7bc4170b62f031f9fa123c834ddf3039635f72f25bac33752c65b3e73376",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "lsp_convert/Cargo.toml",
+      "hash": "807d44f377cebe8c0d2a4c189d0fddb8fc46404f54b96d5fd2e281fc2a72fcb5"
+    },
+    {
+      "path": "lsp_convert/src/lib.rs",
+      "hash": "7749db3f5c56b34301495a15e128b76f22a5d9c8cfba09cb14328a529dbefc4a"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → lsp_convert",
+    "files": {
+      "lsp_convert.napl": "---\nmodule: lsp_convert\ndeps: [scanner]\ntargets: [rust]\ntests:\n  - name: utf16_len counts one unit per ASCII character\n    given: { s: \"hello\" }\n    expect: { len: 5 }\n  - name: utf16_len of the empty string is zero\n    given: { s: \"\" }\n    expect: { len: 0 }\n  - name: utf16_len counts a BMP character as one unit\n    given: { s: \"café\" }\n    expect: { len: 4 }\n  - name: utf16_len counts an astral character as two units\n    given: { s: \"a\\U0001F9D1b\" }\n    expect: { len: 4 }\n  - name: split_lines splits on the newline\n    given: { text: \"a\\nb\\nc\" }\n    expect: { lines: [\"a\", \"b\", \"c\"] }\n  - name: split_lines strips a trailing carriage return per line\n    given: { text: \"a\\r\\nb\" }\n    expect: { lines: [\"a\", \"b\"] }\n  - name: split_lines strips a carriage return on the final line\n    given: { text: \"a\\r\" }\n    expect: { lines: [\"a\"] }\n  - name: split_lines of the empty string yields one empty line\n    given: { text: \"\" }\n    expect: { lines: [\"\"] }\n  - name: split_lines keeps a trailing empty line after a final newline\n    given: { text: \"a\\n\" }\n    expect: { lines: [\"a\", \"\"] }\n  - name: position builds an lsp position from line and character\n    given: { line: 3, character: 5 }\n    expect: { position: [3, 5] }\n  - name: range builds an lsp range from its four bounds\n    given: { bounds: [1, 2, 3, 4] }\n    expect: { range: [1, 2, 3, 4] }\n  - name: uri_for_path encodes an absolute path as a file uri\n    given: { path: \"/tmp/foo.napl\" }\n    expect: { uri: \"file:///tmp/foo.napl\" }\n  - name: uri_for_path rejects a relative path\n    given: { path: \"relative/foo.napl\" }\n    expect: { uri: null }\n---\n# Position, range, and URI conversions for the language server\n\nThis module is the **pure** conversion core between NAPL's internal position model\nand the Language Server Protocol's own types, plus two small text helpers. It is\npure: no filesystem access, no process spawning, no global state. NAPL positions\nare already zero-based and measured in UTF-16 code units, which is exactly what the\nprotocol expects, so every conversion here is a direct structural mapping with no\narithmetic on the coordinates.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_convert/`: `lsp_convert/Cargo.toml` (package name\n`lsp_convert`) and `lsp_convert/src/lib.rs`. Touch nothing outside `lsp_convert/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with its\n`proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Position`, `Range`, and `Uri` types this module\nproduces. Add no other external dependency. The internal position types come from\nthe declared `scanner` sibling dependency; use its public API and do not reimplement\nits types.\n\n## The two text helpers\n\n### `utf16_len(s: &str) -> usize`\n\nThe number of UTF-16 code units in `s`, matching a JavaScript `string.length`. A\ncharacter in the Basic Multilingual Plane counts as one unit; a character outside it\n(an astral character, encoded as a surrogate pair) counts as two. `\"hello\"` is `5`,\nthe empty string is `0`, `\"café\"` is `4`, and `\"a\\u{1F9D1}b\"` is `4` (the middle\nastral character contributes two units).\n\n### `split_lines(text: &str) -> Vec<&str>`\n\nSplit the document text into lines on the newline character, and drop a single\ntrailing carriage return from each resulting segment so that Windows line endings\ncollapse cleanly. The returned slices borrow from `text`. Splitting is on `\\n` only,\nso a document with `N` newlines yields `N + 1` segments: the empty string yields one\nempty line, a string ending in a newline keeps a trailing empty final line, and a\nlone `\"a\\r\"` yields a single `\"a\"`.\n\n## The position conversions\n\nThe protocol `Position` carries a zero-based `line` and a zero-based UTF-16\n`character`, both 32-bit unsigned integers. The functions here accept `usize`\ncoordinates and produce the protocol type.\n\n### `position(line: usize, character: usize) -> Position`\n\nBuild a protocol `Position` from a zero-based line and a zero-based UTF-16 character,\nconverting each coordinate to the 32-bit field.\n\n### `range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range`\n\nBuild a protocol `Range` whose `start` is `position(start_line, start_char)` and\nwhose `end` is `position(end_line, end_char)`.\n\n### `scan_position(p: ScanPosition) -> Position`\n\nConvert a scanner position (the `scanner` crate's `Position`, whose `line` and\n`character` are `usize`) into a protocol `Position` by mapping its two coordinates\nthrough `position`.\n\n### `scan_span(span: ScanSpan) -> Range`\n\nConvert a scanner span (the `scanner` crate's `Span`, a `start` and an `end` scanner\nposition) into a protocol `Range` whose `start` is `scan_position(span.start)` and\nwhose `end` is `scan_position(span.end)`.\n\n## The path conversion\n\n### `uri_for_path(path: &Path) -> Option<Uri>`\n\nThe `file://` URI for a filesystem path, or `None` when the path cannot be encoded as\none. Absolute paths encode: `/tmp/foo.napl` becomes the URI whose string form is\nexactly `file:///tmp/foo.napl`. A relative path such as `relative/foo.napl` cannot be\nencoded and yields `None`. Obtain this from the protocol `Uri` type's construction\nfrom a filesystem path; do not build the URI string by hand.\n\n## Public surface and comments\n\nEvery function above is public. Where the workspace convention earns a note, it is a\n`///` doc-comment on a public item only. The generated Rust carries zero ordinary\ncode comments: no `//` line comments and no `/* */` block comments anywhere, in\nruntime code or tests. The code must be self-explanatory; every other explanation of\nhow or why the code works is omitted rather than written as a comment.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → lsp_convert"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_convert/Cargo.toml",
+        "patch": "@@ -0,0 +1,8 @@\n+[package]\n+name = \"lsp_convert\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+scanner = { path = \"../scanner\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_convert/Cargo.toml",
+        "content": "[package]\nname = \"lsp_convert\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nscanner = { path = \"../scanner\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_convert/src/lib.rs",
+        "patch": "@@ -0,0 +1,132 @@\n+use std::path::Path;\n+\n+use scanner::{Position as ScanPosition, Span as ScanSpan};\n+use tower_lsp_server::ls_types::{Position, Range, Uri};\n+\n+/// The number of UTF-16 code units in `s`, matching a JavaScript `string.length`.\n+pub fn utf16_len(s: &str) -> usize {\n+    s.chars().map(char::len_utf16).sum()\n+}\n+\n+/// Document text split on `\\n`, with a single trailing `\\r` dropped from each segment.\n+pub fn split_lines(text: &str) -> Vec<&str> {\n+    text.split('\\n')\n+        .map(|line| line.strip_suffix('\\r').unwrap_or(line))\n+        .collect()\n+}\n+\n+/// A protocol position from a zero-based line and zero-based UTF-16 character.\n+pub fn position(line: usize, character: usize) -> Position {\n+    Position {\n+        line: line as u32,\n+        character: character as u32,\n+    }\n+}\n+\n+/// A protocol range from zero-based start and end coordinates.\n+pub fn range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range {\n+    Range {\n+        start: position(start_line, start_char),\n+        end: position(end_line, end_char),\n+    }\n+}\n+\n+/// The protocol position for a scanner position.\n+pub fn scan_position(p: ScanPosition) -> Position {\n+    position(p.line, p.character)\n+}\n+\n+/// The protocol range for a scanner span.\n+pub fn scan_span(span: ScanSpan) -> Range {\n+    Range {\n+        start: scan_position(span.start),\n+        end: scan_position(span.end),\n+    }\n+}\n+\n+/// The `file://` URI for a filesystem path, or `None` when the path cannot be encoded as one.\n+pub fn uri_for_path(path: &Path) -> Option<Uri> {\n+    Uri::from_file_path(path)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn utf16_len_counts_bmp_characters_as_one_unit() {\n+        assert_eq!(utf16_len(\"hello\"), 5);\n+        assert_eq!(utf16_len(\"\"), 0);\n+        assert_eq!(utf16_len(\"café\"), 4);\n+    }\n+\n+    #[test]\n+    fn utf16_len_counts_astral_characters_as_two_units() {\n+        assert_eq!(utf16_len(\"a\\u{1F9D1}b\"), 4);\n+        assert_eq!(utf16_len(\"\\u{1F9D1}\"), 2);\n+    }\n+\n+    #[test]\n+    fn split_lines_yields_one_more_segment_than_newlines() {\n+        assert_eq!(split_lines(\"\"), vec![\"\"]);\n+        assert_eq!(split_lines(\"a\\nb\"), vec![\"a\", \"b\"]);\n+        assert_eq!(split_lines(\"a\\n\"), vec![\"a\", \"\"]);\n+        assert_eq!(split_lines(\"\\n\\n\"), vec![\"\", \"\", \"\"]);\n+    }\n+\n+    #[test]\n+    fn split_lines_drops_a_single_trailing_carriage_return() {\n+        assert_eq!(split_lines(\"a\\r\"), vec![\"a\"]);\n+        assert_eq!(split_lines(\"a\\r\\nb\\r\\n\"), vec![\"a\", \"b\", \"\"]);\n+        assert_eq!(split_lines(\"a\\r\\r\\nb\"), vec![\"a\\r\", \"b\"]);\n+    }\n+\n+    #[test]\n+    fn position_maps_coordinates_to_the_protocol_type() {\n+        let p = position(3, 7);\n+        assert_eq!(p.line, 3);\n+        assert_eq!(p.character, 7);\n+    }\n+\n+    #[test]\n+    fn range_builds_start_and_end_positions() {\n+        let r = range(1, 2, 3, 4);\n+        assert_eq!(r.start, position(1, 2));\n+        assert_eq!(r.end, position(3, 4));\n+    }\n+\n+    #[test]\n+    fn scan_position_maps_the_scanner_position() {\n+        let p = scan_position(ScanPosition {\n+            line: 5,\n+            character: 11,\n+        });\n+        assert_eq!(p, position(5, 11));\n+    }\n+\n+    #[test]\n+    fn scan_span_maps_both_ends_of_the_scanner_span() {\n+        let span = ScanSpan {\n+            start: ScanPosition {\n+                line: 2,\n+                character: 0,\n+            },\n+            end: ScanPosition {\n+                line: 2,\n+                character: 9,\n+            },\n+        };\n+        assert_eq!(scan_span(span), range(2, 0, 2, 9));\n+    }\n+\n+    #[test]\n+    fn uri_for_path_encodes_an_absolute_path() {\n+        let uri = uri_for_path(Path::new(\"/tmp/foo.napl\")).expect(\"absolute path encodes\");\n+        assert_eq!(uri.as_str(), \"file:///tmp/foo.napl\");\n+    }\n+\n+    #[test]\n+    fn uri_for_path_rejects_a_relative_path() {\n+        assert!(uri_for_path(Path::new(\"relative/foo.napl\")).is_none());\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_convert/src/lib.rs",
+        "content": "use std::path::Path;\n\nuse scanner::{Position as ScanPosition, Span as ScanSpan};\nuse tower_lsp_server::ls_types::{Position, Range, Uri};\n\n/// The number of UTF-16 code units in `s`, matching a JavaScript `string.length`.\npub fn utf16_len(s: &str) -> usize {\n    s.chars().map(char::len_utf16).sum()\n}\n\n/// Document text split on `\\n`, with a single trailing `\\r` dropped from each segment.\npub fn split_lines(text: &str) -> Vec<&str> {\n    text.split('\\n')\n        .map(|line| line.strip_suffix('\\r').unwrap_or(line))\n        .collect()\n}\n\n/// A protocol position from a zero-based line and zero-based UTF-16 character.\npub fn position(line: usize, character: usize) -> Position {\n    Position {\n        line: line as u32,\n        character: character as u32,\n    }\n}\n\n/// A protocol range from zero-based start and end coordinates.\npub fn range(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Range {\n    Range {\n        start: position(start_line, start_char),\n        end: position(end_line, end_char),\n    }\n}\n\n/// The protocol position for a scanner position.\npub fn scan_position(p: ScanPosition) -> Position {\n    position(p.line, p.character)\n}\n\n/// The protocol range for a scanner span.\npub fn scan_span(span: ScanSpan) -> Range {\n    Range {\n        start: scan_position(span.start),\n        end: scan_position(span.end),\n    }\n}\n\n/// The `file://` URI for a filesystem path, or `None` when the path cannot be encoded as one.\npub fn uri_for_path(path: &Path) -> Option<Uri> {\n    Uri::from_file_path(path)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn utf16_len_counts_bmp_characters_as_one_unit() {\n        assert_eq!(utf16_len(\"hello\"), 5);\n        assert_eq!(utf16_len(\"\"), 0);\n        assert_eq!(utf16_len(\"café\"), 4);\n    }\n\n    #[test]\n    fn utf16_len_counts_astral_characters_as_two_units() {\n        assert_eq!(utf16_len(\"a\\u{1F9D1}b\"), 4);\n        assert_eq!(utf16_len(\"\\u{1F9D1}\"), 2);\n    }\n\n    #[test]\n    fn split_lines_yields_one_more_segment_than_newlines() {\n        assert_eq!(split_lines(\"\"), vec![\"\"]);\n        assert_eq!(split_lines(\"a\\nb\"), vec![\"a\", \"b\"]);\n        assert_eq!(split_lines(\"a\\n\"), vec![\"a\", \"\"]);\n        assert_eq!(split_lines(\"\\n\\n\"), vec![\"\", \"\", \"\"]);\n    }\n\n    #[test]\n    fn split_lines_drops_a_single_trailing_carriage_return() {\n        assert_eq!(split_lines(\"a\\r\"), vec![\"a\"]);\n        assert_eq!(split_lines(\"a\\r\\nb\\r\\n\"), vec![\"a\", \"b\", \"\"]);\n        assert_eq!(split_lines(\"a\\r\\r\\nb\"), vec![\"a\\r\", \"b\"]);\n    }\n\n    #[test]\n    fn position_maps_coordinates_to_the_protocol_type() {\n        let p = position(3, 7);\n        assert_eq!(p.line, 3);\n        assert_eq!(p.character, 7);\n    }\n\n    #[test]\n    fn range_builds_start_and_end_positions() {\n        let r = range(1, 2, 3, 4);\n        assert_eq!(r.start, position(1, 2));\n        assert_eq!(r.end, position(3, 4));\n    }\n\n    #[test]\n    fn scan_position_maps_the_scanner_position() {\n        let p = scan_position(ScanPosition {\n            line: 5,\n            character: 11,\n        });\n        assert_eq!(p, position(5, 11));\n    }\n\n    #[test]\n    fn scan_span_maps_both_ends_of_the_scanner_span() {\n        let span = ScanSpan {\n            start: ScanPosition {\n                line: 2,\n                character: 0,\n            },\n            end: ScanPosition {\n                line: 2,\n                character: 9,\n            },\n        };\n        assert_eq!(scan_span(span), range(2, 0, 2, 9));\n    }\n\n    #[test]\n    fn uri_for_path_encodes_an_absolute_path() {\n        let uri = uri_for_path(Path::new(\"/tmp/foo.napl\")).expect(\"absolute path encodes\");\n        assert_eq!(uri.as_str(), \"file:///tmp/foo.napl\");\n    }\n\n    #[test]\n    fn uri_for_path_rejects_a_relative_path() {\n        assert!(uri_for_path(Path::new(\"relative/foo.napl\")).is_none());\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "lsp_convert",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              18,
+              21
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              4,
+              4
+            ],
+            "note": "imports Position, Range, Uri from tower-lsp-server ls_types"
+          },
+          {
+            "promptLines": [
+              21,
+              23
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              3,
+              3
+            ],
+            "note": "imports scanner Position/Span under local aliases"
+          },
+          {
+            "promptLines": [
+              74,
+              74
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              1,
+              1
+            ],
+            "note": "std::path::Path import for path conversion"
+          },
+          {
+            "promptLines": [
+              27,
+              33
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              7,
+              9
+            ],
+            "note": "utf16_len sums per-char UTF-16 unit lengths"
+          },
+          {
+            "promptLines": [
+              29,
+              31
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              6,
+              6
+            ],
+            "note": "doc-comment for utf16_len"
+          },
+          {
+            "promptLines": [
+              31,
+              32
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              57,
+              61
+            ],
+            "note": "tests BMP counts for hello, empty string, cafe"
+          },
+          {
+            "promptLines": [
+              32,
+              33
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              63,
+              67
+            ],
+            "note": "tests astral char counts as two units"
+          },
+          {
+            "promptLines": [
+              35,
+              39
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              12,
+              16
+            ],
+            "note": "split_lines splits on newline and strips one trailing CR"
+          },
+          {
+            "promptLines": [
+              37,
+              39
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              11,
+              11
+            ],
+            "note": "doc-comment for split_lines"
+          },
+          {
+            "promptLines": [
+              37,
+              39
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "drops single trailing carriage return per segment"
+          },
+          {
+            "promptLines": [
+              39,
+              39
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              15,
+              15
+            ],
+            "note": "collects borrowed slices into a vector"
+          },
+          {
+            "promptLines": [
+              39,
+              41
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              69,
+              75
+            ],
+            "note": "tests N newlines yield N+1 segments"
+          },
+          {
+            "promptLines": [
+              42,
+              42
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              77,
+              82
+            ],
+            "note": "tests lone CR case and single-CR-only stripping"
+          },
+          {
+            "promptLines": [
+              46,
+              48
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              20,
+              23
+            ],
+            "note": "usize coordinates cast into u32 protocol fields"
+          },
+          {
+            "promptLines": [
+              50,
+              53
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              19,
+              24
+            ],
+            "note": "position builds protocol Position"
+          },
+          {
+            "promptLines": [
+              52,
+              53
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "doc-comment for position"
+          },
+          {
+            "promptLines": [
+              52,
+              53
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              84,
+              89
+            ],
+            "note": "tests position maps line and character"
+          },
+          {
+            "promptLines": [
+              55,
+              58
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              27,
+              32
+            ],
+            "note": "range builds start and end via position"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              26,
+              26
+            ],
+            "note": "doc-comment for range"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              91,
+              96
+            ],
+            "note": "tests range start and end equal position results"
+          },
+          {
+            "promptLines": [
+              60,
+              64
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              35,
+              37
+            ],
+            "note": "scan_position maps scanner coords through position"
+          },
+          {
+            "promptLines": [
+              62,
+              64
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              34,
+              34
+            ],
+            "note": "doc-comment for scan_position"
+          },
+          {
+            "promptLines": [
+              62,
+              64
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              98,
+              105
+            ],
+            "note": "tests scan_position on usize scanner position"
+          },
+          {
+            "promptLines": [
+              66,
+              70
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              40,
+              45
+            ],
+            "note": "scan_span maps span start and end via scan_position"
+          },
+          {
+            "promptLines": [
+              68,
+              70
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              39,
+              39
+            ],
+            "note": "doc-comment for scan_span"
+          },
+          {
+            "promptLines": [
+              68,
+              70
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              107,
+              120
+            ],
+            "note": "tests scan_span equals equivalent range"
+          },
+          {
+            "promptLines": [
+              74,
+              80
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              48,
+              50
+            ],
+            "note": "uri_for_path delegates to Uri::from_file_path"
+          },
+          {
+            "promptLines": [
+              76,
+              77
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              47,
+              47
+            ],
+            "note": "doc-comment for uri_for_path"
+          },
+          {
+            "promptLines": [
+              77,
+              78
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              122,
+              126
+            ],
+            "note": "tests absolute path encodes to file URI string"
+          },
+          {
+            "promptLines": [
+              78,
+              79
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              128,
+              131
+            ],
+            "note": "tests relative path yields None"
+          },
+          {
+            "promptLines": [
+              83,
+              83
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              7,
+              50
+            ],
+            "note": "all conversion functions declared public"
+          },
+          {
+            "promptLines": [
+              84,
+              88
+            ],
+            "file": "lsp_convert/src/lib.rs",
+            "lines": [
+              1,
+              132
+            ],
+            "note": "only doc-comments on public items, no ordinary comments"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            89
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — existing lsp_convert crate already satisfies every requirement.",
+          "reasoning": "Agent reported the prompt diff was empty and `lsp_convert/src/lib.rs` already contains all seven public functions (`utf16_len`, `split_lines`, `position`, `range`, `scan_position`, `scan_span`, `uri_for_path`), doc-comments only with zero `//` or `/* */` comments, and dependencies limited to `scanner` plus `tower-lsp-server 0.23` with the `proposed` feature. `cargo test -p lsp_convert` passed 10 tests and `cargo test --workspace` had no failures. Nothing to write."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            18,
+            21
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Crate `tower-lsp-server` is said to expose protocol types under an `ls_types` module.",
+          "reasoning": "The conventional module name in the tower-lsp / tower-lsp-server family is `lsp_types`, not `ls_types`. `ls_types` reads like a typo. It also is not stated why the `proposed` feature is required, since none of `Position`, `Range`, or `Uri` are proposed-only types. No change was made, so the discrepancy was never forced to resolve against the compiler.",
+          "suggestion": "\"The protocol types come from `tower-lsp-server` (version `0.23`); its `lsp_types` module provides `Position`, `Range`, and `Uri`. The `proposed` feature is enabled because <reason>.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            37,
+            42
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"drop a single trailing carriage return\" — unclear whether `\"a\\r\\r\"` keeps one `\\r`.",
+          "reasoning": "\"A single trailing carriage return\" implies exactly one `\\r` is stripped even when several are present, so `\"a\\r\\r\"` becomes `\"a\\r\"`. That is stated only by implication; the worked examples (`\"\"`, trailing-newline, `\"a\\r\"`) never cover the repeated-`\\r` case. Existing code was left as-is, so its behaviour on that input is unverified against the prompt.",
+          "suggestion": "Add an explicit example: \"`\\\"a\\\\r\\\\r\\\"` yields `\\\"a\\\\r\\\"` — at most one trailing `\\r` is removed per segment.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            46,
+            53
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "No stated behavior when a `usize` coordinate exceeds `u32::MAX`.",
+          "reasoning": "`position` takes `usize` and writes into 32-bit protocol fields. On 64-bit targets an input above `u32::MAX` must either truncate, saturate, or panic. The prompt says only \"converting each coordinate to the 32-bit field\" and claims \"no arithmetic on the coordinates,\" which does not settle the overflow policy. Nothing was changed, so whatever the existing code does (likely `as u32` truncation) stands unreviewed.",
+          "suggestion": "\"…converting each coordinate to the 32-bit field; coordinates above `u32::MAX` are <truncated / saturated / a panic> — this is not expected in practice.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            74,
+            80
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`Option<Uri>` return with no enumeration of failure cases beyond relative paths.",
+          "reasoning": "Only one `None` case is given (relative paths). Non-UTF-8 paths, paths with interior NUL, UNC/Windows paths, and empty paths are unspecified. The instruction to \"obtain this from the protocol `Uri` type's construction from a filesystem path\" defers the policy to the upstream crate, which is a reasonable reading but means the observable contract is whatever `tower-lsp-server` does.",
+          "suggestion": "\"…or `None` whenever the protocol `Uri` type's from-file-path constructor fails; the notable case is a relative path such as `relative/foo.napl`.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            82,
+            88
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"Where the workspace convention earns a note\" is a subjective doc-comment trigger.",
+          "reasoning": "The prompt bans all `//` and `/* */` comments outright but gives only a vague condition for when a `///` doc-comment should exist. There is no rule for which of the seven public functions must carry one. Since no code was written, the existing distribution of doc-comments was accepted as satisfying this.",
+          "suggestion": "\"Every public function carries a `///` doc-comment. No `//` or `/* */` comments appear anywhere, in runtime code or tests.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_convert.mapl",
+        "entry": {
+          "promptLines": [
+            12,
+            16
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Verification ran at workspace scope as instructed; no files outside `lsp_convert/` were touched.",
+          "reasoning": "The \"touch nothing outside `lsp_convert/`\" and \"leave the root manifest alone\" constraints were trivially satisfied by making no edits. The agent did run `cargo test --workspace` from the root as required and reported no failures."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "lsp_convert",
+        "target": "rust",
+        "files": [
+          {
+            "path": "lsp_convert/Cargo.toml",
+            "hash": "807d44f377cebe8c0d2a4c189d0fddb8fc46404f54b96d5fd2e281fc2a72fcb5"
+          },
+          {
+            "path": "lsp_convert/src/lib.rs",
+            "hash": "7749db3f5c56b34301495a15e128b76f22a5d9c8cfba09cb14328a529dbefc4a"
+          }
+        ]
+      }
+    ]
+  }
+}

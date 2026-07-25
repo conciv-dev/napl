@@ -12,9 +12,9 @@ import {naplLinter} from '../src/editor-extensions.ts'
 import {naplStreamParser, type NaplStreamState} from '../src/napl-language.ts'
 
 const sample = (): string => {
-  const found = findPromptFile(resolve(process.cwd(), '../../selfhost'), 'body_lines')
+  const found = findPromptFile(resolve(process.cwd(), '../../src'), 'body_lines')
   if (!found) {
-    throw new Error('could not locate the body_lines prompt under selfhost/')
+    throw new Error('could not locate the body_lines prompt under src/')
   }
   return readFileSync(found, 'utf8')
 }

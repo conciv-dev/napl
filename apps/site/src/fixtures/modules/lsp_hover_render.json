@@ -1,0 +1,1465 @@
+{
+  "module": "lsp_hover_render",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "lsp_hover_render.napl",
+    "path": "lsp/lsp_hover_render.napl",
+    "content": "---\nmodule: lsp_hover_render\ndeps: [lsp_convert, lsp_context, body_lines, reverse, schemas_map, schemas_ir, schemas_attribution]\ntargets: [rust]\ntests: []\n---\n# Markdown builders for the language-server hover layer\n\nThis module is the **pure** set of Markdown builders the hover read path uses:\nthe reverse-hover blocks shown on a generated line, the module hover shown on a\nprompt token, and the attribution snippet shown on a prompt body line. It is\npure: no filesystem access, no process spawning, no global state. Every input is\nalready-loaded data (already-read prompt text, an already-parsed map, an\nalready-read generated source), so this module reads nothing itself; the read\npath that owns filesystem access loads each value and passes it in.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_hover_render/`:\n`lsp_hover_render/Cargo.toml` (package name `lsp_hover_render`) and\n`lsp_hover_render/src/lib.rs`. Touch nothing outside `lsp_hover_render/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `HoverContents`, `MarkupContent`, and `MarkupKind`\ntypes this module produces. Add no other external dependency beyond the declared\nsibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The text-splitting helper, the Markdown fence language for a\nfile, the prompt-body line model with the absolute document line at which the\nbody begins, the reverse crate's match record and its prompt-line absolute-range\nhelper, the map type with its module-presence and declared-targets helpers, the\nIR type with its function list, the generated module-file record, and the\nattribution entry with its file, one-based line range, and note are all provided\nby declared siblings; take each from its owning crate. An attribution entry\ncarries a file path, a one-based line range with a start line and an end line,\nand a note. A generated module-file record carries a target name and a file\npath. A reverse match record carries a prompt file path, a note, and a prompt\nline range. An IR value carries a function list, and each function carries a\nsignature string.\n\n## The line budget\n\nThe module-hover code preview and its truncation share one budget: the first\nforty lines of a generated file are shown, and a file longer than forty lines is\ntruncated. Bind this budget as a single private constant with the value forty and\nuse it in both places.\n\n## Wrapping a string as hover contents\n\nExpose `markdown_contents(value: String) -> HoverContents`: the given string\nwrapped as Markdown markup contents, that is markup contents whose kind is the\nMarkdown markup kind and whose value is the given string.\n\n## The reverse-hover blocks\n\nExpose `reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String>`, where\n`ReverseMatch` is the reverse crate's match record and `text` is the full text of\nthe prompt file the match points into. The read path reads each prompt file in\nturn and appends these blocks, preserving the per-match read-then-render order.\n\nBuild the prompt body model from `text` and resolve the match's prompt line range\nagainst the body's start line through the reverse crate's absolute-range helper\ninto a zero-based start document line and end document line. Split `text` into\ndocument lines. The quoted span is the inclusive slice of those document lines\nfrom the start document line through the end document line, where the end index is\nfirst clamped to the last valid line index (the line count less one, saturating\nat zero); when that inclusive range does not address a valid slice, the span is\nempty. Join the span's lines with a single newline.\n\nReturn exactly three strings in this order:\n\n- The heading. Concatenated with no extra separators, it begins with two\n  asterisks, then the single character `\\u{21E0}` (a leftwards dashed arrow), then\n  one space, then the match's base name, then a colon, then the one-based start\n  document line (the start document line plus one), then two asterisks, then one\n  space, then the single character `\\u{2014}` (an em dash), then one space, then\n  the note. The base name is the final segment of the match's prompt file, that is\n  the text after the last forward slash, or the whole prompt file when it has no\n  slash. The note is the match's note, or exactly the word `prompt` when the\n  match's note is empty.\n- The quote. Split the joined span on newline, prefix each resulting piece with a\n  greater-than sign followed by one space, and rejoin the prefixed pieces with a\n  single newline. An empty span splits into a single empty piece, so it yields one\n  line that is a greater-than sign followed by one space.\n- An empty string.\n\n## The module hover\n\nExpose `module_markdown(module: &str, map: &NaplMap, ir: Option<&Ir>, implementation: Option<&ModuleFile>, code: Option<&str>) -> String`,\nwhere `NaplMap` is the map type, `Ir` is the IR type, and `ModuleFile` is the\ngenerated module-file record. `implementation` is the chosen generated file, and\n`code` is its already-read source, or `None` when that file is missing.\n\nWhen the map does not have the module (via the map crate's presence helper),\nreturn exactly `**module ` then a backtick, the module name, a backtick, then\n`** \\u{2014} not generated yet \\u{2014} run ` then a backtick, `napl gen`, a\nbacktick, then a period; that is the whole string\n```\n**module `MODULE`** — not generated yet — run `napl gen`.\n```\nwith `MODULE` the module name and each `—` the character `\\u{2014}`.\n\nOtherwise assemble a list of lines and join them with a single newline at the end.\nBegin with these two lines:\n\n- `### module ` then a backtick, the module name, a backtick.\n- `**targets:** ` then the declared targets. The declared targets come from the\n  map crate's declared-targets helper for this module, joined with a comma and a\n  space; when there are none the targets text is exactly `(none)`.\n\nThen, only when an IR value is present and its function list is non-empty, append\nan empty-string line, then the line `**signatures (IR)**`, then one line per\nfunction that is a hyphen, a space, a backtick, the function's signature, and a\nbacktick, in function order.\n\nThen branch on the generated file:\n\n- When there is no implementation file, append an empty-string line and the line\n  `_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick,\n  `napl gen`, a backtick, `._`, and return the joined lines.\n- Otherwise when there is no code, append an empty-string line and the line\n  `_generated file missing: ` a backtick, the implementation file's path, a\n  backtick, ` ` the character `\\u{2014}`, ` run ` a backtick, `napl gen`, a\n  backtick, `._`, and return the joined lines.\n- Otherwise, split the code into lines. The snippet is the first lines of the\n  code up to the line budget, joined with a single newline. The truncation marker\n  is, only when the code has more lines than the budget, a single newline followed\n  by the character `\\u{2026}` (a horizontal ellipsis), and otherwise the empty\n  string. Append an empty-string line, then the line `**generated (` the\n  implementation's target, `) ` the character `\\u{2014}`, ` ` a backtick, the\n  implementation file's path, a backtick, `**`. Then append a line that is three\n  backticks immediately followed by the Markdown fence language for the\n  implementation file's path (via the fence sibling). Then append a line that is\n  the snippet immediately followed by the truncation marker. Then append a line\n  that is three backticks. Return the joined lines.\n\n## The attribution hover\n\nExpose `attribution_markdown(entries: &[&AttributionEntry], codes: &[Option<String>]) -> Option<String>`,\nwhere `AttributionEntry` is the attribution entry type. Each entry is paired in\nlockstep with the code at the same position, which is that entry's already-read\ngenerated source or `None`. Assemble a list of lines by walking the entries paired\nwith the codes in order. For each pair:\n\n- The heading is the entry's note, or exactly `implemented by` when the entry's\n  note is empty. Append a line that is two asterisks, the heading, two asterisks,\n  one space, the character `\\u{2014}`, one space, a backtick, the entry's file, a\n  backtick, ` lines `, the entry's start line, the character `\\u{2013}` (an en\n  dash), and the entry's end line.\n- When there is code for this entry, split it into lines. The start index is the\n  entry's start line as a zero-based index (its one-based start line less one).\n  The end index is the entry's end line, but no larger than the number of code\n  lines. Only when the start index is strictly less than the end index, append a\n  line that is three backticks immediately followed by the Markdown fence language\n  for the entry's file, then a line that is the code lines from the start index up\n  to the end index joined with a single newline, then a line that is three\n  backticks.\n\nWhen no lines were assembled at all, return `None`; otherwise return the lines\njoined with a single newline, wrapped as present.\n\n## Public surface and comments\n\n`markdown_contents`, `reverse_hover_block`, `module_markdown`, and\n`attribution_markdown` are the public surface. Any non-ASCII character the\ngenerated Rust needs, in runtime code or tests, is written as a Rust `\\u{...}`\nescape rather than as a literal character. Documentation appears only as a `///`\ndoc-comment on a public item; where the workspace convention earns a note, that is\nthe only form it takes. The generated Rust carries no crate-level or module-level\n`//!` doc-comment anywhere, and zero ordinary code comments: no `//` line comments\nand no `/* */` block comments anywhere, in runtime code or tests, including no\n`//!` header on the file. The code must be self-explanatory; every other\nexplanation of how or why the code works is omitted rather than written as a\ncomment.\n"
+  },
+  "promptAtGen": "# Markdown builders for the language-server hover layer\n\nThis module is the **pure** set of Markdown builders the hover read path uses:\nthe reverse-hover blocks shown on a generated line, the module hover shown on a\nprompt token, and the attribution snippet shown on a prompt body line. It is\npure: no filesystem access, no process spawning, no global state. Every input is\nalready-loaded data (already-read prompt text, an already-parsed map, an\nalready-read generated source), so this module reads nothing itself; the read\npath that owns filesystem access loads each value and passes it in.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_hover_render/`:\n`lsp_hover_render/Cargo.toml` (package name `lsp_hover_render`) and\n`lsp_hover_render/src/lib.rs`. Touch nothing outside `lsp_hover_render/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `HoverContents`, `MarkupContent`, and `MarkupKind`\ntypes this module produces. Add no other external dependency beyond the declared\nsibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The text-splitting helper, the Markdown fence language for a\nfile, the prompt-body line model with the absolute document line at which the\nbody begins, the reverse crate's match record and its prompt-line absolute-range\nhelper, the map type with its module-presence and declared-targets helpers, the\nIR type with its function list, the generated module-file record, and the\nattribution entry with its file, one-based line range, and note are all provided\nby declared siblings; take each from its owning crate. An attribution entry\ncarries a file path, a one-based line range with a start line and an end line,\nand a note. A generated module-file record carries a target name and a file\npath. A reverse match record carries a prompt file path, a note, and a prompt\nline range. An IR value carries a function list, and each function carries a\nsignature string.\n\n## The line budget\n\nThe module-hover code preview and its truncation share one budget: the first\nforty lines of a generated file are shown, and a file longer than forty lines is\ntruncated. Bind this budget as a single private constant with the value forty and\nuse it in both places.\n\n## Wrapping a string as hover contents\n\nExpose `markdown_contents(value: String) -> HoverContents`: the given string\nwrapped as Markdown markup contents, that is markup contents whose kind is the\nMarkdown markup kind and whose value is the given string.\n\n## The reverse-hover blocks\n\nExpose `reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String>`, where\n`ReverseMatch` is the reverse crate's match record and `text` is the full text of\nthe prompt file the match points into. The read path reads each prompt file in\nturn and appends these blocks, preserving the per-match read-then-render order.\n\nBuild the prompt body model from `text` and resolve the match's prompt line range\nagainst the body's start line through the reverse crate's absolute-range helper\ninto a zero-based start document line and end document line. Split `text` into\ndocument lines. The quoted span is the inclusive slice of those document lines\nfrom the start document line through the end document line, where the end index is\nfirst clamped to the last valid line index (the line count less one, saturating\nat zero); when that inclusive range does not address a valid slice, the span is\nempty. Join the span's lines with a single newline.\n\nReturn exactly three strings in this order:\n\n- The heading. Concatenated with no extra separators, it begins with two\n  asterisks, then the single character `\\u{21E0}` (a leftwards dashed arrow), then\n  one space, then the match's base name, then a colon, then the one-based start\n  document line (the start document line plus one), then two asterisks, then one\n  space, then the single character `\\u{2014}` (an em dash), then one space, then\n  the note. The base name is the final segment of the match's prompt file, that is\n  the text after the last forward slash, or the whole prompt file when it has no\n  slash. The note is the match's note, or exactly the word `prompt` when the\n  match's note is empty.\n- The quote. Split the joined span on newline, prefix each resulting piece with a\n  greater-than sign followed by one space, and rejoin the prefixed pieces with a\n  single newline. An empty span splits into a single empty piece, so it yields one\n  line that is a greater-than sign followed by one space.\n- An empty string.\n\n## The module hover\n\nExpose `module_markdown(module: &str, map: &NaplMap, ir: Option<&Ir>, implementation: Option<&ModuleFile>, code: Option<&str>) -> String`,\nwhere `NaplMap` is the map type, `Ir` is the IR type, and `ModuleFile` is the\ngenerated module-file record. `implementation` is the chosen generated file, and\n`code` is its already-read source, or `None` when that file is missing.\n\nWhen the map does not have the module (via the map crate's presence helper),\nreturn exactly `**module ` then a backtick, the module name, a backtick, then\n`** \\u{2014} not generated yet \\u{2014} run ` then a backtick, `napl gen`, a\nbacktick, then a period; that is the whole string\n```\n**module `MODULE`** — not generated yet — run `napl gen`.\n```\nwith `MODULE` the module name and each `—` the character `\\u{2014}`.\n\nOtherwise assemble a list of lines and join them with a single newline at the end.\nBegin with these two lines:\n\n- `### module ` then a backtick, the module name, a backtick.\n- `**targets:** ` then the declared targets. The declared targets come from the\n  map crate's declared-targets helper for this module, joined with a comma and a\n  space; when there are none the targets text is exactly `(none)`.\n\nThen, only when an IR value is present and its function list is non-empty, append\nan empty-string line, then the line `**signatures (IR)**`, then one line per\nfunction that is a hyphen, a space, a backtick, the function's signature, and a\nbacktick, in function order.\n\nThen branch on the generated file:\n\n- When there is no implementation file, append an empty-string line and the line\n  `_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick,\n  `napl gen`, a backtick, `._`, and return the joined lines.\n- Otherwise when there is no code, append an empty-string line and the line\n  `_generated file missing: ` a backtick, the implementation file's path, a\n  backtick, ` ` the character `\\u{2014}`, ` run ` a backtick, `napl gen`, a\n  backtick, `._`, and return the joined lines.\n- Otherwise, split the code into lines. The snippet is the first lines of the\n  code up to the line budget, joined with a single newline. The truncation marker\n  is, only when the code has more lines than the budget, a single newline followed\n  by the character `\\u{2026}` (a horizontal ellipsis), and otherwise the empty\n  string. Append an empty-string line, then the line `**generated (` the\n  implementation's target, `) ` the character `\\u{2014}`, ` ` a backtick, the\n  implementation file's path, a backtick, `**`. Then append a line that is three\n  backticks immediately followed by the Markdown fence language for the\n  implementation file's path (via the fence sibling). Then append a line that is\n  the snippet immediately followed by the truncation marker. Then append a line\n  that is three backticks. Return the joined lines.\n\n## The attribution hover\n\nExpose `attribution_markdown(entries: &[&AttributionEntry], codes: &[Option<String>]) -> Option<String>`,\nwhere `AttributionEntry` is the attribution entry type. Each entry is paired in\nlockstep with the code at the same position, which is that entry's already-read\ngenerated source or `None`. Assemble a list of lines by walking the entries paired\nwith the codes in order. For each pair:\n\n- The heading is the entry's note, or exactly `implemented by` when the entry's\n  note is empty. Append a line that is two asterisks, the heading, two asterisks,\n  one space, the character `\\u{2014}`, one space, a backtick, the entry's file, a\n  backtick, ` lines `, the entry's start line, the character `\\u{2013}` (an en\n  dash), and the entry's end line.\n- When there is code for this entry, split it into lines. The start index is the\n  entry's start line as a zero-based index (its one-based start line less one).\n  The end index is the entry's end line, but no larger than the number of code\n  lines. Only when the start index is strictly less than the end index, append a\n  line that is three backticks immediately followed by the Markdown fence language\n  for the entry's file, then a line that is the code lines from the start index up\n  to the end index joined with a single newline, then a line that is three\n  backticks.\n\nWhen no lines were assembled at all, return `None`; otherwise return the lines\njoined with a single newline, wrapped as present.\n\n## Public surface and comments\n\n`markdown_contents`, `reverse_hover_block`, `module_markdown`, and\n`attribution_markdown` are the public surface. Any non-ASCII character the\ngenerated Rust needs, in runtime code or tests, is written as a Rust `\\u{...}`\nescape rather than as a literal character. Documentation appears only as a `///`\ndoc-comment on a public item; where the workspace convention earns a note, that is\nthe only form it takes. The generated Rust carries no crate-level or module-level\n`//!` doc-comment anywhere, and zero ordinary code comments: no `//` line comments\nand no `/* */` block comments anywhere, in runtime code or tests, including no\n`//!` header on the file. The code must be self-explanatory; every other\nexplanation of how or why the code works is omitted rather than written as a\ncomment.\n",
+  "summary": "Markdown builders for the language-server hover layer",
+  "files": [
+    {
+      "path": "lsp_hover_render/Cargo.toml",
+      "journalPath": ".napl/src/rust/lsp_hover_render/Cargo.toml",
+      "content": "[package]\nname = \"lsp_hover_render\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbody_lines = { path = \"../body_lines\" }\nlsp_context = { path = \"../lsp_context\" }\nlsp_convert = { path = \"../lsp_convert\" }\nreverse = { path = \"../reverse\" }\nschemas_attribution = { path = \"../schemas_attribution\" }\nschemas_ir = { path = \"../schemas_ir\" }\nschemas_map = { path = \"../schemas_map\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n\n[dev-dependencies]\nschemas_line_range = { path = \"../schemas_line_range\" }\nserde_json = \"1\"\n",
+      "language": "toml"
+    },
+    {
+      "path": "lsp_hover_render/src/lib.rs",
+      "journalPath": ".napl/src/rust/lsp_hover_render/src/lib.rs",
+      "content": "use body_lines::prompt_body_lines;\nuse lsp_context::fence_lang;\nuse lsp_convert::split_lines;\nuse reverse::{prompt_absolute_lines, ReverseMatch};\nuse schemas_attribution::AttributionEntry;\nuse schemas_ir::Ir;\nuse schemas_map::{declared_targets_for_module, has_module, ModuleFile, NaplMap};\nuse tower_lsp_server::ls_types::{HoverContents, MarkupContent, MarkupKind};\n\nconst CODE_PREVIEW_LINES: usize = 40;\n\n/// A string wrapped as Markdown hover contents.\npub fn markdown_contents(value: String) -> HoverContents {\n    HoverContents::Markup(MarkupContent {\n        kind: MarkupKind::Markdown,\n        value,\n    })\n}\n\nfn base_name(prompt_file: &str) -> &str {\n    match prompt_file.rsplit_once('/') {\n        Some((_, name)) => name,\n        None => prompt_file,\n    }\n}\n\n/// The heading, quote, and blank-line block for one reverse match.\npub fn reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String> {\n    let body = prompt_body_lines(text);\n    let (start_doc, end_doc) = prompt_absolute_lines(body.body_start_line, m.prompt_lines);\n    let doc_lines = split_lines(text);\n    let last = doc_lines.len().saturating_sub(1);\n    let end_clamped = end_doc.min(last);\n    let span = doc_lines\n        .get(start_doc..=end_clamped)\n        .map(|slice| slice.join(\"\\n\"))\n        .unwrap_or_default();\n\n    let note = if m.note.is_empty() {\n        \"prompt\"\n    } else {\n        m.note.as_str()\n    };\n\n    let heading = format!(\n        \"**\\u{21E0} {}:{}** \\u{2014} {}\",\n        base_name(&m.prompt_file),\n        start_doc + 1,\n        note\n    );\n    let quote = span\n        .split('\\n')\n        .map(|piece| format!(\"> {piece}\"))\n        .collect::<Vec<String>>()\n        .join(\"\\n\");\n\n    vec![heading, quote, String::new()]\n}\n\n/// The Markdown hover shown for a module token in a prompt.\npub fn module_markdown(\n    module: &str,\n    map: &NaplMap,\n    ir: Option<&Ir>,\n    implementation: Option<&ModuleFile>,\n    code: Option<&str>,\n) -> String {\n    if !has_module(map, module) {\n        return format!(\n            \"**module `{module}`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n        );\n    }\n\n    let declared = declared_targets_for_module(map, module);\n    let targets = if declared.is_empty() {\n        \"(none)\".to_string()\n    } else {\n        declared.join(\", \")\n    };\n\n    let mut lines = vec![format!(\"### module `{module}`\"), format!(\"**targets:** {targets}\")];\n\n    if let Some(ir) = ir {\n        if !ir.functions.is_empty() {\n            lines.push(String::new());\n            lines.push(\"**signatures (IR)**\".to_string());\n            for function in &ir.functions {\n                lines.push(format!(\"- `{}`\", function.signature));\n            }\n        }\n    }\n\n    let Some(implementation) = implementation else {\n        lines.push(String::new());\n        lines.push(\"_no generated code yet \\u{2014} run `napl gen`._\".to_string());\n        return lines.join(\"\\n\");\n    };\n\n    let Some(code) = code else {\n        lines.push(String::new());\n        lines.push(format!(\n            \"_generated file missing: `{}` \\u{2014} run `napl gen`._\",\n            implementation.file_path\n        ));\n        return lines.join(\"\\n\");\n    };\n\n    let code_lines = split_lines(code);\n    let snippet = code_lines\n        .iter()\n        .take(CODE_PREVIEW_LINES)\n        .copied()\n        .collect::<Vec<&str>>()\n        .join(\"\\n\");\n    let truncation = if code_lines.len() > CODE_PREVIEW_LINES {\n        \"\\n\\u{2026}\"\n    } else {\n        \"\"\n    };\n\n    lines.push(String::new());\n    lines.push(format!(\n        \"**generated ({}) \\u{2014} `{}`**\",\n        implementation.target, implementation.file_path\n    ));\n    lines.push(format!(\"```{}\", fence_lang(&implementation.file_path)));\n    lines.push(format!(\"{snippet}{truncation}\"));\n    lines.push(\"```\".to_string());\n    lines.join(\"\\n\")\n}\n\n/// The Markdown hover shown for a prompt body line's attribution entries.\npub fn attribution_markdown(\n    entries: &[&AttributionEntry],\n    codes: &[Option<String>],\n) -> Option<String> {\n    let mut lines: Vec<String> = Vec::new();\n\n    for (entry, code) in entries.iter().zip(codes.iter()) {\n        let heading = if entry.note.is_empty() {\n            \"implemented by\"\n        } else {\n            entry.note.as_str()\n        };\n        lines.push(format!(\n            \"**{heading}** \\u{2014} `{}` lines {}\\u{2013}{}\",\n            entry.file, entry.lines.start, entry.lines.end\n        ));\n\n        if let Some(code) = code {\n            let code_lines = split_lines(code);\n            let start = entry.lines.start as usize - 1;\n            let end = (entry.lines.end as usize).min(code_lines.len());\n            if start < end {\n                lines.push(format!(\"```{}\", fence_lang(&entry.file)));\n                lines.push(code_lines[start..end].join(\"\\n\"));\n                lines.push(\"```\".to_string());\n            }\n        }\n    }\n\n    if lines.is_empty() {\n        None\n    } else {\n        Some(lines.join(\"\\n\"))\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_line_range::LineRange;\n    use schemas_map::parse_map;\n\n    fn match_at(prompt_file: &str, note: &str, start: u32, end: u32) -> ReverseMatch {\n        ReverseMatch {\n            module: \"m\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: prompt_file.to_string(),\n            note: note.to_string(),\n            prompt_lines: LineRange::new(start, end),\n            code_lines: LineRange::new(1, 1),\n        }\n    }\n\n    fn entry(file: &str, start: u32, end: u32, note: &str) -> AttributionEntry {\n        AttributionEntry {\n            prompt_lines: LineRange::new(1, 1),\n            file: file.to_string(),\n            lines: LineRange::new(start, end),\n            note: note.to_string(),\n        }\n    }\n\n    fn map_with(module: &str, declared: &[&str]) -> NaplMap {\n        let targets = declared\n            .iter()\n            .map(|t| format!(\"\\\"{t}\\\"\"))\n            .collect::<Vec<String>>()\n            .join(\",\");\n        let raw = format!(\n            r#\"{{\"version\":2,\"prompts\":{{\"a.napl\":{{\"module\":\"{module}\",\"promptHash\":\"h\",\"declaredTargets\":[{targets}],\"targets\":{{}}}}}},\"files\":{{}}}}\"#\n        );\n        parse_map(&raw).expect(\"valid map\")\n    }\n\n    #[test]\n    fn markdown_contents_wraps_the_value() {\n        let contents = markdown_contents(\"hello\".to_string());\n        match contents {\n            HoverContents::Markup(markup) => {\n                assert_eq!(markup.kind, MarkupKind::Markdown);\n                assert_eq!(markup.value, \"hello\");\n            }\n            _ => panic!(\"expected markup contents\"),\n        }\n    }\n\n    #[test]\n    fn reverse_block_quotes_the_prompt_span() {\n        let text = \"---\\ntitle: x\\n---\\nfirst line\\nsecond line\\nthird line\\n\";\n        let m = match_at(\"prompts/foo.napl\", \"does a thing\", 1, 2);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(\n            block,\n            vec![\n                \"**\\u{21E0} foo.napl:4** \\u{2014} does a thing\".to_string(),\n                \"> first line\\n> second line\".to_string(),\n                String::new(),\n            ]\n        );\n    }\n\n    #[test]\n    fn reverse_block_defaults_the_note_and_the_base_name() {\n        let text = \"alpha\\nbeta\\n\";\n        let m = match_at(\"foo.napl\", \"\", 1, 1);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[0], \"**\\u{21E0} foo.napl:1** \\u{2014} prompt\");\n        assert_eq!(block[1], \"> alpha\");\n    }\n\n    #[test]\n    fn reverse_block_clamps_a_range_past_the_end() {\n        let text = \"alpha\\nbeta\";\n        let m = match_at(\"foo.napl\", \"note\", 1, 9);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[1], \"> alpha\\n> beta\");\n    }\n\n    #[test]\n    fn reverse_block_yields_an_empty_quote_for_an_unreachable_start() {\n        let text = \"alpha\\nbeta\";\n        let m = match_at(\"foo.napl\", \"note\", 9, 9);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[0], \"**\\u{21E0} foo.napl:9** \\u{2014} note\");\n        assert_eq!(block[1], \"> \");\n    }\n\n    #[test]\n    fn module_markdown_reports_an_unknown_module() {\n        let map = map_with(\"other\", &[\"rust\"]);\n        assert_eq!(\n            module_markdown(\"mine\", &map, None, None, None),\n            \"**module `mine`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_without_an_implementation() {\n        let map = map_with(\"mine\", &[\"rust\", \"ts\"]);\n        assert_eq!(\n            module_markdown(\"mine\", &map, None, None, None),\n            \"### module `mine`\\n**targets:** rust, ts\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_reports_no_declared_targets() {\n        let map = map_with(\"mine\", &[]);\n        let rendered = module_markdown(\"mine\", &map, None, None, None);\n        assert!(rendered.contains(\"**targets:** (none)\"));\n    }\n\n    #[test]\n    fn module_markdown_lists_ir_signatures() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let ir: Ir = serde_json::from_str(\n            r#\"{\"module\":\"mine\",\"functions\":[{\"name\":\"a\",\"signature\":\"fn a() -> u8\",\"behavior\":\"b\"},{\"name\":\"c\",\"signature\":\"fn c()\",\"behavior\":\"d\"}]}\"#,\n        )\n        .expect(\"valid ir\");\n        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n        assert_eq!(\n            rendered,\n            \"### module `mine`\\n**targets:** rust\\n\\n**signatures (IR)**\\n- `fn a() -> u8`\\n- `fn c()`\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_skips_an_empty_ir_function_list() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let ir: Ir = serde_json::from_str(r#\"{\"module\":\"mine\"}\"#).expect(\"valid ir\");\n        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n        assert!(!rendered.contains(\"signatures (IR)\"));\n    }\n\n    #[test]\n    fn module_markdown_reports_a_missing_generated_file() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let file = ModuleFile {\n            target: \"rust\".to_string(),\n            file_path: \"src/mine.rs\".to_string(),\n        };\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), None);\n        assert!(rendered.ends_with(\n            \"\\n\\n_generated file missing: `src/mine.rs` \\u{2014} run `napl gen`._\"\n        ));\n    }\n\n    #[test]\n    fn module_markdown_shows_the_generated_code() {\n        let map = map_with(\"mine\", &[\"ts\"]);\n        let file = ModuleFile {\n            target: \"ts\".to_string(),\n            file_path: \"src/mine.ts\".to_string(),\n        };\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(\"one\\ntwo\"));\n        assert_eq!(\n            rendered,\n            \"### module `mine`\\n**targets:** ts\\n\\n**generated (ts) \\u{2014} `src/mine.ts`**\\n```ts\\none\\ntwo\\n```\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_truncates_long_code() {\n        let map = map_with(\"mine\", &[\"ts\"]);\n        let file = ModuleFile {\n            target: \"ts\".to_string(),\n            file_path: \"src/mine.ts\".to_string(),\n        };\n        let code = (1..=45)\n            .map(|n| format!(\"line {n}\"))\n            .collect::<Vec<String>>()\n            .join(\"\\n\");\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(&code));\n        assert!(rendered.contains(\"line 40\\n\\u{2026}\\n```\"));\n        assert!(!rendered.contains(\"line 41\"));\n    }\n\n    #[test]\n    fn attribution_markdown_renders_a_heading_and_a_snippet() {\n        let e = entry(\"src/mine.ts\", 2, 3, \"the note\");\n        let code = Some(\"a\\nb\\nc\\nd\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**the note** \\u{2014} `src/mine.ts` lines 2\\u{2013}3\\n```ts\\nb\\nc\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_defaults_the_heading_and_omits_a_missing_snippet() {\n        let e = entry(\"src/mine.rs\", 1, 2, \"\");\n        assert_eq!(\n            attribution_markdown(&[&e], &[None]).expect(\"some\"),\n            \"**implemented by** \\u{2014} `src/mine.rs` lines 1\\u{2013}2\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_clamps_the_end_index() {\n        let e = entry(\"src/mine.ts\", 1, 9, \"note\");\n        let code = Some(\"a\\nb\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**note** \\u{2014} `src/mine.ts` lines 1\\u{2013}9\\n```ts\\na\\nb\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_skips_an_empty_slice() {\n        let e = entry(\"src/mine.ts\", 5, 6, \"note\");\n        let code = Some(\"a\\nb\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**note** \\u{2014} `src/mine.ts` lines 5\\u{2013}6\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_walks_every_pair() {\n        let first = entry(\"a.ts\", 1, 1, \"one\");\n        let second = entry(\"b.ts\", 1, 1, \"two\");\n        let rendered = attribution_markdown(\n            &[&first, &second],\n            &[Some(\"x\".to_string()), Some(\"y\".to_string())],\n        )\n        .expect(\"some\");\n        assert_eq!(\n            rendered,\n            \"**one** \\u{2014} `a.ts` lines 1\\u{2013}1\\n```ts\\nx\\n```\\n**two** \\u{2014} `b.ts` lines 1\\u{2013}1\\n```ts\\ny\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_is_none_when_there_is_nothing_to_show() {\n        assert_eq!(attribution_markdown(&[], &[]), None);\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        20,
+        24
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        8,
+        8
+      ],
+      "note": "imports HoverContents/MarkupContent/MarkupKind from tower-lsp-server ls_types"
+    },
+    {
+      "promptLines": [
+        30,
+        36
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        1,
+        7
+      ],
+      "note": "imports each sibling crate's public API"
+    },
+    {
+      "promptLines": [
+        44,
+        48
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        10,
+        10
+      ],
+      "note": "single private forty-line budget constant"
+    },
+    {
+      "promptLines": [
+        52,
+        54
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        13,
+        18
+      ],
+      "note": "wraps a string as Markdown markup hover contents"
+    },
+    {
+      "promptLines": [
+        58,
+        58
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "reverse_hover_block signature"
+    },
+    {
+      "promptLines": [
+        63,
+        65
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        29,
+        30
+      ],
+      "note": "builds prompt body model and resolves match range to absolute doc lines"
+    },
+    {
+      "promptLines": [
+        65,
+        66
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        31,
+        31
+      ],
+      "note": "splits text into document lines"
+    },
+    {
+      "promptLines": [
+        67,
+        69
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        32,
+        33
+      ],
+      "note": "clamps end index to last valid line, saturating at zero"
+    },
+    {
+      "promptLines": [
+        66,
+        70
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        34,
+        37
+      ],
+      "note": "inclusive slice joined with newline, empty when range invalid"
+    },
+    {
+      "promptLines": [
+        81,
+        82
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        39,
+        43
+      ],
+      "note": "note defaults to `prompt` when empty"
+    },
+    {
+      "promptLines": [
+        75,
+        80
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        45,
+        50
+      ],
+      "note": "heading with arrow, base name, one-based start line, em dash, note"
+    },
+    {
+      "promptLines": [
+        79,
+        81
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        20,
+        25
+      ],
+      "note": "base name is text after last slash, else whole path"
+    },
+    {
+      "promptLines": [
+        83,
+        86
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        51,
+        55
+      ],
+      "note": "prefixes each span line with `> ` and rejoins"
+    },
+    {
+      "promptLines": [
+        72,
+        87
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        57,
+        57
+      ],
+      "note": "returns heading, quote, empty string"
+    },
+    {
+      "promptLines": [
+        91,
+        94
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        61,
+        67
+      ],
+      "note": "module_markdown signature"
+    },
+    {
+      "promptLines": [
+        96,
+        103
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        68,
+        72
+      ],
+      "note": "unknown module message"
+    },
+    {
+      "promptLines": [
+        109,
+        111
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        74,
+        79
+      ],
+      "note": "declared targets joined with comma-space, `(none)` when empty"
+    },
+    {
+      "promptLines": [
+        105,
+        108
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        81,
+        81
+      ],
+      "note": "seeds line list with module heading and targets line"
+    },
+    {
+      "promptLines": [
+        113,
+        116
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        83,
+        91
+      ],
+      "note": "appends IR signature lines only when functions present"
+    },
+    {
+      "promptLines": [
+        120,
+        122
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        93,
+        97
+      ],
+      "note": "no-implementation branch returns joined lines"
+    },
+    {
+      "promptLines": [
+        123,
+        126
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        99,
+        106
+      ],
+      "note": "missing-code branch reports the file path"
+    },
+    {
+      "promptLines": [
+        127,
+        129
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        108,
+        114
+      ],
+      "note": "snippet is first budget lines joined with newline"
+    },
+    {
+      "promptLines": [
+        129,
+        131
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        115,
+        119
+      ],
+      "note": "truncation marker newline plus ellipsis when over budget"
+    },
+    {
+      "promptLines": [
+        131,
+        133
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        121,
+        125
+      ],
+      "note": "blank line and generated target/path header"
+    },
+    {
+      "promptLines": [
+        133,
+        135
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        126,
+        126
+      ],
+      "note": "fence open line with fence language for the file"
+    },
+    {
+      "promptLines": [
+        135,
+        137
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        127,
+        129
+      ],
+      "note": "snippet+marker line, closing fence, joined return"
+    },
+    {
+      "promptLines": [
+        141,
+        144
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        133,
+        137
+      ],
+      "note": "attribution_markdown signature and line accumulator"
+    },
+    {
+      "promptLines": [
+        144,
+        145
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        139,
+        139
+      ],
+      "note": "walks entries zipped with codes in order"
+    },
+    {
+      "promptLines": [
+        147,
+        148
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        140,
+        144
+      ],
+      "note": "heading defaults to `implemented by` when note empty"
+    },
+    {
+      "promptLines": [
+        148,
+        151
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        145,
+        148
+      ],
+      "note": "heading line with file and en-dash line range"
+    },
+    {
+      "promptLines": [
+        152,
+        152
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        150,
+        151
+      ],
+      "note": "splits the entry's code into lines"
+    },
+    {
+      "promptLines": [
+        153,
+        154
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        152,
+        152
+      ],
+      "note": "zero-based start index"
+    },
+    {
+      "promptLines": [
+        154,
+        155
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        153,
+        153
+      ],
+      "note": "end index clamped to code line count"
+    },
+    {
+      "promptLines": [
+        155,
+        159
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        154,
+        158
+      ],
+      "note": "emits fenced snippet only when start < end"
+    },
+    {
+      "promptLines": [
+        161,
+        162
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        162,
+        166
+      ],
+      "note": "None when no lines, else joined lines"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        13,
+        13
+      ],
+      "note": "public surface item"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        28,
+        28
+      ],
+      "note": "public surface item"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        61,
+        61
+      ],
+      "note": "public surface item"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        133,
+        133
+      ],
+      "note": "public surface item"
+    },
+    {
+      "promptLines": [
+        167,
+        169
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        46,
+        46
+      ],
+      "note": "non-ASCII written as \\u{...} escapes"
+    },
+    {
+      "promptLines": [
+        167,
+        169
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        227,
+        227
+      ],
+      "note": "tests also use \\u{...} escapes"
+    },
+    {
+      "promptLines": [
+        169,
+        171
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        12,
+        12
+      ],
+      "note": "doc-comment on public item only"
+    },
+    {
+      "promptLines": [
+        169,
+        171
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        27,
+        27
+      ],
+      "note": "doc-comment on public item only"
+    },
+    {
+      "promptLines": [
+        169,
+        171
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        60,
+        60
+      ],
+      "note": "doc-comment on public item only"
+    },
+    {
+      "promptLines": [
+        169,
+        171
+      ],
+      "file": "lsp_hover_render/src/lib.rs",
+      "lines": [
+        132,
+        132
+      ],
+      "note": "doc-comment on public item only"
+    }
+  ],
+  "attributionYaml": "module: lsp_hover_render\ntarget: rust\nentries:\n  - promptLines:\n      - 20\n      - 24\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: imports HoverContents/MarkupContent/MarkupKind from tower-lsp-server ls_types\n  - promptLines:\n      - 30\n      - 36\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 1\n      - 7\n    note: imports each sibling crate's public API\n  - promptLines:\n      - 44\n      - 48\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 10\n      - 10\n    note: single private forty-line budget constant\n  - promptLines:\n      - 52\n      - 54\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 13\n      - 18\n    note: wraps a string as Markdown markup hover contents\n  - promptLines:\n      - 58\n      - 58\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: reverse_hover_block signature\n  - promptLines:\n      - 63\n      - 65\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 29\n      - 30\n    note: builds prompt body model and resolves match range to absolute doc lines\n  - promptLines:\n      - 65\n      - 66\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 31\n      - 31\n    note: splits text into document lines\n  - promptLines:\n      - 67\n      - 69\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 32\n      - 33\n    note: clamps end index to last valid line, saturating at zero\n  - promptLines:\n      - 66\n      - 70\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 34\n      - 37\n    note: inclusive slice joined with newline, empty when range invalid\n  - promptLines:\n      - 81\n      - 82\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 39\n      - 43\n    note: note defaults to `prompt` when empty\n  - promptLines:\n      - 75\n      - 80\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 45\n      - 50\n    note: heading with arrow, base name, one-based start line, em dash, note\n  - promptLines:\n      - 79\n      - 81\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 20\n      - 25\n    note: base name is text after last slash, else whole path\n  - promptLines:\n      - 83\n      - 86\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 51\n      - 55\n    note: prefixes each span line with `> ` and rejoins\n  - promptLines:\n      - 72\n      - 87\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 57\n      - 57\n    note: returns heading, quote, empty string\n  - promptLines:\n      - 91\n      - 94\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 61\n      - 67\n    note: module_markdown signature\n  - promptLines:\n      - 96\n      - 103\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 68\n      - 72\n    note: unknown module message\n  - promptLines:\n      - 109\n      - 111\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 74\n      - 79\n    note: declared targets joined with comma-space, `(none)` when empty\n  - promptLines:\n      - 105\n      - 108\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 81\n      - 81\n    note: seeds line list with module heading and targets line\n  - promptLines:\n      - 113\n      - 116\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 83\n      - 91\n    note: appends IR signature lines only when functions present\n  - promptLines:\n      - 120\n      - 122\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 93\n      - 97\n    note: no-implementation branch returns joined lines\n  - promptLines:\n      - 123\n      - 126\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 99\n      - 106\n    note: missing-code branch reports the file path\n  - promptLines:\n      - 127\n      - 129\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 108\n      - 114\n    note: snippet is first budget lines joined with newline\n  - promptLines:\n      - 129\n      - 131\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 115\n      - 119\n    note: truncation marker newline plus ellipsis when over budget\n  - promptLines:\n      - 131\n      - 133\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 121\n      - 125\n    note: blank line and generated target/path header\n  - promptLines:\n      - 133\n      - 135\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 126\n      - 126\n    note: fence open line with fence language for the file\n  - promptLines:\n      - 135\n      - 137\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 127\n      - 129\n    note: snippet+marker line, closing fence, joined return\n  - promptLines:\n      - 141\n      - 144\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 133\n      - 137\n    note: attribution_markdown signature and line accumulator\n  - promptLines:\n      - 144\n      - 145\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 139\n      - 139\n    note: walks entries zipped with codes in order\n  - promptLines:\n      - 147\n      - 148\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 140\n      - 144\n    note: heading defaults to `implemented by` when note empty\n  - promptLines:\n      - 148\n      - 151\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 145\n      - 148\n    note: heading line with file and en-dash line range\n  - promptLines:\n      - 152\n      - 152\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 150\n      - 151\n    note: splits the entry's code into lines\n  - promptLines:\n      - 153\n      - 154\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 152\n      - 152\n    note: zero-based start index\n  - promptLines:\n      - 154\n      - 155\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 153\n      - 153\n    note: end index clamped to code line count\n  - promptLines:\n      - 155\n      - 159\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 154\n      - 158\n    note: emits fenced snippet only when start < end\n  - promptLines:\n      - 161\n      - 162\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 162\n      - 166\n    note: None when no lines, else joined lines\n  - promptLines:\n      - 166\n      - 167\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: public surface item\n  - promptLines:\n      - 166\n      - 167\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 28\n      - 28\n    note: public surface item\n  - promptLines:\n      - 166\n      - 167\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 61\n      - 61\n    note: public surface item\n  - promptLines:\n      - 166\n      - 167\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 133\n      - 133\n    note: public surface item\n  - promptLines:\n      - 167\n      - 169\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: non-ASCII written as \\u{...} escapes\n  - promptLines:\n      - 167\n      - 169\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 227\n      - 227\n    note: tests also use \\u{...} escapes\n  - promptLines:\n      - 169\n      - 171\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 12\n      - 12\n    note: doc-comment on public item only\n  - promptLines:\n      - 169\n      - 171\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 27\n      - 27\n    note: doc-comment on public item only\n  - promptLines:\n      - 169\n      - 171\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 60\n      - 60\n    note: doc-comment on public item only\n  - promptLines:\n      - 169\n      - 171\n    file: lsp_hover_render/src/lib.rs\n    lines:\n      - 132\n      - 132\n    note: doc-comment on public item only\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        177
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No edits made — existing lsp_hover_render crate already satisfies every clause; 19/19 tests pass.",
+      "reasoning": "The coding agent reported an empty prompt diff and verified the existing crate matches the contract, running `cargo test -p lsp_hover_render` (19/19 pass). Nothing in the prompt requested a behavior change relative to the current source, so no source lines were produced. This means the prompt's clauses were re-validated rather than compiled; if a clause below was previously implemented under a different reading, that reading is now silently frozen in."
+    },
+    {
+      "promptLines": [
+        26,
+        36
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"declared sibling crates\" are never actually named.",
+      "reasoning": "The section repeatedly says to take types from \"declared siblings\" and to \"read each one's real public API from its own source\", but no crate names, paths, or declaration list appear anywhere in the prompt. Which workspace members own the text-splitting helper, the fence-language helper, the prompt-body model, the reverse crate, the map crate, and the IR crate must be inferred from the surrounding workspace. With NO CHANGES this was resolved by whatever the existing Cargo.toml already depends on, which was never re-checked against the prose.",
+      "suggestion": "List the sibling crate names explicitly, e.g. \"depend on `napl_text`, `napl_fence`, `napl_prompt`, `napl_reverse`, `napl_map`, `napl_ir`, `napl_gen`\", and say which type comes from which."
+    },
+    {
+      "promptLines": [
+        18,
+        18
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"Ensure `cargo test` passes from the workspace root\" conflicts with \"Touch nothing outside `lsp_hover_render/`\".",
+      "reasoning": "A workspace-root `cargo test` covers every member crate. If an unrelated sibling is broken, the stated gate cannot be met without touching files outside the module directory, which line 17 forbids. The agent instead ran the narrower `cargo test -p lsp_hover_render`, so the stated root-level gate was never actually exercised.",
+      "suggestion": "Say \"Ensure `cargo test -p lsp_hover_render` passes\" (and note that pre-existing failures in sibling crates are out of scope)."
+    },
+    {
+      "promptLines": [
+        127,
+        137
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"Append a line that is the snippet immediately followed by the truncation marker\" — that \"line\" holds embedded newlines.",
+      "reasoning": "The snippet is itself up to forty newline-joined lines, and the truncation marker begins with a newline. Calling the result \"a line\" pushed into a line list that is later newline-joined is a category confusion: the element is a multi-line chunk. The output is well-defined only because the joiner is the same single newline; any change to the join separator would silently corrupt the fence body.",
+      "suggestion": "Say \"append one list element (not necessarily a single physical line) consisting of the snippet immediately followed by the truncation marker\"."
+    },
+    {
+      "promptLines": [
+        120,
+        126
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Punctuation-splicing prose for the two `_italic_` fallback lines is hard to read and error-prone.",
+      "reasoning": "Line 121 reads \"`_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick\" — the spacing around the em dash, the position of the space before `run`, and whether a space precedes the closing `._` are only recoverable by careful character-by-character reading. Same for the missing-file variant on 124-126. Any off-by-one space here is invisible to the reader but visible in hover output.",
+      "suggestion": "Give the two strings as literal fenced examples, e.g. \"_no generated code yet \\u{2014} run `napl gen`._\" and \"_generated file missing: `PATH` \\u{2014} run `napl gen`._\"."
+    },
+    {
+      "promptLines": [
+        66,
+        70
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Quoted-span slicing clamps only the end index, leaving an out-of-range start unspecified except via \"does not address a valid slice\".",
+      "reasoning": "The end index is explicitly clamped to `len-1` (saturating), but the start document line gets no clamp. The escape hatch is the vague clause \"when that inclusive range does not address a valid slice, the span is empty\" — presumably meaning a Rust `get(start..=end)` returning `None` when start > end or start >= len. Whether a start beyond the file yields an empty span or panics depends entirely on choosing the checked accessor.",
+      "suggestion": "State it as: \"take `lines.get(start..=end.min(len.saturating_sub(1)))`; when that returns `None`, the span is empty.\""
+    },
+    {
+      "promptLines": [
+        152,
+        155
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Attribution end index is clamped but the start index is not, and a zero start line underflows.",
+      "reasoning": "The start index is defined as \"its one-based start line less one\" with no floor. If an entry carries a start line of 0 (out of contract but representable), the subtraction underflows on an unsigned type. Only the end index gets the \"no larger than the number of code lines\" clamp. The `start < end` guard prevents an inverted slice but not the underflow itself.",
+      "suggestion": "Add: \"the start index is `start_line.saturating_sub(1)`\"."
+    },
+    {
+      "promptLines": [
+        83,
+        86
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Quote block round-trips through split-then-rejoin on the same separator it was just joined with.",
+      "reasoning": "Line 70 joins the span lines with a newline, then line 83 splits that joined string back on newline to prefix each piece. This is only meaningful because the intent is that embedded newlines inside a single source line cannot exist — but the prose spells out the round-trip as if it were load-bearing. The empty-span carve-out on 85-86 (yielding exactly `\"> \"`) is the one genuinely surprising consequence and reads like it was reverse-engineered from an existing test rather than designed.",
+      "suggestion": "Consider stating the quote directly: \"prefix each line of the span with `> ` and join with a newline; an empty span yields the single line `> `.\""
+    },
+    {
+      "promptLines": [
+        43,
+        48
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "The line budget is described twice (\"first forty lines\" / \"longer than forty lines is truncated\") from one constant.",
+      "reasoning": "The two uses are not quite symmetric: the snippet takes `min(len, 40)` lines while the marker fires on `len > 40`. A file of exactly forty lines shows all forty and no ellipsis. That is consistent, but the prose ties both to \"forty\" without making the boundary case explicit, so a reader could plausibly implement `>=` for the marker.",
+      "suggestion": "Add: \"a file of exactly forty lines shows all forty lines and no ellipsis.\""
+    },
+    {
+      "promptLines": [
+        164,
+        176
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Zero-comment rule plus \"where the workspace convention earns a note\" is self-tensioning.",
+      "reasoning": "Lines 169-171 permit `///` doc-comments on public items only \"where the workspace convention earns a note\", while 171-176 forbid every other comment form absolutely. Whether a given public function has earned a doc-comment is left entirely to judgment, so the doc-comment surface is unverifiable against the prompt. With NO CHANGES, whatever doc-comments currently exist were accepted by default.",
+      "suggestion": "Either require a `///` on all four public items, or require none; drop the \"earns a note\" judgment clause."
+    }
+  ],
+  "maplContent": "module: lsp_hover_render\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 177\n    kind: no-op\n    message: No edits made — existing lsp_hover_render crate already satisfies every clause; 19/19 tests pass.\n    reasoning: The coding agent reported an empty prompt diff and verified the existing crate matches the contract, running `cargo test -p lsp_hover_render` (19/19 pass). Nothing in the prompt requested a behavior change relative to the current source, so no source lines were produced. This means the prompt's clauses were re-validated rather than compiled; if a clause below was previously implemented under a different reading, that reading is now silently frozen in.\n  - promptLines:\n      - 26\n      - 36\n    kind: ambiguity\n    message: '\"declared sibling crates\" are never actually named.'\n    reasoning: The section repeatedly says to take types from \"declared siblings\" and to \"read each one's real public API from its own source\", but no crate names, paths, or declaration list appear anywhere in the prompt. Which workspace members own the text-splitting helper, the fence-language helper, the prompt-body model, the reverse crate, the map crate, and the IR crate must be inferred from the surrounding workspace. With NO CHANGES this was resolved by whatever the existing Cargo.toml already depends on, which was never re-checked against the prose.\n    suggestion: List the sibling crate names explicitly, e.g. \"depend on `napl_text`, `napl_fence`, `napl_prompt`, `napl_reverse`, `napl_map`, `napl_ir`, `napl_gen`\", and say which type comes from which.\n  - promptLines:\n      - 18\n      - 18\n    kind: ambiguity\n    message: '\"Ensure `cargo test` passes from the workspace root\" conflicts with \"Touch nothing outside `lsp_hover_render/`\".'\n    reasoning: A workspace-root `cargo test` covers every member crate. If an unrelated sibling is broken, the stated gate cannot be met without touching files outside the module directory, which line 17 forbids. The agent instead ran the narrower `cargo test -p lsp_hover_render`, so the stated root-level gate was never actually exercised.\n    suggestion: Say \"Ensure `cargo test -p lsp_hover_render` passes\" (and note that pre-existing failures in sibling crates are out of scope).\n  - promptLines:\n      - 127\n      - 137\n    kind: ambiguity\n    message: '\"Append a line that is the snippet immediately followed by the truncation marker\" — that \"line\" holds embedded newlines.'\n    reasoning: 'The snippet is itself up to forty newline-joined lines, and the truncation marker begins with a newline. Calling the result \"a line\" pushed into a line list that is later newline-joined is a category confusion: the element is a multi-line chunk. The output is well-defined only because the joiner is the same single newline; any change to the join separator would silently corrupt the fence body.'\n    suggestion: Say \"append one list element (not necessarily a single physical line) consisting of the snippet immediately followed by the truncation marker\".\n  - promptLines:\n      - 120\n      - 126\n    kind: ambiguity\n    message: Punctuation-splicing prose for the two `_italic_` fallback lines is hard to read and error-prone.\n    reasoning: Line 121 reads \"`_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick\" — the spacing around the em dash, the position of the space before `run`, and whether a space precedes the closing `._` are only recoverable by careful character-by-character reading. Same for the missing-file variant on 124-126. Any off-by-one space here is invisible to the reader but visible in hover output.\n    suggestion: 'Give the two strings as literal fenced examples, e.g. \"_no generated code yet \\u{2014} run `napl gen`._\" and \"_generated file missing: `PATH` \\u{2014} run `napl gen`._\".'\n  - promptLines:\n      - 66\n      - 70\n    kind: ambiguity\n    message: Quoted-span slicing clamps only the end index, leaving an out-of-range start unspecified except via \"does not address a valid slice\".\n    reasoning: The end index is explicitly clamped to `len-1` (saturating), but the start document line gets no clamp. The escape hatch is the vague clause \"when that inclusive range does not address a valid slice, the span is empty\" — presumably meaning a Rust `get(start..=end)` returning `None` when start > end or start >= len. Whether a start beyond the file yields an empty span or panics depends entirely on choosing the checked accessor.\n    suggestion: 'State it as: \"take `lines.get(start..=end.min(len.saturating_sub(1)))`; when that returns `None`, the span is empty.\"'\n  - promptLines:\n      - 152\n      - 155\n    kind: ambiguity\n    message: Attribution end index is clamped but the start index is not, and a zero start line underflows.\n    reasoning: The start index is defined as \"its one-based start line less one\" with no floor. If an entry carries a start line of 0 (out of contract but representable), the subtraction underflows on an unsigned type. Only the end index gets the \"no larger than the number of code lines\" clamp. The `start < end` guard prevents an inverted slice but not the underflow itself.\n    suggestion: 'Add: \"the start index is `start_line.saturating_sub(1)`\".'\n  - promptLines:\n      - 83\n      - 86\n    kind: ambiguity\n    message: Quote block round-trips through split-then-rejoin on the same separator it was just joined with.\n    reasoning: Line 70 joins the span lines with a newline, then line 83 splits that joined string back on newline to prefix each piece. This is only meaningful because the intent is that embedded newlines inside a single source line cannot exist — but the prose spells out the round-trip as if it were load-bearing. The empty-span carve-out on 85-86 (yielding exactly `\"> \"`) is the one genuinely surprising consequence and reads like it was reverse-engineered from an existing test rather than designed.\n    suggestion: 'Consider stating the quote directly: \"prefix each line of the span with `> ` and join with a newline; an empty span yields the single line `> `.\"'\n  - promptLines:\n      - 43\n      - 48\n    kind: note\n    message: The line budget is described twice (\"first forty lines\" / \"longer than forty lines is truncated\") from one constant.\n    reasoning: 'The two uses are not quite symmetric: the snippet takes `min(len, 40)` lines while the marker fires on `len > 40`. A file of exactly forty lines shows all forty and no ellipsis. That is consistent, but the prose ties both to \"forty\" without making the boundary case explicit, so a reader could plausibly implement `>=` for the marker.'\n    suggestion: 'Add: \"a file of exactly forty lines shows all forty lines and no ellipsis.\"'\n  - promptLines:\n      - 164\n      - 176\n    kind: note\n    message: Zero-comment rule plus \"where the workspace convention earns a note\" is self-tensioning.\n    reasoning: Lines 169-171 permit `///` doc-comments on public items only \"where the workspace convention earns a note\", while 171-176 forbid every other comment form absolutely. Whether a given public function has earned a doc-comment is left entirely to judgment, so the doc-comment surface is unverifiable against the prompt. With NO CHANGES, whatever doc-comments currently exist were accepted by default.\n    suggestion: Either require a `///` on all four public items, or require none; drop the \"earns a note\" judgment clause.\n",
+  "maplFile": "lsp_hover_render.mapl",
+  "journal": [
+    {
+      "gen": 143,
+      "timestamp": "2026-07-25T03:44:22.415Z",
+      "mode": "full",
+      "promptHash": "07762650cff82473a1fa5781f4d1795b39037f6356229afc8501d3726dc990f4",
+      "files": [
+        {
+          "path": "lsp_hover_render/Cargo.toml",
+          "journalPath": ".napl/src/rust/lsp_hover_render/Cargo.toml",
+          "patch": "@@ -0,0 +1,18 @@\n+[package]\n+name = \"lsp_hover_render\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+body_lines = { path = \"../body_lines\" }\n+lsp_context = { path = \"../lsp_context\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+reverse = { path = \"../reverse\" }\n+schemas_attribution = { path = \"../schemas_attribution\" }\n+schemas_ir = { path = \"../schemas_ir\" }\n+schemas_map = { path = \"../schemas_map\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n+\n+[dev-dependencies]\n+schemas_line_range = { path = \"../schemas_line_range\" }\n+serde_json = \"1\""
+        },
+        {
+          "path": "lsp_hover_render/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_hover_render/src/lib.rs",
+          "patch": "@@ -0,0 +1,408 @@\n+use body_lines::prompt_body_lines;\n+use lsp_context::fence_lang;\n+use lsp_convert::split_lines;\n+use reverse::{prompt_absolute_lines, ReverseMatch};\n+use schemas_attribution::AttributionEntry;\n+use schemas_ir::Ir;\n+use schemas_map::{declared_targets_for_module, has_module, ModuleFile, NaplMap};\n+use tower_lsp_server::ls_types::{HoverContents, MarkupContent, MarkupKind};\n+\n+const CODE_PREVIEW_LINES: usize = 40;\n+\n+/// A string wrapped as Markdown hover contents.\n+pub fn markdown_contents(value: String) -> HoverContents {\n+    HoverContents::Markup(MarkupContent {\n+        kind: MarkupKind::Markdown,\n+        value,\n+    })\n+}\n+\n+fn base_name(prompt_file: &str) -> &str {\n+    match prompt_file.rsplit_once('/') {\n+        Some((_, name)) => name,\n+        None => prompt_file,\n+    }\n+}\n+\n+/// The heading, quote, and blank-line block for one reverse match.\n+pub fn reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String> {\n+    let body = prompt_body_lines(text);\n+    let (start_doc, end_doc) = prompt_absolute_lines(body.body_start_line, m.prompt_lines);\n+    let doc_lines = split_lines(text);\n+    let last = doc_lines.len().saturating_sub(1);\n+    let end_clamped = end_doc.min(last);\n+    let span = doc_lines\n+        .get(start_doc..=end_clamped)\n+        .map(|slice| slice.join(\"\\n\"))\n+        .unwrap_or_default();\n+\n+    let note = if m.note.is_empty() {\n+        \"prompt\"\n+    } else {\n+        m.note.as_str()\n+    };\n+\n+    let heading = format!(\n+        \"**\\u{21E0} {}:{}** \\u{2014} {}\",\n+        base_name(&m.prompt_file),\n+        start_doc + 1,\n+        note\n+    );\n+    let quote = span\n+        .split('\\n')\n+        .map(|piece| format!(\"> {piece}\"))\n+        .collect::<Vec<String>>()\n+        .join(\"\\n\");\n+\n+    vec![heading, quote, String::new()]\n+}\n+\n+/// The Markdown hover shown for a module token in a prompt.\n+pub fn module_markdown(\n+    module: &str,\n+    map: &NaplMap,\n+    ir: Option<&Ir>,\n+    implementation: Option<&ModuleFile>,\n+    code: Option<&str>,\n+) -> String {\n+    if !has_module(map, module) {\n+        return format!(\n+            \"**module `{module}`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n+        );\n+    }\n+\n+    let declared = declared_targets_for_module(map, module);\n+    let targets = if declared.is_empty() {\n+        \"(none)\".to_string()\n+    } else {\n+        declared.join(\", \")\n+    };\n+\n+    let mut lines = vec![format!(\"### module `{module}`\"), format!(\"**targets:** {targets}\")];\n+\n+    if let Some(ir) = ir {\n+        if !ir.functions.is_empty() {\n+            lines.push(String::new());\n+            lines.push(\"**signatures (IR)**\".to_string());\n+            for function in &ir.functions {\n+                lines.push(format!(\"- `{}`\", function.signature));\n+            }\n+        }\n+    }\n+\n+    let Some(implementation) = implementation else {\n+        lines.push(String::new());\n+        lines.push(\"_no generated code yet \\u{2014} run `napl gen`._\".to_string());\n+        return lines.join(\"\\n\");\n+    };\n+\n+    let Some(code) = code else {\n+        lines.push(String::new());\n+        lines.push(format!(\n+            \"_generated file missing: `{}` \\u{2014} run `napl gen`._\",\n+            implementation.file_path\n+        ));\n+        return lines.join(\"\\n\");\n+    };\n+\n+    let code_lines = split_lines(code);\n+    let snippet = code_lines\n+        .iter()\n+        .take(CODE_PREVIEW_LINES)\n+        .copied()\n+        .collect::<Vec<&str>>()\n+        .join(\"\\n\");\n+    let truncation = if code_lines.len() > CODE_PREVIEW_LINES {\n+        \"\\n\\u{2026}\"\n+    } else {\n+        \"\"\n+    };\n+\n+    lines.push(String::new());\n+    lines.push(format!(\n+        \"**generated ({}) \\u{2014} `{}`**\",\n+        implementation.target, implementation.file_path\n+    ));\n+    lines.push(format!(\"```{}\", fence_lang(&implementation.file_path)));\n+    lines.push(format!(\"{snippet}{truncation}\"));\n+    lines.push(\"```\".to_string());\n+    lines.join(\"\\n\")\n+}\n+\n+/// The Markdown hover shown for a prompt body line's attribution entries.\n+pub fn attribution_markdown(\n+    entries: &[&AttributionEntry],\n+    codes: &[Option<String>],\n+) -> Option<String> {\n+    let mut lines: Vec<String> = Vec::new();\n+\n+    for (entry, code) in entries.iter().zip(codes.iter()) {\n+        let heading = if entry.note.is_empty() {\n+            \"implemented by\"\n+        } else {\n+            entry.note.as_str()\n+        };\n+        lines.push(format!(\n+            \"**{heading}** \\u{2014} `{}` lines {}\\u{2013}{}\",\n+            entry.file, entry.lines.start, entry.lines.end\n+        ));\n+\n+        if let Some(code) = code {\n+            let code_lines = split_lines(code);\n+            let start = entry.lines.start as usize - 1;\n+            let end = (entry.lines.end as usize).min(code_lines.len());\n+            if start < end {\n+                lines.push(format!(\"```{}\", fence_lang(&entry.file)));\n+                lines.push(code_lines[start..end].join(\"\\n\"));\n+                lines.push(\"```\".to_string());\n+            }\n+        }\n+    }\n+\n+    if lines.is_empty() {\n+        None\n+    } else {\n+        Some(lines.join(\"\\n\"))\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_line_range::LineRange;\n+    use schemas_map::parse_map;\n+\n+    fn match_at(prompt_file: &str, note: &str, start: u32, end: u32) -> ReverseMatch {\n+        ReverseMatch {\n+            module: \"m\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: prompt_file.to_string(),\n+            note: note.to_string(),\n+            prompt_lines: LineRange::new(start, end),\n+            code_lines: LineRange::new(1, 1),\n+        }\n+    }\n+\n+    fn entry(file: &str, start: u32, end: u32, note: &str) -> AttributionEntry {\n+        AttributionEntry {\n+            prompt_lines: LineRange::new(1, 1),\n+            file: file.to_string(),\n+            lines: LineRange::new(start, end),\n+            note: note.to_string(),\n+        }\n+    }\n+\n+    fn map_with(module: &str, declared: &[&str]) -> NaplMap {\n+        let targets = declared\n+            .iter()\n+            .map(|t| format!(\"\\\"{t}\\\"\"))\n+            .collect::<Vec<String>>()\n+            .join(\",\");\n+        let raw = format!(\n+            r#\"{{\"version\":2,\"prompts\":{{\"a.napl\":{{\"module\":\"{module}\",\"promptHash\":\"h\",\"declaredTargets\":[{targets}],\"targets\":{{}}}}}},\"files\":{{}}}}\"#\n+        );\n+        parse_map(&raw).expect(\"valid map\")\n+    }\n+\n+    #[test]\n+    fn markdown_contents_wraps_the_value() {\n+        let contents = markdown_contents(\"hello\".to_string());\n+        match contents {\n+            HoverContents::Markup(markup) => {\n+                assert_eq!(markup.kind, MarkupKind::Markdown);\n+                assert_eq!(markup.value, \"hello\");\n+            }\n+            _ => panic!(\"expected markup contents\"),\n+        }\n+    }\n+\n+    #[test]\n+    fn reverse_block_quotes_the_prompt_span() {\n+        let text = \"---\\ntitle: x\\n---\\nfirst line\\nsecond line\\nthird line\\n\";\n+        let m = match_at(\"prompts/foo.napl\", \"does a thing\", 1, 2);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(\n+            block,\n+            vec![\n+                \"**\\u{21E0} foo.napl:4** \\u{2014} does a thing\".to_string(),\n+                \"> first line\\n> second line\".to_string(),\n+                String::new(),\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn reverse_block_defaults_the_note_and_the_base_name() {\n+        let text = \"alpha\\nbeta\\n\";\n+        let m = match_at(\"foo.napl\", \"\", 1, 1);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[0], \"**\\u{21E0} foo.napl:1** \\u{2014} prompt\");\n+        assert_eq!(block[1], \"> alpha\");\n+    }\n+\n+    #[test]\n+    fn reverse_block_clamps_a_range_past_the_end() {\n+        let text = \"alpha\\nbeta\";\n+        let m = match_at(\"foo.napl\", \"note\", 1, 9);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[1], \"> alpha\\n> beta\");\n+    }\n+\n+    #[test]\n+    fn reverse_block_yields_an_empty_quote_for_an_unreachable_start() {\n+        let text = \"alpha\\nbeta\";\n+        let m = match_at(\"foo.napl\", \"note\", 9, 9);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[0], \"**\\u{21E0} foo.napl:9** \\u{2014} note\");\n+        assert_eq!(block[1], \"> \");\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_an_unknown_module() {\n+        let map = map_with(\"other\", &[\"rust\"]);\n+        assert_eq!(\n+            module_markdown(\"mine\", &map, None, None, None),\n+            \"**module `mine`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_without_an_implementation() {\n+        let map = map_with(\"mine\", &[\"rust\", \"ts\"]);\n+        assert_eq!(\n+            module_markdown(\"mine\", &map, None, None, None),\n+            \"### module `mine`\\n**targets:** rust, ts\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_no_declared_targets() {\n+        let map = map_with(\"mine\", &[]);\n+        let rendered = module_markdown(\"mine\", &map, None, None, None);\n+        assert!(rendered.contains(\"**targets:** (none)\"));\n+    }\n+\n+    #[test]\n+    fn module_markdown_lists_ir_signatures() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let ir: Ir = serde_json::from_str(\n+            r#\"{\"module\":\"mine\",\"functions\":[{\"name\":\"a\",\"signature\":\"fn a() -> u8\",\"behavior\":\"b\"},{\"name\":\"c\",\"signature\":\"fn c()\",\"behavior\":\"d\"}]}\"#,\n+        )\n+        .expect(\"valid ir\");\n+        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n+        assert_eq!(\n+            rendered,\n+            \"### module `mine`\\n**targets:** rust\\n\\n**signatures (IR)**\\n- `fn a() -> u8`\\n- `fn c()`\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_skips_an_empty_ir_function_list() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let ir: Ir = serde_json::from_str(r#\"{\"module\":\"mine\"}\"#).expect(\"valid ir\");\n+        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n+        assert!(!rendered.contains(\"signatures (IR)\"));\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_a_missing_generated_file() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let file = ModuleFile {\n+            target: \"rust\".to_string(),\n+            file_path: \"src/mine.rs\".to_string(),\n+        };\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), None);\n+        assert!(rendered.ends_with(\n+            \"\\n\\n_generated file missing: `src/mine.rs` \\u{2014} run `napl gen`._\"\n+        ));\n+    }\n+\n+    #[test]\n+    fn module_markdown_shows_the_generated_code() {\n+        let map = map_with(\"mine\", &[\"ts\"]);\n+        let file = ModuleFile {\n+            target: \"ts\".to_string(),\n+            file_path: \"src/mine.ts\".to_string(),\n+        };\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(\"one\\ntwo\"));\n+        assert_eq!(\n+            rendered,\n+            \"### module `mine`\\n**targets:** ts\\n\\n**generated (ts) \\u{2014} `src/mine.ts`**\\n```ts\\none\\ntwo\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_truncates_long_code() {\n+        let map = map_with(\"mine\", &[\"ts\"]);\n+        let file = ModuleFile {\n+            target: \"ts\".to_string(),\n+            file_path: \"src/mine.ts\".to_string(),\n+        };\n+        let code = (1..=45)\n+            .map(|n| format!(\"line {n}\"))\n+            .collect::<Vec<String>>()\n+            .join(\"\\n\");\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(&code));\n+        assert!(rendered.contains(\"line 40\\n\\u{2026}\\n```\"));\n+        assert!(!rendered.contains(\"line 41\"));\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_renders_a_heading_and_a_snippet() {\n+        let e = entry(\"src/mine.ts\", 2, 3, \"the note\");\n+        let code = Some(\"a\\nb\\nc\\nd\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**the note** \\u{2014} `src/mine.ts` lines 2\\u{2013}3\\n```ts\\nb\\nc\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_defaults_the_heading_and_omits_a_missing_snippet() {\n+        let e = entry(\"src/mine.rs\", 1, 2, \"\");\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[None]).expect(\"some\"),\n+            \"**implemented by** \\u{2014} `src/mine.rs` lines 1\\u{2013}2\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_clamps_the_end_index() {\n+        let e = entry(\"src/mine.ts\", 1, 9, \"note\");\n+        let code = Some(\"a\\nb\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**note** \\u{2014} `src/mine.ts` lines 1\\u{2013}9\\n```ts\\na\\nb\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_skips_an_empty_slice() {\n+        let e = entry(\"src/mine.ts\", 5, 6, \"note\");\n+        let code = Some(\"a\\nb\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**note** \\u{2014} `src/mine.ts` lines 5\\u{2013}6\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_walks_every_pair() {\n+        let first = entry(\"a.ts\", 1, 1, \"one\");\n+        let second = entry(\"b.ts\", 1, 1, \"two\");\n+        let rendered = attribution_markdown(\n+            &[&first, &second],\n+            &[Some(\"x\".to_string()), Some(\"y\".to_string())],\n+        )\n+        .expect(\"some\");\n+        assert_eq!(\n+            rendered,\n+            \"**one** \\u{2014} `a.ts` lines 1\\u{2013}1\\n```ts\\nx\\n```\\n**two** \\u{2014} `b.ts` lines 1\\u{2013}1\\n```ts\\ny\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_is_none_when_there_is_nothing_to_show() {\n+        assert_eq!(attribution_markdown(&[], &[]), None);\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 206,
+      "timestamp": "2026-07-25T07:57:34.190Z",
+      "mode": "incremental",
+      "promptHash": "07762650cff82473a1fa5781f4d1795b39037f6356229afc8501d3726dc990f4",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "lsp_hover_render/Cargo.toml",
+      "hash": "235fd95c3ba7e298c8f0c90a250e06594e3980738e3b1b696801b40ecf9092b2"
+    },
+    {
+      "path": "lsp_hover_render/src/lib.rs",
+      "hash": "7d75ace0085f920a93cefc606be6d92b541eaf827d5e0936beaabfe7a187f920"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → lsp_hover_render",
+    "files": {
+      "lsp_hover_render.napl": "---\nmodule: lsp_hover_render\ndeps: [lsp_convert, lsp_context, body_lines, reverse, schemas_map, schemas_ir, schemas_attribution]\ntargets: [rust]\ntests: []\n---\n# Markdown builders for the language-server hover layer\n\nThis module is the **pure** set of Markdown builders the hover read path uses:\nthe reverse-hover blocks shown on a generated line, the module hover shown on a\nprompt token, and the attribution snippet shown on a prompt body line. It is\npure: no filesystem access, no process spawning, no global state. Every input is\nalready-loaded data (already-read prompt text, an already-parsed map, an\nalready-read generated source), so this module reads nothing itself; the read\npath that owns filesystem access loads each value and passes it in.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_hover_render/`:\n`lsp_hover_render/Cargo.toml` (package name `lsp_hover_render`) and\n`lsp_hover_render/src/lib.rs`. Touch nothing outside `lsp_hover_render/`. Ensure\n`cargo test` passes from the workspace root before finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `HoverContents`, `MarkupContent`, and `MarkupKind`\ntypes this module produces. Add no other external dependency beyond the declared\nsibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The text-splitting helper, the Markdown fence language for a\nfile, the prompt-body line model with the absolute document line at which the\nbody begins, the reverse crate's match record and its prompt-line absolute-range\nhelper, the map type with its module-presence and declared-targets helpers, the\nIR type with its function list, the generated module-file record, and the\nattribution entry with its file, one-based line range, and note are all provided\nby declared siblings; take each from its owning crate. An attribution entry\ncarries a file path, a one-based line range with a start line and an end line,\nand a note. A generated module-file record carries a target name and a file\npath. A reverse match record carries a prompt file path, a note, and a prompt\nline range. An IR value carries a function list, and each function carries a\nsignature string.\n\n## The line budget\n\nThe module-hover code preview and its truncation share one budget: the first\nforty lines of a generated file are shown, and a file longer than forty lines is\ntruncated. Bind this budget as a single private constant with the value forty and\nuse it in both places.\n\n## Wrapping a string as hover contents\n\nExpose `markdown_contents(value: String) -> HoverContents`: the given string\nwrapped as Markdown markup contents, that is markup contents whose kind is the\nMarkdown markup kind and whose value is the given string.\n\n## The reverse-hover blocks\n\nExpose `reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String>`, where\n`ReverseMatch` is the reverse crate's match record and `text` is the full text of\nthe prompt file the match points into. The read path reads each prompt file in\nturn and appends these blocks, preserving the per-match read-then-render order.\n\nBuild the prompt body model from `text` and resolve the match's prompt line range\nagainst the body's start line through the reverse crate's absolute-range helper\ninto a zero-based start document line and end document line. Split `text` into\ndocument lines. The quoted span is the inclusive slice of those document lines\nfrom the start document line through the end document line, where the end index is\nfirst clamped to the last valid line index (the line count less one, saturating\nat zero); when that inclusive range does not address a valid slice, the span is\nempty. Join the span's lines with a single newline.\n\nReturn exactly three strings in this order:\n\n- The heading. Concatenated with no extra separators, it begins with two\n  asterisks, then the single character `\\u{21E0}` (a leftwards dashed arrow), then\n  one space, then the match's base name, then a colon, then the one-based start\n  document line (the start document line plus one), then two asterisks, then one\n  space, then the single character `\\u{2014}` (an em dash), then one space, then\n  the note. The base name is the final segment of the match's prompt file, that is\n  the text after the last forward slash, or the whole prompt file when it has no\n  slash. The note is the match's note, or exactly the word `prompt` when the\n  match's note is empty.\n- The quote. Split the joined span on newline, prefix each resulting piece with a\n  greater-than sign followed by one space, and rejoin the prefixed pieces with a\n  single newline. An empty span splits into a single empty piece, so it yields one\n  line that is a greater-than sign followed by one space.\n- An empty string.\n\n## The module hover\n\nExpose `module_markdown(module: &str, map: &NaplMap, ir: Option<&Ir>, implementation: Option<&ModuleFile>, code: Option<&str>) -> String`,\nwhere `NaplMap` is the map type, `Ir` is the IR type, and `ModuleFile` is the\ngenerated module-file record. `implementation` is the chosen generated file, and\n`code` is its already-read source, or `None` when that file is missing.\n\nWhen the map does not have the module (via the map crate's presence helper),\nreturn exactly `**module ` then a backtick, the module name, a backtick, then\n`** \\u{2014} not generated yet \\u{2014} run ` then a backtick, `napl gen`, a\nbacktick, then a period; that is the whole string\n```\n**module `MODULE`** — not generated yet — run `napl gen`.\n```\nwith `MODULE` the module name and each `—` the character `\\u{2014}`.\n\nOtherwise assemble a list of lines and join them with a single newline at the end.\nBegin with these two lines:\n\n- `### module ` then a backtick, the module name, a backtick.\n- `**targets:** ` then the declared targets. The declared targets come from the\n  map crate's declared-targets helper for this module, joined with a comma and a\n  space; when there are none the targets text is exactly `(none)`.\n\nThen, only when an IR value is present and its function list is non-empty, append\nan empty-string line, then the line `**signatures (IR)**`, then one line per\nfunction that is a hyphen, a space, a backtick, the function's signature, and a\nbacktick, in function order.\n\nThen branch on the generated file:\n\n- When there is no implementation file, append an empty-string line and the line\n  `_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick,\n  `napl gen`, a backtick, `._`, and return the joined lines.\n- Otherwise when there is no code, append an empty-string line and the line\n  `_generated file missing: ` a backtick, the implementation file's path, a\n  backtick, ` ` the character `\\u{2014}`, ` run ` a backtick, `napl gen`, a\n  backtick, `._`, and return the joined lines.\n- Otherwise, split the code into lines. The snippet is the first lines of the\n  code up to the line budget, joined with a single newline. The truncation marker\n  is, only when the code has more lines than the budget, a single newline followed\n  by the character `\\u{2026}` (a horizontal ellipsis), and otherwise the empty\n  string. Append an empty-string line, then the line `**generated (` the\n  implementation's target, `) ` the character `\\u{2014}`, ` ` a backtick, the\n  implementation file's path, a backtick, `**`. Then append a line that is three\n  backticks immediately followed by the Markdown fence language for the\n  implementation file's path (via the fence sibling). Then append a line that is\n  the snippet immediately followed by the truncation marker. Then append a line\n  that is three backticks. Return the joined lines.\n\n## The attribution hover\n\nExpose `attribution_markdown(entries: &[&AttributionEntry], codes: &[Option<String>]) -> Option<String>`,\nwhere `AttributionEntry` is the attribution entry type. Each entry is paired in\nlockstep with the code at the same position, which is that entry's already-read\ngenerated source or `None`. Assemble a list of lines by walking the entries paired\nwith the codes in order. For each pair:\n\n- The heading is the entry's note, or exactly `implemented by` when the entry's\n  note is empty. Append a line that is two asterisks, the heading, two asterisks,\n  one space, the character `\\u{2014}`, one space, a backtick, the entry's file, a\n  backtick, ` lines `, the entry's start line, the character `\\u{2013}` (an en\n  dash), and the entry's end line.\n- When there is code for this entry, split it into lines. The start index is the\n  entry's start line as a zero-based index (its one-based start line less one).\n  The end index is the entry's end line, but no larger than the number of code\n  lines. Only when the start index is strictly less than the end index, append a\n  line that is three backticks immediately followed by the Markdown fence language\n  for the entry's file, then a line that is the code lines from the start index up\n  to the end index joined with a single newline, then a line that is three\n  backticks.\n\nWhen no lines were assembled at all, return `None`; otherwise return the lines\njoined with a single newline, wrapped as present.\n\n## Public surface and comments\n\n`markdown_contents`, `reverse_hover_block`, `module_markdown`, and\n`attribution_markdown` are the public surface. Any non-ASCII character the\ngenerated Rust needs, in runtime code or tests, is written as a Rust `\\u{...}`\nescape rather than as a literal character. Documentation appears only as a `///`\ndoc-comment on a public item; where the workspace convention earns a note, that is\nthe only form it takes. The generated Rust carries no crate-level or module-level\n`//!` doc-comment anywhere, and zero ordinary code comments: no `//` line comments\nand no `/* */` block comments anywhere, in runtime code or tests, including no\n`//!` header on the file. The code must be self-explanatory; every other\nexplanation of how or why the code works is omitted rather than written as a\ncomment.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → lsp_hover_render"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_hover_render/Cargo.toml",
+        "patch": "@@ -0,0 +1,18 @@\n+[package]\n+name = \"lsp_hover_render\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+body_lines = { path = \"../body_lines\" }\n+lsp_context = { path = \"../lsp_context\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+reverse = { path = \"../reverse\" }\n+schemas_attribution = { path = \"../schemas_attribution\" }\n+schemas_ir = { path = \"../schemas_ir\" }\n+schemas_map = { path = \"../schemas_map\" }\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n+\n+[dev-dependencies]\n+schemas_line_range = { path = \"../schemas_line_range\" }\n+serde_json = \"1\""
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_hover_render/Cargo.toml",
+        "content": "[package]\nname = \"lsp_hover_render\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbody_lines = { path = \"../body_lines\" }\nlsp_context = { path = \"../lsp_context\" }\nlsp_convert = { path = \"../lsp_convert\" }\nreverse = { path = \"../reverse\" }\nschemas_attribution = { path = \"../schemas_attribution\" }\nschemas_ir = { path = \"../schemas_ir\" }\nschemas_map = { path = \"../schemas_map\" }\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n\n[dev-dependencies]\nschemas_line_range = { path = \"../schemas_line_range\" }\nserde_json = \"1\"\n"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_hover_render/src/lib.rs",
+        "patch": "@@ -0,0 +1,408 @@\n+use body_lines::prompt_body_lines;\n+use lsp_context::fence_lang;\n+use lsp_convert::split_lines;\n+use reverse::{prompt_absolute_lines, ReverseMatch};\n+use schemas_attribution::AttributionEntry;\n+use schemas_ir::Ir;\n+use schemas_map::{declared_targets_for_module, has_module, ModuleFile, NaplMap};\n+use tower_lsp_server::ls_types::{HoverContents, MarkupContent, MarkupKind};\n+\n+const CODE_PREVIEW_LINES: usize = 40;\n+\n+/// A string wrapped as Markdown hover contents.\n+pub fn markdown_contents(value: String) -> HoverContents {\n+    HoverContents::Markup(MarkupContent {\n+        kind: MarkupKind::Markdown,\n+        value,\n+    })\n+}\n+\n+fn base_name(prompt_file: &str) -> &str {\n+    match prompt_file.rsplit_once('/') {\n+        Some((_, name)) => name,\n+        None => prompt_file,\n+    }\n+}\n+\n+/// The heading, quote, and blank-line block for one reverse match.\n+pub fn reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String> {\n+    let body = prompt_body_lines(text);\n+    let (start_doc, end_doc) = prompt_absolute_lines(body.body_start_line, m.prompt_lines);\n+    let doc_lines = split_lines(text);\n+    let last = doc_lines.len().saturating_sub(1);\n+    let end_clamped = end_doc.min(last);\n+    let span = doc_lines\n+        .get(start_doc..=end_clamped)\n+        .map(|slice| slice.join(\"\\n\"))\n+        .unwrap_or_default();\n+\n+    let note = if m.note.is_empty() {\n+        \"prompt\"\n+    } else {\n+        m.note.as_str()\n+    };\n+\n+    let heading = format!(\n+        \"**\\u{21E0} {}:{}** \\u{2014} {}\",\n+        base_name(&m.prompt_file),\n+        start_doc + 1,\n+        note\n+    );\n+    let quote = span\n+        .split('\\n')\n+        .map(|piece| format!(\"> {piece}\"))\n+        .collect::<Vec<String>>()\n+        .join(\"\\n\");\n+\n+    vec![heading, quote, String::new()]\n+}\n+\n+/// The Markdown hover shown for a module token in a prompt.\n+pub fn module_markdown(\n+    module: &str,\n+    map: &NaplMap,\n+    ir: Option<&Ir>,\n+    implementation: Option<&ModuleFile>,\n+    code: Option<&str>,\n+) -> String {\n+    if !has_module(map, module) {\n+        return format!(\n+            \"**module `{module}`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n+        );\n+    }\n+\n+    let declared = declared_targets_for_module(map, module);\n+    let targets = if declared.is_empty() {\n+        \"(none)\".to_string()\n+    } else {\n+        declared.join(\", \")\n+    };\n+\n+    let mut lines = vec![format!(\"### module `{module}`\"), format!(\"**targets:** {targets}\")];\n+\n+    if let Some(ir) = ir {\n+        if !ir.functions.is_empty() {\n+            lines.push(String::new());\n+            lines.push(\"**signatures (IR)**\".to_string());\n+            for function in &ir.functions {\n+                lines.push(format!(\"- `{}`\", function.signature));\n+            }\n+        }\n+    }\n+\n+    let Some(implementation) = implementation else {\n+        lines.push(String::new());\n+        lines.push(\"_no generated code yet \\u{2014} run `napl gen`._\".to_string());\n+        return lines.join(\"\\n\");\n+    };\n+\n+    let Some(code) = code else {\n+        lines.push(String::new());\n+        lines.push(format!(\n+            \"_generated file missing: `{}` \\u{2014} run `napl gen`._\",\n+            implementation.file_path\n+        ));\n+        return lines.join(\"\\n\");\n+    };\n+\n+    let code_lines = split_lines(code);\n+    let snippet = code_lines\n+        .iter()\n+        .take(CODE_PREVIEW_LINES)\n+        .copied()\n+        .collect::<Vec<&str>>()\n+        .join(\"\\n\");\n+    let truncation = if code_lines.len() > CODE_PREVIEW_LINES {\n+        \"\\n\\u{2026}\"\n+    } else {\n+        \"\"\n+    };\n+\n+    lines.push(String::new());\n+    lines.push(format!(\n+        \"**generated ({}) \\u{2014} `{}`**\",\n+        implementation.target, implementation.file_path\n+    ));\n+    lines.push(format!(\"```{}\", fence_lang(&implementation.file_path)));\n+    lines.push(format!(\"{snippet}{truncation}\"));\n+    lines.push(\"```\".to_string());\n+    lines.join(\"\\n\")\n+}\n+\n+/// The Markdown hover shown for a prompt body line's attribution entries.\n+pub fn attribution_markdown(\n+    entries: &[&AttributionEntry],\n+    codes: &[Option<String>],\n+) -> Option<String> {\n+    let mut lines: Vec<String> = Vec::new();\n+\n+    for (entry, code) in entries.iter().zip(codes.iter()) {\n+        let heading = if entry.note.is_empty() {\n+            \"implemented by\"\n+        } else {\n+            entry.note.as_str()\n+        };\n+        lines.push(format!(\n+            \"**{heading}** \\u{2014} `{}` lines {}\\u{2013}{}\",\n+            entry.file, entry.lines.start, entry.lines.end\n+        ));\n+\n+        if let Some(code) = code {\n+            let code_lines = split_lines(code);\n+            let start = entry.lines.start as usize - 1;\n+            let end = (entry.lines.end as usize).min(code_lines.len());\n+            if start < end {\n+                lines.push(format!(\"```{}\", fence_lang(&entry.file)));\n+                lines.push(code_lines[start..end].join(\"\\n\"));\n+                lines.push(\"```\".to_string());\n+            }\n+        }\n+    }\n+\n+    if lines.is_empty() {\n+        None\n+    } else {\n+        Some(lines.join(\"\\n\"))\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_line_range::LineRange;\n+    use schemas_map::parse_map;\n+\n+    fn match_at(prompt_file: &str, note: &str, start: u32, end: u32) -> ReverseMatch {\n+        ReverseMatch {\n+            module: \"m\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_file: prompt_file.to_string(),\n+            note: note.to_string(),\n+            prompt_lines: LineRange::new(start, end),\n+            code_lines: LineRange::new(1, 1),\n+        }\n+    }\n+\n+    fn entry(file: &str, start: u32, end: u32, note: &str) -> AttributionEntry {\n+        AttributionEntry {\n+            prompt_lines: LineRange::new(1, 1),\n+            file: file.to_string(),\n+            lines: LineRange::new(start, end),\n+            note: note.to_string(),\n+        }\n+    }\n+\n+    fn map_with(module: &str, declared: &[&str]) -> NaplMap {\n+        let targets = declared\n+            .iter()\n+            .map(|t| format!(\"\\\"{t}\\\"\"))\n+            .collect::<Vec<String>>()\n+            .join(\",\");\n+        let raw = format!(\n+            r#\"{{\"version\":2,\"prompts\":{{\"a.napl\":{{\"module\":\"{module}\",\"promptHash\":\"h\",\"declaredTargets\":[{targets}],\"targets\":{{}}}}}},\"files\":{{}}}}\"#\n+        );\n+        parse_map(&raw).expect(\"valid map\")\n+    }\n+\n+    #[test]\n+    fn markdown_contents_wraps_the_value() {\n+        let contents = markdown_contents(\"hello\".to_string());\n+        match contents {\n+            HoverContents::Markup(markup) => {\n+                assert_eq!(markup.kind, MarkupKind::Markdown);\n+                assert_eq!(markup.value, \"hello\");\n+            }\n+            _ => panic!(\"expected markup contents\"),\n+        }\n+    }\n+\n+    #[test]\n+    fn reverse_block_quotes_the_prompt_span() {\n+        let text = \"---\\ntitle: x\\n---\\nfirst line\\nsecond line\\nthird line\\n\";\n+        let m = match_at(\"prompts/foo.napl\", \"does a thing\", 1, 2);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(\n+            block,\n+            vec![\n+                \"**\\u{21E0} foo.napl:4** \\u{2014} does a thing\".to_string(),\n+                \"> first line\\n> second line\".to_string(),\n+                String::new(),\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn reverse_block_defaults_the_note_and_the_base_name() {\n+        let text = \"alpha\\nbeta\\n\";\n+        let m = match_at(\"foo.napl\", \"\", 1, 1);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[0], \"**\\u{21E0} foo.napl:1** \\u{2014} prompt\");\n+        assert_eq!(block[1], \"> alpha\");\n+    }\n+\n+    #[test]\n+    fn reverse_block_clamps_a_range_past_the_end() {\n+        let text = \"alpha\\nbeta\";\n+        let m = match_at(\"foo.napl\", \"note\", 1, 9);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[1], \"> alpha\\n> beta\");\n+    }\n+\n+    #[test]\n+    fn reverse_block_yields_an_empty_quote_for_an_unreachable_start() {\n+        let text = \"alpha\\nbeta\";\n+        let m = match_at(\"foo.napl\", \"note\", 9, 9);\n+        let block = reverse_hover_block(&m, text);\n+        assert_eq!(block[0], \"**\\u{21E0} foo.napl:9** \\u{2014} note\");\n+        assert_eq!(block[1], \"> \");\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_an_unknown_module() {\n+        let map = map_with(\"other\", &[\"rust\"]);\n+        assert_eq!(\n+            module_markdown(\"mine\", &map, None, None, None),\n+            \"**module `mine`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_without_an_implementation() {\n+        let map = map_with(\"mine\", &[\"rust\", \"ts\"]);\n+        assert_eq!(\n+            module_markdown(\"mine\", &map, None, None, None),\n+            \"### module `mine`\\n**targets:** rust, ts\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_no_declared_targets() {\n+        let map = map_with(\"mine\", &[]);\n+        let rendered = module_markdown(\"mine\", &map, None, None, None);\n+        assert!(rendered.contains(\"**targets:** (none)\"));\n+    }\n+\n+    #[test]\n+    fn module_markdown_lists_ir_signatures() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let ir: Ir = serde_json::from_str(\n+            r#\"{\"module\":\"mine\",\"functions\":[{\"name\":\"a\",\"signature\":\"fn a() -> u8\",\"behavior\":\"b\"},{\"name\":\"c\",\"signature\":\"fn c()\",\"behavior\":\"d\"}]}\"#,\n+        )\n+        .expect(\"valid ir\");\n+        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n+        assert_eq!(\n+            rendered,\n+            \"### module `mine`\\n**targets:** rust\\n\\n**signatures (IR)**\\n- `fn a() -> u8`\\n- `fn c()`\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_skips_an_empty_ir_function_list() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let ir: Ir = serde_json::from_str(r#\"{\"module\":\"mine\"}\"#).expect(\"valid ir\");\n+        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n+        assert!(!rendered.contains(\"signatures (IR)\"));\n+    }\n+\n+    #[test]\n+    fn module_markdown_reports_a_missing_generated_file() {\n+        let map = map_with(\"mine\", &[\"rust\"]);\n+        let file = ModuleFile {\n+            target: \"rust\".to_string(),\n+            file_path: \"src/mine.rs\".to_string(),\n+        };\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), None);\n+        assert!(rendered.ends_with(\n+            \"\\n\\n_generated file missing: `src/mine.rs` \\u{2014} run `napl gen`._\"\n+        ));\n+    }\n+\n+    #[test]\n+    fn module_markdown_shows_the_generated_code() {\n+        let map = map_with(\"mine\", &[\"ts\"]);\n+        let file = ModuleFile {\n+            target: \"ts\".to_string(),\n+            file_path: \"src/mine.ts\".to_string(),\n+        };\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(\"one\\ntwo\"));\n+        assert_eq!(\n+            rendered,\n+            \"### module `mine`\\n**targets:** ts\\n\\n**generated (ts) \\u{2014} `src/mine.ts`**\\n```ts\\none\\ntwo\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn module_markdown_truncates_long_code() {\n+        let map = map_with(\"mine\", &[\"ts\"]);\n+        let file = ModuleFile {\n+            target: \"ts\".to_string(),\n+            file_path: \"src/mine.ts\".to_string(),\n+        };\n+        let code = (1..=45)\n+            .map(|n| format!(\"line {n}\"))\n+            .collect::<Vec<String>>()\n+            .join(\"\\n\");\n+        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(&code));\n+        assert!(rendered.contains(\"line 40\\n\\u{2026}\\n```\"));\n+        assert!(!rendered.contains(\"line 41\"));\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_renders_a_heading_and_a_snippet() {\n+        let e = entry(\"src/mine.ts\", 2, 3, \"the note\");\n+        let code = Some(\"a\\nb\\nc\\nd\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**the note** \\u{2014} `src/mine.ts` lines 2\\u{2013}3\\n```ts\\nb\\nc\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_defaults_the_heading_and_omits_a_missing_snippet() {\n+        let e = entry(\"src/mine.rs\", 1, 2, \"\");\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[None]).expect(\"some\"),\n+            \"**implemented by** \\u{2014} `src/mine.rs` lines 1\\u{2013}2\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_clamps_the_end_index() {\n+        let e = entry(\"src/mine.ts\", 1, 9, \"note\");\n+        let code = Some(\"a\\nb\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**note** \\u{2014} `src/mine.ts` lines 1\\u{2013}9\\n```ts\\na\\nb\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_skips_an_empty_slice() {\n+        let e = entry(\"src/mine.ts\", 5, 6, \"note\");\n+        let code = Some(\"a\\nb\".to_string());\n+        assert_eq!(\n+            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n+            \"**note** \\u{2014} `src/mine.ts` lines 5\\u{2013}6\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_walks_every_pair() {\n+        let first = entry(\"a.ts\", 1, 1, \"one\");\n+        let second = entry(\"b.ts\", 1, 1, \"two\");\n+        let rendered = attribution_markdown(\n+            &[&first, &second],\n+            &[Some(\"x\".to_string()), Some(\"y\".to_string())],\n+        )\n+        .expect(\"some\");\n+        assert_eq!(\n+            rendered,\n+            \"**one** \\u{2014} `a.ts` lines 1\\u{2013}1\\n```ts\\nx\\n```\\n**two** \\u{2014} `b.ts` lines 1\\u{2013}1\\n```ts\\ny\\n```\"\n+        );\n+    }\n+\n+    #[test]\n+    fn attribution_markdown_is_none_when_there_is_nothing_to_show() {\n+        assert_eq!(attribution_markdown(&[], &[]), None);\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_hover_render/src/lib.rs",
+        "content": "use body_lines::prompt_body_lines;\nuse lsp_context::fence_lang;\nuse lsp_convert::split_lines;\nuse reverse::{prompt_absolute_lines, ReverseMatch};\nuse schemas_attribution::AttributionEntry;\nuse schemas_ir::Ir;\nuse schemas_map::{declared_targets_for_module, has_module, ModuleFile, NaplMap};\nuse tower_lsp_server::ls_types::{HoverContents, MarkupContent, MarkupKind};\n\nconst CODE_PREVIEW_LINES: usize = 40;\n\n/// A string wrapped as Markdown hover contents.\npub fn markdown_contents(value: String) -> HoverContents {\n    HoverContents::Markup(MarkupContent {\n        kind: MarkupKind::Markdown,\n        value,\n    })\n}\n\nfn base_name(prompt_file: &str) -> &str {\n    match prompt_file.rsplit_once('/') {\n        Some((_, name)) => name,\n        None => prompt_file,\n    }\n}\n\n/// The heading, quote, and blank-line block for one reverse match.\npub fn reverse_hover_block(m: &ReverseMatch, text: &str) -> Vec<String> {\n    let body = prompt_body_lines(text);\n    let (start_doc, end_doc) = prompt_absolute_lines(body.body_start_line, m.prompt_lines);\n    let doc_lines = split_lines(text);\n    let last = doc_lines.len().saturating_sub(1);\n    let end_clamped = end_doc.min(last);\n    let span = doc_lines\n        .get(start_doc..=end_clamped)\n        .map(|slice| slice.join(\"\\n\"))\n        .unwrap_or_default();\n\n    let note = if m.note.is_empty() {\n        \"prompt\"\n    } else {\n        m.note.as_str()\n    };\n\n    let heading = format!(\n        \"**\\u{21E0} {}:{}** \\u{2014} {}\",\n        base_name(&m.prompt_file),\n        start_doc + 1,\n        note\n    );\n    let quote = span\n        .split('\\n')\n        .map(|piece| format!(\"> {piece}\"))\n        .collect::<Vec<String>>()\n        .join(\"\\n\");\n\n    vec![heading, quote, String::new()]\n}\n\n/// The Markdown hover shown for a module token in a prompt.\npub fn module_markdown(\n    module: &str,\n    map: &NaplMap,\n    ir: Option<&Ir>,\n    implementation: Option<&ModuleFile>,\n    code: Option<&str>,\n) -> String {\n    if !has_module(map, module) {\n        return format!(\n            \"**module `{module}`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n        );\n    }\n\n    let declared = declared_targets_for_module(map, module);\n    let targets = if declared.is_empty() {\n        \"(none)\".to_string()\n    } else {\n        declared.join(\", \")\n    };\n\n    let mut lines = vec![format!(\"### module `{module}`\"), format!(\"**targets:** {targets}\")];\n\n    if let Some(ir) = ir {\n        if !ir.functions.is_empty() {\n            lines.push(String::new());\n            lines.push(\"**signatures (IR)**\".to_string());\n            for function in &ir.functions {\n                lines.push(format!(\"- `{}`\", function.signature));\n            }\n        }\n    }\n\n    let Some(implementation) = implementation else {\n        lines.push(String::new());\n        lines.push(\"_no generated code yet \\u{2014} run `napl gen`._\".to_string());\n        return lines.join(\"\\n\");\n    };\n\n    let Some(code) = code else {\n        lines.push(String::new());\n        lines.push(format!(\n            \"_generated file missing: `{}` \\u{2014} run `napl gen`._\",\n            implementation.file_path\n        ));\n        return lines.join(\"\\n\");\n    };\n\n    let code_lines = split_lines(code);\n    let snippet = code_lines\n        .iter()\n        .take(CODE_PREVIEW_LINES)\n        .copied()\n        .collect::<Vec<&str>>()\n        .join(\"\\n\");\n    let truncation = if code_lines.len() > CODE_PREVIEW_LINES {\n        \"\\n\\u{2026}\"\n    } else {\n        \"\"\n    };\n\n    lines.push(String::new());\n    lines.push(format!(\n        \"**generated ({}) \\u{2014} `{}`**\",\n        implementation.target, implementation.file_path\n    ));\n    lines.push(format!(\"```{}\", fence_lang(&implementation.file_path)));\n    lines.push(format!(\"{snippet}{truncation}\"));\n    lines.push(\"```\".to_string());\n    lines.join(\"\\n\")\n}\n\n/// The Markdown hover shown for a prompt body line's attribution entries.\npub fn attribution_markdown(\n    entries: &[&AttributionEntry],\n    codes: &[Option<String>],\n) -> Option<String> {\n    let mut lines: Vec<String> = Vec::new();\n\n    for (entry, code) in entries.iter().zip(codes.iter()) {\n        let heading = if entry.note.is_empty() {\n            \"implemented by\"\n        } else {\n            entry.note.as_str()\n        };\n        lines.push(format!(\n            \"**{heading}** \\u{2014} `{}` lines {}\\u{2013}{}\",\n            entry.file, entry.lines.start, entry.lines.end\n        ));\n\n        if let Some(code) = code {\n            let code_lines = split_lines(code);\n            let start = entry.lines.start as usize - 1;\n            let end = (entry.lines.end as usize).min(code_lines.len());\n            if start < end {\n                lines.push(format!(\"```{}\", fence_lang(&entry.file)));\n                lines.push(code_lines[start..end].join(\"\\n\"));\n                lines.push(\"```\".to_string());\n            }\n        }\n    }\n\n    if lines.is_empty() {\n        None\n    } else {\n        Some(lines.join(\"\\n\"))\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_line_range::LineRange;\n    use schemas_map::parse_map;\n\n    fn match_at(prompt_file: &str, note: &str, start: u32, end: u32) -> ReverseMatch {\n        ReverseMatch {\n            module: \"m\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_file: prompt_file.to_string(),\n            note: note.to_string(),\n            prompt_lines: LineRange::new(start, end),\n            code_lines: LineRange::new(1, 1),\n        }\n    }\n\n    fn entry(file: &str, start: u32, end: u32, note: &str) -> AttributionEntry {\n        AttributionEntry {\n            prompt_lines: LineRange::new(1, 1),\n            file: file.to_string(),\n            lines: LineRange::new(start, end),\n            note: note.to_string(),\n        }\n    }\n\n    fn map_with(module: &str, declared: &[&str]) -> NaplMap {\n        let targets = declared\n            .iter()\n            .map(|t| format!(\"\\\"{t}\\\"\"))\n            .collect::<Vec<String>>()\n            .join(\",\");\n        let raw = format!(\n            r#\"{{\"version\":2,\"prompts\":{{\"a.napl\":{{\"module\":\"{module}\",\"promptHash\":\"h\",\"declaredTargets\":[{targets}],\"targets\":{{}}}}}},\"files\":{{}}}}\"#\n        );\n        parse_map(&raw).expect(\"valid map\")\n    }\n\n    #[test]\n    fn markdown_contents_wraps_the_value() {\n        let contents = markdown_contents(\"hello\".to_string());\n        match contents {\n            HoverContents::Markup(markup) => {\n                assert_eq!(markup.kind, MarkupKind::Markdown);\n                assert_eq!(markup.value, \"hello\");\n            }\n            _ => panic!(\"expected markup contents\"),\n        }\n    }\n\n    #[test]\n    fn reverse_block_quotes_the_prompt_span() {\n        let text = \"---\\ntitle: x\\n---\\nfirst line\\nsecond line\\nthird line\\n\";\n        let m = match_at(\"prompts/foo.napl\", \"does a thing\", 1, 2);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(\n            block,\n            vec![\n                \"**\\u{21E0} foo.napl:4** \\u{2014} does a thing\".to_string(),\n                \"> first line\\n> second line\".to_string(),\n                String::new(),\n            ]\n        );\n    }\n\n    #[test]\n    fn reverse_block_defaults_the_note_and_the_base_name() {\n        let text = \"alpha\\nbeta\\n\";\n        let m = match_at(\"foo.napl\", \"\", 1, 1);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[0], \"**\\u{21E0} foo.napl:1** \\u{2014} prompt\");\n        assert_eq!(block[1], \"> alpha\");\n    }\n\n    #[test]\n    fn reverse_block_clamps_a_range_past_the_end() {\n        let text = \"alpha\\nbeta\";\n        let m = match_at(\"foo.napl\", \"note\", 1, 9);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[1], \"> alpha\\n> beta\");\n    }\n\n    #[test]\n    fn reverse_block_yields_an_empty_quote_for_an_unreachable_start() {\n        let text = \"alpha\\nbeta\";\n        let m = match_at(\"foo.napl\", \"note\", 9, 9);\n        let block = reverse_hover_block(&m, text);\n        assert_eq!(block[0], \"**\\u{21E0} foo.napl:9** \\u{2014} note\");\n        assert_eq!(block[1], \"> \");\n    }\n\n    #[test]\n    fn module_markdown_reports_an_unknown_module() {\n        let map = map_with(\"other\", &[\"rust\"]);\n        assert_eq!(\n            module_markdown(\"mine\", &map, None, None, None),\n            \"**module `mine`** \\u{2014} not generated yet \\u{2014} run `napl gen`.\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_without_an_implementation() {\n        let map = map_with(\"mine\", &[\"rust\", \"ts\"]);\n        assert_eq!(\n            module_markdown(\"mine\", &map, None, None, None),\n            \"### module `mine`\\n**targets:** rust, ts\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_reports_no_declared_targets() {\n        let map = map_with(\"mine\", &[]);\n        let rendered = module_markdown(\"mine\", &map, None, None, None);\n        assert!(rendered.contains(\"**targets:** (none)\"));\n    }\n\n    #[test]\n    fn module_markdown_lists_ir_signatures() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let ir: Ir = serde_json::from_str(\n            r#\"{\"module\":\"mine\",\"functions\":[{\"name\":\"a\",\"signature\":\"fn a() -> u8\",\"behavior\":\"b\"},{\"name\":\"c\",\"signature\":\"fn c()\",\"behavior\":\"d\"}]}\"#,\n        )\n        .expect(\"valid ir\");\n        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n        assert_eq!(\n            rendered,\n            \"### module `mine`\\n**targets:** rust\\n\\n**signatures (IR)**\\n- `fn a() -> u8`\\n- `fn c()`\\n\\n_no generated code yet \\u{2014} run `napl gen`._\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_skips_an_empty_ir_function_list() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let ir: Ir = serde_json::from_str(r#\"{\"module\":\"mine\"}\"#).expect(\"valid ir\");\n        let rendered = module_markdown(\"mine\", &map, Some(&ir), None, None);\n        assert!(!rendered.contains(\"signatures (IR)\"));\n    }\n\n    #[test]\n    fn module_markdown_reports_a_missing_generated_file() {\n        let map = map_with(\"mine\", &[\"rust\"]);\n        let file = ModuleFile {\n            target: \"rust\".to_string(),\n            file_path: \"src/mine.rs\".to_string(),\n        };\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), None);\n        assert!(rendered.ends_with(\n            \"\\n\\n_generated file missing: `src/mine.rs` \\u{2014} run `napl gen`._\"\n        ));\n    }\n\n    #[test]\n    fn module_markdown_shows_the_generated_code() {\n        let map = map_with(\"mine\", &[\"ts\"]);\n        let file = ModuleFile {\n            target: \"ts\".to_string(),\n            file_path: \"src/mine.ts\".to_string(),\n        };\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(\"one\\ntwo\"));\n        assert_eq!(\n            rendered,\n            \"### module `mine`\\n**targets:** ts\\n\\n**generated (ts) \\u{2014} `src/mine.ts`**\\n```ts\\none\\ntwo\\n```\"\n        );\n    }\n\n    #[test]\n    fn module_markdown_truncates_long_code() {\n        let map = map_with(\"mine\", &[\"ts\"]);\n        let file = ModuleFile {\n            target: \"ts\".to_string(),\n            file_path: \"src/mine.ts\".to_string(),\n        };\n        let code = (1..=45)\n            .map(|n| format!(\"line {n}\"))\n            .collect::<Vec<String>>()\n            .join(\"\\n\");\n        let rendered = module_markdown(\"mine\", &map, None, Some(&file), Some(&code));\n        assert!(rendered.contains(\"line 40\\n\\u{2026}\\n```\"));\n        assert!(!rendered.contains(\"line 41\"));\n    }\n\n    #[test]\n    fn attribution_markdown_renders_a_heading_and_a_snippet() {\n        let e = entry(\"src/mine.ts\", 2, 3, \"the note\");\n        let code = Some(\"a\\nb\\nc\\nd\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**the note** \\u{2014} `src/mine.ts` lines 2\\u{2013}3\\n```ts\\nb\\nc\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_defaults_the_heading_and_omits_a_missing_snippet() {\n        let e = entry(\"src/mine.rs\", 1, 2, \"\");\n        assert_eq!(\n            attribution_markdown(&[&e], &[None]).expect(\"some\"),\n            \"**implemented by** \\u{2014} `src/mine.rs` lines 1\\u{2013}2\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_clamps_the_end_index() {\n        let e = entry(\"src/mine.ts\", 1, 9, \"note\");\n        let code = Some(\"a\\nb\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**note** \\u{2014} `src/mine.ts` lines 1\\u{2013}9\\n```ts\\na\\nb\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_skips_an_empty_slice() {\n        let e = entry(\"src/mine.ts\", 5, 6, \"note\");\n        let code = Some(\"a\\nb\".to_string());\n        assert_eq!(\n            attribution_markdown(&[&e], &[code]).expect(\"some\"),\n            \"**note** \\u{2014} `src/mine.ts` lines 5\\u{2013}6\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_walks_every_pair() {\n        let first = entry(\"a.ts\", 1, 1, \"one\");\n        let second = entry(\"b.ts\", 1, 1, \"two\");\n        let rendered = attribution_markdown(\n            &[&first, &second],\n            &[Some(\"x\".to_string()), Some(\"y\".to_string())],\n        )\n        .expect(\"some\");\n        assert_eq!(\n            rendered,\n            \"**one** \\u{2014} `a.ts` lines 1\\u{2013}1\\n```ts\\nx\\n```\\n**two** \\u{2014} `b.ts` lines 1\\u{2013}1\\n```ts\\ny\\n```\"\n        );\n    }\n\n    #[test]\n    fn attribution_markdown_is_none_when_there_is_nothing_to_show() {\n        assert_eq!(attribution_markdown(&[], &[]), None);\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "lsp_hover_render",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              20,
+              24
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              8,
+              8
+            ],
+            "note": "imports HoverContents/MarkupContent/MarkupKind from tower-lsp-server ls_types"
+          },
+          {
+            "promptLines": [
+              30,
+              36
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              1,
+              7
+            ],
+            "note": "imports each sibling crate's public API"
+          },
+          {
+            "promptLines": [
+              44,
+              48
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              10,
+              10
+            ],
+            "note": "single private forty-line budget constant"
+          },
+          {
+            "promptLines": [
+              52,
+              54
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              13,
+              18
+            ],
+            "note": "wraps a string as Markdown markup hover contents"
+          },
+          {
+            "promptLines": [
+              58,
+              58
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "reverse_hover_block signature"
+          },
+          {
+            "promptLines": [
+              63,
+              65
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              29,
+              30
+            ],
+            "note": "builds prompt body model and resolves match range to absolute doc lines"
+          },
+          {
+            "promptLines": [
+              65,
+              66
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              31,
+              31
+            ],
+            "note": "splits text into document lines"
+          },
+          {
+            "promptLines": [
+              67,
+              69
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              32,
+              33
+            ],
+            "note": "clamps end index to last valid line, saturating at zero"
+          },
+          {
+            "promptLines": [
+              66,
+              70
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              34,
+              37
+            ],
+            "note": "inclusive slice joined with newline, empty when range invalid"
+          },
+          {
+            "promptLines": [
+              81,
+              82
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              39,
+              43
+            ],
+            "note": "note defaults to `prompt` when empty"
+          },
+          {
+            "promptLines": [
+              75,
+              80
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              45,
+              50
+            ],
+            "note": "heading with arrow, base name, one-based start line, em dash, note"
+          },
+          {
+            "promptLines": [
+              79,
+              81
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              20,
+              25
+            ],
+            "note": "base name is text after last slash, else whole path"
+          },
+          {
+            "promptLines": [
+              83,
+              86
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              51,
+              55
+            ],
+            "note": "prefixes each span line with `> ` and rejoins"
+          },
+          {
+            "promptLines": [
+              72,
+              87
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              57,
+              57
+            ],
+            "note": "returns heading, quote, empty string"
+          },
+          {
+            "promptLines": [
+              91,
+              94
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              61,
+              67
+            ],
+            "note": "module_markdown signature"
+          },
+          {
+            "promptLines": [
+              96,
+              103
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              68,
+              72
+            ],
+            "note": "unknown module message"
+          },
+          {
+            "promptLines": [
+              109,
+              111
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              74,
+              79
+            ],
+            "note": "declared targets joined with comma-space, `(none)` when empty"
+          },
+          {
+            "promptLines": [
+              105,
+              108
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              81,
+              81
+            ],
+            "note": "seeds line list with module heading and targets line"
+          },
+          {
+            "promptLines": [
+              113,
+              116
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              83,
+              91
+            ],
+            "note": "appends IR signature lines only when functions present"
+          },
+          {
+            "promptLines": [
+              120,
+              122
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              93,
+              97
+            ],
+            "note": "no-implementation branch returns joined lines"
+          },
+          {
+            "promptLines": [
+              123,
+              126
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              99,
+              106
+            ],
+            "note": "missing-code branch reports the file path"
+          },
+          {
+            "promptLines": [
+              127,
+              129
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              108,
+              114
+            ],
+            "note": "snippet is first budget lines joined with newline"
+          },
+          {
+            "promptLines": [
+              129,
+              131
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              115,
+              119
+            ],
+            "note": "truncation marker newline plus ellipsis when over budget"
+          },
+          {
+            "promptLines": [
+              131,
+              133
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              121,
+              125
+            ],
+            "note": "blank line and generated target/path header"
+          },
+          {
+            "promptLines": [
+              133,
+              135
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              126,
+              126
+            ],
+            "note": "fence open line with fence language for the file"
+          },
+          {
+            "promptLines": [
+              135,
+              137
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              127,
+              129
+            ],
+            "note": "snippet+marker line, closing fence, joined return"
+          },
+          {
+            "promptLines": [
+              141,
+              144
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              133,
+              137
+            ],
+            "note": "attribution_markdown signature and line accumulator"
+          },
+          {
+            "promptLines": [
+              144,
+              145
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              139,
+              139
+            ],
+            "note": "walks entries zipped with codes in order"
+          },
+          {
+            "promptLines": [
+              147,
+              148
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              140,
+              144
+            ],
+            "note": "heading defaults to `implemented by` when note empty"
+          },
+          {
+            "promptLines": [
+              148,
+              151
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              145,
+              148
+            ],
+            "note": "heading line with file and en-dash line range"
+          },
+          {
+            "promptLines": [
+              152,
+              152
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              150,
+              151
+            ],
+            "note": "splits the entry's code into lines"
+          },
+          {
+            "promptLines": [
+              153,
+              154
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              152,
+              152
+            ],
+            "note": "zero-based start index"
+          },
+          {
+            "promptLines": [
+              154,
+              155
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              153,
+              153
+            ],
+            "note": "end index clamped to code line count"
+          },
+          {
+            "promptLines": [
+              155,
+              159
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              154,
+              158
+            ],
+            "note": "emits fenced snippet only when start < end"
+          },
+          {
+            "promptLines": [
+              161,
+              162
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              162,
+              166
+            ],
+            "note": "None when no lines, else joined lines"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              13,
+              13
+            ],
+            "note": "public surface item"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              28,
+              28
+            ],
+            "note": "public surface item"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              61,
+              61
+            ],
+            "note": "public surface item"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              133,
+              133
+            ],
+            "note": "public surface item"
+          },
+          {
+            "promptLines": [
+              167,
+              169
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              46,
+              46
+            ],
+            "note": "non-ASCII written as \\u{...} escapes"
+          },
+          {
+            "promptLines": [
+              167,
+              169
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              227,
+              227
+            ],
+            "note": "tests also use \\u{...} escapes"
+          },
+          {
+            "promptLines": [
+              169,
+              171
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              12,
+              12
+            ],
+            "note": "doc-comment on public item only"
+          },
+          {
+            "promptLines": [
+              169,
+              171
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              27,
+              27
+            ],
+            "note": "doc-comment on public item only"
+          },
+          {
+            "promptLines": [
+              169,
+              171
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              60,
+              60
+            ],
+            "note": "doc-comment on public item only"
+          },
+          {
+            "promptLines": [
+              169,
+              171
+            ],
+            "file": "lsp_hover_render/src/lib.rs",
+            "lines": [
+              132,
+              132
+            ],
+            "note": "doc-comment on public item only"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            177
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No edits made — existing lsp_hover_render crate already satisfies every clause; 19/19 tests pass.",
+          "reasoning": "The coding agent reported an empty prompt diff and verified the existing crate matches the contract, running `cargo test -p lsp_hover_render` (19/19 pass). Nothing in the prompt requested a behavior change relative to the current source, so no source lines were produced. This means the prompt's clauses were re-validated rather than compiled; if a clause below was previously implemented under a different reading, that reading is now silently frozen in."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            26,
+            36
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"declared sibling crates\" are never actually named.",
+          "reasoning": "The section repeatedly says to take types from \"declared siblings\" and to \"read each one's real public API from its own source\", but no crate names, paths, or declaration list appear anywhere in the prompt. Which workspace members own the text-splitting helper, the fence-language helper, the prompt-body model, the reverse crate, the map crate, and the IR crate must be inferred from the surrounding workspace. With NO CHANGES this was resolved by whatever the existing Cargo.toml already depends on, which was never re-checked against the prose.",
+          "suggestion": "List the sibling crate names explicitly, e.g. \"depend on `napl_text`, `napl_fence`, `napl_prompt`, `napl_reverse`, `napl_map`, `napl_ir`, `napl_gen`\", and say which type comes from which."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            18,
+            18
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"Ensure `cargo test` passes from the workspace root\" conflicts with \"Touch nothing outside `lsp_hover_render/`\".",
+          "reasoning": "A workspace-root `cargo test` covers every member crate. If an unrelated sibling is broken, the stated gate cannot be met without touching files outside the module directory, which line 17 forbids. The agent instead ran the narrower `cargo test -p lsp_hover_render`, so the stated root-level gate was never actually exercised.",
+          "suggestion": "Say \"Ensure `cargo test -p lsp_hover_render` passes\" (and note that pre-existing failures in sibling crates are out of scope)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            127,
+            137
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"Append a line that is the snippet immediately followed by the truncation marker\" — that \"line\" holds embedded newlines.",
+          "reasoning": "The snippet is itself up to forty newline-joined lines, and the truncation marker begins with a newline. Calling the result \"a line\" pushed into a line list that is later newline-joined is a category confusion: the element is a multi-line chunk. The output is well-defined only because the joiner is the same single newline; any change to the join separator would silently corrupt the fence body.",
+          "suggestion": "Say \"append one list element (not necessarily a single physical line) consisting of the snippet immediately followed by the truncation marker\"."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            120,
+            126
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Punctuation-splicing prose for the two `_italic_` fallback lines is hard to read and error-prone.",
+          "reasoning": "Line 121 reads \"`_no generated code yet ` then the character `\\u{2014}`, ` run ` a backtick\" — the spacing around the em dash, the position of the space before `run`, and whether a space precedes the closing `._` are only recoverable by careful character-by-character reading. Same for the missing-file variant on 124-126. Any off-by-one space here is invisible to the reader but visible in hover output.",
+          "suggestion": "Give the two strings as literal fenced examples, e.g. \"_no generated code yet \\u{2014} run `napl gen`._\" and \"_generated file missing: `PATH` \\u{2014} run `napl gen`._\"."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            66,
+            70
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Quoted-span slicing clamps only the end index, leaving an out-of-range start unspecified except via \"does not address a valid slice\".",
+          "reasoning": "The end index is explicitly clamped to `len-1` (saturating), but the start document line gets no clamp. The escape hatch is the vague clause \"when that inclusive range does not address a valid slice, the span is empty\" — presumably meaning a Rust `get(start..=end)` returning `None` when start > end or start >= len. Whether a start beyond the file yields an empty span or panics depends entirely on choosing the checked accessor.",
+          "suggestion": "State it as: \"take `lines.get(start..=end.min(len.saturating_sub(1)))`; when that returns `None`, the span is empty.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            152,
+            155
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Attribution end index is clamped but the start index is not, and a zero start line underflows.",
+          "reasoning": "The start index is defined as \"its one-based start line less one\" with no floor. If an entry carries a start line of 0 (out of contract but representable), the subtraction underflows on an unsigned type. Only the end index gets the \"no larger than the number of code lines\" clamp. The `start < end` guard prevents an inverted slice but not the underflow itself.",
+          "suggestion": "Add: \"the start index is `start_line.saturating_sub(1)`\"."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            83,
+            86
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Quote block round-trips through split-then-rejoin on the same separator it was just joined with.",
+          "reasoning": "Line 70 joins the span lines with a newline, then line 83 splits that joined string back on newline to prefix each piece. This is only meaningful because the intent is that embedded newlines inside a single source line cannot exist — but the prose spells out the round-trip as if it were load-bearing. The empty-span carve-out on 85-86 (yielding exactly `\"> \"`) is the one genuinely surprising consequence and reads like it was reverse-engineered from an existing test rather than designed.",
+          "suggestion": "Consider stating the quote directly: \"prefix each line of the span with `> ` and join with a newline; an empty span yields the single line `> `.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            43,
+            48
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "The line budget is described twice (\"first forty lines\" / \"longer than forty lines is truncated\") from one constant.",
+          "reasoning": "The two uses are not quite symmetric: the snippet takes `min(len, 40)` lines while the marker fires on `len > 40`. A file of exactly forty lines shows all forty and no ellipsis. That is consistent, but the prose ties both to \"forty\" without making the boundary case explicit, so a reader could plausibly implement `>=` for the marker.",
+          "suggestion": "Add: \"a file of exactly forty lines shows all forty lines and no ellipsis.\""
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_hover_render.mapl",
+        "entry": {
+          "promptLines": [
+            164,
+            176
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Zero-comment rule plus \"where the workspace convention earns a note\" is self-tensioning.",
+          "reasoning": "Lines 169-171 permit `///` doc-comments on public items only \"where the workspace convention earns a note\", while 171-176 forbid every other comment form absolutely. Whether a given public function has earned a doc-comment is left entirely to judgment, so the doc-comment surface is unverifiable against the prompt. With NO CHANGES, whatever doc-comments currently exist were accepted by default.",
+          "suggestion": "Either require a `///` on all four public items, or require none; drop the \"earns a note\" judgment clause."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "lsp_hover_render",
+        "target": "rust",
+        "files": [
+          {
+            "path": "lsp_hover_render/Cargo.toml",
+            "hash": "235fd95c3ba7e298c8f0c90a250e06594e3980738e3b1b696801b40ecf9092b2"
+          },
+          {
+            "path": "lsp_hover_render/src/lib.rs",
+            "hash": "7d75ace0085f920a93cefc606be6d92b541eaf827d5e0936beaabfe7a187f920"
+          }
+        ]
+      }
+    ]
+  }
+}

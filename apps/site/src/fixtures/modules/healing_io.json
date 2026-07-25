@@ -1,0 +1,1551 @@
+{
+  "module": "healing_io",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "healing_io.napl",
+    "path": "cli/healing_io.napl",
+    "content": "---\nmodule: healing_io\ndeps: [healing_core, hash, schemas_journal, schemas_map, targets, snapshot_io, snapshot_filter, driftdetect_replay, fsutil_io, paths_core, schemas_ordered_map, state_io]\ntargets: [rust]\ntests: []\n---\n# Generated-file healing: detecting moves and journaling them\n\nThis module is the CLI's move-healing shell. A generated file the map tracks can\nvanish from its recorded path because a hand `mv`, or a rename in an editor,\nrelocated it. Rather than reporting a false deletion plus an unattributed new\nfile, the toolchain heals: it finds the untracked file that carries the moved\ncontent, rewrites the path in the map, journals a `move` entry, and relocks the\nfile at its new path when the content is unchanged. This is an **I/O shell**: it\nwalks the filesystem, reconstructs baselines, reads current contents and hashes,\nmutates the map in place, and appends to the journal. The pure move-match decision\nlives in a separate crate and is called, not reimplemented. This module declares\nno given/expect corpus; its behavior is pinned by the conformance suite (the\nhealing scenarios) and must match the hand-written `healing.rs` byte for byte:\nsame walk order, same journal entry bytes, same error text.\n\nError-carrying operations return `Result<T, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member crate\nin a subdirectory named `healing_io/`: `healing_io/Cargo.toml` (package name\n`healing_io`) and `healing_io/src/lib.rs`. Touch nothing outside `healing_io/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`healing_core`** (`../healing_core`): the pure verdict. `move_verdict(old_path:\n  &str, target: &str, old_hash: &str, baseline: &str, candidates: &[MoveCandidate],\n  claimed: &BTreeSet<String>) -> MoveVerdict` decides one lost file's fate.\n  `MoveCandidate` has public fields `path: String`, `hash: String`, `content:\n  String`. `MoveVerdict` is an enum with variants `Clean(String)` (exact-content\n  relocation, path unchanged content, relock it), `Drifted(String)` (moved and\n  content-changed), `NoMatch`, and `Ambiguous(String)` (the exact error text to\n  surface). The two `String`s in `Clean` and `Drifted` are the new path.\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the new\n  file's current content for the journal entry.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record, with public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_hash: String`, `prompt_diff: String`, `mode:\n  JournalMode`, and `files: Vec<JournalFile>`. `JournalFile` has public fields\n  `path: String`, `patch: String`, `hash_before: Option<String>`, `hash_after:\n  String`. `JournalMode` is an enum with a `Move` variant. `next_gen_number(entries:\n  &[JournalEntry]) -> i64` returns the gen number the next entry should carry.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map. Its `files`\n  field is an ordered map keyed by file path whose values (`FileRecord`) have\n  public fields `target: String`, `hash: String`, and `prompts: Vec<String>`. Its\n  `prompts` field is an ordered map whose values (`PromptRecord`) have a `targets`\n  ordered map whose values (`PromptTargetRecord`) have a `files: Vec<String>`\n  field. Access these through the ordered map's public methods (`get`, `get_mut`,\n  `remove`, `insert`, `iter`, `keys`).\n- **`targets`** (`../targets`): `get_adapter(name: &str) -> Result<TargetAdapter,\n  String>` resolves a target's adapter. `TargetAdapter` has public fields\n  `attribution_exclude_dirs`, `attribution_exclude_files`,\n  `attribution_exclude_root_files`, and `attribution_exclude_suffixes`, each a\n  `Vec<String>`, which define the snapshot exclusion rules for that target.\n- **`snapshot_filter`** (`../snapshot_filter`): `make_filter(exclude_dirs: &[String],\n  exclude_files: &[String], exclude_root_files: &[String], exclude_suffixes:\n  &[String]) -> SnapshotFilter` builds the walk filter from those four adapter\n  lists.\n- **`snapshot_io`** (`../snapshot_io`): `snapshot_hashes(dir: &Path, filter:\n  &SnapshotFilter) -> Result<BTreeMap<String, String>, String>` and\n  `snapshot_contents(dir: &Path, filter: &SnapshotFilter) -> Result<BTreeMap<String,\n  String>, String>` walk a target directory and return, keyed by absolute path, the\n  content hash and the raw content of every surviving file. Both maps are ordered\n  by absolute path.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a lost file's last-generated baseline (`None` when\n  the journal has no history for that path).\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `set_mode(path: &Path, mode: u32) -> std::io::Result<()>` sets a file's mode; the\n  constant `READONLY_MODE` is the read-only mode a locked generated file carries.\n- **`paths_core`** (`../paths_core`): `NaplPaths` carries the resolved project\n  paths, with public fields `src_dir: PathBuf` (the generated-source root) and\n  `journal_path: PathBuf` (the journal file). `rel_to(root: &Path, path: &Path) ->\n  String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `append_journal_entry(journal_path: &Path, entry:\n  &JournalEntry) -> Result<(), String>` appends one entry to the journal file.\n\nConstructing a `NaplMap` in this crate's tests uses the ordered map type from\n**`schemas_ordered_map`** (`../schemas_ordered_map`), which is therefore a\ntest-only dependency. It is used solely by the tests, not by the runtime code, and\nno dependency may be introduced that is not declared in this prompt's `deps:`\nfrontmatter.\n\n## The healed-move record\n\n    pub struct HealedMove {\n        pub old_path: String,\n        pub new_path: String,\n        pub target: String,\n        pub drifted: bool,\n    }\n\nOne file the map tracked at `old_path`, healed to `new_path` under `target`.\n`drifted` is `true` when the content also changed (matched by line similarity, not\nby an exact hash).\n\n## `heal_moved_files(root, paths, map, journal, now) -> Result<Vec<HealedMove>, String>`\n\n`heal_moved_files(root: &std::path::Path, paths: &NaplPaths, map: &mut NaplMap,\njournal: &[JournalEntry], now: &dyn Fn() -> String) -> Result<Vec<HealedMove>,\nString>`. Heal every tracked file the map lost to a move, mutating `map` in place\nand appending one `move` journal entry per heal. Return the heals applied, empty\nwhen nothing moved. The caller persists the mutated map. `now` is the timestamp\nsource, invoked once per journaled entry.\n\nProceed in these stages, and keep every collection deterministic and ordered as\ndescribed so the walk order is stable.\n\n**1. Find the missing tracked files.** The tracked set is every key of the map's\n`files`, in sorted order. A tracked file is missing when its path, resolved\nagainst `root`, does not exist (via `fsutil_io::exists`). Collect the missing\nfiles in sorted order. If none are missing, return an empty `Vec` immediately: no\nmap mutation, no journal write.\n\n**2. Collect the untracked candidate pool per target.** The target set is the\n`target` of every tracked file record, in sorted order. For each target in order:\nresolve its adapter with `get_adapter`; if that fails, skip the target. Form the\ntarget directory by joining `paths.src_dir` with the target name; if it does not\nexist, skip the target. Build a `SnapshotFilter` from the adapter's four\n`attribution_exclude_*` lists with `make_filter`, then take `snapshot_hashes` and\n`snapshot_contents` of the target directory. Walk the hash map in order; for each\nabsolute path and hash, compute its path relative to `root` with `rel_to`; skip it\nif that relative path is in the tracked set; otherwise it is an untracked\ncandidate, a `MoveCandidate` whose `path` is the relative path, `hash` is the hash,\nand `content` is the matching entry from the contents map (the empty string when\nabsent). Keep the candidates for each target in hash-map (sorted absolute path)\norder.\n\n**3. Decide each missing file.** Keep a claimed set of new paths already taken by\nan earlier heal, starting empty. For each missing file `old` in order: look up its\nfile record in the map's `files`; skip it if absent. Its target is the record's\n`target` and its old hash is the record's `hash`. Its baseline is\n`reconstruct_file_content(journal, old)`, or the empty string when that is `None`.\nIts candidate pool is the untracked candidates collected for its target (an empty\npool when the target had none). Call `move_verdict(old, target, old_hash, baseline,\n&candidates, &claimed)`:\n\n- `Ambiguous(message)`: return `Err(message)` at once. Do not mutate the map and do\n  not write any journal entry.\n- `Clean(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` false.\n- `Drifted(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` true.\n- `NoMatch`: record nothing and move on.\n\nIf no heals were recorded, return an empty `Vec`.\n\n**4. Apply each heal to the map and the journal.** Start the gen counter at\n`next_gen_number(journal)`. For each recorded heal in order:\n\n- Before mutating the map, read the heal's old file record (by its `old_path`): its\n  module is that record's first prompt when it has one, otherwise the heal's\n  `new_path`; its hash-before is that record's `hash` as `Some`, or `None` when the\n  record is gone.\n- Read the new file's current content from disk (join `root` with `new_path`),\n  propagating any I/O error as its display string, and hash it with `content_hash`\n  for the hash-after.\n- Rewrite the map: remove the file record stored under `old_path` and, when it\n  existed, reinsert it under `new_path`; then, in every prompt's every target\n  record, replace any `files` entry equal to `old_path` with `new_path`.\n- If the heal is not drifted, set the new file's mode to `READONLY_MODE` with\n  `set_mode`, propagating any I/O error as its display string.\n- Build a `JournalEntry`: `gen` is the current counter; `timestamp` is `now()`;\n  `module` and `target` as above; `prompt_hash` and `prompt_diff` are empty;\n  `mode` is `JournalMode::Move`; `files` is a single `JournalFile` whose `path` is\n  `new_path`, whose `patch` is the exact string `moved {old_path} -> {new_path}`,\n  whose `hash_before` is the hash-before, and whose `hash_after` is the hash-after.\n- Append the entry to `paths.journal_path` with `append_journal_entry`, propagating\n  any error, then increment the gen counter.\n\nReturn the recorded heals.\n"
+  },
+  "promptAtGen": "# Generated-file healing: detecting moves and journaling them\n\nThis module is the CLI's move-healing shell. A generated file the map tracks can\nvanish from its recorded path because a hand `mv`, or a rename in an editor,\nrelocated it. Rather than reporting a false deletion plus an unattributed new\nfile, the toolchain heals: it finds the untracked file that carries the moved\ncontent, rewrites the path in the map, journals a `move` entry, and relocks the\nfile at its new path when the content is unchanged. This is an **I/O shell**: it\nwalks the filesystem, reconstructs baselines, reads current contents and hashes,\nmutates the map in place, and appends to the journal. The pure move-match decision\nlives in a separate crate and is called, not reimplemented. This module declares\nno given/expect corpus; its behavior is pinned by the conformance suite (the\nhealing scenarios) and must match the hand-written `healing.rs` byte for byte:\nsame walk order, same journal entry bytes, same error text.\n\nError-carrying operations return `Result<T, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member crate\nin a subdirectory named `healing_io/`: `healing_io/Cargo.toml` (package name\n`healing_io`) and `healing_io/src/lib.rs`. Touch nothing outside `healing_io/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`healing_core`** (`../healing_core`): the pure verdict. `move_verdict(old_path:\n  &str, target: &str, old_hash: &str, baseline: &str, candidates: &[MoveCandidate],\n  claimed: &BTreeSet<String>) -> MoveVerdict` decides one lost file's fate.\n  `MoveCandidate` has public fields `path: String`, `hash: String`, `content:\n  String`. `MoveVerdict` is an enum with variants `Clean(String)` (exact-content\n  relocation, path unchanged content, relock it), `Drifted(String)` (moved and\n  content-changed), `NoMatch`, and `Ambiguous(String)` (the exact error text to\n  surface). The two `String`s in `Clean` and `Drifted` are the new path.\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the new\n  file's current content for the journal entry.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record, with public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_hash: String`, `prompt_diff: String`, `mode:\n  JournalMode`, and `files: Vec<JournalFile>`. `JournalFile` has public fields\n  `path: String`, `patch: String`, `hash_before: Option<String>`, `hash_after:\n  String`. `JournalMode` is an enum with a `Move` variant. `next_gen_number(entries:\n  &[JournalEntry]) -> i64` returns the gen number the next entry should carry.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map. Its `files`\n  field is an ordered map keyed by file path whose values (`FileRecord`) have\n  public fields `target: String`, `hash: String`, and `prompts: Vec<String>`. Its\n  `prompts` field is an ordered map whose values (`PromptRecord`) have a `targets`\n  ordered map whose values (`PromptTargetRecord`) have a `files: Vec<String>`\n  field. Access these through the ordered map's public methods (`get`, `get_mut`,\n  `remove`, `insert`, `iter`, `keys`).\n- **`targets`** (`../targets`): `get_adapter(name: &str) -> Result<TargetAdapter,\n  String>` resolves a target's adapter. `TargetAdapter` has public fields\n  `attribution_exclude_dirs`, `attribution_exclude_files`,\n  `attribution_exclude_root_files`, and `attribution_exclude_suffixes`, each a\n  `Vec<String>`, which define the snapshot exclusion rules for that target.\n- **`snapshot_filter`** (`../snapshot_filter`): `make_filter(exclude_dirs: &[String],\n  exclude_files: &[String], exclude_root_files: &[String], exclude_suffixes:\n  &[String]) -> SnapshotFilter` builds the walk filter from those four adapter\n  lists.\n- **`snapshot_io`** (`../snapshot_io`): `snapshot_hashes(dir: &Path, filter:\n  &SnapshotFilter) -> Result<BTreeMap<String, String>, String>` and\n  `snapshot_contents(dir: &Path, filter: &SnapshotFilter) -> Result<BTreeMap<String,\n  String>, String>` walk a target directory and return, keyed by absolute path, the\n  content hash and the raw content of every surviving file. Both maps are ordered\n  by absolute path.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a lost file's last-generated baseline (`None` when\n  the journal has no history for that path).\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `set_mode(path: &Path, mode: u32) -> std::io::Result<()>` sets a file's mode; the\n  constant `READONLY_MODE` is the read-only mode a locked generated file carries.\n- **`paths_core`** (`../paths_core`): `NaplPaths` carries the resolved project\n  paths, with public fields `src_dir: PathBuf` (the generated-source root) and\n  `journal_path: PathBuf` (the journal file). `rel_to(root: &Path, path: &Path) ->\n  String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `append_journal_entry(journal_path: &Path, entry:\n  &JournalEntry) -> Result<(), String>` appends one entry to the journal file.\n\nConstructing a `NaplMap` in this crate's tests uses the ordered map type from\n**`schemas_ordered_map`** (`../schemas_ordered_map`), which is therefore a\ntest-only dependency. It is used solely by the tests, not by the runtime code, and\nno dependency may be introduced that is not declared in this prompt's `deps:`\nfrontmatter.\n\n## The healed-move record\n\n    pub struct HealedMove {\n        pub old_path: String,\n        pub new_path: String,\n        pub target: String,\n        pub drifted: bool,\n    }\n\nOne file the map tracked at `old_path`, healed to `new_path` under `target`.\n`drifted` is `true` when the content also changed (matched by line similarity, not\nby an exact hash).\n\n## `heal_moved_files(root, paths, map, journal, now) -> Result<Vec<HealedMove>, String>`\n\n`heal_moved_files(root: &std::path::Path, paths: &NaplPaths, map: &mut NaplMap,\njournal: &[JournalEntry], now: &dyn Fn() -> String) -> Result<Vec<HealedMove>,\nString>`. Heal every tracked file the map lost to a move, mutating `map` in place\nand appending one `move` journal entry per heal. Return the heals applied, empty\nwhen nothing moved. The caller persists the mutated map. `now` is the timestamp\nsource, invoked once per journaled entry.\n\nProceed in these stages, and keep every collection deterministic and ordered as\ndescribed so the walk order is stable.\n\n**1. Find the missing tracked files.** The tracked set is every key of the map's\n`files`, in sorted order. A tracked file is missing when its path, resolved\nagainst `root`, does not exist (via `fsutil_io::exists`). Collect the missing\nfiles in sorted order. If none are missing, return an empty `Vec` immediately: no\nmap mutation, no journal write.\n\n**2. Collect the untracked candidate pool per target.** The target set is the\n`target` of every tracked file record, in sorted order. For each target in order:\nresolve its adapter with `get_adapter`; if that fails, skip the target. Form the\ntarget directory by joining `paths.src_dir` with the target name; if it does not\nexist, skip the target. Build a `SnapshotFilter` from the adapter's four\n`attribution_exclude_*` lists with `make_filter`, then take `snapshot_hashes` and\n`snapshot_contents` of the target directory. Walk the hash map in order; for each\nabsolute path and hash, compute its path relative to `root` with `rel_to`; skip it\nif that relative path is in the tracked set; otherwise it is an untracked\ncandidate, a `MoveCandidate` whose `path` is the relative path, `hash` is the hash,\nand `content` is the matching entry from the contents map (the empty string when\nabsent). Keep the candidates for each target in hash-map (sorted absolute path)\norder.\n\n**3. Decide each missing file.** Keep a claimed set of new paths already taken by\nan earlier heal, starting empty. For each missing file `old` in order: look up its\nfile record in the map's `files`; skip it if absent. Its target is the record's\n`target` and its old hash is the record's `hash`. Its baseline is\n`reconstruct_file_content(journal, old)`, or the empty string when that is `None`.\nIts candidate pool is the untracked candidates collected for its target (an empty\npool when the target had none). Call `move_verdict(old, target, old_hash, baseline,\n&candidates, &claimed)`:\n\n- `Ambiguous(message)`: return `Err(message)` at once. Do not mutate the map and do\n  not write any journal entry.\n- `Clean(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` false.\n- `Drifted(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` true.\n- `NoMatch`: record nothing and move on.\n\nIf no heals were recorded, return an empty `Vec`.\n\n**4. Apply each heal to the map and the journal.** Start the gen counter at\n`next_gen_number(journal)`. For each recorded heal in order:\n\n- Before mutating the map, read the heal's old file record (by its `old_path`): its\n  module is that record's first prompt when it has one, otherwise the heal's\n  `new_path`; its hash-before is that record's `hash` as `Some`, or `None` when the\n  record is gone.\n- Read the new file's current content from disk (join `root` with `new_path`),\n  propagating any I/O error as its display string, and hash it with `content_hash`\n  for the hash-after.\n- Rewrite the map: remove the file record stored under `old_path` and, when it\n  existed, reinsert it under `new_path`; then, in every prompt's every target\n  record, replace any `files` entry equal to `old_path` with `new_path`.\n- If the heal is not drifted, set the new file's mode to `READONLY_MODE` with\n  `set_mode`, propagating any I/O error as its display string.\n- Build a `JournalEntry`: `gen` is the current counter; `timestamp` is `now()`;\n  `module` and `target` as above; `prompt_hash` and `prompt_diff` are empty;\n  `mode` is `JournalMode::Move`; `files` is a single `JournalFile` whose `path` is\n  `new_path`, whose `patch` is the exact string `moved {old_path} -> {new_path}`,\n  whose `hash_before` is the hash-before, and whose `hash_after` is the hash-after.\n- Append the entry to `paths.journal_path` with `append_journal_entry`, propagating\n  any error, then increment the gen counter.\n\nReturn the recorded heals.\n",
+  "summary": "Generated-file healing: detecting moves and journaling them",
+  "files": [
+    {
+      "path": "healing_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/healing_io/Cargo.toml",
+      "content": "# GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n[package]\nname = \"healing_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndriftdetect_replay = { path = \"../driftdetect_replay\" }\nfsutil_io = { path = \"../fsutil_io\" }\nhash = { path = \"../hash\" }\nhealing_core = { path = \"../healing_core\" }\npaths_core = { path = \"../paths_core\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_map = { path = \"../schemas_map\" }\nsnapshot_filter = { path = \"../snapshot_filter\" }\nsnapshot_io = { path = \"../snapshot_io\" }\nstate_io = { path = \"../state_io\" }\ntargets = { path = \"../targets\" }\n\n[dev-dependencies]\nschemas_ordered_map = { path = \"../schemas_ordered_map\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "healing_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/healing_io/src/lib.rs",
+      "content": "// GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n//! Generated-file healing: detecting moves and journaling them.\n//!\n//! A generated file the map tracks can vanish from its recorded path because a\n//! hand `mv`, or a rename in an editor, relocated it. Rather than reporting a\n//! false deletion plus an unattributed new file, this shell finds the untracked\n//! file carrying the moved content, rewrites the path in the map, journals a\n//! `move` entry, and relocks the file at its new path when the content is\n//! unchanged. The move-match decision itself is pure and lives in\n//! `healing_core`.\n\nuse std::collections::{BTreeMap, BTreeSet};\nuse std::fs;\nuse std::path::Path;\n\nuse driftdetect_replay::reconstruct_file_content;\nuse hash::content_hash;\nuse healing_core::{move_verdict, MoveCandidate, MoveVerdict};\nuse paths_core::{rel_to, NaplPaths};\nuse schemas_journal::{next_gen_number, JournalEntry, JournalFile, JournalMode};\nuse schemas_map::NaplMap;\nuse snapshot_io::{snapshot_contents, snapshot_hashes};\n\n/// One file the map tracked at `old_path`, healed to `new_path` under\n/// `target`. `drifted` is `true` when the content also changed.\npub struct HealedMove {\n    pub old_path: String,\n    pub new_path: String,\n    pub target: String,\n    pub drifted: bool,\n}\n\n/// Heal every tracked file the map lost to a move, mutating `map` in place and\n/// appending one `move` journal entry per heal.\n///\n/// Returns the heals applied, empty when nothing moved. The caller persists the\n/// mutated map. `now` is the timestamp source, invoked once per journaled entry.\npub fn heal_moved_files(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &mut NaplMap,\n    journal: &[JournalEntry],\n    now: &dyn Fn() -> String,\n) -> Result<Vec<HealedMove>, String> {\n    let tracked: BTreeSet<String> = map.files.keys().cloned().collect();\n    let missing: Vec<String> = tracked\n        .iter()\n        .filter(|rel| !fsutil_io::exists(&root.join(rel)))\n        .cloned()\n        .collect();\n    if missing.is_empty() {\n        return Ok(Vec::new());\n    }\n\n    let candidates = collect_candidates(root, paths, map, &tracked)?;\n    let heals = decide_heals(map, journal, &missing, &candidates)?;\n    if heals.is_empty() {\n        return Ok(Vec::new());\n    }\n\n    apply_heals(root, paths, map, journal, now, &heals)?;\n    Ok(heals)\n}\n\n/// The untracked candidate pool of every target the map's files name, keyed by\n/// target and kept in sorted-absolute-path order.\nfn collect_candidates(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &NaplMap,\n    tracked: &BTreeSet<String>,\n) -> Result<BTreeMap<String, Vec<MoveCandidate>>, String> {\n    let target_names: BTreeSet<String> = map\n        .files\n        .values()\n        .map(|record| record.target.clone())\n        .collect();\n\n    let mut pools = BTreeMap::new();\n    for target in target_names {\n        let Ok(adapter) = targets::get_adapter(&target) else {\n            continue;\n        };\n        let target_dir = paths.src_dir.join(&target);\n        if !fsutil_io::exists(&target_dir) {\n            continue;\n        }\n\n        let filter = snapshot_filter::make_filter(\n            &adapter.attribution_exclude_dirs,\n            &adapter.attribution_exclude_files,\n            &adapter.attribution_exclude_root_files,\n            &adapter.attribution_exclude_suffixes,\n        );\n        let hashes = snapshot_hashes(&target_dir, &filter)?;\n        let contents = snapshot_contents(&target_dir, &filter)?;\n\n        let mut pool = Vec::new();\n        for (abs, hash) in &hashes {\n            let rel = rel_to(root, Path::new(abs));\n            if tracked.contains(&rel) {\n                continue;\n            }\n            pool.push(MoveCandidate {\n                path: rel,\n                hash: hash.clone(),\n                content: contents.get(abs).cloned().unwrap_or_default(),\n            });\n        }\n        pools.insert(target, pool);\n    }\n    Ok(pools)\n}\n\n/// Ask the pure verdict about each missing file, in order, threading the set of\n/// new paths earlier heals already claimed.\nfn decide_heals(\n    map: &NaplMap,\n    journal: &[JournalEntry],\n    missing: &[String],\n    candidates: &BTreeMap<String, Vec<MoveCandidate>>,\n) -> Result<Vec<HealedMove>, String> {\n    const EMPTY_POOL: &[MoveCandidate] = &[];\n\n    let mut claimed: BTreeSet<String> = BTreeSet::new();\n    let mut heals = Vec::new();\n\n    for old in missing {\n        let Some(record) = map.files.get(old) else {\n            continue;\n        };\n        let baseline = reconstruct_file_content(journal, old).unwrap_or_default();\n        let pool = candidates\n            .get(&record.target)\n            .map(Vec::as_slice)\n            .unwrap_or(EMPTY_POOL);\n\n        let verdict = move_verdict(old, &record.target, &record.hash, &baseline, pool, &claimed);\n        let (new_path, drifted) = match verdict {\n            MoveVerdict::Ambiguous(message) => return Err(message),\n            MoveVerdict::Clean(new_path) => (new_path, false),\n            MoveVerdict::Drifted(new_path) => (new_path, true),\n            MoveVerdict::NoMatch => continue,\n        };\n\n        claimed.insert(new_path.clone());\n        heals.push(HealedMove {\n            old_path: old.clone(),\n            new_path,\n            target: record.target.clone(),\n            drifted,\n        });\n    }\n    Ok(heals)\n}\n\n/// Rewrite the map and append one `move` journal entry per heal.\nfn apply_heals(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &mut NaplMap,\n    journal: &[JournalEntry],\n    now: &dyn Fn() -> String,\n    heals: &[HealedMove],\n) -> Result<(), String> {\n    let mut gen = next_gen_number(journal);\n\n    for heal in heals {\n        let record = map.files.get(&heal.old_path);\n        let module = record\n            .and_then(|record| record.prompts.first().cloned())\n            .unwrap_or_else(|| heal.new_path.clone());\n        let hash_before = record.map(|record| record.hash.clone());\n\n        let new_abs = root.join(&heal.new_path);\n        let current = fs::read_to_string(&new_abs).map_err(|e| e.to_string())?;\n        let hash_after = content_hash(&current);\n\n        rewrite_paths(map, &heal.old_path, &heal.new_path);\n\n        if !heal.drifted {\n            fsutil_io::set_mode(&new_abs, fsutil_io::READONLY_MODE).map_err(|e| e.to_string())?;\n        }\n\n        let entry = JournalEntry {\n            gen,\n            timestamp: now(),\n            module,\n            target: heal.target.clone(),\n            prompt_hash: String::new(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Move,\n            files: vec![JournalFile {\n                path: heal.new_path.clone(),\n                patch: format!(\"moved {} -> {}\", heal.old_path, heal.new_path),\n                hash_before,\n                hash_after,\n            }],\n        };\n        state_io::append_journal_entry(&paths.journal_path, &entry)?;\n        gen += 1;\n    }\n    Ok(())\n}\n\n/// Move the file record from `old_path` to `new_path` and repoint every prompt\n/// target record that listed the old path.\nfn rewrite_paths(map: &mut NaplMap, old_path: &str, new_path: &str) {\n    if let Some(record) = map.files.remove(old_path) {\n        map.files.insert(new_path.to_string(), record);\n    }\n\n    let prompt_keys: Vec<String> = map.prompts.keys().cloned().collect();\n    for prompt_key in prompt_keys {\n        let Some(prompt) = map.prompts.get_mut(&prompt_key) else {\n            continue;\n        };\n        let target_keys: Vec<String> = prompt.targets.keys().cloned().collect();\n        for target_key in target_keys {\n            let Some(target) = prompt.targets.get_mut(&target_key) else {\n                continue;\n            };\n            for file in target.files.iter_mut() {\n                if file == old_path {\n                    *file = new_path.to_string();\n                }\n            }\n        }\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n    use schemas_ordered_map::OrderedMap;\n    use std::os::unix::fs::PermissionsExt;\n    use std::path::PathBuf;\n    use std::process;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    /// A unique temporary project root, removed on drop.\n    struct TmpRoot {\n        path: PathBuf,\n    }\n\n    impl TmpRoot {\n        fn new(tag: &str) -> Self {\n            let mut path = std::env::temp_dir();\n            let seq = COUNTER.fetch_add(1, Ordering::SeqCst);\n            path.push(format!(\"healing_io-{}-{}-{}\", process::id(), tag, seq));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpRoot { path }\n        }\n\n        /// Write `content` at the project-relative `rel`.\n        fn write(&self, rel: &str, content: &str) {\n            let abs = self.path.join(rel);\n            fsutil_io::write(&abs, content).unwrap();\n            fsutil_io::set_mode(&abs, fsutil_io::WRITABLE_MODE).unwrap();\n        }\n    }\n\n    impl Drop for TmpRoot {\n        fn drop(&mut self) {\n            // Locked files are read-only; the directories still allow removal.\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    fn now() -> String {\n        \"2024-01-01T00:00:00Z\".to_string()\n    }\n\n    fn file_record(target: &str, hash: &str, prompts: &[&str]) -> FileRecord {\n        FileRecord {\n            target: target.to_string(),\n            hash: hash.to_string(),\n            prompts: prompts.iter().map(|p| p.to_string()).collect(),\n        }\n    }\n\n    /// A map with one rust file record, tracked at `rel` with `content`'s hash.\n    fn map_with(rel: &str, content: &str, prompts: &[&str]) -> NaplMap {\n        let mut files = OrderedMap::new();\n        files.insert(\n            rel.to_string(),\n            file_record(\"rust\", &content_hash(content), prompts),\n        );\n        NaplMap {\n            version: 2,\n            prompts: OrderedMap::new(),\n            files,\n        }\n    }\n\n    /// A prompt record naming `files` under the rust target.\n    fn prompt_with(files: &[&str]) -> PromptRecord {\n        let mut targets = OrderedMap::new();\n        targets.insert(\n            \"rust\".to_string(),\n            PromptTargetRecord {\n                prompt_hash_at_gen: None,\n                files: files.iter().map(|f| f.to_string()).collect(),\n                unattributed: None,\n            },\n        );\n        PromptRecord {\n            module: \"m\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            declared_targets: vec![\"rust\".to_string()],\n            targets,\n        }\n    }\n\n    fn journal_lines(paths: &NaplPaths) -> Vec<JournalEntry> {\n        let raw = fsutil_io::read_opt(&paths.journal_path)\n            .unwrap()\n            .unwrap_or_default();\n        let (entries, warnings) = schemas_journal::read_journal_str(&raw);\n        assert!(warnings.is_empty(), \"journal warnings: {warnings:?}\");\n        entries\n    }\n\n    #[test]\n    fn nothing_missing_heals_nothing() {\n        let tmp = TmpRoot::new(\"present\");\n        tmp.write(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\");\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\", &[\"m.napl\"]);\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn clean_move_rewrites_map_relocks_and_journals() {\n        let tmp = TmpRoot::new(\"clean\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.prompts.insert(\n            \"m.napl\".to_string(),\n            prompt_with(&[\".napl/src/rust/a/src/lib.rs\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert_eq!(heals.len(), 1);\n        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/lib.rs\");\n        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n        assert_eq!(heals[0].target, \"rust\");\n        assert!(!heals[0].drifted);\n\n        // The map now tracks the new path, and the prompt points at it.\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_none());\n        let moved = map.files.get(\".napl/src/rust/b/src/lib.rs\").unwrap();\n        assert_eq!(moved.hash, content_hash(content));\n        assert_eq!(\n            map.prompts\n                .get(\"m.napl\")\n                .unwrap()\n                .targets\n                .get(\"rust\")\n                .unwrap()\n                .files,\n            vec![\".napl/src/rust/b/src/lib.rs\".to_string()]\n        );\n\n        // A clean relocation is relocked at its new path.\n        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n            .unwrap()\n            .permissions()\n            .mode();\n        assert_eq!(mode & 0o777, fsutil_io::READONLY_MODE);\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 1);\n        let entry = &entries[0];\n        assert_eq!(entry.gen, 1);\n        assert_eq!(entry.timestamp, now());\n        assert_eq!(entry.module, \"m.napl\");\n        assert_eq!(entry.target, \"rust\");\n        assert_eq!(entry.prompt_hash, \"\");\n        assert_eq!(entry.prompt_diff, \"\");\n        assert_eq!(entry.mode, JournalMode::Move);\n        assert_eq!(\n            entry.files,\n            vec![JournalFile {\n                path: \".napl/src/rust/b/src/lib.rs\".to_string(),\n                patch: \"moved .napl/src/rust/a/src/lib.rs -> .napl/src/rust/b/src/lib.rs\"\n                    .to_string(),\n                hash_before: Some(content_hash(content)),\n                hash_after: content_hash(content),\n            }]\n        );\n    }\n\n    #[test]\n    fn drifted_move_heals_the_path_and_leaves_the_file_writable() {\n        let tmp = TmpRoot::new(\"drifted\");\n        let before = \"one\\ntwo\\nthree\\nfour\\n\";\n        let after = \"one\\ntwo\\nthree\\nFOUR CHANGED\\n\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", after);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", before, &[\"m.napl\"]);\n        let journal = vec![JournalEntry {\n            gen: 7,\n            timestamp: \"t\".to_string(),\n            module: \"m.napl\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Full,\n            files: vec![JournalFile {\n                path: \".napl/src/rust/a/src/lib.rs\".to_string(),\n                patch: schemas_journal::file_patch(None, before),\n                hash_before: None,\n                hash_after: content_hash(before),\n            }],\n        }];\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &journal, &now).unwrap();\n\n        assert_eq!(heals.len(), 1);\n        assert!(heals[0].drifted);\n        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n        assert!(map.files.get(\".napl/src/rust/b/src/lib.rs\").is_some());\n\n        // A drifted move is not relocked — drift machinery reports the change.\n        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n            .unwrap()\n            .permissions()\n            .mode();\n        assert_eq!(mode & 0o777, fsutil_io::WRITABLE_MODE);\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 1);\n        // The gen counter continues from the journal it was handed.\n        assert_eq!(entries[0].gen, 8);\n        assert_eq!(entries[0].files[0].hash_after, content_hash(after));\n        assert_eq!(entries[0].files[0].hash_before, Some(content_hash(before)));\n    }\n\n    #[test]\n    fn no_matching_candidate_heals_nothing() {\n        let tmp = TmpRoot::new(\"nomatch\");\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", \"totally\\nunrelated\\ntext\\n\");\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\n            \".napl/src/rust/a/src/lib.rs\",\n            \"pub fn f() {}\\npub fn g() {}\\n\",\n            &[\"m.napl\"],\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn ambiguous_move_errors_without_touching_map_or_journal() {\n        let tmp = TmpRoot::new(\"ambiguous\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        tmp.write(\".napl/src/rust/c/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n\n        let err = match heal_moved_files(&tmp.path, &paths, &mut map, &[], &now) {\n            Err(err) => err,\n            Ok(_) => panic!(\"expected an ambiguous-move error\"),\n        };\n\n        assert_eq!(\n            err,\n            \"cannot heal moved file '.napl/src/rust/a/src/lib.rs' (rust): 2 untracked files have identical content (.napl/src/rust/b/src/lib.rs, .napl/src/rust/c/src/lib.rs). Rename or remove the duplicate so the move is unambiguous.\"\n        );\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn two_moves_claim_distinct_candidates_and_number_gens_in_order() {\n        let tmp = TmpRoot::new(\"two\");\n        let one = \"pub fn one() {}\";\n        let two = \"pub fn two() {}\";\n        tmp.write(\".napl/src/rust/z/src/one.rs\", one);\n        tmp.write(\".napl/src/rust/z/src/two.rs\", two);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/one.rs\", one, &[\"one.napl\"]);\n        map.files.insert(\n            \".napl/src/rust/a/src/two.rs\".to_string(),\n            file_record(\"rust\", &content_hash(two), &[\"two.napl\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert_eq!(heals.len(), 2);\n        // Missing files are healed in sorted order.\n        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/one.rs\");\n        assert_eq!(heals[0].new_path, \".napl/src/rust/z/src/one.rs\");\n        assert_eq!(heals[1].old_path, \".napl/src/rust/a/src/two.rs\");\n        assert_eq!(heals[1].new_path, \".napl/src/rust/z/src/two.rs\");\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 2);\n        assert_eq!(entries[0].gen, 1);\n        assert_eq!(entries[1].gen, 2);\n        assert_eq!(entries[0].module, \"one.napl\");\n        assert_eq!(entries[1].module, \"two.napl\");\n    }\n\n    #[test]\n    fn a_tracked_candidate_is_never_a_move_target() {\n        let tmp = TmpRoot::new(\"tracked\");\n        let content = \"pub fn f() {}\";\n        // The only file with this content on disk is itself tracked.\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.files.insert(\n            \".napl/src/rust/b/src/lib.rs\".to_string(),\n            file_record(\"rust\", &content_hash(content), &[\"other.napl\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n\n    #[test]\n    fn a_record_without_prompts_journals_the_new_path_as_its_module() {\n        let tmp = TmpRoot::new(\"noprompt\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[]);\n\n        heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries[0].module, \".napl/src/rust/b/src/lib.rs\");\n    }\n\n    #[test]\n    fn an_unknown_target_is_skipped() {\n        let tmp = TmpRoot::new(\"unknown\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/elixir/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/elixir/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.files\n            .get_mut(\".napl/src/elixir/a/src/lib.rs\")\n            .unwrap()\n            .target = \"elixir\".to_string();\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n\n    #[test]\n    fn an_excluded_file_is_not_a_candidate() {\n        let tmp = TmpRoot::new(\"excluded\");\n        let content = \"[workspace]\\n\";\n        // `Cargo.toml` at the target root is excluded from the rust snapshot.\n        tmp.write(\".napl/src/rust/Cargo.toml\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/Cargo.toml\", content, &[\"m.napl\"]);\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        1,
+        14
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        2,
+        10
+      ],
+      "note": "module doc describing move healing shell"
+    },
+    {
+      "promptLines": [
+        33,
+        40
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "imports pure verdict API from healing_core"
+    },
+    {
+      "promptLines": [
+        41,
+        42
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports content_hash"
+    },
+    {
+      "promptLines": [
+        43,
+        49
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        20,
+        20
+      ],
+      "note": "imports journal types and next_gen_number"
+    },
+    {
+      "promptLines": [
+        50,
+        56
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        21,
+        21
+      ],
+      "note": "imports NaplMap"
+    },
+    {
+      "promptLines": [
+        66,
+        71
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        22,
+        22
+      ],
+      "note": "imports snapshot walkers"
+    },
+    {
+      "promptLines": [
+        72,
+        75
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "imports reconstruct_file_content"
+    },
+    {
+      "promptLines": [
+        79,
+        82
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        19,
+        19
+      ],
+      "note": "imports NaplPaths and rel_to"
+    },
+    {
+      "promptLines": [
+        86,
+        88
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        236,
+        236
+      ],
+      "note": "test-only OrderedMap import"
+    },
+    {
+      "promptLines": [
+        94,
+        99
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        26,
+        31
+      ],
+      "note": "HealedMove struct definition"
+    },
+    {
+      "promptLines": [
+        101,
+        103
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        24,
+        25
+      ],
+      "note": "doc comment for HealedMove semantics"
+    },
+    {
+      "promptLines": [
+        105,
+        112
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        38,
+        44
+      ],
+      "note": "heal_moved_files signature"
+    },
+    {
+      "promptLines": [
+        109,
+        112
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        33,
+        37
+      ],
+      "note": "doc comment for heal_moved_files contract"
+    },
+    {
+      "promptLines": [
+        117,
+        118
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        45,
+        45
+      ],
+      "note": "tracked set = sorted map file keys"
+    },
+    {
+      "promptLines": [
+        118,
+        120
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        46,
+        50
+      ],
+      "note": "missing = tracked paths absent under root"
+    },
+    {
+      "promptLines": [
+        120,
+        121
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        51,
+        53
+      ],
+      "note": "early return when nothing missing"
+    },
+    {
+      "promptLines": [
+        123,
+        135
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        55,
+        55
+      ],
+      "note": "candidate pool collection call"
+    },
+    {
+      "promptLines": [
+        123,
+        124
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        73,
+        77
+      ],
+      "note": "target set from file records, sorted"
+    },
+    {
+      "promptLines": [
+        125,
+        126
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        81,
+        83
+      ],
+      "note": "resolve adapter, skip target on failure"
+    },
+    {
+      "promptLines": [
+        126,
+        127
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        84,
+        87
+      ],
+      "note": "join src_dir with target, skip if missing"
+    },
+    {
+      "promptLines": [
+        127,
+        129
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        89,
+        94
+      ],
+      "note": "build SnapshotFilter from adapter exclude lists"
+    },
+    {
+      "promptLines": [
+        128,
+        129
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        95,
+        96
+      ],
+      "note": "snapshot hashes and contents of target dir"
+    },
+    {
+      "promptLines": [
+        129,
+        131
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        99,
+        103
+      ],
+      "note": "walk hashes in order, rel_to root, skip tracked"
+    },
+    {
+      "promptLines": [
+        131,
+        135
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        104,
+        110
+      ],
+      "note": "build MoveCandidate with content default empty; store pool"
+    },
+    {
+      "promptLines": [
+        134,
+        135
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        65,
+        66
+      ],
+      "note": "doc noting sorted-absolute-path pool order"
+    },
+    {
+      "promptLines": [
+        136,
+        152
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        56,
+        56
+      ],
+      "note": "decide heals call"
+    },
+    {
+      "promptLines": [
+        137,
+        138
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        125,
+        126
+      ],
+      "note": "claimed set starts empty"
+    },
+    {
+      "promptLines": [
+        138,
+        139
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        128,
+        131
+      ],
+      "note": "iterate missing in order, skip when record absent"
+    },
+    {
+      "promptLines": [
+        140,
+        141
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        132,
+        132
+      ],
+      "note": "baseline via journal replay, empty when None"
+    },
+    {
+      "promptLines": [
+        142,
+        143
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        133,
+        136
+      ],
+      "note": "candidate pool for target, empty pool fallback"
+    },
+    {
+      "promptLines": [
+        143,
+        144
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        138,
+        138
+      ],
+      "note": "call move_verdict"
+    },
+    {
+      "promptLines": [
+        146,
+        147
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        140,
+        140
+      ],
+      "note": "Ambiguous returns Err immediately"
+    },
+    {
+      "promptLines": [
+        148,
+        149
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        141,
+        141
+      ],
+      "note": "Clean -> drifted false"
+    },
+    {
+      "promptLines": [
+        150,
+        151
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        142,
+        142
+      ],
+      "note": "Drifted -> drifted true"
+    },
+    {
+      "promptLines": [
+        152,
+        152
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        143,
+        143
+      ],
+      "note": "NoMatch records nothing"
+    },
+    {
+      "promptLines": [
+        148,
+        151
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        146,
+        152
+      ],
+      "note": "claim new path and record HealedMove"
+    },
+    {
+      "promptLines": [
+        154,
+        154
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        57,
+        59
+      ],
+      "note": "empty Vec when no heals recorded"
+    },
+    {
+      "promptLines": [
+        156,
+        177
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        61,
+        61
+      ],
+      "note": "apply heals to map and journal"
+    },
+    {
+      "promptLines": [
+        156,
+        157
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        166,
+        166
+      ],
+      "note": "gen counter seeded from next_gen_number"
+    },
+    {
+      "promptLines": [
+        157,
+        157
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        168,
+        168
+      ],
+      "note": "iterate heals in order"
+    },
+    {
+      "promptLines": [
+        159,
+        161
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        169,
+        172
+      ],
+      "note": "module = first prompt else new_path"
+    },
+    {
+      "promptLines": [
+        161,
+        162
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        173,
+        173
+      ],
+      "note": "hash_before from record, None when gone"
+    },
+    {
+      "promptLines": [
+        163,
+        165
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        175,
+        177
+      ],
+      "note": "read new file, propagate io error string, hash after"
+    },
+    {
+      "promptLines": [
+        166,
+        168
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        179,
+        179
+      ],
+      "note": "rewrite map paths"
+    },
+    {
+      "promptLines": [
+        166,
+        167
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        209,
+        211
+      ],
+      "note": "remove record at old_path, reinsert at new_path"
+    },
+    {
+      "promptLines": [
+        167,
+        168
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        213,
+        229
+      ],
+      "note": "repoint every prompt target files entry"
+    },
+    {
+      "promptLines": [
+        169,
+        170
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        181,
+        183
+      ],
+      "note": "relock non-drifted file with READONLY_MODE"
+    },
+    {
+      "promptLines": [
+        171,
+        175
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        185,
+        199
+      ],
+      "note": "build move JournalEntry with single JournalFile"
+    },
+    {
+      "promptLines": [
+        174,
+        174
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        195,
+        195
+      ],
+      "note": "patch text 'moved old -> new"
+    },
+    {
+      "promptLines": [
+        176,
+        177
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        200,
+        201
+      ],
+      "note": "append entry, increment gen"
+    },
+    {
+      "promptLines": [
+        179,
+        179
+      ],
+      "file": "healing_io/src/lib.rs",
+      "lines": [
+        62,
+        62
+      ],
+      "note": "return recorded heals"
+    }
+  ],
+  "attributionYaml": "module: healing_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 14\n    file: healing_io/src/lib.rs\n    lines:\n      - 2\n      - 10\n    note: module doc describing move healing shell\n  - promptLines:\n      - 33\n      - 40\n    file: healing_io/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: imports pure verdict API from healing_core\n  - promptLines:\n      - 41\n      - 42\n    file: healing_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports content_hash\n  - promptLines:\n      - 43\n      - 49\n    file: healing_io/src/lib.rs\n    lines:\n      - 20\n      - 20\n    note: imports journal types and next_gen_number\n  - promptLines:\n      - 50\n      - 56\n    file: healing_io/src/lib.rs\n    lines:\n      - 21\n      - 21\n    note: imports NaplMap\n  - promptLines:\n      - 66\n      - 71\n    file: healing_io/src/lib.rs\n    lines:\n      - 22\n      - 22\n    note: imports snapshot walkers\n  - promptLines:\n      - 72\n      - 75\n    file: healing_io/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: imports reconstruct_file_content\n  - promptLines:\n      - 79\n      - 82\n    file: healing_io/src/lib.rs\n    lines:\n      - 19\n      - 19\n    note: imports NaplPaths and rel_to\n  - promptLines:\n      - 86\n      - 88\n    file: healing_io/src/lib.rs\n    lines:\n      - 236\n      - 236\n    note: test-only OrderedMap import\n  - promptLines:\n      - 94\n      - 99\n    file: healing_io/src/lib.rs\n    lines:\n      - 26\n      - 31\n    note: HealedMove struct definition\n  - promptLines:\n      - 101\n      - 103\n    file: healing_io/src/lib.rs\n    lines:\n      - 24\n      - 25\n    note: doc comment for HealedMove semantics\n  - promptLines:\n      - 105\n      - 112\n    file: healing_io/src/lib.rs\n    lines:\n      - 38\n      - 44\n    note: heal_moved_files signature\n  - promptLines:\n      - 109\n      - 112\n    file: healing_io/src/lib.rs\n    lines:\n      - 33\n      - 37\n    note: doc comment for heal_moved_files contract\n  - promptLines:\n      - 117\n      - 118\n    file: healing_io/src/lib.rs\n    lines:\n      - 45\n      - 45\n    note: tracked set = sorted map file keys\n  - promptLines:\n      - 118\n      - 120\n    file: healing_io/src/lib.rs\n    lines:\n      - 46\n      - 50\n    note: missing = tracked paths absent under root\n  - promptLines:\n      - 120\n      - 121\n    file: healing_io/src/lib.rs\n    lines:\n      - 51\n      - 53\n    note: early return when nothing missing\n  - promptLines:\n      - 123\n      - 135\n    file: healing_io/src/lib.rs\n    lines:\n      - 55\n      - 55\n    note: candidate pool collection call\n  - promptLines:\n      - 123\n      - 124\n    file: healing_io/src/lib.rs\n    lines:\n      - 73\n      - 77\n    note: target set from file records, sorted\n  - promptLines:\n      - 125\n      - 126\n    file: healing_io/src/lib.rs\n    lines:\n      - 81\n      - 83\n    note: resolve adapter, skip target on failure\n  - promptLines:\n      - 126\n      - 127\n    file: healing_io/src/lib.rs\n    lines:\n      - 84\n      - 87\n    note: join src_dir with target, skip if missing\n  - promptLines:\n      - 127\n      - 129\n    file: healing_io/src/lib.rs\n    lines:\n      - 89\n      - 94\n    note: build SnapshotFilter from adapter exclude lists\n  - promptLines:\n      - 128\n      - 129\n    file: healing_io/src/lib.rs\n    lines:\n      - 95\n      - 96\n    note: snapshot hashes and contents of target dir\n  - promptLines:\n      - 129\n      - 131\n    file: healing_io/src/lib.rs\n    lines:\n      - 99\n      - 103\n    note: walk hashes in order, rel_to root, skip tracked\n  - promptLines:\n      - 131\n      - 135\n    file: healing_io/src/lib.rs\n    lines:\n      - 104\n      - 110\n    note: build MoveCandidate with content default empty; store pool\n  - promptLines:\n      - 134\n      - 135\n    file: healing_io/src/lib.rs\n    lines:\n      - 65\n      - 66\n    note: doc noting sorted-absolute-path pool order\n  - promptLines:\n      - 136\n      - 152\n    file: healing_io/src/lib.rs\n    lines:\n      - 56\n      - 56\n    note: decide heals call\n  - promptLines:\n      - 137\n      - 138\n    file: healing_io/src/lib.rs\n    lines:\n      - 125\n      - 126\n    note: claimed set starts empty\n  - promptLines:\n      - 138\n      - 139\n    file: healing_io/src/lib.rs\n    lines:\n      - 128\n      - 131\n    note: iterate missing in order, skip when record absent\n  - promptLines:\n      - 140\n      - 141\n    file: healing_io/src/lib.rs\n    lines:\n      - 132\n      - 132\n    note: baseline via journal replay, empty when None\n  - promptLines:\n      - 142\n      - 143\n    file: healing_io/src/lib.rs\n    lines:\n      - 133\n      - 136\n    note: candidate pool for target, empty pool fallback\n  - promptLines:\n      - 143\n      - 144\n    file: healing_io/src/lib.rs\n    lines:\n      - 138\n      - 138\n    note: call move_verdict\n  - promptLines:\n      - 146\n      - 147\n    file: healing_io/src/lib.rs\n    lines:\n      - 140\n      - 140\n    note: Ambiguous returns Err immediately\n  - promptLines:\n      - 148\n      - 149\n    file: healing_io/src/lib.rs\n    lines:\n      - 141\n      - 141\n    note: Clean -> drifted false\n  - promptLines:\n      - 150\n      - 151\n    file: healing_io/src/lib.rs\n    lines:\n      - 142\n      - 142\n    note: Drifted -> drifted true\n  - promptLines:\n      - 152\n      - 152\n    file: healing_io/src/lib.rs\n    lines:\n      - 143\n      - 143\n    note: NoMatch records nothing\n  - promptLines:\n      - 148\n      - 151\n    file: healing_io/src/lib.rs\n    lines:\n      - 146\n      - 152\n    note: claim new path and record HealedMove\n  - promptLines:\n      - 154\n      - 154\n    file: healing_io/src/lib.rs\n    lines:\n      - 57\n      - 59\n    note: empty Vec when no heals recorded\n  - promptLines:\n      - 156\n      - 177\n    file: healing_io/src/lib.rs\n    lines:\n      - 61\n      - 61\n    note: apply heals to map and journal\n  - promptLines:\n      - 156\n      - 157\n    file: healing_io/src/lib.rs\n    lines:\n      - 166\n      - 166\n    note: gen counter seeded from next_gen_number\n  - promptLines:\n      - 157\n      - 157\n    file: healing_io/src/lib.rs\n    lines:\n      - 168\n      - 168\n    note: iterate heals in order\n  - promptLines:\n      - 159\n      - 161\n    file: healing_io/src/lib.rs\n    lines:\n      - 169\n      - 172\n    note: module = first prompt else new_path\n  - promptLines:\n      - 161\n      - 162\n    file: healing_io/src/lib.rs\n    lines:\n      - 173\n      - 173\n    note: hash_before from record, None when gone\n  - promptLines:\n      - 163\n      - 165\n    file: healing_io/src/lib.rs\n    lines:\n      - 175\n      - 177\n    note: read new file, propagate io error string, hash after\n  - promptLines:\n      - 166\n      - 168\n    file: healing_io/src/lib.rs\n    lines:\n      - 179\n      - 179\n    note: rewrite map paths\n  - promptLines:\n      - 166\n      - 167\n    file: healing_io/src/lib.rs\n    lines:\n      - 209\n      - 211\n    note: remove record at old_path, reinsert at new_path\n  - promptLines:\n      - 167\n      - 168\n    file: healing_io/src/lib.rs\n    lines:\n      - 213\n      - 229\n    note: repoint every prompt target files entry\n  - promptLines:\n      - 169\n      - 170\n    file: healing_io/src/lib.rs\n    lines:\n      - 181\n      - 183\n    note: relock non-drifted file with READONLY_MODE\n  - promptLines:\n      - 171\n      - 175\n    file: healing_io/src/lib.rs\n    lines:\n      - 185\n      - 199\n    note: build move JournalEntry with single JournalFile\n  - promptLines:\n      - 174\n      - 174\n    file: healing_io/src/lib.rs\n    lines:\n      - 195\n      - 195\n    note: patch text 'moved old -> new'\n  - promptLines:\n      - 176\n      - 177\n    file: healing_io/src/lib.rs\n    lines:\n      - 200\n      - 201\n    note: append entry, increment gen\n  - promptLines:\n      - 179\n      - 179\n    file: healing_io/src/lib.rs\n    lines:\n      - 62\n      - 62\n    note: return recorded heals\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        180
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No source changes — agent reports prompt body unchanged and existing healing_io crate already matches contract.",
+      "reasoning": "The agent received an empty prompt diff and concluded the already-generated `healing_io` crate satisfies every stage of the spec. It verified by running `cargo test -p healing_io` (10 tests) and a workspace-wide `cargo test` (124 binaries, no failures). No file was created or edited because none needed to change."
+    },
+    {
+      "promptLines": [
+        11,
+        14
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"must match the hand-written `healing.rs` byte for byte\" names a file this prompt never locates.",
+      "reasoning": "The contract pins behavior against an out-of-crate reference (`healing.rs`) that is neither in the dependency list nor given a path, and \"byte for byte\" is stated for walk order, journal bytes, and error text — three different notions of equality. Compiling this requires knowing where that file is; the agent could only assume the conformance suite is the real oracle.",
+      "suggestion": "its behavior is pinned by the conformance suite (the healing scenarios). Walk order, journal entry bytes, and error text must match the reference implementation at `<path/to/healing.rs>`."
+    },
+    {
+      "promptLines": [
+        130,
+        133
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Candidate `content` falls back to the empty string when the contents map lacks the path — silently indistinguishable from a genuinely empty file.",
+      "reasoning": "`snapshot_hashes` and `snapshot_contents` are two separate walks, so a file created between them appears in one map and not the other. The prompt makes that a silent empty-content candidate, which then feeds line-similarity drift matching and can produce a wrong `Drifted` verdict rather than an error or a skip.",
+      "suggestion": "…and `content` is the matching entry from the contents map; when the path is absent from the contents map, use the empty string (this is expected only for files that vanish between the two walks)."
+    },
+    {
+      "promptLines": [
+        159,
+        162
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"module is that record's first prompt when it has one, otherwise the heal's `new_path`\" — a path used as a module name is surprising.",
+      "reasoning": "`module` elsewhere in the journal identifies a prompt/module, so defaulting it to a filesystem path is a type-level mismatch a careful engineer would question. Also, step 3 already skipped missing records, yet step 4 still handles \"the record is gone\" for hash-before — implying a case that cannot occur unless the map mutation of an earlier heal removed it.",
+      "suggestion": "State explicitly why `new_path` is an acceptable module fallback (e.g. \\\"untracked-by-prompt files journal under their path\\\"), and clarify whether the \\\"record is gone\\\" branch is reachable given step 3's skip."
+    },
+    {
+      "promptLines": [
+        143,
+        147
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "`Ambiguous` returns `Err` before any mutation — safe because all mutation happens in stage 4.",
+      "reasoning": "The prompt says \"do not mutate the map and do not write any journal entry\", which holds only because deciding (stage 3) is fully separated from applying (stage 4). The implementation is assumed to buffer all heals before touching the map, so an ambiguity found on the last missing file still leaves the map pristine."
+    },
+    {
+      "promptLines": [
+        163,
+        177
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Partial-failure semantics on mid-loop I/O error are unspecified; earlier heals stay applied.",
+      "reasoning": "Stage 4 mutates the map and appends journal entries per heal. If a read, `set_mode`, or `append_journal_entry` fails on heal N, the prompt says only \"propagating any error\" — so heals 1..N-1 remain applied to the in-memory map and written to the journal while the function returns `Err`. Assumed non-atomic behavior, matching the literal reading.",
+      "suggestion": "Add a sentence stating whether stage-4 errors leave earlier heals applied (non-atomic) or must be rolled back."
+    },
+    {
+      "promptLines": [
+        123,
+        124
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Target set derives from tracked records only, so a target whose files all still exist is still snapshotted.",
+      "reasoning": "The prompt builds the target set from every tracked file record, not only from missing files' targets. That means candidate pools are collected for targets with no missing files — wasted walks but deterministic. Assumed literal reading, since narrowing to missing files' targets could change walk order."
+    },
+    {
+      "promptLines": [
+        86,
+        90
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "`no dependency may be introduced that is not declared in this prompt's `deps:` frontmatter` refers to frontmatter not present in the prompt body shown.",
+      "reasoning": "The body is self-referential about a `deps:` block that lives outside the numbered lines, so the constraint cannot be checked against the text given here. Verification relies on the crate's `Cargo.toml` matching the module list in lines 33–88 plus the test-only `schemas_ordered_map`."
+    }
+  ],
+  "maplContent": "module: healing_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 180\n    kind: no-op\n    message: No source changes — agent reports prompt body unchanged and existing healing_io crate already matches contract.\n    reasoning: The agent received an empty prompt diff and concluded the already-generated `healing_io` crate satisfies every stage of the spec. It verified by running `cargo test -p healing_io` (10 tests) and a workspace-wide `cargo test` (124 binaries, no failures). No file was created or edited because none needed to change.\n  - promptLines:\n      - 11\n      - 14\n    kind: ambiguity\n    message: '\"must match the hand-written `healing.rs` byte for byte\" names a file this prompt never locates.'\n    reasoning: The contract pins behavior against an out-of-crate reference (`healing.rs`) that is neither in the dependency list nor given a path, and \"byte for byte\" is stated for walk order, journal bytes, and error text — three different notions of equality. Compiling this requires knowing where that file is; the agent could only assume the conformance suite is the real oracle.\n    suggestion: its behavior is pinned by the conformance suite (the healing scenarios). Walk order, journal entry bytes, and error text must match the reference implementation at `<path/to/healing.rs>`.\n  - promptLines:\n      - 130\n      - 133\n    kind: ambiguity\n    message: Candidate `content` falls back to the empty string when the contents map lacks the path — silently indistinguishable from a genuinely empty file.\n    reasoning: \"`snapshot_hashes` and `snapshot_contents` are two separate walks, so a file created between them appears in one map and not the other. The prompt makes that a silent empty-content candidate, which then feeds line-similarity drift matching and can produce a wrong `Drifted` verdict rather than an error or a skip.\"\n    suggestion: …and `content` is the matching entry from the contents map; when the path is absent from the contents map, use the empty string (this is expected only for files that vanish between the two walks).\n  - promptLines:\n      - 159\n      - 162\n    kind: ambiguity\n    message: \"\\\"module is that record's first prompt when it has one, otherwise the heal's `new_path`\\\" — a path used as a module name is surprising.\"\n    reasoning: '`module` elsewhere in the journal identifies a prompt/module, so defaulting it to a filesystem path is a type-level mismatch a careful engineer would question. Also, step 3 already skipped missing records, yet step 4 still handles \"the record is gone\" for hash-before — implying a case that cannot occur unless the map mutation of an earlier heal removed it.'\n    suggestion: State explicitly why `new_path` is an acceptable module fallback (e.g. \\\"untracked-by-prompt files journal under their path\\\"), and clarify whether the \\\"record is gone\\\" branch is reachable given step 3's skip.\n  - promptLines:\n      - 143\n      - 147\n    kind: assumption\n    message: \"`Ambiguous` returns `Err` before any mutation — safe because all mutation happens in stage 4.\"\n    reasoning: The prompt says \"do not mutate the map and do not write any journal entry\", which holds only because deciding (stage 3) is fully separated from applying (stage 4). The implementation is assumed to buffer all heals before touching the map, so an ambiguity found on the last missing file still leaves the map pristine.\n  - promptLines:\n      - 163\n      - 177\n    kind: assumption\n    message: Partial-failure semantics on mid-loop I/O error are unspecified; earlier heals stay applied.\n    reasoning: Stage 4 mutates the map and appends journal entries per heal. If a read, `set_mode`, or `append_journal_entry` fails on heal N, the prompt says only \"propagating any error\" — so heals 1..N-1 remain applied to the in-memory map and written to the journal while the function returns `Err`. Assumed non-atomic behavior, matching the literal reading.\n    suggestion: Add a sentence stating whether stage-4 errors leave earlier heals applied (non-atomic) or must be rolled back.\n  - promptLines:\n      - 123\n      - 124\n    kind: assumption\n    message: Target set derives from tracked records only, so a target whose files all still exist is still snapshotted.\n    reasoning: The prompt builds the target set from every tracked file record, not only from missing files' targets. That means candidate pools are collected for targets with no missing files — wasted walks but deterministic. Assumed literal reading, since narrowing to missing files' targets could change walk order.\n  - promptLines:\n      - 86\n      - 90\n    kind: note\n    message: \"`no dependency may be introduced that is not declared in this prompt's `deps:` frontmatter` refers to frontmatter not present in the prompt body shown.\"\n    reasoning: The body is self-referential about a `deps:` block that lives outside the numbered lines, so the constraint cannot be checked against the text given here. Verification relies on the crate's `Cargo.toml` matching the module list in lines 33–88 plus the test-only `schemas_ordered_map`.\n",
+  "maplFile": "healing_io.mapl",
+  "journal": [
+    {
+      "gen": 123,
+      "timestamp": "2026-07-24T21:59:20.984Z",
+      "mode": "full",
+      "promptHash": "00eb11c2c5a45571b7989bf093290764d065b79279c33edce212288048c99692",
+      "files": [
+        {
+          "path": "healing_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/healing_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,21 @@\n+# GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n+[package]\n+name = \"healing_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+driftdetect_replay = { path = \"../driftdetect_replay\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+hash = { path = \"../hash\" }\n+healing_core = { path = \"../healing_core\" }\n+paths_core = { path = \"../paths_core\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_map = { path = \"../schemas_map\" }\n+snapshot_filter = { path = \"../snapshot_filter\" }\n+snapshot_io = { path = \"../snapshot_io\" }\n+state_io = { path = \"../state_io\" }\n+targets = { path = \"../targets\" }\n+\n+[dev-dependencies]\n+schemas_ordered_map = { path = \"../schemas_ordered_map\" }"
+        },
+        {
+          "path": "healing_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/healing_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,584 @@\n+// GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n+//! Generated-file healing: detecting moves and journaling them.\n+//!\n+//! A generated file the map tracks can vanish from its recorded path because a\n+//! hand `mv`, or a rename in an editor, relocated it. Rather than reporting a\n+//! false deletion plus an unattributed new file, this shell finds the untracked\n+//! file carrying the moved content, rewrites the path in the map, journals a\n+//! `move` entry, and relocks the file at its new path when the content is\n+//! unchanged. The move-match decision itself is pure and lives in\n+//! `healing_core`.\n+\n+use std::collections::{BTreeMap, BTreeSet};\n+use std::fs;\n+use std::path::Path;\n+\n+use driftdetect_replay::reconstruct_file_content;\n+use hash::content_hash;\n+use healing_core::{move_verdict, MoveCandidate, MoveVerdict};\n+use paths_core::{rel_to, NaplPaths};\n+use schemas_journal::{next_gen_number, JournalEntry, JournalFile, JournalMode};\n+use schemas_map::NaplMap;\n+use snapshot_io::{snapshot_contents, snapshot_hashes};\n+\n+/// One file the map tracked at `old_path`, healed to `new_path` under\n+/// `target`. `drifted` is `true` when the content also changed.\n+pub struct HealedMove {\n+    pub old_path: String,\n+    pub new_path: String,\n+    pub target: String,\n+    pub drifted: bool,\n+}\n+\n+/// Heal every tracked file the map lost to a move, mutating `map` in place and\n+/// appending one `move` journal entry per heal.\n+///\n+/// Returns the heals applied, empty when nothing moved. The caller persists the\n+/// mutated map. `now` is the timestamp source, invoked once per journaled entry.\n+pub fn heal_moved_files(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &mut NaplMap,\n+    journal: &[JournalEntry],\n+    now: &dyn Fn() -> String,\n+) -> Result<Vec<HealedMove>, String> {\n+    let tracked: BTreeSet<String> = map.files.keys().cloned().collect();\n+    let missing: Vec<String> = tracked\n+        .iter()\n+        .filter(|rel| !fsutil_io::exists(&root.join(rel)))\n+        .cloned()\n+        .collect();\n+    if missing.is_empty() {\n+        return Ok(Vec::new());\n+    }\n+\n+    let candidates = collect_candidates(root, paths, map, &tracked)?;\n+    let heals = decide_heals(map, journal, &missing, &candidates)?;\n+    if heals.is_empty() {\n+        return Ok(Vec::new());\n+    }\n+\n+    apply_heals(root, paths, map, journal, now, &heals)?;\n+    Ok(heals)\n+}\n+\n+/// The untracked candidate pool of every target the map's files name, keyed by\n+/// target and kept in sorted-absolute-path order.\n+fn collect_candidates(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &NaplMap,\n+    tracked: &BTreeSet<String>,\n+) -> Result<BTreeMap<String, Vec<MoveCandidate>>, String> {\n+    let target_names: BTreeSet<String> = map\n+        .files\n+        .values()\n+        .map(|record| record.target.clone())\n+        .collect();\n+\n+    let mut pools = BTreeMap::new();\n+    for target in target_names {\n+        let Ok(adapter) = targets::get_adapter(&target) else {\n+            continue;\n+        };\n+        let target_dir = paths.src_dir.join(&target);\n+        if !fsutil_io::exists(&target_dir) {\n+            continue;\n+        }\n+\n+        let filter = snapshot_filter::make_filter(\n+            &adapter.attribution_exclude_dirs,\n+            &adapter.attribution_exclude_files,\n+            &adapter.attribution_exclude_root_files,\n+            &adapter.attribution_exclude_suffixes,\n+        );\n+        let hashes = snapshot_hashes(&target_dir, &filter)?;\n+        let contents = snapshot_contents(&target_dir, &filter)?;\n+\n+        let mut pool = Vec::new();\n+        for (abs, hash) in &hashes {\n+            let rel = rel_to(root, Path::new(abs));\n+            if tracked.contains(&rel) {\n+                continue;\n+            }\n+            pool.push(MoveCandidate {\n+                path: rel,\n+                hash: hash.clone(),\n+                content: contents.get(abs).cloned().unwrap_or_default(),\n+            });\n+        }\n+        pools.insert(target, pool);\n+    }\n+    Ok(pools)\n+}\n+\n+/// Ask the pure verdict about each missing file, in order, threading the set of\n+/// new paths earlier heals already claimed.\n+fn decide_heals(\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+    missing: &[String],\n+    candidates: &BTreeMap<String, Vec<MoveCandidate>>,\n+) -> Result<Vec<HealedMove>, String> {\n+    const EMPTY_POOL: &[MoveCandidate] = &[];\n+\n+    let mut claimed: BTreeSet<String> = BTreeSet::new();\n+    let mut heals = Vec::new();\n+\n+    for old in missing {\n+        let Some(record) = map.files.get(old) else {\n+            continue;\n+        };\n+        let baseline = reconstruct_file_content(journal, old).unwrap_or_default();\n+        let pool = candidates\n+            .get(&record.target)\n+            .map(Vec::as_slice)\n+            .unwrap_or(EMPTY_POOL);\n+\n+        let verdict = move_verdict(old, &record.target, &record.hash, &baseline, pool, &claimed);\n+        let (new_path, drifted) = match verdict {\n+            MoveVerdict::Ambiguous(message) => return Err(message),\n+            MoveVerdict::Clean(new_path) => (new_path, false),\n+            MoveVerdict::Drifted(new_path) => (new_path, true),\n+            MoveVerdict::NoMatch => continue,\n+        };\n+\n+        claimed.insert(new_path.clone());\n+        heals.push(HealedMove {\n+            old_path: old.clone(),\n+            new_path,\n+            target: record.target.clone(),\n+            drifted,\n+        });\n+    }\n+    Ok(heals)\n+}\n+\n+/// Rewrite the map and append one `move` journal entry per heal.\n+fn apply_heals(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &mut NaplMap,\n+    journal: &[JournalEntry],\n+    now: &dyn Fn() -> String,\n+    heals: &[HealedMove],\n+) -> Result<(), String> {\n+    let mut gen = next_gen_number(journal);\n+\n+    for heal in heals {\n+        let record = map.files.get(&heal.old_path);\n+        let module = record\n+            .and_then(|record| record.prompts.first().cloned())\n+            .unwrap_or_else(|| heal.new_path.clone());\n+        let hash_before = record.map(|record| record.hash.clone());\n+\n+        let new_abs = root.join(&heal.new_path);\n+        let current = fs::read_to_string(&new_abs).map_err(|e| e.to_string())?;\n+        let hash_after = content_hash(&current);\n+\n+        rewrite_paths(map, &heal.old_path, &heal.new_path);\n+\n+        if !heal.drifted {\n+            fsutil_io::set_mode(&new_abs, fsutil_io::READONLY_MODE).map_err(|e| e.to_string())?;\n+        }\n+\n+        let entry = JournalEntry {\n+            gen,\n+            timestamp: now(),\n+            module,\n+            target: heal.target.clone(),\n+            prompt_hash: String::new(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Move,\n+            files: vec![JournalFile {\n+                path: heal.new_path.clone(),\n+                patch: format!(\"moved {} -> {}\", heal.old_path, heal.new_path),\n+                hash_before,\n+                hash_after,\n+            }],\n+        };\n+        state_io::append_journal_entry(&paths.journal_path, &entry)?;\n+        gen += 1;\n+    }\n+    Ok(())\n+}\n+\n+/// Move the file record from `old_path` to `new_path` and repoint every prompt\n+/// target record that listed the old path.\n+fn rewrite_paths(map: &mut NaplMap, old_path: &str, new_path: &str) {\n+    if let Some(record) = map.files.remove(old_path) {\n+        map.files.insert(new_path.to_string(), record);\n+    }\n+\n+    let prompt_keys: Vec<String> = map.prompts.keys().cloned().collect();\n+    for prompt_key in prompt_keys {\n+        let Some(prompt) = map.prompts.get_mut(&prompt_key) else {\n+            continue;\n+        };\n+        let target_keys: Vec<String> = prompt.targets.keys().cloned().collect();\n+        for target_key in target_keys {\n+            let Some(target) = prompt.targets.get_mut(&target_key) else {\n+                continue;\n+            };\n+            for file in target.files.iter_mut() {\n+                if file == old_path {\n+                    *file = new_path.to_string();\n+                }\n+            }\n+        }\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n+    use schemas_ordered_map::OrderedMap;\n+    use std::os::unix::fs::PermissionsExt;\n+    use std::path::PathBuf;\n+    use std::process;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    /// A unique temporary project root, removed on drop.\n+    struct TmpRoot {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpRoot {\n+        fn new(tag: &str) -> Self {\n+            let mut path = std::env::temp_dir();\n+            let seq = COUNTER.fetch_add(1, Ordering::SeqCst);\n+            path.push(format!(\"healing_io-{}-{}-{}\", process::id(), tag, seq));\n+            let _ = fs::remove_dir_all(&path);\n+            fs::create_dir_all(&path).unwrap();\n+            TmpRoot { path }\n+        }\n+\n+        /// Write `content` at the project-relative `rel`.\n+        fn write(&self, rel: &str, content: &str) {\n+            let abs = self.path.join(rel);\n+            fsutil_io::write(&abs, content).unwrap();\n+            fsutil_io::set_mode(&abs, fsutil_io::WRITABLE_MODE).unwrap();\n+        }\n+    }\n+\n+    impl Drop for TmpRoot {\n+        fn drop(&mut self) {\n+            // Locked files are read-only; the directories still allow removal.\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    fn now() -> String {\n+        \"2024-01-01T00:00:00Z\".to_string()\n+    }\n+\n+    fn file_record(target: &str, hash: &str, prompts: &[&str]) -> FileRecord {\n+        FileRecord {\n+            target: target.to_string(),\n+            hash: hash.to_string(),\n+            prompts: prompts.iter().map(|p| p.to_string()).collect(),\n+        }\n+    }\n+\n+    /// A map with one rust file record, tracked at `rel` with `content`'s hash.\n+    fn map_with(rel: &str, content: &str, prompts: &[&str]) -> NaplMap {\n+        let mut files = OrderedMap::new();\n+        files.insert(\n+            rel.to_string(),\n+            file_record(\"rust\", &content_hash(content), prompts),\n+        );\n+        NaplMap {\n+            version: 2,\n+            prompts: OrderedMap::new(),\n+            files,\n+        }\n+    }\n+\n+    /// A prompt record naming `files` under the rust target.\n+    fn prompt_with(files: &[&str]) -> PromptRecord {\n+        let mut targets = OrderedMap::new();\n+        targets.insert(\n+            \"rust\".to_string(),\n+            PromptTargetRecord {\n+                prompt_hash_at_gen: None,\n+                files: files.iter().map(|f| f.to_string()).collect(),\n+                unattributed: None,\n+            },\n+        );\n+        PromptRecord {\n+            module: \"m\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            declared_targets: vec![\"rust\".to_string()],\n+            targets,\n+        }\n+    }\n+\n+    fn journal_lines(paths: &NaplPaths) -> Vec<JournalEntry> {\n+        let raw = fsutil_io::read_opt(&paths.journal_path)\n+            .unwrap()\n+            .unwrap_or_default();\n+        let (entries, warnings) = schemas_journal::read_journal_str(&raw);\n+        assert!(warnings.is_empty(), \"journal warnings: {warnings:?}\");\n+        entries\n+    }\n+\n+    #[test]\n+    fn nothing_missing_heals_nothing() {\n+        let tmp = TmpRoot::new(\"present\");\n+        tmp.write(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\");\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\", &[\"m.napl\"]);\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn clean_move_rewrites_map_relocks_and_journals() {\n+        let tmp = TmpRoot::new(\"clean\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.prompts.insert(\n+            \"m.napl\".to_string(),\n+            prompt_with(&[\".napl/src/rust/a/src/lib.rs\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert_eq!(heals.len(), 1);\n+        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/lib.rs\");\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n+        assert_eq!(heals[0].target, \"rust\");\n+        assert!(!heals[0].drifted);\n+\n+        // The map now tracks the new path, and the prompt points at it.\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_none());\n+        let moved = map.files.get(\".napl/src/rust/b/src/lib.rs\").unwrap();\n+        assert_eq!(moved.hash, content_hash(content));\n+        assert_eq!(\n+            map.prompts\n+                .get(\"m.napl\")\n+                .unwrap()\n+                .targets\n+                .get(\"rust\")\n+                .unwrap()\n+                .files,\n+            vec![\".napl/src/rust/b/src/lib.rs\".to_string()]\n+        );\n+\n+        // A clean relocation is relocked at its new path.\n+        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n+            .unwrap()\n+            .permissions()\n+            .mode();\n+        assert_eq!(mode & 0o777, fsutil_io::READONLY_MODE);\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 1);\n+        let entry = &entries[0];\n+        assert_eq!(entry.gen, 1);\n+        assert_eq!(entry.timestamp, now());\n+        assert_eq!(entry.module, \"m.napl\");\n+        assert_eq!(entry.target, \"rust\");\n+        assert_eq!(entry.prompt_hash, \"\");\n+        assert_eq!(entry.prompt_diff, \"\");\n+        assert_eq!(entry.mode, JournalMode::Move);\n+        assert_eq!(\n+            entry.files,\n+            vec![JournalFile {\n+                path: \".napl/src/rust/b/src/lib.rs\".to_string(),\n+                patch: \"moved .napl/src/rust/a/src/lib.rs -> .napl/src/rust/b/src/lib.rs\"\n+                    .to_string(),\n+                hash_before: Some(content_hash(content)),\n+                hash_after: content_hash(content),\n+            }]\n+        );\n+    }\n+\n+    #[test]\n+    fn drifted_move_heals_the_path_and_leaves_the_file_writable() {\n+        let tmp = TmpRoot::new(\"drifted\");\n+        let before = \"one\\ntwo\\nthree\\nfour\\n\";\n+        let after = \"one\\ntwo\\nthree\\nFOUR CHANGED\\n\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", after);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", before, &[\"m.napl\"]);\n+        let journal = vec![JournalEntry {\n+            gen: 7,\n+            timestamp: \"t\".to_string(),\n+            module: \"m.napl\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Full,\n+            files: vec![JournalFile {\n+                path: \".napl/src/rust/a/src/lib.rs\".to_string(),\n+                patch: schemas_journal::file_patch(None, before),\n+                hash_before: None,\n+                hash_after: content_hash(before),\n+            }],\n+        }];\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &journal, &now).unwrap();\n+\n+        assert_eq!(heals.len(), 1);\n+        assert!(heals[0].drifted);\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n+        assert!(map.files.get(\".napl/src/rust/b/src/lib.rs\").is_some());\n+\n+        // A drifted move is not relocked — drift machinery reports the change.\n+        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n+            .unwrap()\n+            .permissions()\n+            .mode();\n+        assert_eq!(mode & 0o777, fsutil_io::WRITABLE_MODE);\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 1);\n+        // The gen counter continues from the journal it was handed.\n+        assert_eq!(entries[0].gen, 8);\n+        assert_eq!(entries[0].files[0].hash_after, content_hash(after));\n+        assert_eq!(entries[0].files[0].hash_before, Some(content_hash(before)));\n+    }\n+\n+    #[test]\n+    fn no_matching_candidate_heals_nothing() {\n+        let tmp = TmpRoot::new(\"nomatch\");\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", \"totally\\nunrelated\\ntext\\n\");\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\n+            \".napl/src/rust/a/src/lib.rs\",\n+            \"pub fn f() {}\\npub fn g() {}\\n\",\n+            &[\"m.napl\"],\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn ambiguous_move_errors_without_touching_map_or_journal() {\n+        let tmp = TmpRoot::new(\"ambiguous\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        tmp.write(\".napl/src/rust/c/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+\n+        let err = match heal_moved_files(&tmp.path, &paths, &mut map, &[], &now) {\n+            Err(err) => err,\n+            Ok(_) => panic!(\"expected an ambiguous-move error\"),\n+        };\n+\n+        assert_eq!(\n+            err,\n+            \"cannot heal moved file '.napl/src/rust/a/src/lib.rs' (rust): 2 untracked files have identical content (.napl/src/rust/b/src/lib.rs, .napl/src/rust/c/src/lib.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+        );\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn two_moves_claim_distinct_candidates_and_number_gens_in_order() {\n+        let tmp = TmpRoot::new(\"two\");\n+        let one = \"pub fn one() {}\";\n+        let two = \"pub fn two() {}\";\n+        tmp.write(\".napl/src/rust/z/src/one.rs\", one);\n+        tmp.write(\".napl/src/rust/z/src/two.rs\", two);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/one.rs\", one, &[\"one.napl\"]);\n+        map.files.insert(\n+            \".napl/src/rust/a/src/two.rs\".to_string(),\n+            file_record(\"rust\", &content_hash(two), &[\"two.napl\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert_eq!(heals.len(), 2);\n+        // Missing files are healed in sorted order.\n+        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/one.rs\");\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/z/src/one.rs\");\n+        assert_eq!(heals[1].old_path, \".napl/src/rust/a/src/two.rs\");\n+        assert_eq!(heals[1].new_path, \".napl/src/rust/z/src/two.rs\");\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 2);\n+        assert_eq!(entries[0].gen, 1);\n+        assert_eq!(entries[1].gen, 2);\n+        assert_eq!(entries[0].module, \"one.napl\");\n+        assert_eq!(entries[1].module, \"two.napl\");\n+    }\n+\n+    #[test]\n+    fn a_tracked_candidate_is_never_a_move_target() {\n+        let tmp = TmpRoot::new(\"tracked\");\n+        let content = \"pub fn f() {}\";\n+        // The only file with this content on disk is itself tracked.\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.files.insert(\n+            \".napl/src/rust/b/src/lib.rs\".to_string(),\n+            file_record(\"rust\", &content_hash(content), &[\"other.napl\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+\n+    #[test]\n+    fn a_record_without_prompts_journals_the_new_path_as_its_module() {\n+        let tmp = TmpRoot::new(\"noprompt\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[]);\n+\n+        heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries[0].module, \".napl/src/rust/b/src/lib.rs\");\n+    }\n+\n+    #[test]\n+    fn an_unknown_target_is_skipped() {\n+        let tmp = TmpRoot::new(\"unknown\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/elixir/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/elixir/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.files\n+            .get_mut(\".napl/src/elixir/a/src/lib.rs\")\n+            .unwrap()\n+            .target = \"elixir\".to_string();\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+\n+    #[test]\n+    fn an_excluded_file_is_not_a_candidate() {\n+        let tmp = TmpRoot::new(\"excluded\");\n+        let content = \"[workspace]\\n\";\n+        // `Cargo.toml` at the target root is excluded from the rust snapshot.\n+        tmp.write(\".napl/src/rust/Cargo.toml\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/Cargo.toml\", content, &[\"m.napl\"]);\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 192,
+      "timestamp": "2026-07-25T07:12:18.721Z",
+      "mode": "incremental",
+      "promptHash": "00eb11c2c5a45571b7989bf093290764d065b79279c33edce212288048c99692",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "healing_io/Cargo.toml",
+      "hash": "c253c6f79170da4ce07e5486a37457e6d17070fb47c046a517ab3495a2b87473"
+    },
+    {
+      "path": "healing_io/src/lib.rs",
+      "hash": "e259ab118138ebba1cb45215ee1ab4da2b946e2329bb2a34712bd1c27ce6fc49"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → healing_io",
+    "files": {
+      "healing_io.napl": "---\nmodule: healing_io\ndeps: [healing_core, hash, schemas_journal, schemas_map, targets, snapshot_io, snapshot_filter, driftdetect_replay, fsutil_io, paths_core, schemas_ordered_map, state_io]\ntargets: [rust]\ntests: []\n---\n# Generated-file healing: detecting moves and journaling them\n\nThis module is the CLI's move-healing shell. A generated file the map tracks can\nvanish from its recorded path because a hand `mv`, or a rename in an editor,\nrelocated it. Rather than reporting a false deletion plus an unattributed new\nfile, the toolchain heals: it finds the untracked file that carries the moved\ncontent, rewrites the path in the map, journals a `move` entry, and relocks the\nfile at its new path when the content is unchanged. This is an **I/O shell**: it\nwalks the filesystem, reconstructs baselines, reads current contents and hashes,\nmutates the map in place, and appends to the journal. The pure move-match decision\nlives in a separate crate and is called, not reimplemented. This module declares\nno given/expect corpus; its behavior is pinned by the conformance suite (the\nhealing scenarios) and must match the hand-written `healing.rs` byte for byte:\nsame walk order, same journal entry bytes, same error text.\n\nError-carrying operations return `Result<T, String>` where the `String` is the\nbare error message. The CLI shell that wraps this module maps that string into its\nown error type unchanged.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member crate\nin a subdirectory named `healing_io/`: `healing_io/Cargo.toml` (package name\n`healing_io`) and `healing_io/src/lib.rs`. Touch nothing outside `healing_io/`.\nEnsure `cargo test` passes from the workspace root before finishing.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`healing_core`** (`../healing_core`): the pure verdict. `move_verdict(old_path:\n  &str, target: &str, old_hash: &str, baseline: &str, candidates: &[MoveCandidate],\n  claimed: &BTreeSet<String>) -> MoveVerdict` decides one lost file's fate.\n  `MoveCandidate` has public fields `path: String`, `hash: String`, `content:\n  String`. `MoveVerdict` is an enum with variants `Clean(String)` (exact-content\n  relocation, path unchanged content, relock it), `Drifted(String)` (moved and\n  content-changed), `NoMatch`, and `Ambiguous(String)` (the exact error text to\n  surface). The two `String`s in `Clean` and `Drifted` are the new path.\n- **`hash`** (`../hash`): `content_hash(content: &str) -> String` hashes the new\n  file's current content for the journal entry.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal\n  record, with public fields `gen: i64`, `timestamp: String`, `module: String`,\n  `target: String`, `prompt_hash: String`, `prompt_diff: String`, `mode:\n  JournalMode`, and `files: Vec<JournalFile>`. `JournalFile` has public fields\n  `path: String`, `patch: String`, `hash_before: Option<String>`, `hash_after:\n  String`. `JournalMode` is an enum with a `Move` variant. `next_gen_number(entries:\n  &[JournalEntry]) -> i64` returns the gen number the next entry should carry.\n- **`schemas_map`** (`../schemas_map`): `NaplMap` is the module map. Its `files`\n  field is an ordered map keyed by file path whose values (`FileRecord`) have\n  public fields `target: String`, `hash: String`, and `prompts: Vec<String>`. Its\n  `prompts` field is an ordered map whose values (`PromptRecord`) have a `targets`\n  ordered map whose values (`PromptTargetRecord`) have a `files: Vec<String>`\n  field. Access these through the ordered map's public methods (`get`, `get_mut`,\n  `remove`, `insert`, `iter`, `keys`).\n- **`targets`** (`../targets`): `get_adapter(name: &str) -> Result<TargetAdapter,\n  String>` resolves a target's adapter. `TargetAdapter` has public fields\n  `attribution_exclude_dirs`, `attribution_exclude_files`,\n  `attribution_exclude_root_files`, and `attribution_exclude_suffixes`, each a\n  `Vec<String>`, which define the snapshot exclusion rules for that target.\n- **`snapshot_filter`** (`../snapshot_filter`): `make_filter(exclude_dirs: &[String],\n  exclude_files: &[String], exclude_root_files: &[String], exclude_suffixes:\n  &[String]) -> SnapshotFilter` builds the walk filter from those four adapter\n  lists.\n- **`snapshot_io`** (`../snapshot_io`): `snapshot_hashes(dir: &Path, filter:\n  &SnapshotFilter) -> Result<BTreeMap<String, String>, String>` and\n  `snapshot_contents(dir: &Path, filter: &SnapshotFilter) -> Result<BTreeMap<String,\n  String>, String>` walk a target directory and return, keyed by absolute path, the\n  content hash and the raw content of every surviving file. Both maps are ordered\n  by absolute path.\n- **`driftdetect_replay`** (`../driftdetect_replay`): `reconstruct_file_content(\n  entries: &[JournalEntry], file_path: &str) -> Option<String>` replays the\n  journal's patches to rebuild a lost file's last-generated baseline (`None` when\n  the journal has no history for that path).\n- **`fsutil_io`** (`../fsutil_io`): `exists(path: &Path) -> bool` tests a path;\n  `set_mode(path: &Path, mode: u32) -> std::io::Result<()>` sets a file's mode; the\n  constant `READONLY_MODE` is the read-only mode a locked generated file carries.\n- **`paths_core`** (`../paths_core`): `NaplPaths` carries the resolved project\n  paths, with public fields `src_dir: PathBuf` (the generated-source root) and\n  `journal_path: PathBuf` (the journal file). `rel_to(root: &Path, path: &Path) ->\n  String` renders a path relative to `root` in posix form.\n- **`state_io`** (`../state_io`): `append_journal_entry(journal_path: &Path, entry:\n  &JournalEntry) -> Result<(), String>` appends one entry to the journal file.\n\nConstructing a `NaplMap` in this crate's tests uses the ordered map type from\n**`schemas_ordered_map`** (`../schemas_ordered_map`), which is therefore a\ntest-only dependency. It is used solely by the tests, not by the runtime code, and\nno dependency may be introduced that is not declared in this prompt's `deps:`\nfrontmatter.\n\n## The healed-move record\n\n    pub struct HealedMove {\n        pub old_path: String,\n        pub new_path: String,\n        pub target: String,\n        pub drifted: bool,\n    }\n\nOne file the map tracked at `old_path`, healed to `new_path` under `target`.\n`drifted` is `true` when the content also changed (matched by line similarity, not\nby an exact hash).\n\n## `heal_moved_files(root, paths, map, journal, now) -> Result<Vec<HealedMove>, String>`\n\n`heal_moved_files(root: &std::path::Path, paths: &NaplPaths, map: &mut NaplMap,\njournal: &[JournalEntry], now: &dyn Fn() -> String) -> Result<Vec<HealedMove>,\nString>`. Heal every tracked file the map lost to a move, mutating `map` in place\nand appending one `move` journal entry per heal. Return the heals applied, empty\nwhen nothing moved. The caller persists the mutated map. `now` is the timestamp\nsource, invoked once per journaled entry.\n\nProceed in these stages, and keep every collection deterministic and ordered as\ndescribed so the walk order is stable.\n\n**1. Find the missing tracked files.** The tracked set is every key of the map's\n`files`, in sorted order. A tracked file is missing when its path, resolved\nagainst `root`, does not exist (via `fsutil_io::exists`). Collect the missing\nfiles in sorted order. If none are missing, return an empty `Vec` immediately: no\nmap mutation, no journal write.\n\n**2. Collect the untracked candidate pool per target.** The target set is the\n`target` of every tracked file record, in sorted order. For each target in order:\nresolve its adapter with `get_adapter`; if that fails, skip the target. Form the\ntarget directory by joining `paths.src_dir` with the target name; if it does not\nexist, skip the target. Build a `SnapshotFilter` from the adapter's four\n`attribution_exclude_*` lists with `make_filter`, then take `snapshot_hashes` and\n`snapshot_contents` of the target directory. Walk the hash map in order; for each\nabsolute path and hash, compute its path relative to `root` with `rel_to`; skip it\nif that relative path is in the tracked set; otherwise it is an untracked\ncandidate, a `MoveCandidate` whose `path` is the relative path, `hash` is the hash,\nand `content` is the matching entry from the contents map (the empty string when\nabsent). Keep the candidates for each target in hash-map (sorted absolute path)\norder.\n\n**3. Decide each missing file.** Keep a claimed set of new paths already taken by\nan earlier heal, starting empty. For each missing file `old` in order: look up its\nfile record in the map's `files`; skip it if absent. Its target is the record's\n`target` and its old hash is the record's `hash`. Its baseline is\n`reconstruct_file_content(journal, old)`, or the empty string when that is `None`.\nIts candidate pool is the untracked candidates collected for its target (an empty\npool when the target had none). Call `move_verdict(old, target, old_hash, baseline,\n&candidates, &claimed)`:\n\n- `Ambiguous(message)`: return `Err(message)` at once. Do not mutate the map and do\n  not write any journal entry.\n- `Clean(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` false.\n- `Drifted(new_path)`: add `new_path` to the claimed set and record a `HealedMove`\n  with this `old`, this `new_path`, this target, and `drifted` true.\n- `NoMatch`: record nothing and move on.\n\nIf no heals were recorded, return an empty `Vec`.\n\n**4. Apply each heal to the map and the journal.** Start the gen counter at\n`next_gen_number(journal)`. For each recorded heal in order:\n\n- Before mutating the map, read the heal's old file record (by its `old_path`): its\n  module is that record's first prompt when it has one, otherwise the heal's\n  `new_path`; its hash-before is that record's `hash` as `Some`, or `None` when the\n  record is gone.\n- Read the new file's current content from disk (join `root` with `new_path`),\n  propagating any I/O error as its display string, and hash it with `content_hash`\n  for the hash-after.\n- Rewrite the map: remove the file record stored under `old_path` and, when it\n  existed, reinsert it under `new_path`; then, in every prompt's every target\n  record, replace any `files` entry equal to `old_path` with `new_path`.\n- If the heal is not drifted, set the new file's mode to `READONLY_MODE` with\n  `set_mode`, propagating any I/O error as its display string.\n- Build a `JournalEntry`: `gen` is the current counter; `timestamp` is `now()`;\n  `module` and `target` as above; `prompt_hash` and `prompt_diff` are empty;\n  `mode` is `JournalMode::Move`; `files` is a single `JournalFile` whose `path` is\n  `new_path`, whose `patch` is the exact string `moved {old_path} -> {new_path}`,\n  whose `hash_before` is the hash-before, and whose `hash_after` is the hash-after.\n- Append the entry to `paths.journal_path` with `append_journal_entry`, propagating\n  any error, then increment the gen counter.\n\nReturn the recorded heals.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → healing_io"
+      },
+      {
+        "type": "diff",
+        "path": "healing_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,21 @@\n+# GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n+[package]\n+name = \"healing_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+driftdetect_replay = { path = \"../driftdetect_replay\" }\n+fsutil_io = { path = \"../fsutil_io\" }\n+hash = { path = \"../hash\" }\n+healing_core = { path = \"../healing_core\" }\n+paths_core = { path = \"../paths_core\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+schemas_map = { path = \"../schemas_map\" }\n+snapshot_filter = { path = \"../snapshot_filter\" }\n+snapshot_io = { path = \"../snapshot_io\" }\n+state_io = { path = \"../state_io\" }\n+targets = { path = \"../targets\" }\n+\n+[dev-dependencies]\n+schemas_ordered_map = { path = \"../schemas_ordered_map\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "healing_io/Cargo.toml",
+        "content": "# GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n[package]\nname = \"healing_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndriftdetect_replay = { path = \"../driftdetect_replay\" }\nfsutil_io = { path = \"../fsutil_io\" }\nhash = { path = \"../hash\" }\nhealing_core = { path = \"../healing_core\" }\npaths_core = { path = \"../paths_core\" }\nschemas_journal = { path = \"../schemas_journal\" }\nschemas_map = { path = \"../schemas_map\" }\nsnapshot_filter = { path = \"../snapshot_filter\" }\nsnapshot_io = { path = \"../snapshot_io\" }\nstate_io = { path = \"../state_io\" }\ntargets = { path = \"../targets\" }\n\n[dev-dependencies]\nschemas_ordered_map = { path = \"../schemas_ordered_map\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "healing_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,584 @@\n+// GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n+//! Generated-file healing: detecting moves and journaling them.\n+//!\n+//! A generated file the map tracks can vanish from its recorded path because a\n+//! hand `mv`, or a rename in an editor, relocated it. Rather than reporting a\n+//! false deletion plus an unattributed new file, this shell finds the untracked\n+//! file carrying the moved content, rewrites the path in the map, journals a\n+//! `move` entry, and relocks the file at its new path when the content is\n+//! unchanged. The move-match decision itself is pure and lives in\n+//! `healing_core`.\n+\n+use std::collections::{BTreeMap, BTreeSet};\n+use std::fs;\n+use std::path::Path;\n+\n+use driftdetect_replay::reconstruct_file_content;\n+use hash::content_hash;\n+use healing_core::{move_verdict, MoveCandidate, MoveVerdict};\n+use paths_core::{rel_to, NaplPaths};\n+use schemas_journal::{next_gen_number, JournalEntry, JournalFile, JournalMode};\n+use schemas_map::NaplMap;\n+use snapshot_io::{snapshot_contents, snapshot_hashes};\n+\n+/// One file the map tracked at `old_path`, healed to `new_path` under\n+/// `target`. `drifted` is `true` when the content also changed.\n+pub struct HealedMove {\n+    pub old_path: String,\n+    pub new_path: String,\n+    pub target: String,\n+    pub drifted: bool,\n+}\n+\n+/// Heal every tracked file the map lost to a move, mutating `map` in place and\n+/// appending one `move` journal entry per heal.\n+///\n+/// Returns the heals applied, empty when nothing moved. The caller persists the\n+/// mutated map. `now` is the timestamp source, invoked once per journaled entry.\n+pub fn heal_moved_files(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &mut NaplMap,\n+    journal: &[JournalEntry],\n+    now: &dyn Fn() -> String,\n+) -> Result<Vec<HealedMove>, String> {\n+    let tracked: BTreeSet<String> = map.files.keys().cloned().collect();\n+    let missing: Vec<String> = tracked\n+        .iter()\n+        .filter(|rel| !fsutil_io::exists(&root.join(rel)))\n+        .cloned()\n+        .collect();\n+    if missing.is_empty() {\n+        return Ok(Vec::new());\n+    }\n+\n+    let candidates = collect_candidates(root, paths, map, &tracked)?;\n+    let heals = decide_heals(map, journal, &missing, &candidates)?;\n+    if heals.is_empty() {\n+        return Ok(Vec::new());\n+    }\n+\n+    apply_heals(root, paths, map, journal, now, &heals)?;\n+    Ok(heals)\n+}\n+\n+/// The untracked candidate pool of every target the map's files name, keyed by\n+/// target and kept in sorted-absolute-path order.\n+fn collect_candidates(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &NaplMap,\n+    tracked: &BTreeSet<String>,\n+) -> Result<BTreeMap<String, Vec<MoveCandidate>>, String> {\n+    let target_names: BTreeSet<String> = map\n+        .files\n+        .values()\n+        .map(|record| record.target.clone())\n+        .collect();\n+\n+    let mut pools = BTreeMap::new();\n+    for target in target_names {\n+        let Ok(adapter) = targets::get_adapter(&target) else {\n+            continue;\n+        };\n+        let target_dir = paths.src_dir.join(&target);\n+        if !fsutil_io::exists(&target_dir) {\n+            continue;\n+        }\n+\n+        let filter = snapshot_filter::make_filter(\n+            &adapter.attribution_exclude_dirs,\n+            &adapter.attribution_exclude_files,\n+            &adapter.attribution_exclude_root_files,\n+            &adapter.attribution_exclude_suffixes,\n+        );\n+        let hashes = snapshot_hashes(&target_dir, &filter)?;\n+        let contents = snapshot_contents(&target_dir, &filter)?;\n+\n+        let mut pool = Vec::new();\n+        for (abs, hash) in &hashes {\n+            let rel = rel_to(root, Path::new(abs));\n+            if tracked.contains(&rel) {\n+                continue;\n+            }\n+            pool.push(MoveCandidate {\n+                path: rel,\n+                hash: hash.clone(),\n+                content: contents.get(abs).cloned().unwrap_or_default(),\n+            });\n+        }\n+        pools.insert(target, pool);\n+    }\n+    Ok(pools)\n+}\n+\n+/// Ask the pure verdict about each missing file, in order, threading the set of\n+/// new paths earlier heals already claimed.\n+fn decide_heals(\n+    map: &NaplMap,\n+    journal: &[JournalEntry],\n+    missing: &[String],\n+    candidates: &BTreeMap<String, Vec<MoveCandidate>>,\n+) -> Result<Vec<HealedMove>, String> {\n+    const EMPTY_POOL: &[MoveCandidate] = &[];\n+\n+    let mut claimed: BTreeSet<String> = BTreeSet::new();\n+    let mut heals = Vec::new();\n+\n+    for old in missing {\n+        let Some(record) = map.files.get(old) else {\n+            continue;\n+        };\n+        let baseline = reconstruct_file_content(journal, old).unwrap_or_default();\n+        let pool = candidates\n+            .get(&record.target)\n+            .map(Vec::as_slice)\n+            .unwrap_or(EMPTY_POOL);\n+\n+        let verdict = move_verdict(old, &record.target, &record.hash, &baseline, pool, &claimed);\n+        let (new_path, drifted) = match verdict {\n+            MoveVerdict::Ambiguous(message) => return Err(message),\n+            MoveVerdict::Clean(new_path) => (new_path, false),\n+            MoveVerdict::Drifted(new_path) => (new_path, true),\n+            MoveVerdict::NoMatch => continue,\n+        };\n+\n+        claimed.insert(new_path.clone());\n+        heals.push(HealedMove {\n+            old_path: old.clone(),\n+            new_path,\n+            target: record.target.clone(),\n+            drifted,\n+        });\n+    }\n+    Ok(heals)\n+}\n+\n+/// Rewrite the map and append one `move` journal entry per heal.\n+fn apply_heals(\n+    root: &Path,\n+    paths: &NaplPaths,\n+    map: &mut NaplMap,\n+    journal: &[JournalEntry],\n+    now: &dyn Fn() -> String,\n+    heals: &[HealedMove],\n+) -> Result<(), String> {\n+    let mut gen = next_gen_number(journal);\n+\n+    for heal in heals {\n+        let record = map.files.get(&heal.old_path);\n+        let module = record\n+            .and_then(|record| record.prompts.first().cloned())\n+            .unwrap_or_else(|| heal.new_path.clone());\n+        let hash_before = record.map(|record| record.hash.clone());\n+\n+        let new_abs = root.join(&heal.new_path);\n+        let current = fs::read_to_string(&new_abs).map_err(|e| e.to_string())?;\n+        let hash_after = content_hash(&current);\n+\n+        rewrite_paths(map, &heal.old_path, &heal.new_path);\n+\n+        if !heal.drifted {\n+            fsutil_io::set_mode(&new_abs, fsutil_io::READONLY_MODE).map_err(|e| e.to_string())?;\n+        }\n+\n+        let entry = JournalEntry {\n+            gen,\n+            timestamp: now(),\n+            module,\n+            target: heal.target.clone(),\n+            prompt_hash: String::new(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Move,\n+            files: vec![JournalFile {\n+                path: heal.new_path.clone(),\n+                patch: format!(\"moved {} -> {}\", heal.old_path, heal.new_path),\n+                hash_before,\n+                hash_after,\n+            }],\n+        };\n+        state_io::append_journal_entry(&paths.journal_path, &entry)?;\n+        gen += 1;\n+    }\n+    Ok(())\n+}\n+\n+/// Move the file record from `old_path` to `new_path` and repoint every prompt\n+/// target record that listed the old path.\n+fn rewrite_paths(map: &mut NaplMap, old_path: &str, new_path: &str) {\n+    if let Some(record) = map.files.remove(old_path) {\n+        map.files.insert(new_path.to_string(), record);\n+    }\n+\n+    let prompt_keys: Vec<String> = map.prompts.keys().cloned().collect();\n+    for prompt_key in prompt_keys {\n+        let Some(prompt) = map.prompts.get_mut(&prompt_key) else {\n+            continue;\n+        };\n+        let target_keys: Vec<String> = prompt.targets.keys().cloned().collect();\n+        for target_key in target_keys {\n+            let Some(target) = prompt.targets.get_mut(&target_key) else {\n+                continue;\n+            };\n+            for file in target.files.iter_mut() {\n+                if file == old_path {\n+                    *file = new_path.to_string();\n+                }\n+            }\n+        }\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n+    use schemas_ordered_map::OrderedMap;\n+    use std::os::unix::fs::PermissionsExt;\n+    use std::path::PathBuf;\n+    use std::process;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    /// A unique temporary project root, removed on drop.\n+    struct TmpRoot {\n+        path: PathBuf,\n+    }\n+\n+    impl TmpRoot {\n+        fn new(tag: &str) -> Self {\n+            let mut path = std::env::temp_dir();\n+            let seq = COUNTER.fetch_add(1, Ordering::SeqCst);\n+            path.push(format!(\"healing_io-{}-{}-{}\", process::id(), tag, seq));\n+            let _ = fs::remove_dir_all(&path);\n+            fs::create_dir_all(&path).unwrap();\n+            TmpRoot { path }\n+        }\n+\n+        /// Write `content` at the project-relative `rel`.\n+        fn write(&self, rel: &str, content: &str) {\n+            let abs = self.path.join(rel);\n+            fsutil_io::write(&abs, content).unwrap();\n+            fsutil_io::set_mode(&abs, fsutil_io::WRITABLE_MODE).unwrap();\n+        }\n+    }\n+\n+    impl Drop for TmpRoot {\n+        fn drop(&mut self) {\n+            // Locked files are read-only; the directories still allow removal.\n+            let _ = fs::remove_dir_all(&self.path);\n+        }\n+    }\n+\n+    fn now() -> String {\n+        \"2024-01-01T00:00:00Z\".to_string()\n+    }\n+\n+    fn file_record(target: &str, hash: &str, prompts: &[&str]) -> FileRecord {\n+        FileRecord {\n+            target: target.to_string(),\n+            hash: hash.to_string(),\n+            prompts: prompts.iter().map(|p| p.to_string()).collect(),\n+        }\n+    }\n+\n+    /// A map with one rust file record, tracked at `rel` with `content`'s hash.\n+    fn map_with(rel: &str, content: &str, prompts: &[&str]) -> NaplMap {\n+        let mut files = OrderedMap::new();\n+        files.insert(\n+            rel.to_string(),\n+            file_record(\"rust\", &content_hash(content), prompts),\n+        );\n+        NaplMap {\n+            version: 2,\n+            prompts: OrderedMap::new(),\n+            files,\n+        }\n+    }\n+\n+    /// A prompt record naming `files` under the rust target.\n+    fn prompt_with(files: &[&str]) -> PromptRecord {\n+        let mut targets = OrderedMap::new();\n+        targets.insert(\n+            \"rust\".to_string(),\n+            PromptTargetRecord {\n+                prompt_hash_at_gen: None,\n+                files: files.iter().map(|f| f.to_string()).collect(),\n+                unattributed: None,\n+            },\n+        );\n+        PromptRecord {\n+            module: \"m\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            declared_targets: vec![\"rust\".to_string()],\n+            targets,\n+        }\n+    }\n+\n+    fn journal_lines(paths: &NaplPaths) -> Vec<JournalEntry> {\n+        let raw = fsutil_io::read_opt(&paths.journal_path)\n+            .unwrap()\n+            .unwrap_or_default();\n+        let (entries, warnings) = schemas_journal::read_journal_str(&raw);\n+        assert!(warnings.is_empty(), \"journal warnings: {warnings:?}\");\n+        entries\n+    }\n+\n+    #[test]\n+    fn nothing_missing_heals_nothing() {\n+        let tmp = TmpRoot::new(\"present\");\n+        tmp.write(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\");\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\", &[\"m.napl\"]);\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn clean_move_rewrites_map_relocks_and_journals() {\n+        let tmp = TmpRoot::new(\"clean\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.prompts.insert(\n+            \"m.napl\".to_string(),\n+            prompt_with(&[\".napl/src/rust/a/src/lib.rs\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert_eq!(heals.len(), 1);\n+        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/lib.rs\");\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n+        assert_eq!(heals[0].target, \"rust\");\n+        assert!(!heals[0].drifted);\n+\n+        // The map now tracks the new path, and the prompt points at it.\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_none());\n+        let moved = map.files.get(\".napl/src/rust/b/src/lib.rs\").unwrap();\n+        assert_eq!(moved.hash, content_hash(content));\n+        assert_eq!(\n+            map.prompts\n+                .get(\"m.napl\")\n+                .unwrap()\n+                .targets\n+                .get(\"rust\")\n+                .unwrap()\n+                .files,\n+            vec![\".napl/src/rust/b/src/lib.rs\".to_string()]\n+        );\n+\n+        // A clean relocation is relocked at its new path.\n+        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n+            .unwrap()\n+            .permissions()\n+            .mode();\n+        assert_eq!(mode & 0o777, fsutil_io::READONLY_MODE);\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 1);\n+        let entry = &entries[0];\n+        assert_eq!(entry.gen, 1);\n+        assert_eq!(entry.timestamp, now());\n+        assert_eq!(entry.module, \"m.napl\");\n+        assert_eq!(entry.target, \"rust\");\n+        assert_eq!(entry.prompt_hash, \"\");\n+        assert_eq!(entry.prompt_diff, \"\");\n+        assert_eq!(entry.mode, JournalMode::Move);\n+        assert_eq!(\n+            entry.files,\n+            vec![JournalFile {\n+                path: \".napl/src/rust/b/src/lib.rs\".to_string(),\n+                patch: \"moved .napl/src/rust/a/src/lib.rs -> .napl/src/rust/b/src/lib.rs\"\n+                    .to_string(),\n+                hash_before: Some(content_hash(content)),\n+                hash_after: content_hash(content),\n+            }]\n+        );\n+    }\n+\n+    #[test]\n+    fn drifted_move_heals_the_path_and_leaves_the_file_writable() {\n+        let tmp = TmpRoot::new(\"drifted\");\n+        let before = \"one\\ntwo\\nthree\\nfour\\n\";\n+        let after = \"one\\ntwo\\nthree\\nFOUR CHANGED\\n\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", after);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", before, &[\"m.napl\"]);\n+        let journal = vec![JournalEntry {\n+            gen: 7,\n+            timestamp: \"t\".to_string(),\n+            module: \"m.napl\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: \"ph\".to_string(),\n+            prompt_diff: String::new(),\n+            mode: JournalMode::Full,\n+            files: vec![JournalFile {\n+                path: \".napl/src/rust/a/src/lib.rs\".to_string(),\n+                patch: schemas_journal::file_patch(None, before),\n+                hash_before: None,\n+                hash_after: content_hash(before),\n+            }],\n+        }];\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &journal, &now).unwrap();\n+\n+        assert_eq!(heals.len(), 1);\n+        assert!(heals[0].drifted);\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n+        assert!(map.files.get(\".napl/src/rust/b/src/lib.rs\").is_some());\n+\n+        // A drifted move is not relocked — drift machinery reports the change.\n+        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n+            .unwrap()\n+            .permissions()\n+            .mode();\n+        assert_eq!(mode & 0o777, fsutil_io::WRITABLE_MODE);\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 1);\n+        // The gen counter continues from the journal it was handed.\n+        assert_eq!(entries[0].gen, 8);\n+        assert_eq!(entries[0].files[0].hash_after, content_hash(after));\n+        assert_eq!(entries[0].files[0].hash_before, Some(content_hash(before)));\n+    }\n+\n+    #[test]\n+    fn no_matching_candidate_heals_nothing() {\n+        let tmp = TmpRoot::new(\"nomatch\");\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", \"totally\\nunrelated\\ntext\\n\");\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\n+            \".napl/src/rust/a/src/lib.rs\",\n+            \"pub fn f() {}\\npub fn g() {}\\n\",\n+            &[\"m.napl\"],\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn ambiguous_move_errors_without_touching_map_or_journal() {\n+        let tmp = TmpRoot::new(\"ambiguous\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        tmp.write(\".napl/src/rust/c/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+\n+        let err = match heal_moved_files(&tmp.path, &paths, &mut map, &[], &now) {\n+            Err(err) => err,\n+            Ok(_) => panic!(\"expected an ambiguous-move error\"),\n+        };\n+\n+        assert_eq!(\n+            err,\n+            \"cannot heal moved file '.napl/src/rust/a/src/lib.rs' (rust): 2 untracked files have identical content (.napl/src/rust/b/src/lib.rs, .napl/src/rust/c/src/lib.rs). Rename or remove the duplicate so the move is unambiguous.\"\n+        );\n+        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n+        assert!(!fsutil_io::exists(&paths.journal_path));\n+    }\n+\n+    #[test]\n+    fn two_moves_claim_distinct_candidates_and_number_gens_in_order() {\n+        let tmp = TmpRoot::new(\"two\");\n+        let one = \"pub fn one() {}\";\n+        let two = \"pub fn two() {}\";\n+        tmp.write(\".napl/src/rust/z/src/one.rs\", one);\n+        tmp.write(\".napl/src/rust/z/src/two.rs\", two);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/one.rs\", one, &[\"one.napl\"]);\n+        map.files.insert(\n+            \".napl/src/rust/a/src/two.rs\".to_string(),\n+            file_record(\"rust\", &content_hash(two), &[\"two.napl\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert_eq!(heals.len(), 2);\n+        // Missing files are healed in sorted order.\n+        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/one.rs\");\n+        assert_eq!(heals[0].new_path, \".napl/src/rust/z/src/one.rs\");\n+        assert_eq!(heals[1].old_path, \".napl/src/rust/a/src/two.rs\");\n+        assert_eq!(heals[1].new_path, \".napl/src/rust/z/src/two.rs\");\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries.len(), 2);\n+        assert_eq!(entries[0].gen, 1);\n+        assert_eq!(entries[1].gen, 2);\n+        assert_eq!(entries[0].module, \"one.napl\");\n+        assert_eq!(entries[1].module, \"two.napl\");\n+    }\n+\n+    #[test]\n+    fn a_tracked_candidate_is_never_a_move_target() {\n+        let tmp = TmpRoot::new(\"tracked\");\n+        let content = \"pub fn f() {}\";\n+        // The only file with this content on disk is itself tracked.\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.files.insert(\n+            \".napl/src/rust/b/src/lib.rs\".to_string(),\n+            file_record(\"rust\", &content_hash(content), &[\"other.napl\"]),\n+        );\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+\n+    #[test]\n+    fn a_record_without_prompts_journals_the_new_path_as_its_module() {\n+        let tmp = TmpRoot::new(\"noprompt\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[]);\n+\n+        heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        let entries = journal_lines(&paths);\n+        assert_eq!(entries[0].module, \".napl/src/rust/b/src/lib.rs\");\n+    }\n+\n+    #[test]\n+    fn an_unknown_target_is_skipped() {\n+        let tmp = TmpRoot::new(\"unknown\");\n+        let content = \"pub fn f() {}\";\n+        tmp.write(\".napl/src/elixir/b/src/lib.rs\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/elixir/a/src/lib.rs\", content, &[\"m.napl\"]);\n+        map.files\n+            .get_mut(\".napl/src/elixir/a/src/lib.rs\")\n+            .unwrap()\n+            .target = \"elixir\".to_string();\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+\n+    #[test]\n+    fn an_excluded_file_is_not_a_candidate() {\n+        let tmp = TmpRoot::new(\"excluded\");\n+        let content = \"[workspace]\\n\";\n+        // `Cargo.toml` at the target root is excluded from the rust snapshot.\n+        tmp.write(\".napl/src/rust/Cargo.toml\", content);\n+        let paths = paths_core::resolve_paths(&tmp.path);\n+        let mut map = map_with(\".napl/src/rust/a/Cargo.toml\", content, &[\"m.napl\"]);\n+\n+        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n+\n+        assert!(heals.is_empty());\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "healing_io/src/lib.rs",
+        "content": "// GENERATED BY NAPL from healing_io.napl — edit the prompt, not this file\n//! Generated-file healing: detecting moves and journaling them.\n//!\n//! A generated file the map tracks can vanish from its recorded path because a\n//! hand `mv`, or a rename in an editor, relocated it. Rather than reporting a\n//! false deletion plus an unattributed new file, this shell finds the untracked\n//! file carrying the moved content, rewrites the path in the map, journals a\n//! `move` entry, and relocks the file at its new path when the content is\n//! unchanged. The move-match decision itself is pure and lives in\n//! `healing_core`.\n\nuse std::collections::{BTreeMap, BTreeSet};\nuse std::fs;\nuse std::path::Path;\n\nuse driftdetect_replay::reconstruct_file_content;\nuse hash::content_hash;\nuse healing_core::{move_verdict, MoveCandidate, MoveVerdict};\nuse paths_core::{rel_to, NaplPaths};\nuse schemas_journal::{next_gen_number, JournalEntry, JournalFile, JournalMode};\nuse schemas_map::NaplMap;\nuse snapshot_io::{snapshot_contents, snapshot_hashes};\n\n/// One file the map tracked at `old_path`, healed to `new_path` under\n/// `target`. `drifted` is `true` when the content also changed.\npub struct HealedMove {\n    pub old_path: String,\n    pub new_path: String,\n    pub target: String,\n    pub drifted: bool,\n}\n\n/// Heal every tracked file the map lost to a move, mutating `map` in place and\n/// appending one `move` journal entry per heal.\n///\n/// Returns the heals applied, empty when nothing moved. The caller persists the\n/// mutated map. `now` is the timestamp source, invoked once per journaled entry.\npub fn heal_moved_files(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &mut NaplMap,\n    journal: &[JournalEntry],\n    now: &dyn Fn() -> String,\n) -> Result<Vec<HealedMove>, String> {\n    let tracked: BTreeSet<String> = map.files.keys().cloned().collect();\n    let missing: Vec<String> = tracked\n        .iter()\n        .filter(|rel| !fsutil_io::exists(&root.join(rel)))\n        .cloned()\n        .collect();\n    if missing.is_empty() {\n        return Ok(Vec::new());\n    }\n\n    let candidates = collect_candidates(root, paths, map, &tracked)?;\n    let heals = decide_heals(map, journal, &missing, &candidates)?;\n    if heals.is_empty() {\n        return Ok(Vec::new());\n    }\n\n    apply_heals(root, paths, map, journal, now, &heals)?;\n    Ok(heals)\n}\n\n/// The untracked candidate pool of every target the map's files name, keyed by\n/// target and kept in sorted-absolute-path order.\nfn collect_candidates(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &NaplMap,\n    tracked: &BTreeSet<String>,\n) -> Result<BTreeMap<String, Vec<MoveCandidate>>, String> {\n    let target_names: BTreeSet<String> = map\n        .files\n        .values()\n        .map(|record| record.target.clone())\n        .collect();\n\n    let mut pools = BTreeMap::new();\n    for target in target_names {\n        let Ok(adapter) = targets::get_adapter(&target) else {\n            continue;\n        };\n        let target_dir = paths.src_dir.join(&target);\n        if !fsutil_io::exists(&target_dir) {\n            continue;\n        }\n\n        let filter = snapshot_filter::make_filter(\n            &adapter.attribution_exclude_dirs,\n            &adapter.attribution_exclude_files,\n            &adapter.attribution_exclude_root_files,\n            &adapter.attribution_exclude_suffixes,\n        );\n        let hashes = snapshot_hashes(&target_dir, &filter)?;\n        let contents = snapshot_contents(&target_dir, &filter)?;\n\n        let mut pool = Vec::new();\n        for (abs, hash) in &hashes {\n            let rel = rel_to(root, Path::new(abs));\n            if tracked.contains(&rel) {\n                continue;\n            }\n            pool.push(MoveCandidate {\n                path: rel,\n                hash: hash.clone(),\n                content: contents.get(abs).cloned().unwrap_or_default(),\n            });\n        }\n        pools.insert(target, pool);\n    }\n    Ok(pools)\n}\n\n/// Ask the pure verdict about each missing file, in order, threading the set of\n/// new paths earlier heals already claimed.\nfn decide_heals(\n    map: &NaplMap,\n    journal: &[JournalEntry],\n    missing: &[String],\n    candidates: &BTreeMap<String, Vec<MoveCandidate>>,\n) -> Result<Vec<HealedMove>, String> {\n    const EMPTY_POOL: &[MoveCandidate] = &[];\n\n    let mut claimed: BTreeSet<String> = BTreeSet::new();\n    let mut heals = Vec::new();\n\n    for old in missing {\n        let Some(record) = map.files.get(old) else {\n            continue;\n        };\n        let baseline = reconstruct_file_content(journal, old).unwrap_or_default();\n        let pool = candidates\n            .get(&record.target)\n            .map(Vec::as_slice)\n            .unwrap_or(EMPTY_POOL);\n\n        let verdict = move_verdict(old, &record.target, &record.hash, &baseline, pool, &claimed);\n        let (new_path, drifted) = match verdict {\n            MoveVerdict::Ambiguous(message) => return Err(message),\n            MoveVerdict::Clean(new_path) => (new_path, false),\n            MoveVerdict::Drifted(new_path) => (new_path, true),\n            MoveVerdict::NoMatch => continue,\n        };\n\n        claimed.insert(new_path.clone());\n        heals.push(HealedMove {\n            old_path: old.clone(),\n            new_path,\n            target: record.target.clone(),\n            drifted,\n        });\n    }\n    Ok(heals)\n}\n\n/// Rewrite the map and append one `move` journal entry per heal.\nfn apply_heals(\n    root: &Path,\n    paths: &NaplPaths,\n    map: &mut NaplMap,\n    journal: &[JournalEntry],\n    now: &dyn Fn() -> String,\n    heals: &[HealedMove],\n) -> Result<(), String> {\n    let mut gen = next_gen_number(journal);\n\n    for heal in heals {\n        let record = map.files.get(&heal.old_path);\n        let module = record\n            .and_then(|record| record.prompts.first().cloned())\n            .unwrap_or_else(|| heal.new_path.clone());\n        let hash_before = record.map(|record| record.hash.clone());\n\n        let new_abs = root.join(&heal.new_path);\n        let current = fs::read_to_string(&new_abs).map_err(|e| e.to_string())?;\n        let hash_after = content_hash(&current);\n\n        rewrite_paths(map, &heal.old_path, &heal.new_path);\n\n        if !heal.drifted {\n            fsutil_io::set_mode(&new_abs, fsutil_io::READONLY_MODE).map_err(|e| e.to_string())?;\n        }\n\n        let entry = JournalEntry {\n            gen,\n            timestamp: now(),\n            module,\n            target: heal.target.clone(),\n            prompt_hash: String::new(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Move,\n            files: vec![JournalFile {\n                path: heal.new_path.clone(),\n                patch: format!(\"moved {} -> {}\", heal.old_path, heal.new_path),\n                hash_before,\n                hash_after,\n            }],\n        };\n        state_io::append_journal_entry(&paths.journal_path, &entry)?;\n        gen += 1;\n    }\n    Ok(())\n}\n\n/// Move the file record from `old_path` to `new_path` and repoint every prompt\n/// target record that listed the old path.\nfn rewrite_paths(map: &mut NaplMap, old_path: &str, new_path: &str) {\n    if let Some(record) = map.files.remove(old_path) {\n        map.files.insert(new_path.to_string(), record);\n    }\n\n    let prompt_keys: Vec<String> = map.prompts.keys().cloned().collect();\n    for prompt_key in prompt_keys {\n        let Some(prompt) = map.prompts.get_mut(&prompt_key) else {\n            continue;\n        };\n        let target_keys: Vec<String> = prompt.targets.keys().cloned().collect();\n        for target_key in target_keys {\n            let Some(target) = prompt.targets.get_mut(&target_key) else {\n                continue;\n            };\n            for file in target.files.iter_mut() {\n                if file == old_path {\n                    *file = new_path.to_string();\n                }\n            }\n        }\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{FileRecord, PromptRecord, PromptTargetRecord};\n    use schemas_ordered_map::OrderedMap;\n    use std::os::unix::fs::PermissionsExt;\n    use std::path::PathBuf;\n    use std::process;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    /// A unique temporary project root, removed on drop.\n    struct TmpRoot {\n        path: PathBuf,\n    }\n\n    impl TmpRoot {\n        fn new(tag: &str) -> Self {\n            let mut path = std::env::temp_dir();\n            let seq = COUNTER.fetch_add(1, Ordering::SeqCst);\n            path.push(format!(\"healing_io-{}-{}-{}\", process::id(), tag, seq));\n            let _ = fs::remove_dir_all(&path);\n            fs::create_dir_all(&path).unwrap();\n            TmpRoot { path }\n        }\n\n        /// Write `content` at the project-relative `rel`.\n        fn write(&self, rel: &str, content: &str) {\n            let abs = self.path.join(rel);\n            fsutil_io::write(&abs, content).unwrap();\n            fsutil_io::set_mode(&abs, fsutil_io::WRITABLE_MODE).unwrap();\n        }\n    }\n\n    impl Drop for TmpRoot {\n        fn drop(&mut self) {\n            // Locked files are read-only; the directories still allow removal.\n            let _ = fs::remove_dir_all(&self.path);\n        }\n    }\n\n    fn now() -> String {\n        \"2024-01-01T00:00:00Z\".to_string()\n    }\n\n    fn file_record(target: &str, hash: &str, prompts: &[&str]) -> FileRecord {\n        FileRecord {\n            target: target.to_string(),\n            hash: hash.to_string(),\n            prompts: prompts.iter().map(|p| p.to_string()).collect(),\n        }\n    }\n\n    /// A map with one rust file record, tracked at `rel` with `content`'s hash.\n    fn map_with(rel: &str, content: &str, prompts: &[&str]) -> NaplMap {\n        let mut files = OrderedMap::new();\n        files.insert(\n            rel.to_string(),\n            file_record(\"rust\", &content_hash(content), prompts),\n        );\n        NaplMap {\n            version: 2,\n            prompts: OrderedMap::new(),\n            files,\n        }\n    }\n\n    /// A prompt record naming `files` under the rust target.\n    fn prompt_with(files: &[&str]) -> PromptRecord {\n        let mut targets = OrderedMap::new();\n        targets.insert(\n            \"rust\".to_string(),\n            PromptTargetRecord {\n                prompt_hash_at_gen: None,\n                files: files.iter().map(|f| f.to_string()).collect(),\n                unattributed: None,\n            },\n        );\n        PromptRecord {\n            module: \"m\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            declared_targets: vec![\"rust\".to_string()],\n            targets,\n        }\n    }\n\n    fn journal_lines(paths: &NaplPaths) -> Vec<JournalEntry> {\n        let raw = fsutil_io::read_opt(&paths.journal_path)\n            .unwrap()\n            .unwrap_or_default();\n        let (entries, warnings) = schemas_journal::read_journal_str(&raw);\n        assert!(warnings.is_empty(), \"journal warnings: {warnings:?}\");\n        entries\n    }\n\n    #[test]\n    fn nothing_missing_heals_nothing() {\n        let tmp = TmpRoot::new(\"present\");\n        tmp.write(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\");\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", \"pub fn f() {}\", &[\"m.napl\"]);\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn clean_move_rewrites_map_relocks_and_journals() {\n        let tmp = TmpRoot::new(\"clean\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.prompts.insert(\n            \"m.napl\".to_string(),\n            prompt_with(&[\".napl/src/rust/a/src/lib.rs\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert_eq!(heals.len(), 1);\n        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/lib.rs\");\n        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n        assert_eq!(heals[0].target, \"rust\");\n        assert!(!heals[0].drifted);\n\n        // The map now tracks the new path, and the prompt points at it.\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_none());\n        let moved = map.files.get(\".napl/src/rust/b/src/lib.rs\").unwrap();\n        assert_eq!(moved.hash, content_hash(content));\n        assert_eq!(\n            map.prompts\n                .get(\"m.napl\")\n                .unwrap()\n                .targets\n                .get(\"rust\")\n                .unwrap()\n                .files,\n            vec![\".napl/src/rust/b/src/lib.rs\".to_string()]\n        );\n\n        // A clean relocation is relocked at its new path.\n        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n            .unwrap()\n            .permissions()\n            .mode();\n        assert_eq!(mode & 0o777, fsutil_io::READONLY_MODE);\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 1);\n        let entry = &entries[0];\n        assert_eq!(entry.gen, 1);\n        assert_eq!(entry.timestamp, now());\n        assert_eq!(entry.module, \"m.napl\");\n        assert_eq!(entry.target, \"rust\");\n        assert_eq!(entry.prompt_hash, \"\");\n        assert_eq!(entry.prompt_diff, \"\");\n        assert_eq!(entry.mode, JournalMode::Move);\n        assert_eq!(\n            entry.files,\n            vec![JournalFile {\n                path: \".napl/src/rust/b/src/lib.rs\".to_string(),\n                patch: \"moved .napl/src/rust/a/src/lib.rs -> .napl/src/rust/b/src/lib.rs\"\n                    .to_string(),\n                hash_before: Some(content_hash(content)),\n                hash_after: content_hash(content),\n            }]\n        );\n    }\n\n    #[test]\n    fn drifted_move_heals_the_path_and_leaves_the_file_writable() {\n        let tmp = TmpRoot::new(\"drifted\");\n        let before = \"one\\ntwo\\nthree\\nfour\\n\";\n        let after = \"one\\ntwo\\nthree\\nFOUR CHANGED\\n\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", after);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", before, &[\"m.napl\"]);\n        let journal = vec![JournalEntry {\n            gen: 7,\n            timestamp: \"t\".to_string(),\n            module: \"m.napl\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: \"ph\".to_string(),\n            prompt_diff: String::new(),\n            mode: JournalMode::Full,\n            files: vec![JournalFile {\n                path: \".napl/src/rust/a/src/lib.rs\".to_string(),\n                patch: schemas_journal::file_patch(None, before),\n                hash_before: None,\n                hash_after: content_hash(before),\n            }],\n        }];\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &journal, &now).unwrap();\n\n        assert_eq!(heals.len(), 1);\n        assert!(heals[0].drifted);\n        assert_eq!(heals[0].new_path, \".napl/src/rust/b/src/lib.rs\");\n        assert!(map.files.get(\".napl/src/rust/b/src/lib.rs\").is_some());\n\n        // A drifted move is not relocked — drift machinery reports the change.\n        let mode = fs::metadata(tmp.path.join(\".napl/src/rust/b/src/lib.rs\"))\n            .unwrap()\n            .permissions()\n            .mode();\n        assert_eq!(mode & 0o777, fsutil_io::WRITABLE_MODE);\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 1);\n        // The gen counter continues from the journal it was handed.\n        assert_eq!(entries[0].gen, 8);\n        assert_eq!(entries[0].files[0].hash_after, content_hash(after));\n        assert_eq!(entries[0].files[0].hash_before, Some(content_hash(before)));\n    }\n\n    #[test]\n    fn no_matching_candidate_heals_nothing() {\n        let tmp = TmpRoot::new(\"nomatch\");\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", \"totally\\nunrelated\\ntext\\n\");\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\n            \".napl/src/rust/a/src/lib.rs\",\n            \"pub fn f() {}\\npub fn g() {}\\n\",\n            &[\"m.napl\"],\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn ambiguous_move_errors_without_touching_map_or_journal() {\n        let tmp = TmpRoot::new(\"ambiguous\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        tmp.write(\".napl/src/rust/c/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n\n        let err = match heal_moved_files(&tmp.path, &paths, &mut map, &[], &now) {\n            Err(err) => err,\n            Ok(_) => panic!(\"expected an ambiguous-move error\"),\n        };\n\n        assert_eq!(\n            err,\n            \"cannot heal moved file '.napl/src/rust/a/src/lib.rs' (rust): 2 untracked files have identical content (.napl/src/rust/b/src/lib.rs, .napl/src/rust/c/src/lib.rs). Rename or remove the duplicate so the move is unambiguous.\"\n        );\n        assert!(map.files.get(\".napl/src/rust/a/src/lib.rs\").is_some());\n        assert!(!fsutil_io::exists(&paths.journal_path));\n    }\n\n    #[test]\n    fn two_moves_claim_distinct_candidates_and_number_gens_in_order() {\n        let tmp = TmpRoot::new(\"two\");\n        let one = \"pub fn one() {}\";\n        let two = \"pub fn two() {}\";\n        tmp.write(\".napl/src/rust/z/src/one.rs\", one);\n        tmp.write(\".napl/src/rust/z/src/two.rs\", two);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/one.rs\", one, &[\"one.napl\"]);\n        map.files.insert(\n            \".napl/src/rust/a/src/two.rs\".to_string(),\n            file_record(\"rust\", &content_hash(two), &[\"two.napl\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert_eq!(heals.len(), 2);\n        // Missing files are healed in sorted order.\n        assert_eq!(heals[0].old_path, \".napl/src/rust/a/src/one.rs\");\n        assert_eq!(heals[0].new_path, \".napl/src/rust/z/src/one.rs\");\n        assert_eq!(heals[1].old_path, \".napl/src/rust/a/src/two.rs\");\n        assert_eq!(heals[1].new_path, \".napl/src/rust/z/src/two.rs\");\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries.len(), 2);\n        assert_eq!(entries[0].gen, 1);\n        assert_eq!(entries[1].gen, 2);\n        assert_eq!(entries[0].module, \"one.napl\");\n        assert_eq!(entries[1].module, \"two.napl\");\n    }\n\n    #[test]\n    fn a_tracked_candidate_is_never_a_move_target() {\n        let tmp = TmpRoot::new(\"tracked\");\n        let content = \"pub fn f() {}\";\n        // The only file with this content on disk is itself tracked.\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.files.insert(\n            \".napl/src/rust/b/src/lib.rs\".to_string(),\n            file_record(\"rust\", &content_hash(content), &[\"other.napl\"]),\n        );\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n\n    #[test]\n    fn a_record_without_prompts_journals_the_new_path_as_its_module() {\n        let tmp = TmpRoot::new(\"noprompt\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/rust/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/src/lib.rs\", content, &[]);\n\n        heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        let entries = journal_lines(&paths);\n        assert_eq!(entries[0].module, \".napl/src/rust/b/src/lib.rs\");\n    }\n\n    #[test]\n    fn an_unknown_target_is_skipped() {\n        let tmp = TmpRoot::new(\"unknown\");\n        let content = \"pub fn f() {}\";\n        tmp.write(\".napl/src/elixir/b/src/lib.rs\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/elixir/a/src/lib.rs\", content, &[\"m.napl\"]);\n        map.files\n            .get_mut(\".napl/src/elixir/a/src/lib.rs\")\n            .unwrap()\n            .target = \"elixir\".to_string();\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n\n    #[test]\n    fn an_excluded_file_is_not_a_candidate() {\n        let tmp = TmpRoot::new(\"excluded\");\n        let content = \"[workspace]\\n\";\n        // `Cargo.toml` at the target root is excluded from the rust snapshot.\n        tmp.write(\".napl/src/rust/Cargo.toml\", content);\n        let paths = paths_core::resolve_paths(&tmp.path);\n        let mut map = map_with(\".napl/src/rust/a/Cargo.toml\", content, &[\"m.napl\"]);\n\n        let heals = heal_moved_files(&tmp.path, &paths, &mut map, &[], &now).unwrap();\n\n        assert!(heals.is_empty());\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "healing_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              1,
+              14
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              2,
+              10
+            ],
+            "note": "module doc describing move healing shell"
+          },
+          {
+            "promptLines": [
+              33,
+              40
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "imports pure verdict API from healing_core"
+          },
+          {
+            "promptLines": [
+              41,
+              42
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports content_hash"
+          },
+          {
+            "promptLines": [
+              43,
+              49
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              20,
+              20
+            ],
+            "note": "imports journal types and next_gen_number"
+          },
+          {
+            "promptLines": [
+              50,
+              56
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              21,
+              21
+            ],
+            "note": "imports NaplMap"
+          },
+          {
+            "promptLines": [
+              66,
+              71
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              22,
+              22
+            ],
+            "note": "imports snapshot walkers"
+          },
+          {
+            "promptLines": [
+              72,
+              75
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "imports reconstruct_file_content"
+          },
+          {
+            "promptLines": [
+              79,
+              82
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              19,
+              19
+            ],
+            "note": "imports NaplPaths and rel_to"
+          },
+          {
+            "promptLines": [
+              86,
+              88
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              236,
+              236
+            ],
+            "note": "test-only OrderedMap import"
+          },
+          {
+            "promptLines": [
+              94,
+              99
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              26,
+              31
+            ],
+            "note": "HealedMove struct definition"
+          },
+          {
+            "promptLines": [
+              101,
+              103
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              24,
+              25
+            ],
+            "note": "doc comment for HealedMove semantics"
+          },
+          {
+            "promptLines": [
+              105,
+              112
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              38,
+              44
+            ],
+            "note": "heal_moved_files signature"
+          },
+          {
+            "promptLines": [
+              109,
+              112
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              33,
+              37
+            ],
+            "note": "doc comment for heal_moved_files contract"
+          },
+          {
+            "promptLines": [
+              117,
+              118
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              45,
+              45
+            ],
+            "note": "tracked set = sorted map file keys"
+          },
+          {
+            "promptLines": [
+              118,
+              120
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              46,
+              50
+            ],
+            "note": "missing = tracked paths absent under root"
+          },
+          {
+            "promptLines": [
+              120,
+              121
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              51,
+              53
+            ],
+            "note": "early return when nothing missing"
+          },
+          {
+            "promptLines": [
+              123,
+              135
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              55,
+              55
+            ],
+            "note": "candidate pool collection call"
+          },
+          {
+            "promptLines": [
+              123,
+              124
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              73,
+              77
+            ],
+            "note": "target set from file records, sorted"
+          },
+          {
+            "promptLines": [
+              125,
+              126
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              81,
+              83
+            ],
+            "note": "resolve adapter, skip target on failure"
+          },
+          {
+            "promptLines": [
+              126,
+              127
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              84,
+              87
+            ],
+            "note": "join src_dir with target, skip if missing"
+          },
+          {
+            "promptLines": [
+              127,
+              129
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              89,
+              94
+            ],
+            "note": "build SnapshotFilter from adapter exclude lists"
+          },
+          {
+            "promptLines": [
+              128,
+              129
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              95,
+              96
+            ],
+            "note": "snapshot hashes and contents of target dir"
+          },
+          {
+            "promptLines": [
+              129,
+              131
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              99,
+              103
+            ],
+            "note": "walk hashes in order, rel_to root, skip tracked"
+          },
+          {
+            "promptLines": [
+              131,
+              135
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              104,
+              110
+            ],
+            "note": "build MoveCandidate with content default empty; store pool"
+          },
+          {
+            "promptLines": [
+              134,
+              135
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              65,
+              66
+            ],
+            "note": "doc noting sorted-absolute-path pool order"
+          },
+          {
+            "promptLines": [
+              136,
+              152
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              56,
+              56
+            ],
+            "note": "decide heals call"
+          },
+          {
+            "promptLines": [
+              137,
+              138
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              125,
+              126
+            ],
+            "note": "claimed set starts empty"
+          },
+          {
+            "promptLines": [
+              138,
+              139
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              128,
+              131
+            ],
+            "note": "iterate missing in order, skip when record absent"
+          },
+          {
+            "promptLines": [
+              140,
+              141
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              132,
+              132
+            ],
+            "note": "baseline via journal replay, empty when None"
+          },
+          {
+            "promptLines": [
+              142,
+              143
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              133,
+              136
+            ],
+            "note": "candidate pool for target, empty pool fallback"
+          },
+          {
+            "promptLines": [
+              143,
+              144
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              138,
+              138
+            ],
+            "note": "call move_verdict"
+          },
+          {
+            "promptLines": [
+              146,
+              147
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              140,
+              140
+            ],
+            "note": "Ambiguous returns Err immediately"
+          },
+          {
+            "promptLines": [
+              148,
+              149
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              141,
+              141
+            ],
+            "note": "Clean -> drifted false"
+          },
+          {
+            "promptLines": [
+              150,
+              151
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              142,
+              142
+            ],
+            "note": "Drifted -> drifted true"
+          },
+          {
+            "promptLines": [
+              152,
+              152
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              143,
+              143
+            ],
+            "note": "NoMatch records nothing"
+          },
+          {
+            "promptLines": [
+              148,
+              151
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              146,
+              152
+            ],
+            "note": "claim new path and record HealedMove"
+          },
+          {
+            "promptLines": [
+              154,
+              154
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              57,
+              59
+            ],
+            "note": "empty Vec when no heals recorded"
+          },
+          {
+            "promptLines": [
+              156,
+              177
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              61,
+              61
+            ],
+            "note": "apply heals to map and journal"
+          },
+          {
+            "promptLines": [
+              156,
+              157
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              166,
+              166
+            ],
+            "note": "gen counter seeded from next_gen_number"
+          },
+          {
+            "promptLines": [
+              157,
+              157
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              168,
+              168
+            ],
+            "note": "iterate heals in order"
+          },
+          {
+            "promptLines": [
+              159,
+              161
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              169,
+              172
+            ],
+            "note": "module = first prompt else new_path"
+          },
+          {
+            "promptLines": [
+              161,
+              162
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              173,
+              173
+            ],
+            "note": "hash_before from record, None when gone"
+          },
+          {
+            "promptLines": [
+              163,
+              165
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              175,
+              177
+            ],
+            "note": "read new file, propagate io error string, hash after"
+          },
+          {
+            "promptLines": [
+              166,
+              168
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              179,
+              179
+            ],
+            "note": "rewrite map paths"
+          },
+          {
+            "promptLines": [
+              166,
+              167
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              209,
+              211
+            ],
+            "note": "remove record at old_path, reinsert at new_path"
+          },
+          {
+            "promptLines": [
+              167,
+              168
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              213,
+              229
+            ],
+            "note": "repoint every prompt target files entry"
+          },
+          {
+            "promptLines": [
+              169,
+              170
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              181,
+              183
+            ],
+            "note": "relock non-drifted file with READONLY_MODE"
+          },
+          {
+            "promptLines": [
+              171,
+              175
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              185,
+              199
+            ],
+            "note": "build move JournalEntry with single JournalFile"
+          },
+          {
+            "promptLines": [
+              174,
+              174
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              195,
+              195
+            ],
+            "note": "patch text 'moved old -> new"
+          },
+          {
+            "promptLines": [
+              176,
+              177
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              200,
+              201
+            ],
+            "note": "append entry, increment gen"
+          },
+          {
+            "promptLines": [
+              179,
+              179
+            ],
+            "file": "healing_io/src/lib.rs",
+            "lines": [
+              62,
+              62
+            ],
+            "note": "return recorded heals"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            180
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No source changes — agent reports prompt body unchanged and existing healing_io crate already matches contract.",
+          "reasoning": "The agent received an empty prompt diff and concluded the already-generated `healing_io` crate satisfies every stage of the spec. It verified by running `cargo test -p healing_io` (10 tests) and a workspace-wide `cargo test` (124 binaries, no failures). No file was created or edited because none needed to change."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            11,
+            14
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"must match the hand-written `healing.rs` byte for byte\" names a file this prompt never locates.",
+          "reasoning": "The contract pins behavior against an out-of-crate reference (`healing.rs`) that is neither in the dependency list nor given a path, and \"byte for byte\" is stated for walk order, journal bytes, and error text — three different notions of equality. Compiling this requires knowing where that file is; the agent could only assume the conformance suite is the real oracle.",
+          "suggestion": "its behavior is pinned by the conformance suite (the healing scenarios). Walk order, journal entry bytes, and error text must match the reference implementation at `<path/to/healing.rs>`."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            130,
+            133
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Candidate `content` falls back to the empty string when the contents map lacks the path — silently indistinguishable from a genuinely empty file.",
+          "reasoning": "`snapshot_hashes` and `snapshot_contents` are two separate walks, so a file created between them appears in one map and not the other. The prompt makes that a silent empty-content candidate, which then feeds line-similarity drift matching and can produce a wrong `Drifted` verdict rather than an error or a skip.",
+          "suggestion": "…and `content` is the matching entry from the contents map; when the path is absent from the contents map, use the empty string (this is expected only for files that vanish between the two walks)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            159,
+            162
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"module is that record's first prompt when it has one, otherwise the heal's `new_path`\" — a path used as a module name is surprising.",
+          "reasoning": "`module` elsewhere in the journal identifies a prompt/module, so defaulting it to a filesystem path is a type-level mismatch a careful engineer would question. Also, step 3 already skipped missing records, yet step 4 still handles \"the record is gone\" for hash-before — implying a case that cannot occur unless the map mutation of an earlier heal removed it.",
+          "suggestion": "State explicitly why `new_path` is an acceptable module fallback (e.g. \\\"untracked-by-prompt files journal under their path\\\"), and clarify whether the \\\"record is gone\\\" branch is reachable given step 3's skip."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            143,
+            147
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "`Ambiguous` returns `Err` before any mutation — safe because all mutation happens in stage 4.",
+          "reasoning": "The prompt says \"do not mutate the map and do not write any journal entry\", which holds only because deciding (stage 3) is fully separated from applying (stage 4). The implementation is assumed to buffer all heals before touching the map, so an ambiguity found on the last missing file still leaves the map pristine."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            163,
+            177
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Partial-failure semantics on mid-loop I/O error are unspecified; earlier heals stay applied.",
+          "reasoning": "Stage 4 mutates the map and appends journal entries per heal. If a read, `set_mode`, or `append_journal_entry` fails on heal N, the prompt says only \"propagating any error\" — so heals 1..N-1 remain applied to the in-memory map and written to the journal while the function returns `Err`. Assumed non-atomic behavior, matching the literal reading.",
+          "suggestion": "Add a sentence stating whether stage-4 errors leave earlier heals applied (non-atomic) or must be rolled back."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            123,
+            124
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Target set derives from tracked records only, so a target whose files all still exist is still snapshotted.",
+          "reasoning": "The prompt builds the target set from every tracked file record, not only from missing files' targets. That means candidate pools are collected for targets with no missing files — wasted walks but deterministic. Assumed literal reading, since narrowing to missing files' targets could change walk order."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "healing_io.mapl",
+        "entry": {
+          "promptLines": [
+            86,
+            90
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "`no dependency may be introduced that is not declared in this prompt's `deps:` frontmatter` refers to frontmatter not present in the prompt body shown.",
+          "reasoning": "The body is self-referential about a `deps:` block that lives outside the numbered lines, so the constraint cannot be checked against the text given here. Verification relies on the crate's `Cargo.toml` matching the module list in lines 33–88 plus the test-only `schemas_ordered_map`."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "healing_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "healing_io/Cargo.toml",
+            "hash": "c253c6f79170da4ce07e5486a37457e6d17070fb47c046a517ab3495a2b87473"
+          },
+          {
+            "path": "healing_io/src/lib.rs",
+            "hash": "e259ab118138ebba1cb45215ee1ab4da2b946e2329bb2a34712bd1c27ce6fc49"
+          }
+        ]
+      }
+    ]
+  }
+}

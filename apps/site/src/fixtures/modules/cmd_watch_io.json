@@ -1,0 +1,1505 @@
+{
+  "module": "cmd_watch_io",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "cmd_watch_io.napl",
+    "path": "cli/cmd_watch_io.napl",
+    "content": "---\nmodule: cmd_watch_io\ndeps: [watch_filter, extensions, paths_core, schemas_frontmatter, state_io]\ntargets: [rust]\ntests: []\n---\n# The `napl watch <target>` command\n\nThis module is the command shell for `napl watch`: toolchain-owned auto-compile.\nFilesystem events on the prompt files are debounced into bursts; when a burst\nsettles, the same gen code path runs, scoped to the changed modules. A `--once`\nmode is the deterministic seam: it runs a single gen pass over whatever is currently\npending and exits, so a scenario can pin the full output without racing real\nfilesystem events. Every path prints to the terminal or spawns work, so this is an\n**I/O shell**, not a pure module: it declares no given/expect corpus. Its `--once`\noutput is pinned by the conformance suite (the watch-once scenario) and every printed\nline must match the hand-written `cmd_watch.rs` byte for byte: the same lines in the\nsame order, with the same spacing and the same exit code.\n\nThe error-carrying entry points return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged. The only error this module surfaces is whatever the\ninjected gen dispatch returns.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_watch_io/`: `cmd_watch_io/Cargo.toml` (package name\n`cmd_watch_io`) and `cmd_watch_io/src/lib.rs`. Touch nothing outside `cmd_watch_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## The injected seams\n\nThree behaviors this command needs cannot be reached from this crate, so they are\npassed in as function references, exactly the seam the other command shells use. This\nmodule never links a filesystem-watcher library, never installs a signal handler, and\nnever calls the hand-written gen command directly.\n\n- The gen dispatch is injected as `run_gen: &dyn Fn(Option<&str>) -> Result<i32,\n  String>`. It runs one incremental gen pass for the given module scope (`None` means\n  every pending module) through the exact gen code path, returning the gen exit code\n  on success or the bare error string on failure.\n- The raw filesystem-event source is injected as `poll_event: &dyn Fn(u64) ->\n  WatchPoll`. Called with a timeout in milliseconds, it waits up to that long for the\n  next batch of changed paths and reports one of three outcomes (below).\n- The stop signal is injected as `running: &dyn Fn() -> bool`. It reports whether the\n  watch should keep running; it becomes false when the user interrupts.\n\n## The `WatchPoll` outcome\n\nDefine a public enum `WatchPoll` with exactly these variants, the three outcomes of\nwaiting for the next event batch:\n\n- `Event(Vec<PathBuf>)`: a batch of changed paths arrived (its `PathBuf` list is the\n  event's affected paths, possibly including non-prompt files).\n- `Idle`: the wait timed out with no event; keep waiting.\n- `Closed`: the event source is gone; stop watching.\n\n## `run_once(root, target, module, run_gen) -> Result<i32, String>`\n\n`run_once(root: &std::path::Path, target: &str, module: Option<&str>, run_gen: &dyn\nFn(Option<&str>) -> Result<i32, String>) -> Result<i32, String>`. The deterministic\nsingle-pass mode. Print exactly one line to standard output:\n\n        watch   {target} (once) — running gen for pending changes\n\nthen return the result of `run_gen(module)` unchanged (both its `Ok` exit code and\nits `Err` string pass straight through). `root` is unused here beyond being the\nproject root the injected dispatch already closes over.\n\n## `run_loop(root, target, module, debounce_ms, run_gen, poll_event, running) -> Result<i32, String>`\n\n`run_loop(root: &std::path::Path, target: &str, module: Option<&str>, debounce_ms:\nu64, run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>, poll_event: &dyn Fn(u64)\n-> WatchPoll, running: &dyn Fn() -> bool) -> Result<i32, String>`. The real watch\nloop. Proceed in exactly this order.\n\n1. Resolve the prompt aliases with `load_prompt_aliases(resolve_paths(root).lock_path)`.\n\n2. Print exactly one line to standard output:\n\n        watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop.\n\n3. Loop while `running()` is true. On each iteration, wait for an event with a fixed\n   200-millisecond responsiveness poll, `poll_event(200)`, and branch on the outcome:\n\n   - `Idle`: continue to the next iteration (this is the tick that lets a stop signal\n     be noticed promptly).\n   - `Closed`: break out of the loop.\n   - `Event(paths)`: begin a new burst. Create an empty ordered set of changed paths\n     (a `BTreeSet<PathBuf>`, so paths are deduplicated and processed in sorted order).\n     Collect the batch's prompt paths into it (below). Then debounce: repeatedly wait\n     with `poll_event(debounce_ms)`; while it returns `Event(next)`, collect that\n     batch's prompt paths too, and if `running()` has become false, stop debouncing;\n     on any other outcome (`Idle` or `Closed`), stop debouncing. After the burst\n     settles, if the changed set is empty, continue to the next iteration; otherwise\n     run gen for the changed paths (below).\n\n4. After the loop ends, print exactly one line to standard output:\n\n        watch stopped.\n\n   and return `Ok(0)`.\n\n### Collecting a batch's prompt paths\n\nGiven a batch of paths, the project root, the aliases, and the changed set to fill:\nfor each path in the batch, skip it when `is_ignored(path, root)` is true; otherwise\ntake its `to_string_lossy` name and, when `is_prompt_file(name, Some(aliases))` is\ntrue, insert a clone of the path into the changed set. Pass the aliases to\n`is_prompt_file` as a slice of string slices (borrow each alias as `&str`).\n\n### Running gen for the changed paths\n\nGiven the changed set, the target, the module scope, and the injected `run_gen`:\n\n1. Build an ordered set of module names (a `BTreeSet<String>`). For each path in the\n   changed set, in order, print exactly this line to standard output (two spaces\n   after `change`), where `{rel}` is `rel_to(root, path)`:\n\n        change  {rel}\n\n   Then read the file and, when it parses, record its declared module:\n   attempt `std::fs::read_to_string(path)`, and on success attempt\n   `parse_frontmatter(&raw)`; when both succeed, insert the parsed frontmatter's\n   `module` into the module set. A read or parse failure is ignored (the path is still\n   reported as changed, but contributes no module).\n\n2. When the module scope is `Some(scope)`, retain only the module equal to `scope`,\n   dropping the rest.\n\n3. If the module set is now empty, return without running gen.\n\n4. For each module in the set, in order, call `run_gen(Some(module))`. On an `Err`,\n   print exactly one line to standard error, `napl: {error}`, where `{error}` is the\n   returned string; on `Ok`, ignore the exit code. Continue to the next module either\n   way.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`watch_filter`** (`../watch_filter`): `is_ignored(path: &Path, root: &Path) ->\n  bool` reports whether a path lies under a toolchain or version-control directory\n  that must never trigger a rebuild.\n- **`extensions`** (`../extensions`): `is_prompt_file(path: &str, aliases:\n  Option<&[&str]>) -> bool` reports whether a path names a NAPL prompt file, honoring\n  the configured aliases.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `lock_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt. `ParsedPrompt` has a\n  public field `frontmatter: Frontmatter`, and `Frontmatter` has a public field\n  `module: String`.\n- **`state_io`** (`../state_io`): `load_prompt_aliases(lock_path: &Path) ->\n  Vec<String>` resolves the prompt-file aliases, never failing.\n"
+  },
+  "promptAtGen": "# The `napl watch <target>` command\n\nThis module is the command shell for `napl watch`: toolchain-owned auto-compile.\nFilesystem events on the prompt files are debounced into bursts; when a burst\nsettles, the same gen code path runs, scoped to the changed modules. A `--once`\nmode is the deterministic seam: it runs a single gen pass over whatever is currently\npending and exits, so a scenario can pin the full output without racing real\nfilesystem events. Every path prints to the terminal or spawns work, so this is an\n**I/O shell**, not a pure module: it declares no given/expect corpus. Its `--once`\noutput is pinned by the conformance suite (the watch-once scenario) and every printed\nline must match the hand-written `cmd_watch.rs` byte for byte: the same lines in the\nsame order, with the same spacing and the same exit code.\n\nThe error-carrying entry points return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged. The only error this module surfaces is whatever the\ninjected gen dispatch returns.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_watch_io/`: `cmd_watch_io/Cargo.toml` (package name\n`cmd_watch_io`) and `cmd_watch_io/src/lib.rs`. Touch nothing outside `cmd_watch_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## The injected seams\n\nThree behaviors this command needs cannot be reached from this crate, so they are\npassed in as function references, exactly the seam the other command shells use. This\nmodule never links a filesystem-watcher library, never installs a signal handler, and\nnever calls the hand-written gen command directly.\n\n- The gen dispatch is injected as `run_gen: &dyn Fn(Option<&str>) -> Result<i32,\n  String>`. It runs one incremental gen pass for the given module scope (`None` means\n  every pending module) through the exact gen code path, returning the gen exit code\n  on success or the bare error string on failure.\n- The raw filesystem-event source is injected as `poll_event: &dyn Fn(u64) ->\n  WatchPoll`. Called with a timeout in milliseconds, it waits up to that long for the\n  next batch of changed paths and reports one of three outcomes (below).\n- The stop signal is injected as `running: &dyn Fn() -> bool`. It reports whether the\n  watch should keep running; it becomes false when the user interrupts.\n\n## The `WatchPoll` outcome\n\nDefine a public enum `WatchPoll` with exactly these variants, the three outcomes of\nwaiting for the next event batch:\n\n- `Event(Vec<PathBuf>)`: a batch of changed paths arrived (its `PathBuf` list is the\n  event's affected paths, possibly including non-prompt files).\n- `Idle`: the wait timed out with no event; keep waiting.\n- `Closed`: the event source is gone; stop watching.\n\n## `run_once(root, target, module, run_gen) -> Result<i32, String>`\n\n`run_once(root: &std::path::Path, target: &str, module: Option<&str>, run_gen: &dyn\nFn(Option<&str>) -> Result<i32, String>) -> Result<i32, String>`. The deterministic\nsingle-pass mode. Print exactly one line to standard output:\n\n        watch   {target} (once) — running gen for pending changes\n\nthen return the result of `run_gen(module)` unchanged (both its `Ok` exit code and\nits `Err` string pass straight through). `root` is unused here beyond being the\nproject root the injected dispatch already closes over.\n\n## `run_loop(root, target, module, debounce_ms, run_gen, poll_event, running) -> Result<i32, String>`\n\n`run_loop(root: &std::path::Path, target: &str, module: Option<&str>, debounce_ms:\nu64, run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>, poll_event: &dyn Fn(u64)\n-> WatchPoll, running: &dyn Fn() -> bool) -> Result<i32, String>`. The real watch\nloop. Proceed in exactly this order.\n\n1. Resolve the prompt aliases with `load_prompt_aliases(resolve_paths(root).lock_path)`.\n\n2. Print exactly one line to standard output:\n\n        watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop.\n\n3. Loop while `running()` is true. On each iteration, wait for an event with a fixed\n   200-millisecond responsiveness poll, `poll_event(200)`, and branch on the outcome:\n\n   - `Idle`: continue to the next iteration (this is the tick that lets a stop signal\n     be noticed promptly).\n   - `Closed`: break out of the loop.\n   - `Event(paths)`: begin a new burst. Create an empty ordered set of changed paths\n     (a `BTreeSet<PathBuf>`, so paths are deduplicated and processed in sorted order).\n     Collect the batch's prompt paths into it (below). Then debounce: repeatedly wait\n     with `poll_event(debounce_ms)`; while it returns `Event(next)`, collect that\n     batch's prompt paths too, and if `running()` has become false, stop debouncing;\n     on any other outcome (`Idle` or `Closed`), stop debouncing. After the burst\n     settles, if the changed set is empty, continue to the next iteration; otherwise\n     run gen for the changed paths (below).\n\n4. After the loop ends, print exactly one line to standard output:\n\n        watch stopped.\n\n   and return `Ok(0)`.\n\n### Collecting a batch's prompt paths\n\nGiven a batch of paths, the project root, the aliases, and the changed set to fill:\nfor each path in the batch, skip it when `is_ignored(path, root)` is true; otherwise\ntake its `to_string_lossy` name and, when `is_prompt_file(name, Some(aliases))` is\ntrue, insert a clone of the path into the changed set. Pass the aliases to\n`is_prompt_file` as a slice of string slices (borrow each alias as `&str`).\n\n### Running gen for the changed paths\n\nGiven the changed set, the target, the module scope, and the injected `run_gen`:\n\n1. Build an ordered set of module names (a `BTreeSet<String>`). For each path in the\n   changed set, in order, print exactly this line to standard output (two spaces\n   after `change`), where `{rel}` is `rel_to(root, path)`:\n\n        change  {rel}\n\n   Then read the file and, when it parses, record its declared module:\n   attempt `std::fs::read_to_string(path)`, and on success attempt\n   `parse_frontmatter(&raw)`; when both succeed, insert the parsed frontmatter's\n   `module` into the module set. A read or parse failure is ignored (the path is still\n   reported as changed, but contributes no module).\n\n2. When the module scope is `Some(scope)`, retain only the module equal to `scope`,\n   dropping the rest.\n\n3. If the module set is now empty, return without running gen.\n\n4. For each module in the set, in order, call `run_gen(Some(module))`. On an `Err`,\n   print exactly one line to standard error, `napl: {error}`, where `{error}` is the\n   returned string; on `Ok`, ignore the exit code. Continue to the next module either\n   way.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`watch_filter`** (`../watch_filter`): `is_ignored(path: &Path, root: &Path) ->\n  bool` reports whether a path lies under a toolchain or version-control directory\n  that must never trigger a rebuild.\n- **`extensions`** (`../extensions`): `is_prompt_file(path: &str, aliases:\n  Option<&[&str]>) -> bool` reports whether a path names a NAPL prompt file, honoring\n  the configured aliases.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `lock_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt. `ParsedPrompt` has a\n  public field `frontmatter: Frontmatter`, and `Frontmatter` has a public field\n  `module: String`.\n- **`state_io`** (`../state_io`): `load_prompt_aliases(lock_path: &Path) ->\n  Vec<String>` resolves the prompt-file aliases, never failing.\n",
+  "summary": "The `napl watch <target>` command",
+  "files": [
+    {
+      "path": "cmd_watch_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/cmd_watch_io/Cargo.toml",
+      "content": "[package]\nname = \"cmd_watch_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nextensions = { path = \"../extensions\" }\npaths_core = { path = \"../paths_core\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nstate_io = { path = \"../state_io\" }\nwatch_filter = { path = \"../watch_filter\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "cmd_watch_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/cmd_watch_io/src/lib.rs",
+      "content": "//! The `napl watch <target>` command: toolchain-owned auto-compile.\n//!\n//! Filesystem events on the prompt files are debounced into bursts; when a burst\n//! settles, the same gen code path runs, scoped to the changed modules. The\n//! `--once` mode is the deterministic seam: a single gen pass over whatever is\n//! currently pending, so a scenario can pin the output without racing real\n//! filesystem events. Every path prints or spawns work, so this is an I/O shell,\n//! not a pure module.\n\nuse std::collections::BTreeSet;\nuse std::path::{Path, PathBuf};\n\nuse extensions::is_prompt_file;\nuse paths_core::{rel_to, resolve_paths};\nuse schemas_frontmatter::parse_frontmatter;\nuse state_io::load_prompt_aliases;\nuse watch_filter::is_ignored;\n\n/// The three outcomes of waiting for the next batch of filesystem events.\npub enum WatchPoll {\n    /// A batch of changed paths arrived, possibly including non-prompt files.\n    Event(Vec<PathBuf>),\n    /// The wait timed out with no event; keep waiting.\n    Idle,\n    /// The event source is gone; stop watching.\n    Closed,\n}\n\n/// The responsiveness poll: how long a single wait blocks before the loop gets a\n/// chance to notice the stop signal.\nconst TICK_MS: u64 = 200;\n\n/// The single line printed by [`run_once`].\nfn once_announcement(target: &str) -> String {\n    format!(\"watch   {} (once) — running gen for pending changes\", target)\n}\n\n/// The single line printed when the watch loop starts.\nfn loop_announcement(target: &str, debounce_ms: u64) -> String {\n    format!(\n        \"watch   {} — watching prompt files (debounce {}ms). Press Ctrl-C to stop.\",\n        target, debounce_ms\n    )\n}\n\n/// The line printed for each changed prompt path (two spaces after `change`).\nfn change_line(rel: &str) -> String {\n    format!(\"change  {}\", rel)\n}\n\n/// The line printed to standard error when a gen pass fails.\nfn error_line(error: &str) -> String {\n    format!(\"napl: {}\", error)\n}\n\n/// Insert every prompt path of `batch` into `changed`, skipping ignored paths.\nfn collect_prompt_paths(\n    batch: &[PathBuf],\n    root: &Path,\n    aliases: &[String],\n    changed: &mut BTreeSet<PathBuf>,\n) {\n    let borrowed: Vec<&str> = aliases.iter().map(|alias| alias.as_str()).collect();\n    for path in batch {\n        if is_ignored(path, root) {\n            continue;\n        }\n        let name = path.to_string_lossy();\n        if is_prompt_file(&name, Some(&borrowed)) {\n            changed.insert(path.clone());\n        }\n    }\n}\n\n/// The modules declared by `changed`, reported as they are collected. A path\n/// that cannot be read or parsed is still printed but contributes no module.\nfn changed_modules(root: &Path, changed: &BTreeSet<PathBuf>) -> BTreeSet<String> {\n    let mut modules = BTreeSet::new();\n    for path in changed {\n        println!(\"{}\", change_line(&rel_to(root, path)));\n        if let Ok(raw) = std::fs::read_to_string(path) {\n            if let Ok(parsed) = parse_frontmatter(&raw) {\n                modules.insert(parsed.frontmatter.module);\n            }\n        }\n    }\n    modules\n}\n\n/// Report the changed paths, then run one gen pass per declared module, honoring\n/// the `module` scope. Gen failures are printed and do not stop the remaining\n/// modules.\nfn run_gen_for_changed(\n    root: &Path,\n    changed: &BTreeSet<PathBuf>,\n    module: Option<&str>,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n) {\n    let mut modules = changed_modules(root, changed);\n    if let Some(scope) = module {\n        modules.retain(|name| name == scope);\n    }\n    for name in &modules {\n        if let Err(error) = run_gen(Some(name)) {\n            eprintln!(\"{}\", error_line(&error));\n        }\n    }\n}\n\n/// The deterministic single-pass mode: announce, then hand off to the injected\n/// gen dispatch, passing its result through unchanged.\npub fn run_once(\n    root: &Path,\n    target: &str,\n    module: Option<&str>,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n) -> Result<i32, String> {\n    let _ = root;\n    println!(\"{}\", once_announcement(target));\n    run_gen(module)\n}\n\n/// The real watch loop: debounce event bursts into a sorted set of changed\n/// prompt paths and run gen for the modules they declare, until the stop signal\n/// drops or the event source closes.\npub fn run_loop(\n    root: &Path,\n    target: &str,\n    module: Option<&str>,\n    debounce_ms: u64,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n    poll_event: &dyn Fn(u64) -> WatchPoll,\n    running: &dyn Fn() -> bool,\n) -> Result<i32, String> {\n    let aliases = load_prompt_aliases(&resolve_paths(root).lock_path);\n    println!(\"{}\", loop_announcement(target, debounce_ms));\n\n    while running() {\n        let batch = match poll_event(TICK_MS) {\n            WatchPoll::Idle => continue,\n            WatchPoll::Closed => break,\n            WatchPoll::Event(paths) => paths,\n        };\n\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, root, &aliases, &mut changed);\n        while let WatchPoll::Event(next) = poll_event(debounce_ms) {\n            collect_prompt_paths(&next, root, &aliases, &mut changed);\n            if !running() {\n                break;\n            }\n        }\n\n        if changed.is_empty() {\n            continue;\n        }\n        run_gen_for_changed(root, &changed, module, run_gen);\n    }\n\n    println!(\"watch stopped.\");\n    Ok(0)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::cell::RefCell;\n    use std::fs;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-watch-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    fn write_prompt(root: &Path, name: &str, module: &str) -> PathBuf {\n        let path = root.join(name);\n        if let Some(parent) = path.parent() {\n            fs::create_dir_all(parent).expect(\"prompt dir\");\n        }\n        fs::write(&path, format!(\"---\\nmodule: {}\\n---\\nbody\\n\", module)).expect(\"prompt\");\n        path\n    }\n\n    /// A gen dispatch that records its scopes and replays a script of results.\n    struct Gen {\n        scopes: RefCell<Vec<Option<String>>>,\n        results: RefCell<Vec<Result<i32, String>>>,\n    }\n\n    impl Gen {\n        fn new(results: Vec<Result<i32, String>>) -> Gen {\n            Gen {\n                scopes: RefCell::new(Vec::new()),\n                results: RefCell::new(results),\n            }\n        }\n\n        fn call(&self, scope: Option<&str>) -> Result<i32, String> {\n            self.scopes\n                .borrow_mut()\n                .push(scope.map(|name| name.to_string()));\n            let mut results = self.results.borrow_mut();\n            if results.is_empty() {\n                Ok(0)\n            } else {\n                results.remove(0)\n            }\n        }\n\n        fn scopes(&self) -> Vec<Option<String>> {\n            self.scopes.borrow().clone()\n        }\n    }\n\n    /// A poll source that replays a script of outcomes, recording its timeouts,\n    /// and reports `Closed` once the script runs out.\n    struct Poller {\n        script: RefCell<Vec<WatchPoll>>,\n        timeouts: RefCell<Vec<u64>>,\n    }\n\n    impl Poller {\n        fn new(script: Vec<WatchPoll>) -> Poller {\n            Poller {\n                script: RefCell::new(script),\n                timeouts: RefCell::new(Vec::new()),\n            }\n        }\n\n        fn poll(&self, timeout: u64) -> WatchPoll {\n            self.timeouts.borrow_mut().push(timeout);\n            let mut script = self.script.borrow_mut();\n            if script.is_empty() {\n                WatchPoll::Closed\n            } else {\n                script.remove(0)\n            }\n        }\n\n        fn timeouts(&self) -> Vec<u64> {\n            self.timeouts.borrow().clone()\n        }\n    }\n\n    #[test]\n    fn the_once_announcement_names_the_target() {\n        assert_eq!(\n            once_announcement(\"rust\"),\n            \"watch   rust (once) — running gen for pending changes\"\n        );\n    }\n\n    #[test]\n    fn the_loop_announcement_names_the_target_and_the_debounce() {\n        assert_eq!(\n            loop_announcement(\"react\", 300),\n            \"watch   react — watching prompt files (debounce 300ms). Press Ctrl-C to stop.\"\n        );\n    }\n\n    #[test]\n    fn the_change_line_has_two_spaces_and_the_error_line_is_prefixed() {\n        assert_eq!(change_line(\"src/a.napl\"), \"change  src/a.napl\");\n        assert_eq!(error_line(\"boom\"), \"napl: boom\");\n    }\n\n    #[test]\n    fn run_once_passes_the_scope_and_the_exit_code_through() {\n        let root = temp_root(\"once-ok\");\n        let gen = Gen::new(vec![Ok(7)]);\n        let code = run_once(&root, \"rust\", Some(\"alpha\"), &|scope| gen.call(scope))\n            .expect(\"gen succeeded\");\n        assert_eq!(code, 7);\n        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn run_once_passes_the_error_string_through_unchanged() {\n        let root = temp_root(\"once-err\");\n        let gen = Gen::new(vec![Err(\"gen exploded\".to_string())]);\n        let error = run_once(&root, \"rust\", None, &|scope| gen.call(scope))\n            .expect_err(\"gen failed\");\n        assert_eq!(error, \"gen exploded\");\n        assert_eq!(gen.scopes(), vec![None]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn collecting_keeps_only_unignored_prompt_paths_deduplicated_and_sorted() {\n        let root = PathBuf::from(\"/proj\");\n        let batch = vec![\n            PathBuf::from(\"/proj/src/b.napl\"),\n            PathBuf::from(\"/proj/src/a.napl\"),\n            PathBuf::from(\"/proj/src/a.napl\"),\n            PathBuf::from(\"/proj/src/notes.md\"),\n            PathBuf::from(\"/proj/.napl/src/rust/lib.rs\"),\n            PathBuf::from(\"/proj/node_modules/dep/x.napl\"),\n        ];\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, &root, &[], &mut changed);\n        assert_eq!(\n            changed.into_iter().collect::<Vec<_>>(),\n            vec![\n                PathBuf::from(\"/proj/src/a.napl\"),\n                PathBuf::from(\"/proj/src/b.napl\"),\n            ]\n        );\n    }\n\n    #[test]\n    fn collecting_honors_the_configured_aliases() {\n        let root = PathBuf::from(\"/proj\");\n        let batch = vec![PathBuf::from(\"/proj/src/a.prompt\")];\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, &root, &[], &mut changed);\n        assert!(changed.is_empty());\n\n        collect_prompt_paths(\n            &batch,\n            &root,\n            &[\".prompt\".to_string()],\n            &mut changed,\n        );\n        assert_eq!(changed.len(), 1);\n    }\n\n    #[test]\n    fn a_burst_runs_gen_once_per_declared_module_in_order() {\n        let root = temp_root(\"burst\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![\n            WatchPoll::Event(vec![beta.clone()]),\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Idle,\n        ]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            250,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(\n            gen.scopes(),\n            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n        );\n        // The first wait is the responsiveness tick, the debounce waits follow.\n        assert_eq!(poller.timeouts(), vec![200, 250, 250, 200]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_module_scope_drops_every_other_module() {\n        let root = temp_root(\"scope\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            Some(\"beta\"),\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(gen.scopes(), vec![Some(\"beta\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_unparsable_prompt_contributes_no_module_and_gen_is_skipped() {\n        let root = temp_root(\"unparsable\");\n        let path = root.join(\"broken.napl\");\n        fs::write(&path, \"no frontmatter here\").expect(\"broken prompt\");\n        let missing = root.join(\"gone.napl\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![path, missing]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_burst_with_no_prompt_paths_never_reaches_gen() {\n        let root = temp_root(\"nonprompt\");\n        let noise = root.join(\"README.md\");\n        fs::write(&noise, \"hi\").expect(\"noise\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![noise]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_failing_gen_pass_does_not_stop_the_remaining_modules() {\n        let root = temp_root(\"gen-error\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![Err(\"alpha failed\".to_string()), Ok(0)]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(\n            gen.scopes(),\n            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_closed_source_stops_the_loop_without_polling_again() {\n        let root = temp_root(\"closed\");\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Closed]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            50,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(poller.timeouts(), vec![200]);\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_dropped_stop_signal_ends_the_loop_before_the_first_poll() {\n        let root = temp_root(\"stopped\");\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![PathBuf::from(\"a.napl\")])]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            50,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| false,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert!(poller.timeouts().is_empty());\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn debouncing_stops_as_soon_as_the_stop_signal_drops() {\n        let root = temp_root(\"debounce-stop\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n\n        let ticks = std::cell::Cell::new(0usize);\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Event(vec![alpha]),\n        ]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| {\n                let seen = ticks.get();\n                ticks.set(seen + 1);\n                // True for the loop guard, then false once debouncing asks.\n                seen == 0\n            },\n        )\n        .expect(\"loop ended cleanly\");\n\n        // The tick poll plus exactly one debounce poll: the burst then settles.\n        assert_eq!(poller.timeouts(), vec![200, 10]);\n        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        3,
+        8
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        1,
+        8
+      ],
+      "note": "module doc: watch command, debounced bursts, --once seam"
+    },
+    {
+      "promptLines": [
+        35,
+        38
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        116,
+        116
+      ],
+      "note": "injected gen dispatch parameter"
+    },
+    {
+      "promptLines": [
+        35,
+        38
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        131,
+        131
+      ],
+      "note": "injected gen dispatch parameter on the loop"
+    },
+    {
+      "promptLines": [
+        39,
+        41
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        132,
+        132
+      ],
+      "note": "injected event source taking a millisecond timeout"
+    },
+    {
+      "promptLines": [
+        42,
+        43
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        133,
+        133
+      ],
+      "note": "injected stop signal"
+    },
+    {
+      "promptLines": [
+        47,
+        48
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        19,
+        20
+      ],
+      "note": "public WatchPoll enum"
+    },
+    {
+      "promptLines": [
+        50,
+        51
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        21,
+        22
+      ],
+      "note": "Event variant carrying the changed paths"
+    },
+    {
+      "promptLines": [
+        52,
+        52
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        23,
+        24
+      ],
+      "note": "Idle variant"
+    },
+    {
+      "promptLines": [
+        53,
+        53
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        25,
+        26
+      ],
+      "note": "Closed variant"
+    },
+    {
+      "promptLines": [
+        57,
+        59
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        112,
+        117
+      ],
+      "note": "run_once signature"
+    },
+    {
+      "promptLines": [
+        59,
+        61
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        34,
+        36
+      ],
+      "note": "the once announcement line"
+    },
+    {
+      "promptLines": [
+        59,
+        61
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        119,
+        119
+      ],
+      "note": "prints the once announcement"
+    },
+    {
+      "promptLines": [
+        63,
+        64
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        120,
+        120
+      ],
+      "note": "returns run_gen(module) unchanged"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        118,
+        118
+      ],
+      "note": "root deliberately unused"
+    },
+    {
+      "promptLines": [
+        69,
+        72
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        126,
+        134
+      ],
+      "note": "run_loop signature"
+    },
+    {
+      "promptLines": [
+        74,
+        74
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        135,
+        135
+      ],
+      "note": "resolves prompt aliases from the lock path"
+    },
+    {
+      "promptLines": [
+        76,
+        78
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        39,
+        44
+      ],
+      "note": "the loop announcement line"
+    },
+    {
+      "promptLines": [
+        76,
+        78
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        136,
+        136
+      ],
+      "note": "prints the loop announcement"
+    },
+    {
+      "promptLines": [
+        80,
+        81
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        138,
+        139
+      ],
+      "note": "loop while running(), poll with the 200ms tick"
+    },
+    {
+      "promptLines": [
+        80,
+        81
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        29,
+        31
+      ],
+      "note": "the fixed 200ms responsiveness poll constant"
+    },
+    {
+      "promptLines": [
+        83,
+        84
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        140,
+        140
+      ],
+      "note": "Idle continues to the next iteration"
+    },
+    {
+      "promptLines": [
+        85,
+        85
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        141,
+        141
+      ],
+      "note": "Closed breaks the loop"
+    },
+    {
+      "promptLines": [
+        86,
+        87
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        142,
+        145
+      ],
+      "note": "Event starts a burst with an empty BTreeSet of paths"
+    },
+    {
+      "promptLines": [
+        88,
+        88
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        146,
+        146
+      ],
+      "note": "collects the first batch's prompt paths"
+    },
+    {
+      "promptLines": [
+        88,
+        91
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        147,
+        152
+      ],
+      "note": "debounce: keep collecting while Event, stop on Idle/Closed or dropped stop signal"
+    },
+    {
+      "promptLines": [
+        90,
+        90
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        149,
+        151
+      ],
+      "note": "stops debouncing when running() became false"
+    },
+    {
+      "promptLines": [
+        91,
+        93
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        154,
+        157
+      ],
+      "note": "empty set continues, otherwise run gen for the changed paths"
+    },
+    {
+      "promptLines": [
+        95,
+        97
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        160,
+        160
+      ],
+      "note": "prints the stopped line"
+    },
+    {
+      "promptLines": [
+        99,
+        99
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        161,
+        161
+      ],
+      "note": "returns Ok(0)"
+    },
+    {
+      "promptLines": [
+        103,
+        104
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        56,
+        62
+      ],
+      "note": "collect helper taking batch, root, aliases, changed set"
+    },
+    {
+      "promptLines": [
+        104,
+        104
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        64,
+        67
+      ],
+      "note": "skips ignored paths"
+    },
+    {
+      "promptLines": [
+        105,
+        106
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        68,
+        71
+      ],
+      "note": "to_string_lossy name, is_prompt_file test, insert a clone"
+    },
+    {
+      "promptLines": [
+        106,
+        107
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        63,
+        63
+      ],
+      "note": "borrows each alias as &str for the slice"
+    },
+    {
+      "promptLines": [
+        111,
+        111
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        93,
+        98
+      ],
+      "note": "run-gen-for-changed helper signature"
+    },
+    {
+      "promptLines": [
+        113,
+        113
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        77,
+        79
+      ],
+      "note": "builds a BTreeSet<String> of modules over the changed set in order"
+    },
+    {
+      "promptLines": [
+        114,
+        117
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        46,
+        49
+      ],
+      "note": "change line with two spaces"
+    },
+    {
+      "promptLines": [
+        114,
+        117
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        80,
+        80
+      ],
+      "note": "prints the change line with rel_to(root, path)"
+    },
+    {
+      "promptLines": [
+        119,
+        123
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        81,
+        85
+      ],
+      "note": "read + parse frontmatter, insert module, ignore failures"
+    },
+    {
+      "promptLines": [
+        125,
+        126
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        100,
+        102
+      ],
+      "note": "retains only the scoped module"
+    },
+    {
+      "promptLines": [
+        128,
+        128
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        103,
+        103
+      ],
+      "note": "empty module set means the gen loop body never runs"
+    },
+    {
+      "promptLines": [
+        130,
+        130
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        103,
+        104
+      ],
+      "note": "calls run_gen(Some(module)) per module in order"
+    },
+    {
+      "promptLines": [
+        131,
+        132
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        51,
+        54
+      ],
+      "note": "the `napl: {error}` stderr line"
+    },
+    {
+      "promptLines": [
+        131,
+        133
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        104,
+        106
+      ],
+      "note": "prints errors to stderr and continues to the next module"
+    },
+    {
+      "promptLines": [
+        140,
+        142
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        17,
+        17
+      ],
+      "note": "imports is_ignored from watch_filter"
+    },
+    {
+      "promptLines": [
+        143,
+        145
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        13,
+        13
+      ],
+      "note": "imports is_prompt_file from extensions"
+    },
+    {
+      "promptLines": [
+        146,
+        149
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "imports rel_to and resolve_paths from paths_core"
+    },
+    {
+      "promptLines": [
+        150,
+        153
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        15,
+        15
+      ],
+      "note": "imports parse_frontmatter from schemas_frontmatter"
+    },
+    {
+      "promptLines": [
+        154,
+        155
+      ],
+      "file": "cmd_watch_io/src/lib.rs",
+      "lines": [
+        16,
+        16
+      ],
+      "note": "imports load_prompt_aliases from state_io"
+    }
+  ],
+  "attributionYaml": "module: cmd_watch_io\ntarget: rust\nentries:\n  - promptLines:\n      - 3\n      - 8\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 1\n      - 8\n    note: \"module doc: watch command, debounced bursts, --once seam\"\n  - promptLines:\n      - 35\n      - 38\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 116\n      - 116\n    note: injected gen dispatch parameter\n  - promptLines:\n      - 35\n      - 38\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 131\n      - 131\n    note: injected gen dispatch parameter on the loop\n  - promptLines:\n      - 39\n      - 41\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 132\n      - 132\n    note: injected event source taking a millisecond timeout\n  - promptLines:\n      - 42\n      - 43\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 133\n      - 133\n    note: injected stop signal\n  - promptLines:\n      - 47\n      - 48\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 19\n      - 20\n    note: public WatchPoll enum\n  - promptLines:\n      - 50\n      - 51\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 21\n      - 22\n    note: Event variant carrying the changed paths\n  - promptLines:\n      - 52\n      - 52\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 23\n      - 24\n    note: Idle variant\n  - promptLines:\n      - 53\n      - 53\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 25\n      - 26\n    note: Closed variant\n  - promptLines:\n      - 57\n      - 59\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 112\n      - 117\n    note: run_once signature\n  - promptLines:\n      - 59\n      - 61\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 34\n      - 36\n    note: the once announcement line\n  - promptLines:\n      - 59\n      - 61\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 119\n      - 119\n    note: prints the once announcement\n  - promptLines:\n      - 63\n      - 64\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 120\n      - 120\n    note: returns run_gen(module) unchanged\n  - promptLines:\n      - 64\n      - 65\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 118\n      - 118\n    note: root deliberately unused\n  - promptLines:\n      - 69\n      - 72\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 126\n      - 134\n    note: run_loop signature\n  - promptLines:\n      - 74\n      - 74\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 135\n      - 135\n    note: resolves prompt aliases from the lock path\n  - promptLines:\n      - 76\n      - 78\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 39\n      - 44\n    note: the loop announcement line\n  - promptLines:\n      - 76\n      - 78\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 136\n      - 136\n    note: prints the loop announcement\n  - promptLines:\n      - 80\n      - 81\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 138\n      - 139\n    note: loop while running(), poll with the 200ms tick\n  - promptLines:\n      - 80\n      - 81\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 29\n      - 31\n    note: the fixed 200ms responsiveness poll constant\n  - promptLines:\n      - 83\n      - 84\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 140\n      - 140\n    note: Idle continues to the next iteration\n  - promptLines:\n      - 85\n      - 85\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 141\n      - 141\n    note: Closed breaks the loop\n  - promptLines:\n      - 86\n      - 87\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 142\n      - 145\n    note: Event starts a burst with an empty BTreeSet of paths\n  - promptLines:\n      - 88\n      - 88\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 146\n      - 146\n    note: collects the first batch's prompt paths\n  - promptLines:\n      - 88\n      - 91\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 147\n      - 152\n    note: \"debounce: keep collecting while Event, stop on Idle/Closed or dropped stop signal\"\n  - promptLines:\n      - 90\n      - 90\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 149\n      - 151\n    note: stops debouncing when running() became false\n  - promptLines:\n      - 91\n      - 93\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 154\n      - 157\n    note: empty set continues, otherwise run gen for the changed paths\n  - promptLines:\n      - 95\n      - 97\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 160\n      - 160\n    note: prints the stopped line\n  - promptLines:\n      - 99\n      - 99\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 161\n      - 161\n    note: returns Ok(0)\n  - promptLines:\n      - 103\n      - 104\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 56\n      - 62\n    note: collect helper taking batch, root, aliases, changed set\n  - promptLines:\n      - 104\n      - 104\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 64\n      - 67\n    note: skips ignored paths\n  - promptLines:\n      - 105\n      - 106\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 68\n      - 71\n    note: to_string_lossy name, is_prompt_file test, insert a clone\n  - promptLines:\n      - 106\n      - 107\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 63\n      - 63\n    note: borrows each alias as &str for the slice\n  - promptLines:\n      - 111\n      - 111\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 93\n      - 98\n    note: run-gen-for-changed helper signature\n  - promptLines:\n      - 113\n      - 113\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 77\n      - 79\n    note: builds a BTreeSet<String> of modules over the changed set in order\n  - promptLines:\n      - 114\n      - 117\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 46\n      - 49\n    note: change line with two spaces\n  - promptLines:\n      - 114\n      - 117\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 80\n      - 80\n    note: prints the change line with rel_to(root, path)\n  - promptLines:\n      - 119\n      - 123\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 81\n      - 85\n    note: read + parse frontmatter, insert module, ignore failures\n  - promptLines:\n      - 125\n      - 126\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 100\n      - 102\n    note: retains only the scoped module\n  - promptLines:\n      - 128\n      - 128\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 103\n      - 103\n    note: empty module set means the gen loop body never runs\n  - promptLines:\n      - 130\n      - 130\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 103\n      - 104\n    note: calls run_gen(Some(module)) per module in order\n  - promptLines:\n      - 131\n      - 132\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 51\n      - 54\n    note: \"the `napl: {error}` stderr line\"\n  - promptLines:\n      - 131\n      - 133\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 104\n      - 106\n    note: prints errors to stderr and continues to the next module\n  - promptLines:\n      - 140\n      - 142\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 17\n      - 17\n    note: imports is_ignored from watch_filter\n  - promptLines:\n      - 143\n      - 145\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 13\n      - 13\n    note: imports is_prompt_file from extensions\n  - promptLines:\n      - 146\n      - 149\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: imports rel_to and resolve_paths from paths_core\n  - promptLines:\n      - 150\n      - 153\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: imports parse_frontmatter from schemas_frontmatter\n  - promptLines:\n      - 154\n      - 155\n    file: cmd_watch_io/src/lib.rs\n    lines:\n      - 16\n      - 16\n    note: imports load_prompt_aliases from state_io\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        156
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes: agent reports existing cmd_watch_io already matches every clause of prompt.",
+      "reasoning": "Changes were \"NO CHANGES\". Agent claims the crate already implements WatchPoll, run_once, run_loop, the 200ms poll tick, the `change  {rel}` and `napl: {error}` lines, and `watch stopped.`, and that `cargo test -p cmd_watch_io` passes 15 tests. So the prompt was treated as a description of already-conformant code rather than new work. Note: the agent verified only its own crate's tests, not `cargo test` from the workspace root as line 25 requires."
+    },
+    {
+      "promptLines": [
+        86,
+        93
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Debounce loop's `running()` check is redundant/unreachable as written.",
+      "reasoning": "Step 3 says: while poll_event(debounce_ms) returns `Event(next)`, collect paths, \"and if `running()` has become false, stop debouncing; on any other outcome, stop debouncing.\" Since every non-Event outcome already stops debouncing, the running() check only matters inside the Event branch, and its ordering relative to collecting that batch is unstated. Assumed: collect the batch first, then check running() and break. Also unclear whether a burst that settles because running() went false should still run gen — assumed yes (fall through to the empty-set check).",
+      "suggestion": "…while it returns `Event(next)`, collect that batch's prompt paths, then break out of the debounce loop if `running()` is now false; on `Idle` or `Closed`, break. Either way the burst still runs gen if the changed set is non-empty."
+    },
+    {
+      "promptLines": [
+        125,
+        126
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"retain only the module equal to `scope`\" presumes at most one match; wording is singular over a set.",
+      "reasoning": "The module set is a BTreeSet<String>, so the operation is a filter that keeps all entries equal to `scope` — at most one, since the set is deduplicated. The singular phrasing (\"the module\") reads as if a specific element is known. Assumed a plain `retain(|m| m == scope)`.",
+      "suggestion": "When the module scope is `Some(scope)`, retain only set entries equal to `scope`, dropping all others."
+    },
+    {
+      "promptLines": [
+        63,
+        65
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`root` declared unused in `run_once` — an unused required parameter.",
+      "reasoning": "The signature takes `root: &std::path::Path` but line 64-65 states it is unused. That will warn in Rust unless prefixed with `_` or otherwise consumed, and the prompt does not say which. Assumed the parameter is kept for signature symmetry with `run_loop` and silenced (underscore-prefixed or `let _ = root`). Worth confirming the parameter is intentional rather than vestigial.",
+      "suggestion": "`root` is accepted for signature symmetry with `run_loop` and is intentionally unused; bind it as `_root` to suppress the unused-parameter warning."
+    },
+    {
+      "promptLines": [
+        104,
+        107
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`is_prompt_file` is fed the whole path's `to_string_lossy`, but called \"its name\".",
+      "reasoning": "Line 105 says take the path's `to_string_lossy` name — `to_string_lossy` on a `Path` yields the full path string, not the file name. The word \"name\" suggests `file_name()`. Assumed the literal instruction (full path via `to_string_lossy`), matching the `is_prompt_file(path: &str, …)` signature on line 143 which names the parameter `path`.",
+      "suggestion": "…otherwise take the full path string via `path.to_string_lossy()` and, when `is_prompt_file(&s, Some(&aliases))` is true, insert a clone of the path."
+    },
+    {
+      "promptLines": [
+        9,
+        12
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Byte-for-byte parity with `cmd_watch.rs` is asserted but unverifiable from the prompt alone.",
+      "reasoning": "The prompt requires every printed line to match the hand-written `cmd_watch.rs` byte for byte, yet line 138 forbids depending on any hand-written crate, so the reference file is outside this module's reach. The literal output strings on lines 61, 78, 97, 117 and 132 are the only contract available. If those strings ever drift from `cmd_watch.rs`, this module has no way to notice — only the conformance scenario catches it."
+    },
+    {
+      "promptLines": [
+        61,
+        61
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Line 61 uses an em dash (—) inside a printed terminal line; likewise lines 78.",
+      "reasoning": "Printed output contains non-ASCII em dash characters. This is byte-significant for the pinned conformance output. Assumed the em dash is literal and intended (U+2014), not a stand-in for a hyphen. Flagging because prose-authored prompts frequently pick up em dashes from autocorrect, and a hyphen/em-dash mismatch would silently break byte-for-byte parity."
+    },
+    {
+      "promptLines": [
+        74,
+        74
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Alias load happens before the banner print, and its failure mode is unspecified.",
+      "reasoning": "Ordering is explicit (step 1 before step 2), but `load_prompt_aliases` is documented as never failing (line 155), so no error path exists. Assumed no error handling. Also unstated: aliases are loaded once up front and never refreshed, so editing the lock file mid-watch does not change filtering."
+    },
+    {
+      "promptLines": [
+        130,
+        133
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "`run_loop` always returns `Ok(0)`; gen errors are printed, never propagated.",
+      "reasoning": "Step 4 says print `napl: {error}` to stderr and continue, and step 4 of the outer flow (line 99) says return `Ok(0)`. So a watch session where every gen pass fails still exits 0. Assumed intentional (a watch loop shouldn't die on a compile error), but it contradicts the framing on lines 16-17 that \"the only error this module surfaces is whatever the injected gen dispatch returns\" — in `run_loop` it surfaces none.",
+      "suggestion": "Note explicitly: `run_loop` never returns `Err`; gen failures are reported on stderr and the loop continues. Only `run_once` propagates the gen error."
+    }
+  ],
+  "maplContent": "module: cmd_watch_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 156\n    kind: no-op\n    message: \"No changes: agent reports existing cmd_watch_io already matches every clause of prompt.\"\n    reasoning: \"Changes were \\\"NO CHANGES\\\". Agent claims the crate already implements WatchPoll, run_once, run_loop, the 200ms poll tick, the `change  {rel}` and `napl: {error}` lines, and `watch stopped.`, and that `cargo test -p cmd_watch_io` passes 15 tests. So the prompt was treated as a description of already-conformant code rather than new work. Note: the agent verified only its own crate's tests, not `cargo test` from the workspace root as line 25 requires.\"\n  - promptLines:\n      - 86\n      - 93\n    kind: ambiguity\n    message: Debounce loop's `running()` check is redundant/unreachable as written.\n    reasoning: 'Step 3 says: while poll_event(debounce_ms) returns `Event(next)`, collect paths, \"and if `running()` has become false, stop debouncing; on any other outcome, stop debouncing.\" Since every non-Event outcome already stops debouncing, the running() check only matters inside the Event branch, and its ordering relative to collecting that batch is unstated. Assumed: collect the batch first, then check running() and break. Also unclear whether a burst that settles because running() went false should still run gen — assumed yes (fall through to the empty-set check).'\n    suggestion: …while it returns `Event(next)`, collect that batch's prompt paths, then break out of the debounce loop if `running()` is now false; on `Idle` or `Closed`, break. Either way the burst still runs gen if the changed set is non-empty.\n  - promptLines:\n      - 125\n      - 126\n    kind: ambiguity\n    message: '\"retain only the module equal to `scope`\" presumes at most one match; wording is singular over a set.'\n    reasoning: The module set is a BTreeSet<String>, so the operation is a filter that keeps all entries equal to `scope` — at most one, since the set is deduplicated. The singular phrasing (\"the module\") reads as if a specific element is known. Assumed a plain `retain(|m| m == scope)`.\n    suggestion: When the module scope is `Some(scope)`, retain only set entries equal to `scope`, dropping all others.\n  - promptLines:\n      - 63\n      - 65\n    kind: ambiguity\n    message: \"`root` declared unused in `run_once` — an unused required parameter.\"\n    reasoning: \"The signature takes `root: &std::path::Path` but line 64-65 states it is unused. That will warn in Rust unless prefixed with `_` or otherwise consumed, and the prompt does not say which. Assumed the parameter is kept for signature symmetry with `run_loop` and silenced (underscore-prefixed or `let _ = root`). Worth confirming the parameter is intentional rather than vestigial.\"\n    suggestion: \"`root` is accepted for signature symmetry with `run_loop` and is intentionally unused; bind it as `_root` to suppress the unused-parameter warning.\"\n  - promptLines:\n      - 104\n      - 107\n    kind: ambiguity\n    message: \"`is_prompt_file` is fed the whole path's `to_string_lossy`, but called \\\"its name\\\".\"\n    reasoning: \"Line 105 says take the path's `to_string_lossy` name — `to_string_lossy` on a `Path` yields the full path string, not the file name. The word \\\"name\\\" suggests `file_name()`. Assumed the literal instruction (full path via `to_string_lossy`), matching the `is_prompt_file(path: &str, …)` signature on line 143 which names the parameter `path`.\"\n    suggestion: …otherwise take the full path string via `path.to_string_lossy()` and, when `is_prompt_file(&s, Some(&aliases))` is true, insert a clone of the path.\n  - promptLines:\n      - 9\n      - 12\n    kind: note\n    message: Byte-for-byte parity with `cmd_watch.rs` is asserted but unverifiable from the prompt alone.\n    reasoning: The prompt requires every printed line to match the hand-written `cmd_watch.rs` byte for byte, yet line 138 forbids depending on any hand-written crate, so the reference file is outside this module's reach. The literal output strings on lines 61, 78, 97, 117 and 132 are the only contract available. If those strings ever drift from `cmd_watch.rs`, this module has no way to notice — only the conformance scenario catches it.\n  - promptLines:\n      - 61\n      - 61\n    kind: note\n    message: Line 61 uses an em dash (—) inside a printed terminal line; likewise lines 78.\n    reasoning: Printed output contains non-ASCII em dash characters. This is byte-significant for the pinned conformance output. Assumed the em dash is literal and intended (U+2014), not a stand-in for a hyphen. Flagging because prose-authored prompts frequently pick up em dashes from autocorrect, and a hyphen/em-dash mismatch would silently break byte-for-byte parity.\n  - promptLines:\n      - 74\n      - 74\n    kind: ambiguity\n    message: Alias load happens before the banner print, and its failure mode is unspecified.\n    reasoning: \"Ordering is explicit (step 1 before step 2), but `load_prompt_aliases` is documented as never failing (line 155), so no error path exists. Assumed no error handling. Also unstated: aliases are loaded once up front and never refreshed, so editing the lock file mid-watch does not change filtering.\"\n  - promptLines:\n      - 130\n      - 133\n    kind: assumption\n    message: \"`run_loop` always returns `Ok(0)`; gen errors are printed, never propagated.\"\n    reasoning: \"Step 4 says print `napl: {error}` to stderr and continue, and step 4 of the outer flow (line 99) says return `Ok(0)`. So a watch session where every gen pass fails still exits 0. Assumed intentional (a watch loop shouldn't die on a compile error), but it contradicts the framing on lines 16-17 that \\\"the only error this module surfaces is whatever the injected gen dispatch returns\\\" — in `run_loop` it surfaces none.\"\n    suggestion: \"Note explicitly: `run_loop` never returns `Err`; gen failures are reported on stderr and the loop continues. Only `run_once` propagates the gen error.\"\n",
+  "maplFile": "cmd_watch_io.mapl",
+  "journal": [
+    {
+      "gen": 129,
+      "timestamp": "2026-07-24T23:14:20.680Z",
+      "mode": "full",
+      "promptHash": "d389f9b464028c0071c9da9b7b556728473cd119398b90a8ed0f5df2581d05c5",
+      "files": [
+        {
+          "path": "cmd_watch_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/cmd_watch_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,11 @@\n+[package]\n+name = \"cmd_watch_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+extensions = { path = \"../extensions\" }\n+paths_core = { path = \"../paths_core\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+state_io = { path = \"../state_io\" }\n+watch_filter = { path = \"../watch_filter\" }"
+        },
+        {
+          "path": "cmd_watch_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/cmd_watch_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,546 @@\n+//! The `napl watch <target>` command: toolchain-owned auto-compile.\n+//!\n+//! Filesystem events on the prompt files are debounced into bursts; when a burst\n+//! settles, the same gen code path runs, scoped to the changed modules. The\n+//! `--once` mode is the deterministic seam: a single gen pass over whatever is\n+//! currently pending, so a scenario can pin the output without racing real\n+//! filesystem events. Every path prints or spawns work, so this is an I/O shell,\n+//! not a pure module.\n+\n+use std::collections::BTreeSet;\n+use std::path::{Path, PathBuf};\n+\n+use extensions::is_prompt_file;\n+use paths_core::{rel_to, resolve_paths};\n+use schemas_frontmatter::parse_frontmatter;\n+use state_io::load_prompt_aliases;\n+use watch_filter::is_ignored;\n+\n+/// The three outcomes of waiting for the next batch of filesystem events.\n+pub enum WatchPoll {\n+    /// A batch of changed paths arrived, possibly including non-prompt files.\n+    Event(Vec<PathBuf>),\n+    /// The wait timed out with no event; keep waiting.\n+    Idle,\n+    /// The event source is gone; stop watching.\n+    Closed,\n+}\n+\n+/// The responsiveness poll: how long a single wait blocks before the loop gets a\n+/// chance to notice the stop signal.\n+const TICK_MS: u64 = 200;\n+\n+/// The single line printed by [`run_once`].\n+fn once_announcement(target: &str) -> String {\n+    format!(\"watch   {} (once) — running gen for pending changes\", target)\n+}\n+\n+/// The single line printed when the watch loop starts.\n+fn loop_announcement(target: &str, debounce_ms: u64) -> String {\n+    format!(\n+        \"watch   {} — watching prompt files (debounce {}ms). Press Ctrl-C to stop.\",\n+        target, debounce_ms\n+    )\n+}\n+\n+/// The line printed for each changed prompt path (two spaces after `change`).\n+fn change_line(rel: &str) -> String {\n+    format!(\"change  {}\", rel)\n+}\n+\n+/// The line printed to standard error when a gen pass fails.\n+fn error_line(error: &str) -> String {\n+    format!(\"napl: {}\", error)\n+}\n+\n+/// Insert every prompt path of `batch` into `changed`, skipping ignored paths.\n+fn collect_prompt_paths(\n+    batch: &[PathBuf],\n+    root: &Path,\n+    aliases: &[String],\n+    changed: &mut BTreeSet<PathBuf>,\n+) {\n+    let borrowed: Vec<&str> = aliases.iter().map(|alias| alias.as_str()).collect();\n+    for path in batch {\n+        if is_ignored(path, root) {\n+            continue;\n+        }\n+        let name = path.to_string_lossy();\n+        if is_prompt_file(&name, Some(&borrowed)) {\n+            changed.insert(path.clone());\n+        }\n+    }\n+}\n+\n+/// The modules declared by `changed`, reported as they are collected. A path\n+/// that cannot be read or parsed is still printed but contributes no module.\n+fn changed_modules(root: &Path, changed: &BTreeSet<PathBuf>) -> BTreeSet<String> {\n+    let mut modules = BTreeSet::new();\n+    for path in changed {\n+        println!(\"{}\", change_line(&rel_to(root, path)));\n+        if let Ok(raw) = std::fs::read_to_string(path) {\n+            if let Ok(parsed) = parse_frontmatter(&raw) {\n+                modules.insert(parsed.frontmatter.module);\n+            }\n+        }\n+    }\n+    modules\n+}\n+\n+/// Report the changed paths, then run one gen pass per declared module, honoring\n+/// the `module` scope. Gen failures are printed and do not stop the remaining\n+/// modules.\n+fn run_gen_for_changed(\n+    root: &Path,\n+    changed: &BTreeSet<PathBuf>,\n+    module: Option<&str>,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+) {\n+    let mut modules = changed_modules(root, changed);\n+    if let Some(scope) = module {\n+        modules.retain(|name| name == scope);\n+    }\n+    for name in &modules {\n+        if let Err(error) = run_gen(Some(name)) {\n+            eprintln!(\"{}\", error_line(&error));\n+        }\n+    }\n+}\n+\n+/// The deterministic single-pass mode: announce, then hand off to the injected\n+/// gen dispatch, passing its result through unchanged.\n+pub fn run_once(\n+    root: &Path,\n+    target: &str,\n+    module: Option<&str>,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+) -> Result<i32, String> {\n+    let _ = root;\n+    println!(\"{}\", once_announcement(target));\n+    run_gen(module)\n+}\n+\n+/// The real watch loop: debounce event bursts into a sorted set of changed\n+/// prompt paths and run gen for the modules they declare, until the stop signal\n+/// drops or the event source closes.\n+pub fn run_loop(\n+    root: &Path,\n+    target: &str,\n+    module: Option<&str>,\n+    debounce_ms: u64,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+    poll_event: &dyn Fn(u64) -> WatchPoll,\n+    running: &dyn Fn() -> bool,\n+) -> Result<i32, String> {\n+    let aliases = load_prompt_aliases(&resolve_paths(root).lock_path);\n+    println!(\"{}\", loop_announcement(target, debounce_ms));\n+\n+    while running() {\n+        let batch = match poll_event(TICK_MS) {\n+            WatchPoll::Idle => continue,\n+            WatchPoll::Closed => break,\n+            WatchPoll::Event(paths) => paths,\n+        };\n+\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, root, &aliases, &mut changed);\n+        while let WatchPoll::Event(next) = poll_event(debounce_ms) {\n+            collect_prompt_paths(&next, root, &aliases, &mut changed);\n+            if !running() {\n+                break;\n+            }\n+        }\n+\n+        if changed.is_empty() {\n+            continue;\n+        }\n+        run_gen_for_changed(root, &changed, module, run_gen);\n+    }\n+\n+    println!(\"watch stopped.\");\n+    Ok(0)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::cell::RefCell;\n+    use std::fs;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-watch-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    fn write_prompt(root: &Path, name: &str, module: &str) -> PathBuf {\n+        let path = root.join(name);\n+        if let Some(parent) = path.parent() {\n+            fs::create_dir_all(parent).expect(\"prompt dir\");\n+        }\n+        fs::write(&path, format!(\"---\\nmodule: {}\\n---\\nbody\\n\", module)).expect(\"prompt\");\n+        path\n+    }\n+\n+    /// A gen dispatch that records its scopes and replays a script of results.\n+    struct Gen {\n+        scopes: RefCell<Vec<Option<String>>>,\n+        results: RefCell<Vec<Result<i32, String>>>,\n+    }\n+\n+    impl Gen {\n+        fn new(results: Vec<Result<i32, String>>) -> Gen {\n+            Gen {\n+                scopes: RefCell::new(Vec::new()),\n+                results: RefCell::new(results),\n+            }\n+        }\n+\n+        fn call(&self, scope: Option<&str>) -> Result<i32, String> {\n+            self.scopes\n+                .borrow_mut()\n+                .push(scope.map(|name| name.to_string()));\n+            let mut results = self.results.borrow_mut();\n+            if results.is_empty() {\n+                Ok(0)\n+            } else {\n+                results.remove(0)\n+            }\n+        }\n+\n+        fn scopes(&self) -> Vec<Option<String>> {\n+            self.scopes.borrow().clone()\n+        }\n+    }\n+\n+    /// A poll source that replays a script of outcomes, recording its timeouts,\n+    /// and reports `Closed` once the script runs out.\n+    struct Poller {\n+        script: RefCell<Vec<WatchPoll>>,\n+        timeouts: RefCell<Vec<u64>>,\n+    }\n+\n+    impl Poller {\n+        fn new(script: Vec<WatchPoll>) -> Poller {\n+            Poller {\n+                script: RefCell::new(script),\n+                timeouts: RefCell::new(Vec::new()),\n+            }\n+        }\n+\n+        fn poll(&self, timeout: u64) -> WatchPoll {\n+            self.timeouts.borrow_mut().push(timeout);\n+            let mut script = self.script.borrow_mut();\n+            if script.is_empty() {\n+                WatchPoll::Closed\n+            } else {\n+                script.remove(0)\n+            }\n+        }\n+\n+        fn timeouts(&self) -> Vec<u64> {\n+            self.timeouts.borrow().clone()\n+        }\n+    }\n+\n+    #[test]\n+    fn the_once_announcement_names_the_target() {\n+        assert_eq!(\n+            once_announcement(\"rust\"),\n+            \"watch   rust (once) — running gen for pending changes\"\n+        );\n+    }\n+\n+    #[test]\n+    fn the_loop_announcement_names_the_target_and_the_debounce() {\n+        assert_eq!(\n+            loop_announcement(\"react\", 300),\n+            \"watch   react — watching prompt files (debounce 300ms). Press Ctrl-C to stop.\"\n+        );\n+    }\n+\n+    #[test]\n+    fn the_change_line_has_two_spaces_and_the_error_line_is_prefixed() {\n+        assert_eq!(change_line(\"src/a.napl\"), \"change  src/a.napl\");\n+        assert_eq!(error_line(\"boom\"), \"napl: boom\");\n+    }\n+\n+    #[test]\n+    fn run_once_passes_the_scope_and_the_exit_code_through() {\n+        let root = temp_root(\"once-ok\");\n+        let gen = Gen::new(vec![Ok(7)]);\n+        let code = run_once(&root, \"rust\", Some(\"alpha\"), &|scope| gen.call(scope))\n+            .expect(\"gen succeeded\");\n+        assert_eq!(code, 7);\n+        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn run_once_passes_the_error_string_through_unchanged() {\n+        let root = temp_root(\"once-err\");\n+        let gen = Gen::new(vec![Err(\"gen exploded\".to_string())]);\n+        let error = run_once(&root, \"rust\", None, &|scope| gen.call(scope))\n+            .expect_err(\"gen failed\");\n+        assert_eq!(error, \"gen exploded\");\n+        assert_eq!(gen.scopes(), vec![None]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn collecting_keeps_only_unignored_prompt_paths_deduplicated_and_sorted() {\n+        let root = PathBuf::from(\"/proj\");\n+        let batch = vec![\n+            PathBuf::from(\"/proj/src/b.napl\"),\n+            PathBuf::from(\"/proj/src/a.napl\"),\n+            PathBuf::from(\"/proj/src/a.napl\"),\n+            PathBuf::from(\"/proj/src/notes.md\"),\n+            PathBuf::from(\"/proj/.napl/src/rust/lib.rs\"),\n+            PathBuf::from(\"/proj/node_modules/dep/x.napl\"),\n+        ];\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, &root, &[], &mut changed);\n+        assert_eq!(\n+            changed.into_iter().collect::<Vec<_>>(),\n+            vec![\n+                PathBuf::from(\"/proj/src/a.napl\"),\n+                PathBuf::from(\"/proj/src/b.napl\"),\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn collecting_honors_the_configured_aliases() {\n+        let root = PathBuf::from(\"/proj\");\n+        let batch = vec![PathBuf::from(\"/proj/src/a.prompt\")];\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, &root, &[], &mut changed);\n+        assert!(changed.is_empty());\n+\n+        collect_prompt_paths(\n+            &batch,\n+            &root,\n+            &[\".prompt\".to_string()],\n+            &mut changed,\n+        );\n+        assert_eq!(changed.len(), 1);\n+    }\n+\n+    #[test]\n+    fn a_burst_runs_gen_once_per_declared_module_in_order() {\n+        let root = temp_root(\"burst\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![\n+            WatchPoll::Event(vec![beta.clone()]),\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Idle,\n+        ]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            250,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(\n+            gen.scopes(),\n+            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n+        );\n+        // The first wait is the responsiveness tick, the debounce waits follow.\n+        assert_eq!(poller.timeouts(), vec![200, 250, 250, 200]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_module_scope_drops_every_other_module() {\n+        let root = temp_root(\"scope\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            Some(\"beta\"),\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(gen.scopes(), vec![Some(\"beta\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_unparsable_prompt_contributes_no_module_and_gen_is_skipped() {\n+        let root = temp_root(\"unparsable\");\n+        let path = root.join(\"broken.napl\");\n+        fs::write(&path, \"no frontmatter here\").expect(\"broken prompt\");\n+        let missing = root.join(\"gone.napl\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![path, missing]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_burst_with_no_prompt_paths_never_reaches_gen() {\n+        let root = temp_root(\"nonprompt\");\n+        let noise = root.join(\"README.md\");\n+        fs::write(&noise, \"hi\").expect(\"noise\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![noise]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_failing_gen_pass_does_not_stop_the_remaining_modules() {\n+        let root = temp_root(\"gen-error\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![Err(\"alpha failed\".to_string()), Ok(0)]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(\n+            gen.scopes(),\n+            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_closed_source_stops_the_loop_without_polling_again() {\n+        let root = temp_root(\"closed\");\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Closed]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            50,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(poller.timeouts(), vec![200]);\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_dropped_stop_signal_ends_the_loop_before_the_first_poll() {\n+        let root = temp_root(\"stopped\");\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![PathBuf::from(\"a.napl\")])]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            50,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| false,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert!(poller.timeouts().is_empty());\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn debouncing_stops_as_soon_as_the_stop_signal_drops() {\n+        let root = temp_root(\"debounce-stop\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+\n+        let ticks = std::cell::Cell::new(0usize);\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Event(vec![alpha]),\n+        ]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| {\n+                let seen = ticks.get();\n+                ticks.set(seen + 1);\n+                // True for the loop guard, then false once debouncing asks.\n+                seen == 0\n+            },\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        // The tick poll plus exactly one debounce poll: the burst then settles.\n+        assert_eq!(poller.timeouts(), vec![200, 10]);\n+        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 198,
+      "timestamp": "2026-07-25T07:32:06.012Z",
+      "mode": "incremental",
+      "promptHash": "d389f9b464028c0071c9da9b7b556728473cd119398b90a8ed0f5df2581d05c5",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "cmd_watch_io/Cargo.toml",
+      "hash": "4def3b2909cbc42de2fae8ac887a7959e4c9207f364893fd91b41eee438fd9b5"
+    },
+    {
+      "path": "cmd_watch_io/src/lib.rs",
+      "hash": "9af2b710b2084cf9f33a4913d59e6cb574e4f201e61fbfe1352ce696429de567"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → cmd_watch_io",
+    "files": {
+      "cmd_watch_io.napl": "---\nmodule: cmd_watch_io\ndeps: [watch_filter, extensions, paths_core, schemas_frontmatter, state_io]\ntargets: [rust]\ntests: []\n---\n# The `napl watch <target>` command\n\nThis module is the command shell for `napl watch`: toolchain-owned auto-compile.\nFilesystem events on the prompt files are debounced into bursts; when a burst\nsettles, the same gen code path runs, scoped to the changed modules. A `--once`\nmode is the deterministic seam: it runs a single gen pass over whatever is currently\npending and exits, so a scenario can pin the full output without racing real\nfilesystem events. Every path prints to the terminal or spawns work, so this is an\n**I/O shell**, not a pure module: it declares no given/expect corpus. Its `--once`\noutput is pinned by the conformance suite (the watch-once scenario) and every printed\nline must match the hand-written `cmd_watch.rs` byte for byte: the same lines in the\nsame order, with the same spacing and the same exit code.\n\nThe error-carrying entry points return `Result<i32, String>` where the `String` is\nthe bare error message. The CLI shell that wraps this module maps that string into\nits own error type unchanged. The only error this module surfaces is whatever the\ninjected gen dispatch returns.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_watch_io/`: `cmd_watch_io/Cargo.toml` (package name\n`cmd_watch_io`) and `cmd_watch_io/src/lib.rs`. Touch nothing outside `cmd_watch_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## The injected seams\n\nThree behaviors this command needs cannot be reached from this crate, so they are\npassed in as function references, exactly the seam the other command shells use. This\nmodule never links a filesystem-watcher library, never installs a signal handler, and\nnever calls the hand-written gen command directly.\n\n- The gen dispatch is injected as `run_gen: &dyn Fn(Option<&str>) -> Result<i32,\n  String>`. It runs one incremental gen pass for the given module scope (`None` means\n  every pending module) through the exact gen code path, returning the gen exit code\n  on success or the bare error string on failure.\n- The raw filesystem-event source is injected as `poll_event: &dyn Fn(u64) ->\n  WatchPoll`. Called with a timeout in milliseconds, it waits up to that long for the\n  next batch of changed paths and reports one of three outcomes (below).\n- The stop signal is injected as `running: &dyn Fn() -> bool`. It reports whether the\n  watch should keep running; it becomes false when the user interrupts.\n\n## The `WatchPoll` outcome\n\nDefine a public enum `WatchPoll` with exactly these variants, the three outcomes of\nwaiting for the next event batch:\n\n- `Event(Vec<PathBuf>)`: a batch of changed paths arrived (its `PathBuf` list is the\n  event's affected paths, possibly including non-prompt files).\n- `Idle`: the wait timed out with no event; keep waiting.\n- `Closed`: the event source is gone; stop watching.\n\n## `run_once(root, target, module, run_gen) -> Result<i32, String>`\n\n`run_once(root: &std::path::Path, target: &str, module: Option<&str>, run_gen: &dyn\nFn(Option<&str>) -> Result<i32, String>) -> Result<i32, String>`. The deterministic\nsingle-pass mode. Print exactly one line to standard output:\n\n        watch   {target} (once) — running gen for pending changes\n\nthen return the result of `run_gen(module)` unchanged (both its `Ok` exit code and\nits `Err` string pass straight through). `root` is unused here beyond being the\nproject root the injected dispatch already closes over.\n\n## `run_loop(root, target, module, debounce_ms, run_gen, poll_event, running) -> Result<i32, String>`\n\n`run_loop(root: &std::path::Path, target: &str, module: Option<&str>, debounce_ms:\nu64, run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>, poll_event: &dyn Fn(u64)\n-> WatchPoll, running: &dyn Fn() -> bool) -> Result<i32, String>`. The real watch\nloop. Proceed in exactly this order.\n\n1. Resolve the prompt aliases with `load_prompt_aliases(resolve_paths(root).lock_path)`.\n\n2. Print exactly one line to standard output:\n\n        watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop.\n\n3. Loop while `running()` is true. On each iteration, wait for an event with a fixed\n   200-millisecond responsiveness poll, `poll_event(200)`, and branch on the outcome:\n\n   - `Idle`: continue to the next iteration (this is the tick that lets a stop signal\n     be noticed promptly).\n   - `Closed`: break out of the loop.\n   - `Event(paths)`: begin a new burst. Create an empty ordered set of changed paths\n     (a `BTreeSet<PathBuf>`, so paths are deduplicated and processed in sorted order).\n     Collect the batch's prompt paths into it (below). Then debounce: repeatedly wait\n     with `poll_event(debounce_ms)`; while it returns `Event(next)`, collect that\n     batch's prompt paths too, and if `running()` has become false, stop debouncing;\n     on any other outcome (`Idle` or `Closed`), stop debouncing. After the burst\n     settles, if the changed set is empty, continue to the next iteration; otherwise\n     run gen for the changed paths (below).\n\n4. After the loop ends, print exactly one line to standard output:\n\n        watch stopped.\n\n   and return `Ok(0)`.\n\n### Collecting a batch's prompt paths\n\nGiven a batch of paths, the project root, the aliases, and the changed set to fill:\nfor each path in the batch, skip it when `is_ignored(path, root)` is true; otherwise\ntake its `to_string_lossy` name and, when `is_prompt_file(name, Some(aliases))` is\ntrue, insert a clone of the path into the changed set. Pass the aliases to\n`is_prompt_file` as a slice of string slices (borrow each alias as `&str`).\n\n### Running gen for the changed paths\n\nGiven the changed set, the target, the module scope, and the injected `run_gen`:\n\n1. Build an ordered set of module names (a `BTreeSet<String>`). For each path in the\n   changed set, in order, print exactly this line to standard output (two spaces\n   after `change`), where `{rel}` is `rel_to(root, path)`:\n\n        change  {rel}\n\n   Then read the file and, when it parses, record its declared module:\n   attempt `std::fs::read_to_string(path)`, and on success attempt\n   `parse_frontmatter(&raw)`; when both succeed, insert the parsed frontmatter's\n   `module` into the module set. A read or parse failure is ignored (the path is still\n   reported as changed, but contributes no module).\n\n2. When the module scope is `Some(scope)`, retain only the module equal to `scope`,\n   dropping the rest.\n\n3. If the module set is now empty, return without running gen.\n\n4. For each module in the set, in order, call `run_gen(Some(module))`. On an `Err`,\n   print exactly one line to standard error, `napl: {error}`, where `{error}` is the\n   returned string; on `Ok`, ignore the exit code. Continue to the next module either\n   way.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`watch_filter`** (`../watch_filter`): `is_ignored(path: &Path, root: &Path) ->\n  bool` reports whether a path lies under a toolchain or version-control directory\n  that must never trigger a rebuild.\n- **`extensions`** (`../extensions`): `is_prompt_file(path: &str, aliases:\n  Option<&[&str]>) -> bool` reports whether a path names a NAPL prompt file, honoring\n  the configured aliases.\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `lock_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`schemas_frontmatter`** (`../schemas_frontmatter`): `parse_frontmatter(raw: &str)\n  -> Result<ParsedPrompt, FrontmatterError>` parses a prompt. `ParsedPrompt` has a\n  public field `frontmatter: Frontmatter`, and `Frontmatter` has a public field\n  `module: String`.\n- **`state_io`** (`../state_io`): `load_prompt_aliases(lock_path: &Path) ->\n  Vec<String>` resolves the prompt-file aliases, never failing.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → cmd_watch_io"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_watch_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,11 @@\n+[package]\n+name = \"cmd_watch_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+extensions = { path = \"../extensions\" }\n+paths_core = { path = \"../paths_core\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+state_io = { path = \"../state_io\" }\n+watch_filter = { path = \"../watch_filter\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_watch_io/Cargo.toml",
+        "content": "[package]\nname = \"cmd_watch_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nextensions = { path = \"../extensions\" }\npaths_core = { path = \"../paths_core\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nstate_io = { path = \"../state_io\" }\nwatch_filter = { path = \"../watch_filter\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_watch_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,546 @@\n+//! The `napl watch <target>` command: toolchain-owned auto-compile.\n+//!\n+//! Filesystem events on the prompt files are debounced into bursts; when a burst\n+//! settles, the same gen code path runs, scoped to the changed modules. The\n+//! `--once` mode is the deterministic seam: a single gen pass over whatever is\n+//! currently pending, so a scenario can pin the output without racing real\n+//! filesystem events. Every path prints or spawns work, so this is an I/O shell,\n+//! not a pure module.\n+\n+use std::collections::BTreeSet;\n+use std::path::{Path, PathBuf};\n+\n+use extensions::is_prompt_file;\n+use paths_core::{rel_to, resolve_paths};\n+use schemas_frontmatter::parse_frontmatter;\n+use state_io::load_prompt_aliases;\n+use watch_filter::is_ignored;\n+\n+/// The three outcomes of waiting for the next batch of filesystem events.\n+pub enum WatchPoll {\n+    /// A batch of changed paths arrived, possibly including non-prompt files.\n+    Event(Vec<PathBuf>),\n+    /// The wait timed out with no event; keep waiting.\n+    Idle,\n+    /// The event source is gone; stop watching.\n+    Closed,\n+}\n+\n+/// The responsiveness poll: how long a single wait blocks before the loop gets a\n+/// chance to notice the stop signal.\n+const TICK_MS: u64 = 200;\n+\n+/// The single line printed by [`run_once`].\n+fn once_announcement(target: &str) -> String {\n+    format!(\"watch   {} (once) — running gen for pending changes\", target)\n+}\n+\n+/// The single line printed when the watch loop starts.\n+fn loop_announcement(target: &str, debounce_ms: u64) -> String {\n+    format!(\n+        \"watch   {} — watching prompt files (debounce {}ms). Press Ctrl-C to stop.\",\n+        target, debounce_ms\n+    )\n+}\n+\n+/// The line printed for each changed prompt path (two spaces after `change`).\n+fn change_line(rel: &str) -> String {\n+    format!(\"change  {}\", rel)\n+}\n+\n+/// The line printed to standard error when a gen pass fails.\n+fn error_line(error: &str) -> String {\n+    format!(\"napl: {}\", error)\n+}\n+\n+/// Insert every prompt path of `batch` into `changed`, skipping ignored paths.\n+fn collect_prompt_paths(\n+    batch: &[PathBuf],\n+    root: &Path,\n+    aliases: &[String],\n+    changed: &mut BTreeSet<PathBuf>,\n+) {\n+    let borrowed: Vec<&str> = aliases.iter().map(|alias| alias.as_str()).collect();\n+    for path in batch {\n+        if is_ignored(path, root) {\n+            continue;\n+        }\n+        let name = path.to_string_lossy();\n+        if is_prompt_file(&name, Some(&borrowed)) {\n+            changed.insert(path.clone());\n+        }\n+    }\n+}\n+\n+/// The modules declared by `changed`, reported as they are collected. A path\n+/// that cannot be read or parsed is still printed but contributes no module.\n+fn changed_modules(root: &Path, changed: &BTreeSet<PathBuf>) -> BTreeSet<String> {\n+    let mut modules = BTreeSet::new();\n+    for path in changed {\n+        println!(\"{}\", change_line(&rel_to(root, path)));\n+        if let Ok(raw) = std::fs::read_to_string(path) {\n+            if let Ok(parsed) = parse_frontmatter(&raw) {\n+                modules.insert(parsed.frontmatter.module);\n+            }\n+        }\n+    }\n+    modules\n+}\n+\n+/// Report the changed paths, then run one gen pass per declared module, honoring\n+/// the `module` scope. Gen failures are printed and do not stop the remaining\n+/// modules.\n+fn run_gen_for_changed(\n+    root: &Path,\n+    changed: &BTreeSet<PathBuf>,\n+    module: Option<&str>,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+) {\n+    let mut modules = changed_modules(root, changed);\n+    if let Some(scope) = module {\n+        modules.retain(|name| name == scope);\n+    }\n+    for name in &modules {\n+        if let Err(error) = run_gen(Some(name)) {\n+            eprintln!(\"{}\", error_line(&error));\n+        }\n+    }\n+}\n+\n+/// The deterministic single-pass mode: announce, then hand off to the injected\n+/// gen dispatch, passing its result through unchanged.\n+pub fn run_once(\n+    root: &Path,\n+    target: &str,\n+    module: Option<&str>,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+) -> Result<i32, String> {\n+    let _ = root;\n+    println!(\"{}\", once_announcement(target));\n+    run_gen(module)\n+}\n+\n+/// The real watch loop: debounce event bursts into a sorted set of changed\n+/// prompt paths and run gen for the modules they declare, until the stop signal\n+/// drops or the event source closes.\n+pub fn run_loop(\n+    root: &Path,\n+    target: &str,\n+    module: Option<&str>,\n+    debounce_ms: u64,\n+    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n+    poll_event: &dyn Fn(u64) -> WatchPoll,\n+    running: &dyn Fn() -> bool,\n+) -> Result<i32, String> {\n+    let aliases = load_prompt_aliases(&resolve_paths(root).lock_path);\n+    println!(\"{}\", loop_announcement(target, debounce_ms));\n+\n+    while running() {\n+        let batch = match poll_event(TICK_MS) {\n+            WatchPoll::Idle => continue,\n+            WatchPoll::Closed => break,\n+            WatchPoll::Event(paths) => paths,\n+        };\n+\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, root, &aliases, &mut changed);\n+        while let WatchPoll::Event(next) = poll_event(debounce_ms) {\n+            collect_prompt_paths(&next, root, &aliases, &mut changed);\n+            if !running() {\n+                break;\n+            }\n+        }\n+\n+        if changed.is_empty() {\n+            continue;\n+        }\n+        run_gen_for_changed(root, &changed, module, run_gen);\n+    }\n+\n+    println!(\"watch stopped.\");\n+    Ok(0)\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use std::cell::RefCell;\n+    use std::fs;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-watch-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    fn write_prompt(root: &Path, name: &str, module: &str) -> PathBuf {\n+        let path = root.join(name);\n+        if let Some(parent) = path.parent() {\n+            fs::create_dir_all(parent).expect(\"prompt dir\");\n+        }\n+        fs::write(&path, format!(\"---\\nmodule: {}\\n---\\nbody\\n\", module)).expect(\"prompt\");\n+        path\n+    }\n+\n+    /// A gen dispatch that records its scopes and replays a script of results.\n+    struct Gen {\n+        scopes: RefCell<Vec<Option<String>>>,\n+        results: RefCell<Vec<Result<i32, String>>>,\n+    }\n+\n+    impl Gen {\n+        fn new(results: Vec<Result<i32, String>>) -> Gen {\n+            Gen {\n+                scopes: RefCell::new(Vec::new()),\n+                results: RefCell::new(results),\n+            }\n+        }\n+\n+        fn call(&self, scope: Option<&str>) -> Result<i32, String> {\n+            self.scopes\n+                .borrow_mut()\n+                .push(scope.map(|name| name.to_string()));\n+            let mut results = self.results.borrow_mut();\n+            if results.is_empty() {\n+                Ok(0)\n+            } else {\n+                results.remove(0)\n+            }\n+        }\n+\n+        fn scopes(&self) -> Vec<Option<String>> {\n+            self.scopes.borrow().clone()\n+        }\n+    }\n+\n+    /// A poll source that replays a script of outcomes, recording its timeouts,\n+    /// and reports `Closed` once the script runs out.\n+    struct Poller {\n+        script: RefCell<Vec<WatchPoll>>,\n+        timeouts: RefCell<Vec<u64>>,\n+    }\n+\n+    impl Poller {\n+        fn new(script: Vec<WatchPoll>) -> Poller {\n+            Poller {\n+                script: RefCell::new(script),\n+                timeouts: RefCell::new(Vec::new()),\n+            }\n+        }\n+\n+        fn poll(&self, timeout: u64) -> WatchPoll {\n+            self.timeouts.borrow_mut().push(timeout);\n+            let mut script = self.script.borrow_mut();\n+            if script.is_empty() {\n+                WatchPoll::Closed\n+            } else {\n+                script.remove(0)\n+            }\n+        }\n+\n+        fn timeouts(&self) -> Vec<u64> {\n+            self.timeouts.borrow().clone()\n+        }\n+    }\n+\n+    #[test]\n+    fn the_once_announcement_names_the_target() {\n+        assert_eq!(\n+            once_announcement(\"rust\"),\n+            \"watch   rust (once) — running gen for pending changes\"\n+        );\n+    }\n+\n+    #[test]\n+    fn the_loop_announcement_names_the_target_and_the_debounce() {\n+        assert_eq!(\n+            loop_announcement(\"react\", 300),\n+            \"watch   react — watching prompt files (debounce 300ms). Press Ctrl-C to stop.\"\n+        );\n+    }\n+\n+    #[test]\n+    fn the_change_line_has_two_spaces_and_the_error_line_is_prefixed() {\n+        assert_eq!(change_line(\"src/a.napl\"), \"change  src/a.napl\");\n+        assert_eq!(error_line(\"boom\"), \"napl: boom\");\n+    }\n+\n+    #[test]\n+    fn run_once_passes_the_scope_and_the_exit_code_through() {\n+        let root = temp_root(\"once-ok\");\n+        let gen = Gen::new(vec![Ok(7)]);\n+        let code = run_once(&root, \"rust\", Some(\"alpha\"), &|scope| gen.call(scope))\n+            .expect(\"gen succeeded\");\n+        assert_eq!(code, 7);\n+        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn run_once_passes_the_error_string_through_unchanged() {\n+        let root = temp_root(\"once-err\");\n+        let gen = Gen::new(vec![Err(\"gen exploded\".to_string())]);\n+        let error = run_once(&root, \"rust\", None, &|scope| gen.call(scope))\n+            .expect_err(\"gen failed\");\n+        assert_eq!(error, \"gen exploded\");\n+        assert_eq!(gen.scopes(), vec![None]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn collecting_keeps_only_unignored_prompt_paths_deduplicated_and_sorted() {\n+        let root = PathBuf::from(\"/proj\");\n+        let batch = vec![\n+            PathBuf::from(\"/proj/src/b.napl\"),\n+            PathBuf::from(\"/proj/src/a.napl\"),\n+            PathBuf::from(\"/proj/src/a.napl\"),\n+            PathBuf::from(\"/proj/src/notes.md\"),\n+            PathBuf::from(\"/proj/.napl/src/rust/lib.rs\"),\n+            PathBuf::from(\"/proj/node_modules/dep/x.napl\"),\n+        ];\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, &root, &[], &mut changed);\n+        assert_eq!(\n+            changed.into_iter().collect::<Vec<_>>(),\n+            vec![\n+                PathBuf::from(\"/proj/src/a.napl\"),\n+                PathBuf::from(\"/proj/src/b.napl\"),\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn collecting_honors_the_configured_aliases() {\n+        let root = PathBuf::from(\"/proj\");\n+        let batch = vec![PathBuf::from(\"/proj/src/a.prompt\")];\n+        let mut changed = BTreeSet::new();\n+        collect_prompt_paths(&batch, &root, &[], &mut changed);\n+        assert!(changed.is_empty());\n+\n+        collect_prompt_paths(\n+            &batch,\n+            &root,\n+            &[\".prompt\".to_string()],\n+            &mut changed,\n+        );\n+        assert_eq!(changed.len(), 1);\n+    }\n+\n+    #[test]\n+    fn a_burst_runs_gen_once_per_declared_module_in_order() {\n+        let root = temp_root(\"burst\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![\n+            WatchPoll::Event(vec![beta.clone()]),\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Idle,\n+        ]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            250,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(\n+            gen.scopes(),\n+            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n+        );\n+        // The first wait is the responsiveness tick, the debounce waits follow.\n+        assert_eq!(poller.timeouts(), vec![200, 250, 250, 200]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn the_module_scope_drops_every_other_module() {\n+        let root = temp_root(\"scope\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            Some(\"beta\"),\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(gen.scopes(), vec![Some(\"beta\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn an_unparsable_prompt_contributes_no_module_and_gen_is_skipped() {\n+        let root = temp_root(\"unparsable\");\n+        let path = root.join(\"broken.napl\");\n+        fs::write(&path, \"no frontmatter here\").expect(\"broken prompt\");\n+        let missing = root.join(\"gone.napl\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![path, missing]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_burst_with_no_prompt_paths_never_reaches_gen() {\n+        let root = temp_root(\"nonprompt\");\n+        let noise = root.join(\"README.md\");\n+        fs::write(&noise, \"hi\").expect(\"noise\");\n+\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![noise]), WatchPoll::Idle]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_failing_gen_pass_does_not_stop_the_remaining_modules() {\n+        let root = temp_root(\"gen-error\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n+\n+        let gen = Gen::new(vec![Err(\"alpha failed\".to_string()), Ok(0)]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(\n+            gen.scopes(),\n+            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n+        );\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_closed_source_stops_the_loop_without_polling_again() {\n+        let root = temp_root(\"closed\");\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Closed]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            50,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| true,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert_eq!(poller.timeouts(), vec![200]);\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn a_dropped_stop_signal_ends_the_loop_before_the_first_poll() {\n+        let root = temp_root(\"stopped\");\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![WatchPoll::Event(vec![PathBuf::from(\"a.napl\")])]);\n+        let code = run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            50,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| false,\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        assert_eq!(code, 0);\n+        assert!(poller.timeouts().is_empty());\n+        assert!(gen.scopes().is_empty());\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+\n+    #[test]\n+    fn debouncing_stops_as_soon_as_the_stop_signal_drops() {\n+        let root = temp_root(\"debounce-stop\");\n+        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n+\n+        let ticks = std::cell::Cell::new(0usize);\n+        let gen = Gen::new(vec![]);\n+        let poller = Poller::new(vec![\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Event(vec![alpha.clone()]),\n+            WatchPoll::Event(vec![alpha]),\n+        ]);\n+        run_loop(\n+            &root,\n+            \"rust\",\n+            None,\n+            10,\n+            &|scope| gen.call(scope),\n+            &|timeout| poller.poll(timeout),\n+            &|| {\n+                let seen = ticks.get();\n+                ticks.set(seen + 1);\n+                // True for the loop guard, then false once debouncing asks.\n+                seen == 0\n+            },\n+        )\n+        .expect(\"loop ended cleanly\");\n+\n+        // The tick poll plus exactly one debounce poll: the burst then settles.\n+        assert_eq!(poller.timeouts(), vec![200, 10]);\n+        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n+        let _ = fs::remove_dir_all(&root);\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_watch_io/src/lib.rs",
+        "content": "//! The `napl watch <target>` command: toolchain-owned auto-compile.\n//!\n//! Filesystem events on the prompt files are debounced into bursts; when a burst\n//! settles, the same gen code path runs, scoped to the changed modules. The\n//! `--once` mode is the deterministic seam: a single gen pass over whatever is\n//! currently pending, so a scenario can pin the output without racing real\n//! filesystem events. Every path prints or spawns work, so this is an I/O shell,\n//! not a pure module.\n\nuse std::collections::BTreeSet;\nuse std::path::{Path, PathBuf};\n\nuse extensions::is_prompt_file;\nuse paths_core::{rel_to, resolve_paths};\nuse schemas_frontmatter::parse_frontmatter;\nuse state_io::load_prompt_aliases;\nuse watch_filter::is_ignored;\n\n/// The three outcomes of waiting for the next batch of filesystem events.\npub enum WatchPoll {\n    /// A batch of changed paths arrived, possibly including non-prompt files.\n    Event(Vec<PathBuf>),\n    /// The wait timed out with no event; keep waiting.\n    Idle,\n    /// The event source is gone; stop watching.\n    Closed,\n}\n\n/// The responsiveness poll: how long a single wait blocks before the loop gets a\n/// chance to notice the stop signal.\nconst TICK_MS: u64 = 200;\n\n/// The single line printed by [`run_once`].\nfn once_announcement(target: &str) -> String {\n    format!(\"watch   {} (once) — running gen for pending changes\", target)\n}\n\n/// The single line printed when the watch loop starts.\nfn loop_announcement(target: &str, debounce_ms: u64) -> String {\n    format!(\n        \"watch   {} — watching prompt files (debounce {}ms). Press Ctrl-C to stop.\",\n        target, debounce_ms\n    )\n}\n\n/// The line printed for each changed prompt path (two spaces after `change`).\nfn change_line(rel: &str) -> String {\n    format!(\"change  {}\", rel)\n}\n\n/// The line printed to standard error when a gen pass fails.\nfn error_line(error: &str) -> String {\n    format!(\"napl: {}\", error)\n}\n\n/// Insert every prompt path of `batch` into `changed`, skipping ignored paths.\nfn collect_prompt_paths(\n    batch: &[PathBuf],\n    root: &Path,\n    aliases: &[String],\n    changed: &mut BTreeSet<PathBuf>,\n) {\n    let borrowed: Vec<&str> = aliases.iter().map(|alias| alias.as_str()).collect();\n    for path in batch {\n        if is_ignored(path, root) {\n            continue;\n        }\n        let name = path.to_string_lossy();\n        if is_prompt_file(&name, Some(&borrowed)) {\n            changed.insert(path.clone());\n        }\n    }\n}\n\n/// The modules declared by `changed`, reported as they are collected. A path\n/// that cannot be read or parsed is still printed but contributes no module.\nfn changed_modules(root: &Path, changed: &BTreeSet<PathBuf>) -> BTreeSet<String> {\n    let mut modules = BTreeSet::new();\n    for path in changed {\n        println!(\"{}\", change_line(&rel_to(root, path)));\n        if let Ok(raw) = std::fs::read_to_string(path) {\n            if let Ok(parsed) = parse_frontmatter(&raw) {\n                modules.insert(parsed.frontmatter.module);\n            }\n        }\n    }\n    modules\n}\n\n/// Report the changed paths, then run one gen pass per declared module, honoring\n/// the `module` scope. Gen failures are printed and do not stop the remaining\n/// modules.\nfn run_gen_for_changed(\n    root: &Path,\n    changed: &BTreeSet<PathBuf>,\n    module: Option<&str>,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n) {\n    let mut modules = changed_modules(root, changed);\n    if let Some(scope) = module {\n        modules.retain(|name| name == scope);\n    }\n    for name in &modules {\n        if let Err(error) = run_gen(Some(name)) {\n            eprintln!(\"{}\", error_line(&error));\n        }\n    }\n}\n\n/// The deterministic single-pass mode: announce, then hand off to the injected\n/// gen dispatch, passing its result through unchanged.\npub fn run_once(\n    root: &Path,\n    target: &str,\n    module: Option<&str>,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n) -> Result<i32, String> {\n    let _ = root;\n    println!(\"{}\", once_announcement(target));\n    run_gen(module)\n}\n\n/// The real watch loop: debounce event bursts into a sorted set of changed\n/// prompt paths and run gen for the modules they declare, until the stop signal\n/// drops or the event source closes.\npub fn run_loop(\n    root: &Path,\n    target: &str,\n    module: Option<&str>,\n    debounce_ms: u64,\n    run_gen: &dyn Fn(Option<&str>) -> Result<i32, String>,\n    poll_event: &dyn Fn(u64) -> WatchPoll,\n    running: &dyn Fn() -> bool,\n) -> Result<i32, String> {\n    let aliases = load_prompt_aliases(&resolve_paths(root).lock_path);\n    println!(\"{}\", loop_announcement(target, debounce_ms));\n\n    while running() {\n        let batch = match poll_event(TICK_MS) {\n            WatchPoll::Idle => continue,\n            WatchPoll::Closed => break,\n            WatchPoll::Event(paths) => paths,\n        };\n\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, root, &aliases, &mut changed);\n        while let WatchPoll::Event(next) = poll_event(debounce_ms) {\n            collect_prompt_paths(&next, root, &aliases, &mut changed);\n            if !running() {\n                break;\n            }\n        }\n\n        if changed.is_empty() {\n            continue;\n        }\n        run_gen_for_changed(root, &changed, module, run_gen);\n    }\n\n    println!(\"watch stopped.\");\n    Ok(0)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use std::cell::RefCell;\n    use std::fs;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-watch-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    fn write_prompt(root: &Path, name: &str, module: &str) -> PathBuf {\n        let path = root.join(name);\n        if let Some(parent) = path.parent() {\n            fs::create_dir_all(parent).expect(\"prompt dir\");\n        }\n        fs::write(&path, format!(\"---\\nmodule: {}\\n---\\nbody\\n\", module)).expect(\"prompt\");\n        path\n    }\n\n    /// A gen dispatch that records its scopes and replays a script of results.\n    struct Gen {\n        scopes: RefCell<Vec<Option<String>>>,\n        results: RefCell<Vec<Result<i32, String>>>,\n    }\n\n    impl Gen {\n        fn new(results: Vec<Result<i32, String>>) -> Gen {\n            Gen {\n                scopes: RefCell::new(Vec::new()),\n                results: RefCell::new(results),\n            }\n        }\n\n        fn call(&self, scope: Option<&str>) -> Result<i32, String> {\n            self.scopes\n                .borrow_mut()\n                .push(scope.map(|name| name.to_string()));\n            let mut results = self.results.borrow_mut();\n            if results.is_empty() {\n                Ok(0)\n            } else {\n                results.remove(0)\n            }\n        }\n\n        fn scopes(&self) -> Vec<Option<String>> {\n            self.scopes.borrow().clone()\n        }\n    }\n\n    /// A poll source that replays a script of outcomes, recording its timeouts,\n    /// and reports `Closed` once the script runs out.\n    struct Poller {\n        script: RefCell<Vec<WatchPoll>>,\n        timeouts: RefCell<Vec<u64>>,\n    }\n\n    impl Poller {\n        fn new(script: Vec<WatchPoll>) -> Poller {\n            Poller {\n                script: RefCell::new(script),\n                timeouts: RefCell::new(Vec::new()),\n            }\n        }\n\n        fn poll(&self, timeout: u64) -> WatchPoll {\n            self.timeouts.borrow_mut().push(timeout);\n            let mut script = self.script.borrow_mut();\n            if script.is_empty() {\n                WatchPoll::Closed\n            } else {\n                script.remove(0)\n            }\n        }\n\n        fn timeouts(&self) -> Vec<u64> {\n            self.timeouts.borrow().clone()\n        }\n    }\n\n    #[test]\n    fn the_once_announcement_names_the_target() {\n        assert_eq!(\n            once_announcement(\"rust\"),\n            \"watch   rust (once) — running gen for pending changes\"\n        );\n    }\n\n    #[test]\n    fn the_loop_announcement_names_the_target_and_the_debounce() {\n        assert_eq!(\n            loop_announcement(\"react\", 300),\n            \"watch   react — watching prompt files (debounce 300ms). Press Ctrl-C to stop.\"\n        );\n    }\n\n    #[test]\n    fn the_change_line_has_two_spaces_and_the_error_line_is_prefixed() {\n        assert_eq!(change_line(\"src/a.napl\"), \"change  src/a.napl\");\n        assert_eq!(error_line(\"boom\"), \"napl: boom\");\n    }\n\n    #[test]\n    fn run_once_passes_the_scope_and_the_exit_code_through() {\n        let root = temp_root(\"once-ok\");\n        let gen = Gen::new(vec![Ok(7)]);\n        let code = run_once(&root, \"rust\", Some(\"alpha\"), &|scope| gen.call(scope))\n            .expect(\"gen succeeded\");\n        assert_eq!(code, 7);\n        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn run_once_passes_the_error_string_through_unchanged() {\n        let root = temp_root(\"once-err\");\n        let gen = Gen::new(vec![Err(\"gen exploded\".to_string())]);\n        let error = run_once(&root, \"rust\", None, &|scope| gen.call(scope))\n            .expect_err(\"gen failed\");\n        assert_eq!(error, \"gen exploded\");\n        assert_eq!(gen.scopes(), vec![None]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn collecting_keeps_only_unignored_prompt_paths_deduplicated_and_sorted() {\n        let root = PathBuf::from(\"/proj\");\n        let batch = vec![\n            PathBuf::from(\"/proj/src/b.napl\"),\n            PathBuf::from(\"/proj/src/a.napl\"),\n            PathBuf::from(\"/proj/src/a.napl\"),\n            PathBuf::from(\"/proj/src/notes.md\"),\n            PathBuf::from(\"/proj/.napl/src/rust/lib.rs\"),\n            PathBuf::from(\"/proj/node_modules/dep/x.napl\"),\n        ];\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, &root, &[], &mut changed);\n        assert_eq!(\n            changed.into_iter().collect::<Vec<_>>(),\n            vec![\n                PathBuf::from(\"/proj/src/a.napl\"),\n                PathBuf::from(\"/proj/src/b.napl\"),\n            ]\n        );\n    }\n\n    #[test]\n    fn collecting_honors_the_configured_aliases() {\n        let root = PathBuf::from(\"/proj\");\n        let batch = vec![PathBuf::from(\"/proj/src/a.prompt\")];\n        let mut changed = BTreeSet::new();\n        collect_prompt_paths(&batch, &root, &[], &mut changed);\n        assert!(changed.is_empty());\n\n        collect_prompt_paths(\n            &batch,\n            &root,\n            &[\".prompt\".to_string()],\n            &mut changed,\n        );\n        assert_eq!(changed.len(), 1);\n    }\n\n    #[test]\n    fn a_burst_runs_gen_once_per_declared_module_in_order() {\n        let root = temp_root(\"burst\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![\n            WatchPoll::Event(vec![beta.clone()]),\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Idle,\n        ]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            250,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(\n            gen.scopes(),\n            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n        );\n        // The first wait is the responsiveness tick, the debounce waits follow.\n        assert_eq!(poller.timeouts(), vec![200, 250, 250, 200]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn the_module_scope_drops_every_other_module() {\n        let root = temp_root(\"scope\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            Some(\"beta\"),\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(gen.scopes(), vec![Some(\"beta\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn an_unparsable_prompt_contributes_no_module_and_gen_is_skipped() {\n        let root = temp_root(\"unparsable\");\n        let path = root.join(\"broken.napl\");\n        fs::write(&path, \"no frontmatter here\").expect(\"broken prompt\");\n        let missing = root.join(\"gone.napl\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![path, missing]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_burst_with_no_prompt_paths_never_reaches_gen() {\n        let root = temp_root(\"nonprompt\");\n        let noise = root.join(\"README.md\");\n        fs::write(&noise, \"hi\").expect(\"noise\");\n\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![noise]), WatchPoll::Idle]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_failing_gen_pass_does_not_stop_the_remaining_modules() {\n        let root = temp_root(\"gen-error\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n        let beta = write_prompt(&root, \"src/beta.napl\", \"beta\");\n\n        let gen = Gen::new(vec![Err(\"alpha failed\".to_string()), Ok(0)]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![alpha, beta]), WatchPoll::Idle]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(\n            gen.scopes(),\n            vec![Some(\"alpha\".to_string()), Some(\"beta\".to_string())]\n        );\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_closed_source_stops_the_loop_without_polling_again() {\n        let root = temp_root(\"closed\");\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Closed]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            50,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| true,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert_eq!(poller.timeouts(), vec![200]);\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn a_dropped_stop_signal_ends_the_loop_before_the_first_poll() {\n        let root = temp_root(\"stopped\");\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![WatchPoll::Event(vec![PathBuf::from(\"a.napl\")])]);\n        let code = run_loop(\n            &root,\n            \"rust\",\n            None,\n            50,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| false,\n        )\n        .expect(\"loop ended cleanly\");\n\n        assert_eq!(code, 0);\n        assert!(poller.timeouts().is_empty());\n        assert!(gen.scopes().is_empty());\n        let _ = fs::remove_dir_all(&root);\n    }\n\n    #[test]\n    fn debouncing_stops_as_soon_as_the_stop_signal_drops() {\n        let root = temp_root(\"debounce-stop\");\n        let alpha = write_prompt(&root, \"src/alpha.napl\", \"alpha\");\n\n        let ticks = std::cell::Cell::new(0usize);\n        let gen = Gen::new(vec![]);\n        let poller = Poller::new(vec![\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Event(vec![alpha.clone()]),\n            WatchPoll::Event(vec![alpha]),\n        ]);\n        run_loop(\n            &root,\n            \"rust\",\n            None,\n            10,\n            &|scope| gen.call(scope),\n            &|timeout| poller.poll(timeout),\n            &|| {\n                let seen = ticks.get();\n                ticks.set(seen + 1);\n                // True for the loop guard, then false once debouncing asks.\n                seen == 0\n            },\n        )\n        .expect(\"loop ended cleanly\");\n\n        // The tick poll plus exactly one debounce poll: the burst then settles.\n        assert_eq!(poller.timeouts(), vec![200, 10]);\n        assert_eq!(gen.scopes(), vec![Some(\"alpha\".to_string())]);\n        let _ = fs::remove_dir_all(&root);\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "cmd_watch_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              3,
+              8
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              1,
+              8
+            ],
+            "note": "module doc: watch command, debounced bursts, --once seam"
+          },
+          {
+            "promptLines": [
+              35,
+              38
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              116,
+              116
+            ],
+            "note": "injected gen dispatch parameter"
+          },
+          {
+            "promptLines": [
+              35,
+              38
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              131,
+              131
+            ],
+            "note": "injected gen dispatch parameter on the loop"
+          },
+          {
+            "promptLines": [
+              39,
+              41
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              132,
+              132
+            ],
+            "note": "injected event source taking a millisecond timeout"
+          },
+          {
+            "promptLines": [
+              42,
+              43
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              133,
+              133
+            ],
+            "note": "injected stop signal"
+          },
+          {
+            "promptLines": [
+              47,
+              48
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              19,
+              20
+            ],
+            "note": "public WatchPoll enum"
+          },
+          {
+            "promptLines": [
+              50,
+              51
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              21,
+              22
+            ],
+            "note": "Event variant carrying the changed paths"
+          },
+          {
+            "promptLines": [
+              52,
+              52
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              23,
+              24
+            ],
+            "note": "Idle variant"
+          },
+          {
+            "promptLines": [
+              53,
+              53
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              25,
+              26
+            ],
+            "note": "Closed variant"
+          },
+          {
+            "promptLines": [
+              57,
+              59
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              112,
+              117
+            ],
+            "note": "run_once signature"
+          },
+          {
+            "promptLines": [
+              59,
+              61
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              34,
+              36
+            ],
+            "note": "the once announcement line"
+          },
+          {
+            "promptLines": [
+              59,
+              61
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              119,
+              119
+            ],
+            "note": "prints the once announcement"
+          },
+          {
+            "promptLines": [
+              63,
+              64
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              120,
+              120
+            ],
+            "note": "returns run_gen(module) unchanged"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              118,
+              118
+            ],
+            "note": "root deliberately unused"
+          },
+          {
+            "promptLines": [
+              69,
+              72
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              126,
+              134
+            ],
+            "note": "run_loop signature"
+          },
+          {
+            "promptLines": [
+              74,
+              74
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              135,
+              135
+            ],
+            "note": "resolves prompt aliases from the lock path"
+          },
+          {
+            "promptLines": [
+              76,
+              78
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              39,
+              44
+            ],
+            "note": "the loop announcement line"
+          },
+          {
+            "promptLines": [
+              76,
+              78
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              136,
+              136
+            ],
+            "note": "prints the loop announcement"
+          },
+          {
+            "promptLines": [
+              80,
+              81
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              138,
+              139
+            ],
+            "note": "loop while running(), poll with the 200ms tick"
+          },
+          {
+            "promptLines": [
+              80,
+              81
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              29,
+              31
+            ],
+            "note": "the fixed 200ms responsiveness poll constant"
+          },
+          {
+            "promptLines": [
+              83,
+              84
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              140,
+              140
+            ],
+            "note": "Idle continues to the next iteration"
+          },
+          {
+            "promptLines": [
+              85,
+              85
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              141,
+              141
+            ],
+            "note": "Closed breaks the loop"
+          },
+          {
+            "promptLines": [
+              86,
+              87
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              142,
+              145
+            ],
+            "note": "Event starts a burst with an empty BTreeSet of paths"
+          },
+          {
+            "promptLines": [
+              88,
+              88
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              146,
+              146
+            ],
+            "note": "collects the first batch's prompt paths"
+          },
+          {
+            "promptLines": [
+              88,
+              91
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              147,
+              152
+            ],
+            "note": "debounce: keep collecting while Event, stop on Idle/Closed or dropped stop signal"
+          },
+          {
+            "promptLines": [
+              90,
+              90
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              149,
+              151
+            ],
+            "note": "stops debouncing when running() became false"
+          },
+          {
+            "promptLines": [
+              91,
+              93
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              154,
+              157
+            ],
+            "note": "empty set continues, otherwise run gen for the changed paths"
+          },
+          {
+            "promptLines": [
+              95,
+              97
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              160,
+              160
+            ],
+            "note": "prints the stopped line"
+          },
+          {
+            "promptLines": [
+              99,
+              99
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              161,
+              161
+            ],
+            "note": "returns Ok(0)"
+          },
+          {
+            "promptLines": [
+              103,
+              104
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              56,
+              62
+            ],
+            "note": "collect helper taking batch, root, aliases, changed set"
+          },
+          {
+            "promptLines": [
+              104,
+              104
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              64,
+              67
+            ],
+            "note": "skips ignored paths"
+          },
+          {
+            "promptLines": [
+              105,
+              106
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              68,
+              71
+            ],
+            "note": "to_string_lossy name, is_prompt_file test, insert a clone"
+          },
+          {
+            "promptLines": [
+              106,
+              107
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              63,
+              63
+            ],
+            "note": "borrows each alias as &str for the slice"
+          },
+          {
+            "promptLines": [
+              111,
+              111
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              93,
+              98
+            ],
+            "note": "run-gen-for-changed helper signature"
+          },
+          {
+            "promptLines": [
+              113,
+              113
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              77,
+              79
+            ],
+            "note": "builds a BTreeSet<String> of modules over the changed set in order"
+          },
+          {
+            "promptLines": [
+              114,
+              117
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              46,
+              49
+            ],
+            "note": "change line with two spaces"
+          },
+          {
+            "promptLines": [
+              114,
+              117
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              80,
+              80
+            ],
+            "note": "prints the change line with rel_to(root, path)"
+          },
+          {
+            "promptLines": [
+              119,
+              123
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              81,
+              85
+            ],
+            "note": "read + parse frontmatter, insert module, ignore failures"
+          },
+          {
+            "promptLines": [
+              125,
+              126
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              100,
+              102
+            ],
+            "note": "retains only the scoped module"
+          },
+          {
+            "promptLines": [
+              128,
+              128
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              103,
+              103
+            ],
+            "note": "empty module set means the gen loop body never runs"
+          },
+          {
+            "promptLines": [
+              130,
+              130
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              103,
+              104
+            ],
+            "note": "calls run_gen(Some(module)) per module in order"
+          },
+          {
+            "promptLines": [
+              131,
+              132
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              51,
+              54
+            ],
+            "note": "the `napl: {error}` stderr line"
+          },
+          {
+            "promptLines": [
+              131,
+              133
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              104,
+              106
+            ],
+            "note": "prints errors to stderr and continues to the next module"
+          },
+          {
+            "promptLines": [
+              140,
+              142
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              17,
+              17
+            ],
+            "note": "imports is_ignored from watch_filter"
+          },
+          {
+            "promptLines": [
+              143,
+              145
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              13,
+              13
+            ],
+            "note": "imports is_prompt_file from extensions"
+          },
+          {
+            "promptLines": [
+              146,
+              149
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "imports rel_to and resolve_paths from paths_core"
+          },
+          {
+            "promptLines": [
+              150,
+              153
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              15,
+              15
+            ],
+            "note": "imports parse_frontmatter from schemas_frontmatter"
+          },
+          {
+            "promptLines": [
+              154,
+              155
+            ],
+            "file": "cmd_watch_io/src/lib.rs",
+            "lines": [
+              16,
+              16
+            ],
+            "note": "imports load_prompt_aliases from state_io"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            156
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes: agent reports existing cmd_watch_io already matches every clause of prompt.",
+          "reasoning": "Changes were \"NO CHANGES\". Agent claims the crate already implements WatchPoll, run_once, run_loop, the 200ms poll tick, the `change  {rel}` and `napl: {error}` lines, and `watch stopped.`, and that `cargo test -p cmd_watch_io` passes 15 tests. So the prompt was treated as a description of already-conformant code rather than new work. Note: the agent verified only its own crate's tests, not `cargo test` from the workspace root as line 25 requires."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            86,
+            93
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Debounce loop's `running()` check is redundant/unreachable as written.",
+          "reasoning": "Step 3 says: while poll_event(debounce_ms) returns `Event(next)`, collect paths, \"and if `running()` has become false, stop debouncing; on any other outcome, stop debouncing.\" Since every non-Event outcome already stops debouncing, the running() check only matters inside the Event branch, and its ordering relative to collecting that batch is unstated. Assumed: collect the batch first, then check running() and break. Also unclear whether a burst that settles because running() went false should still run gen — assumed yes (fall through to the empty-set check).",
+          "suggestion": "…while it returns `Event(next)`, collect that batch's prompt paths, then break out of the debounce loop if `running()` is now false; on `Idle` or `Closed`, break. Either way the burst still runs gen if the changed set is non-empty."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            125,
+            126
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"retain only the module equal to `scope`\" presumes at most one match; wording is singular over a set.",
+          "reasoning": "The module set is a BTreeSet<String>, so the operation is a filter that keeps all entries equal to `scope` — at most one, since the set is deduplicated. The singular phrasing (\"the module\") reads as if a specific element is known. Assumed a plain `retain(|m| m == scope)`.",
+          "suggestion": "When the module scope is `Some(scope)`, retain only set entries equal to `scope`, dropping all others."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            63,
+            65
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`root` declared unused in `run_once` — an unused required parameter.",
+          "reasoning": "The signature takes `root: &std::path::Path` but line 64-65 states it is unused. That will warn in Rust unless prefixed with `_` or otherwise consumed, and the prompt does not say which. Assumed the parameter is kept for signature symmetry with `run_loop` and silenced (underscore-prefixed or `let _ = root`). Worth confirming the parameter is intentional rather than vestigial.",
+          "suggestion": "`root` is accepted for signature symmetry with `run_loop` and is intentionally unused; bind it as `_root` to suppress the unused-parameter warning."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            104,
+            107
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`is_prompt_file` is fed the whole path's `to_string_lossy`, but called \"its name\".",
+          "reasoning": "Line 105 says take the path's `to_string_lossy` name — `to_string_lossy` on a `Path` yields the full path string, not the file name. The word \"name\" suggests `file_name()`. Assumed the literal instruction (full path via `to_string_lossy`), matching the `is_prompt_file(path: &str, …)` signature on line 143 which names the parameter `path`.",
+          "suggestion": "…otherwise take the full path string via `path.to_string_lossy()` and, when `is_prompt_file(&s, Some(&aliases))` is true, insert a clone of the path."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            9,
+            12
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Byte-for-byte parity with `cmd_watch.rs` is asserted but unverifiable from the prompt alone.",
+          "reasoning": "The prompt requires every printed line to match the hand-written `cmd_watch.rs` byte for byte, yet line 138 forbids depending on any hand-written crate, so the reference file is outside this module's reach. The literal output strings on lines 61, 78, 97, 117 and 132 are the only contract available. If those strings ever drift from `cmd_watch.rs`, this module has no way to notice — only the conformance scenario catches it."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            61,
+            61
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Line 61 uses an em dash (—) inside a printed terminal line; likewise lines 78.",
+          "reasoning": "Printed output contains non-ASCII em dash characters. This is byte-significant for the pinned conformance output. Assumed the em dash is literal and intended (U+2014), not a stand-in for a hyphen. Flagging because prose-authored prompts frequently pick up em dashes from autocorrect, and a hyphen/em-dash mismatch would silently break byte-for-byte parity."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            74,
+            74
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Alias load happens before the banner print, and its failure mode is unspecified.",
+          "reasoning": "Ordering is explicit (step 1 before step 2), but `load_prompt_aliases` is documented as never failing (line 155), so no error path exists. Assumed no error handling. Also unstated: aliases are loaded once up front and never refreshed, so editing the lock file mid-watch does not change filtering."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_watch_io.mapl",
+        "entry": {
+          "promptLines": [
+            130,
+            133
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "`run_loop` always returns `Ok(0)`; gen errors are printed, never propagated.",
+          "reasoning": "Step 4 says print `napl: {error}` to stderr and continue, and step 4 of the outer flow (line 99) says return `Ok(0)`. So a watch session where every gen pass fails still exits 0. Assumed intentional (a watch loop shouldn't die on a compile error), but it contradicts the framing on lines 16-17 that \"the only error this module surfaces is whatever the injected gen dispatch returns\" — in `run_loop` it surfaces none.",
+          "suggestion": "Note explicitly: `run_loop` never returns `Err`; gen failures are reported on stderr and the loop continues. Only `run_once` propagates the gen error."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "cmd_watch_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "cmd_watch_io/Cargo.toml",
+            "hash": "4def3b2909cbc42de2fae8ac887a7959e4c9207f364893fd91b41eee438fd9b5"
+          },
+          {
+            "path": "cmd_watch_io/src/lib.rs",
+            "hash": "9af2b710b2084cf9f33a4913d59e6cb574e4f201e61fbfe1352ce696429de567"
+          }
+        ]
+      }
+    ]
+  }
+}

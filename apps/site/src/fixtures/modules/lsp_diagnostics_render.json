@@ -1,0 +1,1151 @@
+{
+  "module": "lsp_diagnostics_render",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "lsp_diagnostics_render.napl",
+    "path": "lsp/lsp_diagnostics_render.napl",
+    "content": "---\nmodule: lsp_diagnostics_render\ndeps: [lsp_convert, lsp_classify, scanner, schemas_frontmatter]\ntargets: [rust]\ntests: []\n---\n# Frontmatter and status diagnostics for the language server\n\nThis module is the **pure** builder of the editor diagnostics that come from a\nprompt's frontmatter validity and its already-computed status (clean, stale,\ndrifted, unattributed). The machine-layer squiggles are built elsewhere; this\nmodule covers the frontmatter check, the DRIFT / prompt-stale status diagnostic,\nand the small helpers around them. It is pure: no filesystem access, no process\nspawning, no global state. Every input is document text or an already-computed\nstatus value.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_diagnostics_render/`:\n`lsp_diagnostics_render/Cargo.toml` (package name `lsp_diagnostics_render`) and\n`lsp_diagnostics_render/src/lib.rs`. Touch nothing outside\n`lsp_diagnostics_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Diagnostic` and `DiagnosticSeverity` types. The\nYAML validity check uses `serde_yaml` (version `0.9`), which you may also add as a\ncrates.io dependency. Add no other external dependency beyond the declared sibling\ncrates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and the line-splitting helper,\nthe document scanner and its frontmatter region result, the frontmatter parse, and\nthe prompt status value the signatures below name are all provided by declared\nsiblings; take each from its owning crate. The scanner's frontmatter result\nreports whether a frontmatter region is present and, when present, an optional span\nwhose start and end each carry a zero-based line.\n\n## The frontmatter diagnostics\n\nExpose `frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>>`: the\nfrontmatter diagnostics to publish and stop on, or `None` when the frontmatter is\npresent and valid so classification may proceed.\n\nScan the document. When the scan reports a frontmatter region is present:\n\n- If the scan also gives a frontmatter span, split `text` into lines and take the\n  inner block: its inner start line is the span's start line, and its inner end\n  line is the smaller of the span's end line and the last line index of the\n  document (the line count less one, saturating at zero). Join the document lines\n  from the inner start through the inner end inclusive with a single newline\n  between them, treating an out-of-range slice as empty. Parse that joined inner\n  block as a single YAML value. On a parse error, determine a zero-based line and\n  character: when the error carries a location, the line is the inner start plus\n  the location's one-based line less one (saturating), and the character is the\n  location's one-based column less one (saturating); when the error carries no\n  location, the line is the inner start and the character is zero. Return a single\n  diagnostic built by `error_diagnostic` from that line, that character, that\n  character plus one, and the message `YAML frontmatter error: ` followed by the\n  error's own display.\n- When the frontmatter is present and either has no span or parses cleanly, return\n  `None`.\n\nWhen the scan reports no frontmatter region is present, return a single diagnostic\nbuilt by `error_diagnostic` at line zero, characters zero to one, whose message is\nexactly:\n\n    missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n## The status diagnostic\n\nExpose `status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic>`,\nwhere `PromptStatus` is the status value from the classify sibling and `module` is\nthe prompt's module name used in the DRIFT remediation text.\n\n- For a drift status carrying a target and a file, produce an error diagnostic\n  whose range covers line zero characters zero to three, whose source is exactly\n  `napl`, and whose message is exactly, as one line, `DRIFT: generated file `, the\n  file, ` was edited `, an em-dash written as the single character `\\u{2014}`,\n  ` it no longer matches the prompt. Resolve: (1) napl reconcile `, the module,\n  ` to fold the edit into your prompt (coming soon); (2) napl gen `, the target,\n  ` --module `, the module, ` --force to discard the edit; (3) edit the prompt to\n  describe the change, then napl gen `, the target, and a final period. Every other\n  diagnostic field takes its default.\n- For a prompt-stale status carrying a detail, produce an information-severity\n  diagnostic whose range covers line zero characters zero to three, whose source is\n  exactly `napl`, and whose message is `prompt changed since last gen (`, the\n  detail, `)`, a space, an em-dash written as `\\u{2014}`, then ` run napl gen`.\n- For a clean or an unattributed status, return `None`.\n\n## The single-line error diagnostic\n\nExpose `error_diagnostic(line: usize, start_char: usize, end_char: usize, message: String) -> Diagnostic`:\nan error-severity diagnostic whose range (through the conversion sibling's range\nhelper) covers the single `line` from `start_char` to `end_char`, whose source is\nexactly `napl`, and whose message is the given message. Every other diagnostic\nfield takes its default.\n\n## The module name\n\nExpose `module_of(text: &str) -> String`: the prompt's module name from parsing\n`text`'s frontmatter, or the empty string when the frontmatter is invalid.\n\n## Public surface and comments\n\n`frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, and `module_of`\nare the public surface. Documentation appears only as a `///` doc-comment on a\npublic item; where the workspace convention earns a note, that is the only form it\ntakes. The generated Rust carries no crate-level or module-level `//!` doc-comment\nanywhere, and zero ordinary code comments: no `//` line comments and no `/* */`\nblock comments anywhere, in runtime code or tests, including no `//!` header on the\nfile. The code must be self-explanatory; every other explanation of how or why the\ncode works is omitted rather than written as a comment.\n"
+  },
+  "promptAtGen": "# Frontmatter and status diagnostics for the language server\n\nThis module is the **pure** builder of the editor diagnostics that come from a\nprompt's frontmatter validity and its already-computed status (clean, stale,\ndrifted, unattributed). The machine-layer squiggles are built elsewhere; this\nmodule covers the frontmatter check, the DRIFT / prompt-stale status diagnostic,\nand the small helpers around them. It is pure: no filesystem access, no process\nspawning, no global state. Every input is document text or an already-computed\nstatus value.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_diagnostics_render/`:\n`lsp_diagnostics_render/Cargo.toml` (package name `lsp_diagnostics_render`) and\n`lsp_diagnostics_render/src/lib.rs`. Touch nothing outside\n`lsp_diagnostics_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Diagnostic` and `DiagnosticSeverity` types. The\nYAML validity check uses `serde_yaml` (version `0.9`), which you may also add as a\ncrates.io dependency. Add no other external dependency beyond the declared sibling\ncrates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and the line-splitting helper,\nthe document scanner and its frontmatter region result, the frontmatter parse, and\nthe prompt status value the signatures below name are all provided by declared\nsiblings; take each from its owning crate. The scanner's frontmatter result\nreports whether a frontmatter region is present and, when present, an optional span\nwhose start and end each carry a zero-based line.\n\n## The frontmatter diagnostics\n\nExpose `frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>>`: the\nfrontmatter diagnostics to publish and stop on, or `None` when the frontmatter is\npresent and valid so classification may proceed.\n\nScan the document. When the scan reports a frontmatter region is present:\n\n- If the scan also gives a frontmatter span, split `text` into lines and take the\n  inner block: its inner start line is the span's start line, and its inner end\n  line is the smaller of the span's end line and the last line index of the\n  document (the line count less one, saturating at zero). Join the document lines\n  from the inner start through the inner end inclusive with a single newline\n  between them, treating an out-of-range slice as empty. Parse that joined inner\n  block as a single YAML value. On a parse error, determine a zero-based line and\n  character: when the error carries a location, the line is the inner start plus\n  the location's one-based line less one (saturating), and the character is the\n  location's one-based column less one (saturating); when the error carries no\n  location, the line is the inner start and the character is zero. Return a single\n  diagnostic built by `error_diagnostic` from that line, that character, that\n  character plus one, and the message `YAML frontmatter error: ` followed by the\n  error's own display.\n- When the frontmatter is present and either has no span or parses cleanly, return\n  `None`.\n\nWhen the scan reports no frontmatter region is present, return a single diagnostic\nbuilt by `error_diagnostic` at line zero, characters zero to one, whose message is\nexactly:\n\n    missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n## The status diagnostic\n\nExpose `status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic>`,\nwhere `PromptStatus` is the status value from the classify sibling and `module` is\nthe prompt's module name used in the DRIFT remediation text.\n\n- For a drift status carrying a target and a file, produce an error diagnostic\n  whose range covers line zero characters zero to three, whose source is exactly\n  `napl`, and whose message is exactly, as one line, `DRIFT: generated file `, the\n  file, ` was edited `, an em-dash written as the single character `\\u{2014}`,\n  ` it no longer matches the prompt. Resolve: (1) napl reconcile `, the module,\n  ` to fold the edit into your prompt (coming soon); (2) napl gen `, the target,\n  ` --module `, the module, ` --force to discard the edit; (3) edit the prompt to\n  describe the change, then napl gen `, the target, and a final period. Every other\n  diagnostic field takes its default.\n- For a prompt-stale status carrying a detail, produce an information-severity\n  diagnostic whose range covers line zero characters zero to three, whose source is\n  exactly `napl`, and whose message is `prompt changed since last gen (`, the\n  detail, `)`, a space, an em-dash written as `\\u{2014}`, then ` run napl gen`.\n- For a clean or an unattributed status, return `None`.\n\n## The single-line error diagnostic\n\nExpose `error_diagnostic(line: usize, start_char: usize, end_char: usize, message: String) -> Diagnostic`:\nan error-severity diagnostic whose range (through the conversion sibling's range\nhelper) covers the single `line` from `start_char` to `end_char`, whose source is\nexactly `napl`, and whose message is the given message. Every other diagnostic\nfield takes its default.\n\n## The module name\n\nExpose `module_of(text: &str) -> String`: the prompt's module name from parsing\n`text`'s frontmatter, or the empty string when the frontmatter is invalid.\n\n## Public surface and comments\n\n`frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, and `module_of`\nare the public surface. Documentation appears only as a `///` doc-comment on a\npublic item; where the workspace convention earns a note, that is the only form it\ntakes. The generated Rust carries no crate-level or module-level `//!` doc-comment\nanywhere, and zero ordinary code comments: no `//` line comments and no `/* */`\nblock comments anywhere, in runtime code or tests, including no `//!` header on the\nfile. The code must be self-explanatory; every other explanation of how or why the\ncode works is omitted rather than written as a comment.\n",
+  "summary": "Frontmatter and status diagnostics for the language server",
+  "files": [
+    {
+      "path": "lsp_diagnostics_render/Cargo.toml",
+      "journalPath": ".napl/src/rust/lsp_diagnostics_render/Cargo.toml",
+      "content": "[package]\nname = \"lsp_diagnostics_render\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlsp_classify = { path = \"../lsp_classify\" }\nlsp_convert = { path = \"../lsp_convert\" }\nscanner = { path = \"../scanner\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nserde_yaml = \"0.9\"\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n",
+      "language": "toml"
+    },
+    {
+      "path": "lsp_diagnostics_render/src/lib.rs",
+      "journalPath": ".napl/src/rust/lsp_diagnostics_render/src/lib.rs",
+      "content": "use lsp_classify::PromptStatus;\nuse lsp_convert::{range, split_lines};\nuse schemas_frontmatter::parse_frontmatter;\nuse tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity};\n\n/// A single-line error diagnostic sourced from `napl`.\npub fn error_diagnostic(\n    line: usize,\n    start_char: usize,\n    end_char: usize,\n    message: String,\n) -> Diagnostic {\n    Diagnostic {\n        range: range(line, start_char, line, end_char),\n        severity: Some(DiagnosticSeverity::ERROR),\n        source: Some(\"napl\".to_string()),\n        message,\n        ..Default::default()\n    }\n}\n\n/// Diagnostics to publish and stop on, or `None` when frontmatter is present and valid.\npub fn frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>> {\n    let scan = scanner::scan(text);\n\n    if !scan.frontmatter.present {\n        return Some(vec![error_diagnostic(\n            0,\n            0,\n            1,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n                .to_string(),\n        )]);\n    }\n\n    let span = scan.frontmatter.span?;\n    let lines = split_lines(text);\n    let inner_start = span.start.line;\n    let inner_end = span.end.line.min(lines.len().saturating_sub(1));\n    let inner = lines\n        .get(inner_start..=inner_end)\n        .map(|block| block.join(\"\\n\"))\n        .unwrap_or_default();\n\n    let err = serde_yaml::from_str::<serde_yaml::Value>(&inner).err()?;\n    let (line, character) = match err.location() {\n        Some(location) => (\n            inner_start + location.line().saturating_sub(1),\n            location.column().saturating_sub(1),\n        ),\n        None => (inner_start, 0),\n    };\n\n    Some(vec![error_diagnostic(\n        line,\n        character,\n        character + 1,\n        format!(\"YAML frontmatter error: {err}\"),\n    )])\n}\n\n/// The diagnostic for a prompt's computed status, or `None` when nothing needs reporting.\npub fn status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic> {\n    match status {\n        PromptStatus::Drift { target, file } => Some(Diagnostic {\n            range: range(0, 0, 0, 3),\n            severity: Some(DiagnosticSeverity::ERROR),\n            source: Some(\"napl\".to_string()),\n            message: format!(\n                \"DRIFT: generated file {file} was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile {module} to fold the edit into your prompt (coming soon); (2) napl gen {target} --module {module} --force to discard the edit; (3) edit the prompt to describe the change, then napl gen {target}.\"\n            ),\n            ..Default::default()\n        }),\n        PromptStatus::PromptStale { detail } => Some(Diagnostic {\n            range: range(0, 0, 0, 3),\n            severity: Some(DiagnosticSeverity::INFORMATION),\n            source: Some(\"napl\".to_string()),\n            message: format!(\"prompt changed since last gen ({detail}) \\u{2014} run napl gen\"),\n            ..Default::default()\n        }),\n        PromptStatus::Clean | PromptStatus::Unattributed => None,\n    }\n}\n\n/// The prompt's module name, or an empty string when its frontmatter is invalid.\npub fn module_of(text: &str) -> String {\n    parse_frontmatter(text)\n        .map(|parsed| parsed.frontmatter.module)\n        .unwrap_or_default()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    const VALID: &str = \"---\\nmodule: greeting\\ntargets: [rust]\\n---\\nSay hello.\\n\";\n\n    #[test]\n    fn missing_frontmatter_reports_one_error_at_the_document_start() {\n        let diagnostics = frontmatter_diagnostics(\"no frontmatter here\\n\").expect(\"diagnostics\");\n        assert_eq!(diagnostics.len(), 1);\n        let diagnostic = &diagnostics[0];\n        assert_eq!(\n            diagnostic.message,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n        );\n        assert_eq!(diagnostic.range, range(0, 0, 0, 1));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n    }\n\n    #[test]\n    fn valid_frontmatter_yields_no_diagnostics() {\n        assert!(frontmatter_diagnostics(VALID).is_none());\n    }\n\n    #[test]\n    fn an_empty_frontmatter_block_yields_no_diagnostics() {\n        assert!(frontmatter_diagnostics(\"---\\n---\\nbody\\n\").is_none());\n    }\n\n    #[test]\n    fn frontmatter_without_a_module_key_is_still_valid_yaml() {\n        assert!(frontmatter_diagnostics(\"---\\ndeps: []\\n---\\nbody\\n\").is_none());\n    }\n\n    #[test]\n    fn malformed_yaml_reports_a_line_offset_by_the_inner_start() {\n        let text = \"---\\nmodule: greeting\\n  bad: indent\\n---\\nbody\\n\";\n        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n        assert_eq!(diagnostics.len(), 1);\n        let diagnostic = &diagnostics[0];\n        assert!(diagnostic.message.starts_with(\"YAML frontmatter error: \"));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert!(diagnostic.range.start.line >= 1);\n        assert_eq!(diagnostic.range.start.line, diagnostic.range.end.line);\n        assert_eq!(\n            diagnostic.range.end.character,\n            diagnostic.range.start.character + 1\n        );\n    }\n\n    #[test]\n    fn malformed_yaml_points_at_the_offending_document_line() {\n        let text = \"---\\nmodule: greeting\\ndeps: [a, b\\n---\\nbody\\n\";\n        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n        let diagnostic = &diagnostics[0];\n        let err = serde_yaml::from_str::<serde_yaml::Value>(\"module: greeting\\ndeps: [a, b\")\n            .expect_err(\"invalid yaml\");\n        let location = err.location().expect(\"location\");\n        assert_eq!(\n            diagnostic.range.start.line as usize,\n            1 + location.line().saturating_sub(1)\n        );\n        assert_eq!(\n            diagnostic.range.start.character as usize,\n            location.column().saturating_sub(1)\n        );\n    }\n\n    #[test]\n    fn drift_status_renders_the_full_resolution_message() {\n        let status = PromptStatus::Drift {\n            target: \"rust\".to_string(),\n            file: \"src/rust/greeting/src/lib.rs\".to_string(),\n        };\n        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n        assert_eq!(\n            diagnostic.message,\n            \"DRIFT: generated file src/rust/greeting/src/lib.rs was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile greeting to fold the edit into your prompt (coming soon); (2) napl gen rust --module greeting --force to discard the edit; (3) edit the prompt to describe the change, then napl gen rust.\"\n        );\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n    }\n\n    #[test]\n    fn stale_status_renders_the_detail_and_the_run_hint() {\n        let status = PromptStatus::PromptStale {\n            detail: \"never generated\".to_string(),\n        };\n        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n        assert_eq!(\n            diagnostic.message,\n            \"prompt changed since last gen (never generated) \\u{2014} run napl gen\"\n        );\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n    }\n\n    #[test]\n    fn clean_and_unattributed_statuses_report_nothing() {\n        assert!(status_diagnostic(PromptStatus::Clean, \"greeting\").is_none());\n        assert!(status_diagnostic(PromptStatus::Unattributed, \"greeting\").is_none());\n    }\n\n    #[test]\n    fn error_diagnostic_covers_a_single_line_span() {\n        let diagnostic = error_diagnostic(4, 2, 9, \"boom\".to_string());\n        assert_eq!(diagnostic.range, range(4, 2, 4, 9));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.message, \"boom\");\n        assert_eq!(diagnostic.code, None);\n        assert_eq!(diagnostic.tags, None);\n        assert_eq!(diagnostic.related_information, None);\n    }\n\n    #[test]\n    fn module_of_reads_the_frontmatter_module() {\n        assert_eq!(module_of(VALID), \"greeting\");\n    }\n\n    #[test]\n    fn module_of_is_empty_for_invalid_frontmatter() {\n        assert_eq!(module_of(\"no frontmatter here\\n\"), \"\");\n        assert_eq!(module_of(\"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\"), \"\");\n        assert_eq!(module_of(\"---\\ndeps: []\\n---\\nbody\\n\"), \"\");\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        21,
+        23
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        4,
+        4
+      ],
+      "note": "imports Diagnostic and DiagnosticSeverity from tower-lsp-server ls_types"
+    },
+    {
+      "promptLines": [
+        30,
+        37
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        1,
+        3
+      ],
+      "note": "sibling crate imports for status, conversions, frontmatter parse"
+    },
+    {
+      "promptLines": [
+        41,
+        43
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        23,
+        23
+      ],
+      "note": "public frontmatter_diagnostics signature returning Option<Vec<Diagnostic>>"
+    },
+    {
+      "promptLines": [
+        45,
+        45
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        24,
+        26
+      ],
+      "note": "scans document and checks frontmatter presence"
+    },
+    {
+      "promptLines": [
+        47,
+        47
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        36,
+        37
+      ],
+      "note": "takes span or returns None, splits text into lines"
+    },
+    {
+      "promptLines": [
+        48,
+        48
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        38,
+        38
+      ],
+      "note": "inner start line from span start"
+    },
+    {
+      "promptLines": [
+        49,
+        50
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        39,
+        39
+      ],
+      "note": "inner end is min of span end and last line index, saturating"
+    },
+    {
+      "promptLines": [
+        51,
+        52
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        40,
+        43
+      ],
+      "note": "joins inner lines with newline, empty when slice out of range"
+    },
+    {
+      "promptLines": [
+        52,
+        53
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        45,
+        45
+      ],
+      "note": "parses inner block as one YAML value, keeps only the error"
+    },
+    {
+      "promptLines": [
+        53,
+        57
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        46,
+        52
+      ],
+      "note": "derives zero-based line/character from error location or falls back"
+    },
+    {
+      "promptLines": [
+        54,
+        55
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        48,
+        48
+      ],
+      "note": "line = inner start + one-based line - 1 saturating"
+    },
+    {
+      "promptLines": [
+        55,
+        56
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        49,
+        49
+      ],
+      "note": "character = one-based column - 1 saturating"
+    },
+    {
+      "promptLines": [
+        56,
+        57
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        51,
+        51
+      ],
+      "note": "no location -> inner start line, character zero"
+    },
+    {
+      "promptLines": [
+        57,
+        60
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        54,
+        59
+      ],
+      "note": "single error diagnostic spanning one char with prefixed YAML error message"
+    },
+    {
+      "promptLines": [
+        61,
+        62
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        36,
+        36
+      ],
+      "note": "no span -> None"
+    },
+    {
+      "promptLines": [
+        61,
+        62
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        45,
+        45
+      ],
+      "note": "clean parse -> None via err()?"
+    },
+    {
+      "promptLines": [
+        64,
+        68
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        26,
+        34
+      ],
+      "note": "missing frontmatter diagnostic at line 0, chars 0..1, with exact message"
+    },
+    {
+      "promptLines": [
+        72,
+        74
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        63,
+        64
+      ],
+      "note": "public status_diagnostic signature matching on PromptStatus"
+    },
+    {
+      "promptLines": [
+        76,
+        84
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        65,
+        73
+      ],
+      "note": "drift error diagnostic, range 0,0..0,3, source napl, defaults elsewhere"
+    },
+    {
+      "promptLines": [
+        78,
+        83
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        69,
+        71
+      ],
+      "note": "exact DRIFT remediation message with em-dash, target, file, module"
+    },
+    {
+      "promptLines": [
+        85,
+        88
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        74,
+        80
+      ],
+      "note": "prompt-stale information diagnostic, range 0,0..0,3, source napl"
+    },
+    {
+      "promptLines": [
+        87,
+        88
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        78,
+        78
+      ],
+      "note": "stale message with detail, em-dash, run napl gen hint"
+    },
+    {
+      "promptLines": [
+        89,
+        89
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        81,
+        81
+      ],
+      "note": "clean and unattributed yield None"
+    },
+    {
+      "promptLines": [
+        93,
+        93
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        7,
+        12
+      ],
+      "note": "public error_diagnostic signature"
+    },
+    {
+      "promptLines": [
+        94,
+        95
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "single-line range via sibling range helper"
+    },
+    {
+      "promptLines": [
+        93,
+        94
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        15,
+        15
+      ],
+      "note": "error severity"
+    },
+    {
+      "promptLines": [
+        95,
+        96
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        16,
+        17
+      ],
+      "note": "source napl and given message"
+    },
+    {
+      "promptLines": [
+        96,
+        97
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        18,
+        18
+      ],
+      "note": "remaining fields default"
+    },
+    {
+      "promptLines": [
+        101,
+        102
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        86,
+        89
+      ],
+      "note": "module name from frontmatter parse, empty string on invalid"
+    },
+    {
+      "promptLines": [
+        106,
+        108
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        6,
+        6
+      ],
+      "note": "doc-comment on public error_diagnostic"
+    },
+    {
+      "promptLines": [
+        106,
+        108
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        22,
+        22
+      ],
+      "note": "doc-comment on public frontmatter_diagnostics"
+    },
+    {
+      "promptLines": [
+        106,
+        108
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        62,
+        62
+      ],
+      "note": "doc-comment on public status_diagnostic"
+    },
+    {
+      "promptLines": [
+        106,
+        108
+      ],
+      "file": "lsp_diagnostics_render/src/lib.rs",
+      "lines": [
+        85,
+        85
+      ],
+      "note": "doc-comment on public module_of"
+    }
+  ],
+  "attributionYaml": "module: lsp_diagnostics_render\ntarget: rust\nentries:\n  - promptLines:\n      - 21\n      - 23\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 4\n      - 4\n    note: imports Diagnostic and DiagnosticSeverity from tower-lsp-server ls_types\n  - promptLines:\n      - 30\n      - 37\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 1\n      - 3\n    note: sibling crate imports for status, conversions, frontmatter parse\n  - promptLines:\n      - 41\n      - 43\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 23\n      - 23\n    note: public frontmatter_diagnostics signature returning Option<Vec<Diagnostic>>\n  - promptLines:\n      - 45\n      - 45\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 24\n      - 26\n    note: scans document and checks frontmatter presence\n  - promptLines:\n      - 47\n      - 47\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 36\n      - 37\n    note: takes span or returns None, splits text into lines\n  - promptLines:\n      - 48\n      - 48\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 38\n      - 38\n    note: inner start line from span start\n  - promptLines:\n      - 49\n      - 50\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 39\n      - 39\n    note: inner end is min of span end and last line index, saturating\n  - promptLines:\n      - 51\n      - 52\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 40\n      - 43\n    note: joins inner lines with newline, empty when slice out of range\n  - promptLines:\n      - 52\n      - 53\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 45\n      - 45\n    note: parses inner block as one YAML value, keeps only the error\n  - promptLines:\n      - 53\n      - 57\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 46\n      - 52\n    note: derives zero-based line/character from error location or falls back\n  - promptLines:\n      - 54\n      - 55\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 48\n      - 48\n    note: line = inner start + one-based line - 1 saturating\n  - promptLines:\n      - 55\n      - 56\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 49\n      - 49\n    note: character = one-based column - 1 saturating\n  - promptLines:\n      - 56\n      - 57\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 51\n      - 51\n    note: no location -> inner start line, character zero\n  - promptLines:\n      - 57\n      - 60\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 54\n      - 59\n    note: single error diagnostic spanning one char with prefixed YAML error message\n  - promptLines:\n      - 61\n      - 62\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 36\n      - 36\n    note: no span -> None\n  - promptLines:\n      - 61\n      - 62\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 45\n      - 45\n    note: clean parse -> None via err()?\n  - promptLines:\n      - 64\n      - 68\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 26\n      - 34\n    note: missing frontmatter diagnostic at line 0, chars 0..1, with exact message\n  - promptLines:\n      - 72\n      - 74\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 63\n      - 64\n    note: public status_diagnostic signature matching on PromptStatus\n  - promptLines:\n      - 76\n      - 84\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 65\n      - 73\n    note: drift error diagnostic, range 0,0..0,3, source napl, defaults elsewhere\n  - promptLines:\n      - 78\n      - 83\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 69\n      - 71\n    note: exact DRIFT remediation message with em-dash, target, file, module\n  - promptLines:\n      - 85\n      - 88\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 74\n      - 80\n    note: prompt-stale information diagnostic, range 0,0..0,3, source napl\n  - promptLines:\n      - 87\n      - 88\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 78\n      - 78\n    note: stale message with detail, em-dash, run napl gen hint\n  - promptLines:\n      - 89\n      - 89\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 81\n      - 81\n    note: clean and unattributed yield None\n  - promptLines:\n      - 93\n      - 93\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 7\n      - 12\n    note: public error_diagnostic signature\n  - promptLines:\n      - 94\n      - 95\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: single-line range via sibling range helper\n  - promptLines:\n      - 93\n      - 94\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 15\n      - 15\n    note: error severity\n  - promptLines:\n      - 95\n      - 96\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 16\n      - 17\n    note: source napl and given message\n  - promptLines:\n      - 96\n      - 97\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 18\n      - 18\n    note: remaining fields default\n  - promptLines:\n      - 101\n      - 102\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 86\n      - 89\n    note: module name from frontmatter parse, empty string on invalid\n  - promptLines:\n      - 106\n      - 108\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 6\n      - 6\n    note: doc-comment on public error_diagnostic\n  - promptLines:\n      - 106\n      - 108\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 22\n      - 22\n    note: doc-comment on public frontmatter_diagnostics\n  - promptLines:\n      - 106\n      - 108\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 62\n      - 62\n    note: doc-comment on public status_diagnostic\n  - promptLines:\n      - 106\n      - 108\n    file: lsp_diagnostics_render/src/lib.rs\n    lines:\n      - 85\n      - 85\n    note: doc-comment on public module_of\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        114
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — agent reports existing crate already satisfies whole prompt.",
+      "reasoning": "Changes were \"NO CHANGES\". Agent states the prompt diff was empty (no behavior change requested) and that `cargo test -p lsp_diagnostics_render` passed with 12 tests. So the compile was a no-op re-verification of an already-conforming module: crate layout, `frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, `module_of`, and the comment-ban rules were presumably already in place. Nothing in the prompt was acted on anew, so none of its requirements were re-verified line by line — only the test suite was run."
+    },
+    {
+      "promptLines": [
+        18,
+        19
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Verification ran `cargo test -p lsp_diagnostics_render`, not `cargo test` from workspace root.",
+      "reasoning": "Prompt requires `cargo test` to pass from the workspace root, which covers sibling crates too. The agent ran only the single-package form. That is weaker evidence: a regression in a sibling crate, or a workspace-level build break caused by this crate's manifest, would not have been caught.",
+      "suggestion": "Ensure `cargo test` (unfiltered, from the workspace root) passes before finishing; report its output."
+    },
+    {
+      "promptLines": [
+        28,
+        37
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Sibling crates are referenced but never named; \"declared siblings\" is undefined here.",
+      "reasoning": "The section says the conversion helpers, document scanner, frontmatter parse, and `PromptStatus` \"are all provided by declared siblings\" without naming any crate. The declaration must live outside this prompt body (workspace manifest or module registry). A reader — human or agent — cannot resolve which crates to depend on from this text alone. Since no changes were made, the resolution was never re-derived.",
+      "suggestion": "Name each sibling crate explicitly, e.g. `lsp_convert` (range helpers, line splitting), `prompt_scan` (document scanner), `frontmatter` (parse), `classify` (`PromptStatus`)."
+    },
+    {
+      "promptLines": [
+        50,
+        52
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"treating an out-of-range slice as empty\" conflicts with the clamping just described.",
+      "reasoning": "The inner end is already clamped to the last line index, so the only remaining out-of-range case is an inner start past the end of the document. The prompt does not say whether that yields an empty joined block that then parses as YAML null (returning `None`) or is treated as an error. Behavior for that edge is unspecified and untested by name.",
+      "suggestion": "State explicitly: when the inner start exceeds the last line index, the joined block is the empty string, which parses as YAML null and yields `None`."
+    },
+    {
+      "promptLines": [
+        61,
+        62
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Frontmatter present but with no span silently returns `None` (treated as valid).",
+      "reasoning": "A scan reporting a present frontmatter region while giving no span is a suspicious state — the prompt chooses to treat it as valid and let classification proceed, rather than as a scanner inconsistency worth diagnosing. Whether that is intentional leniency or an oversight is not stated.",
+      "suggestion": "Clarify why a present-but-spanless frontmatter is treated as valid rather than diagnosed."
+    },
+    {
+      "promptLines": [
+        79,
+        84
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Em-dash spelled out as `\\u{2014}` twice — an odd instruction for a prose spec.",
+      "reasoning": "Lines 80 and 88 instruct the em-dash \"written as the single character `\\u{2014}`\". Spelling out the escape suggests either a past encoding bug or a demand that the Rust source use the escape literal rather than a literal `—`. Which one is meant changes the generated source text (though not the runtime string).",
+      "suggestion": "Say whether the source must use the escape `\\u{2014}` literally or may contain the em-dash character directly (the runtime string is identical either way)."
+    },
+    {
+      "promptLines": [
+        76,
+        84
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "DRIFT message is a single unbroken line assembled from many fragments; exact spacing assumed.",
+      "reasoning": "The message is specified as a chain of quoted fragments across nine wrapped prompt lines. Leading/trailing spaces inside each fragment are load-bearing and easy to lose to prompt reflow. Assumed the existing implementation's spacing is authoritative since no edit was made and tests pass.",
+      "suggestion": "Give the DRIFT message as one fenced format string with `{file}` / `{module}` / `{target}` placeholders instead of prose-concatenated fragments."
+    },
+    {
+      "promptLines": [
+        99,
+        102
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`module_of` says \"empty string when the frontmatter is invalid\" but not when it is absent or lacks a module key.",
+      "reasoning": "Three distinct failure paths exist — no frontmatter region, unparseable YAML, and valid YAML with no `module` field. Only \"invalid\" is named. Assumed all three return the empty string.",
+      "suggestion": "Return the empty string when the frontmatter is absent, unparseable, or carries no module name."
+    },
+    {
+      "promptLines": [
+        104,
+        113
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Zero-comment rule is unverifiable from a no-op run.",
+      "reasoning": "The prompt bans all `//`, `/* */`, and `//!` comments in runtime code and tests. `cargo test` passing says nothing about comment presence. With no changes made and no lint reported, the rule was not re-checked this compile.",
+      "suggestion": "Add a check (e.g. a grep over `src/lib.rs`) that proves zero comments, and report its result."
+    }
+  ],
+  "maplContent": "module: lsp_diagnostics_render\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 114\n    kind: no-op\n    message: No changes — agent reports existing crate already satisfies whole prompt.\n    reasoning: 'Changes were \"NO CHANGES\". Agent states the prompt diff was empty (no behavior change requested) and that `cargo test -p lsp_diagnostics_render` passed with 12 tests. So the compile was a no-op re-verification of an already-conforming module: crate layout, `frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, `module_of`, and the comment-ban rules were presumably already in place. Nothing in the prompt was acted on anew, so none of its requirements were re-verified line by line — only the test suite was run.'\n  - promptLines:\n      - 18\n      - 19\n    kind: note\n    message: Verification ran `cargo test -p lsp_diagnostics_render`, not `cargo test` from workspace root.\n    reasoning: \"Prompt requires `cargo test` to pass from the workspace root, which covers sibling crates too. The agent ran only the single-package form. That is weaker evidence: a regression in a sibling crate, or a workspace-level build break caused by this crate's manifest, would not have been caught.\"\n    suggestion: Ensure `cargo test` (unfiltered, from the workspace root) passes before finishing; report its output.\n  - promptLines:\n      - 28\n      - 37\n    kind: ambiguity\n    message: Sibling crates are referenced but never named; \"declared siblings\" is undefined here.\n    reasoning: The section says the conversion helpers, document scanner, frontmatter parse, and `PromptStatus` \"are all provided by declared siblings\" without naming any crate. The declaration must live outside this prompt body (workspace manifest or module registry). A reader — human or agent — cannot resolve which crates to depend on from this text alone. Since no changes were made, the resolution was never re-derived.\n    suggestion: Name each sibling crate explicitly, e.g. `lsp_convert` (range helpers, line splitting), `prompt_scan` (document scanner), `frontmatter` (parse), `classify` (`PromptStatus`).\n  - promptLines:\n      - 50\n      - 52\n    kind: ambiguity\n    message: '\"treating an out-of-range slice as empty\" conflicts with the clamping just described.'\n    reasoning: The inner end is already clamped to the last line index, so the only remaining out-of-range case is an inner start past the end of the document. The prompt does not say whether that yields an empty joined block that then parses as YAML null (returning `None`) or is treated as an error. Behavior for that edge is unspecified and untested by name.\n    suggestion: \"State explicitly: when the inner start exceeds the last line index, the joined block is the empty string, which parses as YAML null and yields `None`.\"\n  - promptLines:\n      - 61\n      - 62\n    kind: ambiguity\n    message: Frontmatter present but with no span silently returns `None` (treated as valid).\n    reasoning: A scan reporting a present frontmatter region while giving no span is a suspicious state — the prompt chooses to treat it as valid and let classification proceed, rather than as a scanner inconsistency worth diagnosing. Whether that is intentional leniency or an oversight is not stated.\n    suggestion: Clarify why a present-but-spanless frontmatter is treated as valid rather than diagnosed.\n  - promptLines:\n      - 79\n      - 84\n    kind: ambiguity\n    message: Em-dash spelled out as `\\u{2014}` twice — an odd instruction for a prose spec.\n    reasoning: Lines 80 and 88 instruct the em-dash \"written as the single character `\\u{2014}`\". Spelling out the escape suggests either a past encoding bug or a demand that the Rust source use the escape literal rather than a literal `—`. Which one is meant changes the generated source text (though not the runtime string).\n    suggestion: Say whether the source must use the escape `\\u{2014}` literally or may contain the em-dash character directly (the runtime string is identical either way).\n  - promptLines:\n      - 76\n      - 84\n    kind: assumption\n    message: DRIFT message is a single unbroken line assembled from many fragments; exact spacing assumed.\n    reasoning: The message is specified as a chain of quoted fragments across nine wrapped prompt lines. Leading/trailing spaces inside each fragment are load-bearing and easy to lose to prompt reflow. Assumed the existing implementation's spacing is authoritative since no edit was made and tests pass.\n    suggestion: Give the DRIFT message as one fenced format string with `{file}` / `{module}` / `{target}` placeholders instead of prose-concatenated fragments.\n  - promptLines:\n      - 99\n      - 102\n    kind: ambiguity\n    message: '`module_of` says \"empty string when the frontmatter is invalid\" but not when it is absent or lacks a module key.'\n    reasoning: Three distinct failure paths exist — no frontmatter region, unparseable YAML, and valid YAML with no `module` field. Only \"invalid\" is named. Assumed all three return the empty string.\n    suggestion: Return the empty string when the frontmatter is absent, unparseable, or carries no module name.\n  - promptLines:\n      - 104\n      - 113\n    kind: note\n    message: Zero-comment rule is unverifiable from a no-op run.\n    reasoning: The prompt bans all `//`, `/* */`, and `//!` comments in runtime code and tests. `cargo test` passing says nothing about comment presence. With no changes made and no lint reported, the rule was not re-checked this compile.\n    suggestion: Add a check (e.g. a grep over `src/lib.rs`) that proves zero comments, and report its result.\n",
+  "maplFile": "lsp_diagnostics_render.mapl",
+  "journal": [
+    {
+      "gen": 139,
+      "timestamp": "2026-07-25T03:10:10.540Z",
+      "mode": "full",
+      "promptHash": "35f21c11b5bb686f81d59692f979f0ff502dc7d89e9bc4a606d7174812239063",
+      "files": [
+        {
+          "path": "lsp_diagnostics_render/Cargo.toml",
+          "journalPath": ".napl/src/rust/lsp_diagnostics_render/Cargo.toml",
+          "patch": "@@ -0,0 +1,12 @@\n+[package]\n+name = \"lsp_diagnostics_render\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+lsp_classify = { path = \"../lsp_classify\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+scanner = { path = \"../scanner\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+serde_yaml = \"0.9\"\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }"
+        },
+        {
+          "path": "lsp_diagnostics_render/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_diagnostics_render/src/lib.rs",
+          "patch": "@@ -0,0 +1,222 @@\n+use lsp_classify::PromptStatus;\n+use lsp_convert::{range, split_lines};\n+use schemas_frontmatter::parse_frontmatter;\n+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity};\n+\n+/// A single-line error diagnostic sourced from `napl`.\n+pub fn error_diagnostic(\n+    line: usize,\n+    start_char: usize,\n+    end_char: usize,\n+    message: String,\n+) -> Diagnostic {\n+    Diagnostic {\n+        range: range(line, start_char, line, end_char),\n+        severity: Some(DiagnosticSeverity::ERROR),\n+        source: Some(\"napl\".to_string()),\n+        message,\n+        ..Default::default()\n+    }\n+}\n+\n+/// Diagnostics to publish and stop on, or `None` when frontmatter is present and valid.\n+pub fn frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>> {\n+    let scan = scanner::scan(text);\n+\n+    if !scan.frontmatter.present {\n+        return Some(vec![error_diagnostic(\n+            0,\n+            0,\n+            1,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+                .to_string(),\n+        )]);\n+    }\n+\n+    let span = scan.frontmatter.span?;\n+    let lines = split_lines(text);\n+    let inner_start = span.start.line;\n+    let inner_end = span.end.line.min(lines.len().saturating_sub(1));\n+    let inner = lines\n+        .get(inner_start..=inner_end)\n+        .map(|block| block.join(\"\\n\"))\n+        .unwrap_or_default();\n+\n+    let err = serde_yaml::from_str::<serde_yaml::Value>(&inner).err()?;\n+    let (line, character) = match err.location() {\n+        Some(location) => (\n+            inner_start + location.line().saturating_sub(1),\n+            location.column().saturating_sub(1),\n+        ),\n+        None => (inner_start, 0),\n+    };\n+\n+    Some(vec![error_diagnostic(\n+        line,\n+        character,\n+        character + 1,\n+        format!(\"YAML frontmatter error: {err}\"),\n+    )])\n+}\n+\n+/// The diagnostic for a prompt's computed status, or `None` when nothing needs reporting.\n+pub fn status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic> {\n+    match status {\n+        PromptStatus::Drift { target, file } => Some(Diagnostic {\n+            range: range(0, 0, 0, 3),\n+            severity: Some(DiagnosticSeverity::ERROR),\n+            source: Some(\"napl\".to_string()),\n+            message: format!(\n+                \"DRIFT: generated file {file} was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile {module} to fold the edit into your prompt (coming soon); (2) napl gen {target} --module {module} --force to discard the edit; (3) edit the prompt to describe the change, then napl gen {target}.\"\n+            ),\n+            ..Default::default()\n+        }),\n+        PromptStatus::PromptStale { detail } => Some(Diagnostic {\n+            range: range(0, 0, 0, 3),\n+            severity: Some(DiagnosticSeverity::INFORMATION),\n+            source: Some(\"napl\".to_string()),\n+            message: format!(\"prompt changed since last gen ({detail}) \\u{2014} run napl gen\"),\n+            ..Default::default()\n+        }),\n+        PromptStatus::Clean | PromptStatus::Unattributed => None,\n+    }\n+}\n+\n+/// The prompt's module name, or an empty string when its frontmatter is invalid.\n+pub fn module_of(text: &str) -> String {\n+    parse_frontmatter(text)\n+        .map(|parsed| parsed.frontmatter.module)\n+        .unwrap_or_default()\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    const VALID: &str = \"---\\nmodule: greeting\\ntargets: [rust]\\n---\\nSay hello.\\n\";\n+\n+    #[test]\n+    fn missing_frontmatter_reports_one_error_at_the_document_start() {\n+        let diagnostics = frontmatter_diagnostics(\"no frontmatter here\\n\").expect(\"diagnostics\");\n+        assert_eq!(diagnostics.len(), 1);\n+        let diagnostic = &diagnostics[0];\n+        assert_eq!(\n+            diagnostic.message,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+        );\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 1));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+    }\n+\n+    #[test]\n+    fn valid_frontmatter_yields_no_diagnostics() {\n+        assert!(frontmatter_diagnostics(VALID).is_none());\n+    }\n+\n+    #[test]\n+    fn an_empty_frontmatter_block_yields_no_diagnostics() {\n+        assert!(frontmatter_diagnostics(\"---\\n---\\nbody\\n\").is_none());\n+    }\n+\n+    #[test]\n+    fn frontmatter_without_a_module_key_is_still_valid_yaml() {\n+        assert!(frontmatter_diagnostics(\"---\\ndeps: []\\n---\\nbody\\n\").is_none());\n+    }\n+\n+    #[test]\n+    fn malformed_yaml_reports_a_line_offset_by_the_inner_start() {\n+        let text = \"---\\nmodule: greeting\\n  bad: indent\\n---\\nbody\\n\";\n+        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n+        assert_eq!(diagnostics.len(), 1);\n+        let diagnostic = &diagnostics[0];\n+        assert!(diagnostic.message.starts_with(\"YAML frontmatter error: \"));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert!(diagnostic.range.start.line >= 1);\n+        assert_eq!(diagnostic.range.start.line, diagnostic.range.end.line);\n+        assert_eq!(\n+            diagnostic.range.end.character,\n+            diagnostic.range.start.character + 1\n+        );\n+    }\n+\n+    #[test]\n+    fn malformed_yaml_points_at_the_offending_document_line() {\n+        let text = \"---\\nmodule: greeting\\ndeps: [a, b\\n---\\nbody\\n\";\n+        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n+        let diagnostic = &diagnostics[0];\n+        let err = serde_yaml::from_str::<serde_yaml::Value>(\"module: greeting\\ndeps: [a, b\")\n+            .expect_err(\"invalid yaml\");\n+        let location = err.location().expect(\"location\");\n+        assert_eq!(\n+            diagnostic.range.start.line as usize,\n+            1 + location.line().saturating_sub(1)\n+        );\n+        assert_eq!(\n+            diagnostic.range.start.character as usize,\n+            location.column().saturating_sub(1)\n+        );\n+    }\n+\n+    #[test]\n+    fn drift_status_renders_the_full_resolution_message() {\n+        let status = PromptStatus::Drift {\n+            target: \"rust\".to_string(),\n+            file: \"src/rust/greeting/src/lib.rs\".to_string(),\n+        };\n+        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n+        assert_eq!(\n+            diagnostic.message,\n+            \"DRIFT: generated file src/rust/greeting/src/lib.rs was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile greeting to fold the edit into your prompt (coming soon); (2) napl gen rust --module greeting --force to discard the edit; (3) edit the prompt to describe the change, then napl gen rust.\"\n+        );\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n+    }\n+\n+    #[test]\n+    fn stale_status_renders_the_detail_and_the_run_hint() {\n+        let status = PromptStatus::PromptStale {\n+            detail: \"never generated\".to_string(),\n+        };\n+        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n+        assert_eq!(\n+            diagnostic.message,\n+            \"prompt changed since last gen (never generated) \\u{2014} run napl gen\"\n+        );\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n+    }\n+\n+    #[test]\n+    fn clean_and_unattributed_statuses_report_nothing() {\n+        assert!(status_diagnostic(PromptStatus::Clean, \"greeting\").is_none());\n+        assert!(status_diagnostic(PromptStatus::Unattributed, \"greeting\").is_none());\n+    }\n+\n+    #[test]\n+    fn error_diagnostic_covers_a_single_line_span() {\n+        let diagnostic = error_diagnostic(4, 2, 9, \"boom\".to_string());\n+        assert_eq!(diagnostic.range, range(4, 2, 4, 9));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.message, \"boom\");\n+        assert_eq!(diagnostic.code, None);\n+        assert_eq!(diagnostic.tags, None);\n+        assert_eq!(diagnostic.related_information, None);\n+    }\n+\n+    #[test]\n+    fn module_of_reads_the_frontmatter_module() {\n+        assert_eq!(module_of(VALID), \"greeting\");\n+    }\n+\n+    #[test]\n+    fn module_of_is_empty_for_invalid_frontmatter() {\n+        assert_eq!(module_of(\"no frontmatter here\\n\"), \"\");\n+        assert_eq!(module_of(\"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\"), \"\");\n+        assert_eq!(module_of(\"---\\ndeps: []\\n---\\nbody\\n\"), \"\");\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 204,
+      "timestamp": "2026-07-25T07:51:13.741Z",
+      "mode": "incremental",
+      "promptHash": "35f21c11b5bb686f81d59692f979f0ff502dc7d89e9bc4a606d7174812239063",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "lsp_diagnostics_render/Cargo.toml",
+      "hash": "297e0aab0cd354edc0061e246446bee5ce99f1e22ee93b0ef8158f42e57bf458"
+    },
+    {
+      "path": "lsp_diagnostics_render/src/lib.rs",
+      "hash": "bf7ebe77f04d506fd4673a53025652ce274737909483a5ba4fe33e6fbe56d448"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → lsp_diagnostics_render",
+    "files": {
+      "lsp_diagnostics_render.napl": "---\nmodule: lsp_diagnostics_render\ndeps: [lsp_convert, lsp_classify, scanner, schemas_frontmatter]\ntargets: [rust]\ntests: []\n---\n# Frontmatter and status diagnostics for the language server\n\nThis module is the **pure** builder of the editor diagnostics that come from a\nprompt's frontmatter validity and its already-computed status (clean, stale,\ndrifted, unattributed). The machine-layer squiggles are built elsewhere; this\nmodule covers the frontmatter check, the DRIFT / prompt-stale status diagnostic,\nand the small helpers around them. It is pure: no filesystem access, no process\nspawning, no global state. Every input is document text or an already-computed\nstatus value.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and\nowned by the toolchain. Leave it alone. Create this module as its own member\ncrate in a subdirectory named `lsp_diagnostics_render/`:\n`lsp_diagnostics_render/Cargo.toml` (package name `lsp_diagnostics_render`) and\n`lsp_diagnostics_render/src/lib.rs`. Touch nothing outside\n`lsp_diagnostics_render/`. Ensure `cargo test` passes from the workspace root\nbefore finishing.\n\nThe protocol types come from the `tower-lsp-server` crate (version `0.23`, with\nits `proposed` feature enabled), which you may add as a crates.io dependency: its\n`ls_types` module provides the `Diagnostic` and `DiagnosticSeverity` types. The\nYAML validity check uses `serde_yaml` (version `0.9`), which you may also add as a\ncrates.io dependency. Add no other external dependency beyond the declared sibling\ncrates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or\nlogic. Read each one's real public API from its own source rather than assuming a\nsignature here. The position-to-protocol conversions and the line-splitting helper,\nthe document scanner and its frontmatter region result, the frontmatter parse, and\nthe prompt status value the signatures below name are all provided by declared\nsiblings; take each from its owning crate. The scanner's frontmatter result\nreports whether a frontmatter region is present and, when present, an optional span\nwhose start and end each carry a zero-based line.\n\n## The frontmatter diagnostics\n\nExpose `frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>>`: the\nfrontmatter diagnostics to publish and stop on, or `None` when the frontmatter is\npresent and valid so classification may proceed.\n\nScan the document. When the scan reports a frontmatter region is present:\n\n- If the scan also gives a frontmatter span, split `text` into lines and take the\n  inner block: its inner start line is the span's start line, and its inner end\n  line is the smaller of the span's end line and the last line index of the\n  document (the line count less one, saturating at zero). Join the document lines\n  from the inner start through the inner end inclusive with a single newline\n  between them, treating an out-of-range slice as empty. Parse that joined inner\n  block as a single YAML value. On a parse error, determine a zero-based line and\n  character: when the error carries a location, the line is the inner start plus\n  the location's one-based line less one (saturating), and the character is the\n  location's one-based column less one (saturating); when the error carries no\n  location, the line is the inner start and the character is zero. Return a single\n  diagnostic built by `error_diagnostic` from that line, that character, that\n  character plus one, and the message `YAML frontmatter error: ` followed by the\n  error's own display.\n- When the frontmatter is present and either has no span or parses cleanly, return\n  `None`.\n\nWhen the scan reports no frontmatter region is present, return a single diagnostic\nbuilt by `error_diagnostic` at line zero, characters zero to one, whose message is\nexactly:\n\n    missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n## The status diagnostic\n\nExpose `status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic>`,\nwhere `PromptStatus` is the status value from the classify sibling and `module` is\nthe prompt's module name used in the DRIFT remediation text.\n\n- For a drift status carrying a target and a file, produce an error diagnostic\n  whose range covers line zero characters zero to three, whose source is exactly\n  `napl`, and whose message is exactly, as one line, `DRIFT: generated file `, the\n  file, ` was edited `, an em-dash written as the single character `\\u{2014}`,\n  ` it no longer matches the prompt. Resolve: (1) napl reconcile `, the module,\n  ` to fold the edit into your prompt (coming soon); (2) napl gen `, the target,\n  ` --module `, the module, ` --force to discard the edit; (3) edit the prompt to\n  describe the change, then napl gen `, the target, and a final period. Every other\n  diagnostic field takes its default.\n- For a prompt-stale status carrying a detail, produce an information-severity\n  diagnostic whose range covers line zero characters zero to three, whose source is\n  exactly `napl`, and whose message is `prompt changed since last gen (`, the\n  detail, `)`, a space, an em-dash written as `\\u{2014}`, then ` run napl gen`.\n- For a clean or an unattributed status, return `None`.\n\n## The single-line error diagnostic\n\nExpose `error_diagnostic(line: usize, start_char: usize, end_char: usize, message: String) -> Diagnostic`:\nan error-severity diagnostic whose range (through the conversion sibling's range\nhelper) covers the single `line` from `start_char` to `end_char`, whose source is\nexactly `napl`, and whose message is the given message. Every other diagnostic\nfield takes its default.\n\n## The module name\n\nExpose `module_of(text: &str) -> String`: the prompt's module name from parsing\n`text`'s frontmatter, or the empty string when the frontmatter is invalid.\n\n## Public surface and comments\n\n`frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, and `module_of`\nare the public surface. Documentation appears only as a `///` doc-comment on a\npublic item; where the workspace convention earns a note, that is the only form it\ntakes. The generated Rust carries no crate-level or module-level `//!` doc-comment\nanywhere, and zero ordinary code comments: no `//` line comments and no `/* */`\nblock comments anywhere, in runtime code or tests, including no `//!` header on the\nfile. The code must be self-explanatory; every other explanation of how or why the\ncode works is omitted rather than written as a comment.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → lsp_diagnostics_render"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_diagnostics_render/Cargo.toml",
+        "patch": "@@ -0,0 +1,12 @@\n+[package]\n+name = \"lsp_diagnostics_render\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+lsp_classify = { path = \"../lsp_classify\" }\n+lsp_convert = { path = \"../lsp_convert\" }\n+scanner = { path = \"../scanner\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+serde_yaml = \"0.9\"\n+tower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_diagnostics_render/Cargo.toml",
+        "content": "[package]\nname = \"lsp_diagnostics_render\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlsp_classify = { path = \"../lsp_classify\" }\nlsp_convert = { path = \"../lsp_convert\" }\nscanner = { path = \"../scanner\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nserde_yaml = \"0.9\"\ntower-lsp-server = { version = \"0.23\", features = [\"proposed\"] }\n"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_diagnostics_render/src/lib.rs",
+        "patch": "@@ -0,0 +1,222 @@\n+use lsp_classify::PromptStatus;\n+use lsp_convert::{range, split_lines};\n+use schemas_frontmatter::parse_frontmatter;\n+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity};\n+\n+/// A single-line error diagnostic sourced from `napl`.\n+pub fn error_diagnostic(\n+    line: usize,\n+    start_char: usize,\n+    end_char: usize,\n+    message: String,\n+) -> Diagnostic {\n+    Diagnostic {\n+        range: range(line, start_char, line, end_char),\n+        severity: Some(DiagnosticSeverity::ERROR),\n+        source: Some(\"napl\".to_string()),\n+        message,\n+        ..Default::default()\n+    }\n+}\n+\n+/// Diagnostics to publish and stop on, or `None` when frontmatter is present and valid.\n+pub fn frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>> {\n+    let scan = scanner::scan(text);\n+\n+    if !scan.frontmatter.present {\n+        return Some(vec![error_diagnostic(\n+            0,\n+            0,\n+            1,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+                .to_string(),\n+        )]);\n+    }\n+\n+    let span = scan.frontmatter.span?;\n+    let lines = split_lines(text);\n+    let inner_start = span.start.line;\n+    let inner_end = span.end.line.min(lines.len().saturating_sub(1));\n+    let inner = lines\n+        .get(inner_start..=inner_end)\n+        .map(|block| block.join(\"\\n\"))\n+        .unwrap_or_default();\n+\n+    let err = serde_yaml::from_str::<serde_yaml::Value>(&inner).err()?;\n+    let (line, character) = match err.location() {\n+        Some(location) => (\n+            inner_start + location.line().saturating_sub(1),\n+            location.column().saturating_sub(1),\n+        ),\n+        None => (inner_start, 0),\n+    };\n+\n+    Some(vec![error_diagnostic(\n+        line,\n+        character,\n+        character + 1,\n+        format!(\"YAML frontmatter error: {err}\"),\n+    )])\n+}\n+\n+/// The diagnostic for a prompt's computed status, or `None` when nothing needs reporting.\n+pub fn status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic> {\n+    match status {\n+        PromptStatus::Drift { target, file } => Some(Diagnostic {\n+            range: range(0, 0, 0, 3),\n+            severity: Some(DiagnosticSeverity::ERROR),\n+            source: Some(\"napl\".to_string()),\n+            message: format!(\n+                \"DRIFT: generated file {file} was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile {module} to fold the edit into your prompt (coming soon); (2) napl gen {target} --module {module} --force to discard the edit; (3) edit the prompt to describe the change, then napl gen {target}.\"\n+            ),\n+            ..Default::default()\n+        }),\n+        PromptStatus::PromptStale { detail } => Some(Diagnostic {\n+            range: range(0, 0, 0, 3),\n+            severity: Some(DiagnosticSeverity::INFORMATION),\n+            source: Some(\"napl\".to_string()),\n+            message: format!(\"prompt changed since last gen ({detail}) \\u{2014} run napl gen\"),\n+            ..Default::default()\n+        }),\n+        PromptStatus::Clean | PromptStatus::Unattributed => None,\n+    }\n+}\n+\n+/// The prompt's module name, or an empty string when its frontmatter is invalid.\n+pub fn module_of(text: &str) -> String {\n+    parse_frontmatter(text)\n+        .map(|parsed| parsed.frontmatter.module)\n+        .unwrap_or_default()\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    const VALID: &str = \"---\\nmodule: greeting\\ntargets: [rust]\\n---\\nSay hello.\\n\";\n+\n+    #[test]\n+    fn missing_frontmatter_reports_one_error_at_the_document_start() {\n+        let diagnostics = frontmatter_diagnostics(\"no frontmatter here\\n\").expect(\"diagnostics\");\n+        assert_eq!(diagnostics.len(), 1);\n+        let diagnostic = &diagnostics[0];\n+        assert_eq!(\n+            diagnostic.message,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+        );\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 1));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+    }\n+\n+    #[test]\n+    fn valid_frontmatter_yields_no_diagnostics() {\n+        assert!(frontmatter_diagnostics(VALID).is_none());\n+    }\n+\n+    #[test]\n+    fn an_empty_frontmatter_block_yields_no_diagnostics() {\n+        assert!(frontmatter_diagnostics(\"---\\n---\\nbody\\n\").is_none());\n+    }\n+\n+    #[test]\n+    fn frontmatter_without_a_module_key_is_still_valid_yaml() {\n+        assert!(frontmatter_diagnostics(\"---\\ndeps: []\\n---\\nbody\\n\").is_none());\n+    }\n+\n+    #[test]\n+    fn malformed_yaml_reports_a_line_offset_by_the_inner_start() {\n+        let text = \"---\\nmodule: greeting\\n  bad: indent\\n---\\nbody\\n\";\n+        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n+        assert_eq!(diagnostics.len(), 1);\n+        let diagnostic = &diagnostics[0];\n+        assert!(diagnostic.message.starts_with(\"YAML frontmatter error: \"));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert!(diagnostic.range.start.line >= 1);\n+        assert_eq!(diagnostic.range.start.line, diagnostic.range.end.line);\n+        assert_eq!(\n+            diagnostic.range.end.character,\n+            diagnostic.range.start.character + 1\n+        );\n+    }\n+\n+    #[test]\n+    fn malformed_yaml_points_at_the_offending_document_line() {\n+        let text = \"---\\nmodule: greeting\\ndeps: [a, b\\n---\\nbody\\n\";\n+        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n+        let diagnostic = &diagnostics[0];\n+        let err = serde_yaml::from_str::<serde_yaml::Value>(\"module: greeting\\ndeps: [a, b\")\n+            .expect_err(\"invalid yaml\");\n+        let location = err.location().expect(\"location\");\n+        assert_eq!(\n+            diagnostic.range.start.line as usize,\n+            1 + location.line().saturating_sub(1)\n+        );\n+        assert_eq!(\n+            diagnostic.range.start.character as usize,\n+            location.column().saturating_sub(1)\n+        );\n+    }\n+\n+    #[test]\n+    fn drift_status_renders_the_full_resolution_message() {\n+        let status = PromptStatus::Drift {\n+            target: \"rust\".to_string(),\n+            file: \"src/rust/greeting/src/lib.rs\".to_string(),\n+        };\n+        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n+        assert_eq!(\n+            diagnostic.message,\n+            \"DRIFT: generated file src/rust/greeting/src/lib.rs was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile greeting to fold the edit into your prompt (coming soon); (2) napl gen rust --module greeting --force to discard the edit; (3) edit the prompt to describe the change, then napl gen rust.\"\n+        );\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n+    }\n+\n+    #[test]\n+    fn stale_status_renders_the_detail_and_the_run_hint() {\n+        let status = PromptStatus::PromptStale {\n+            detail: \"never generated\".to_string(),\n+        };\n+        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n+        assert_eq!(\n+            diagnostic.message,\n+            \"prompt changed since last gen (never generated) \\u{2014} run napl gen\"\n+        );\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n+    }\n+\n+    #[test]\n+    fn clean_and_unattributed_statuses_report_nothing() {\n+        assert!(status_diagnostic(PromptStatus::Clean, \"greeting\").is_none());\n+        assert!(status_diagnostic(PromptStatus::Unattributed, \"greeting\").is_none());\n+    }\n+\n+    #[test]\n+    fn error_diagnostic_covers_a_single_line_span() {\n+        let diagnostic = error_diagnostic(4, 2, 9, \"boom\".to_string());\n+        assert_eq!(diagnostic.range, range(4, 2, 4, 9));\n+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n+        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n+        assert_eq!(diagnostic.message, \"boom\");\n+        assert_eq!(diagnostic.code, None);\n+        assert_eq!(diagnostic.tags, None);\n+        assert_eq!(diagnostic.related_information, None);\n+    }\n+\n+    #[test]\n+    fn module_of_reads_the_frontmatter_module() {\n+        assert_eq!(module_of(VALID), \"greeting\");\n+    }\n+\n+    #[test]\n+    fn module_of_is_empty_for_invalid_frontmatter() {\n+        assert_eq!(module_of(\"no frontmatter here\\n\"), \"\");\n+        assert_eq!(module_of(\"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\"), \"\");\n+        assert_eq!(module_of(\"---\\ndeps: []\\n---\\nbody\\n\"), \"\");\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_diagnostics_render/src/lib.rs",
+        "content": "use lsp_classify::PromptStatus;\nuse lsp_convert::{range, split_lines};\nuse schemas_frontmatter::parse_frontmatter;\nuse tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity};\n\n/// A single-line error diagnostic sourced from `napl`.\npub fn error_diagnostic(\n    line: usize,\n    start_char: usize,\n    end_char: usize,\n    message: String,\n) -> Diagnostic {\n    Diagnostic {\n        range: range(line, start_char, line, end_char),\n        severity: Some(DiagnosticSeverity::ERROR),\n        source: Some(\"napl\".to_string()),\n        message,\n        ..Default::default()\n    }\n}\n\n/// Diagnostics to publish and stop on, or `None` when frontmatter is present and valid.\npub fn frontmatter_diagnostics(text: &str) -> Option<Vec<Diagnostic>> {\n    let scan = scanner::scan(text);\n\n    if !scan.frontmatter.present {\n        return Some(vec![error_diagnostic(\n            0,\n            0,\n            1,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n                .to_string(),\n        )]);\n    }\n\n    let span = scan.frontmatter.span?;\n    let lines = split_lines(text);\n    let inner_start = span.start.line;\n    let inner_end = span.end.line.min(lines.len().saturating_sub(1));\n    let inner = lines\n        .get(inner_start..=inner_end)\n        .map(|block| block.join(\"\\n\"))\n        .unwrap_or_default();\n\n    let err = serde_yaml::from_str::<serde_yaml::Value>(&inner).err()?;\n    let (line, character) = match err.location() {\n        Some(location) => (\n            inner_start + location.line().saturating_sub(1),\n            location.column().saturating_sub(1),\n        ),\n        None => (inner_start, 0),\n    };\n\n    Some(vec![error_diagnostic(\n        line,\n        character,\n        character + 1,\n        format!(\"YAML frontmatter error: {err}\"),\n    )])\n}\n\n/// The diagnostic for a prompt's computed status, or `None` when nothing needs reporting.\npub fn status_diagnostic(status: PromptStatus, module: &str) -> Option<Diagnostic> {\n    match status {\n        PromptStatus::Drift { target, file } => Some(Diagnostic {\n            range: range(0, 0, 0, 3),\n            severity: Some(DiagnosticSeverity::ERROR),\n            source: Some(\"napl\".to_string()),\n            message: format!(\n                \"DRIFT: generated file {file} was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile {module} to fold the edit into your prompt (coming soon); (2) napl gen {target} --module {module} --force to discard the edit; (3) edit the prompt to describe the change, then napl gen {target}.\"\n            ),\n            ..Default::default()\n        }),\n        PromptStatus::PromptStale { detail } => Some(Diagnostic {\n            range: range(0, 0, 0, 3),\n            severity: Some(DiagnosticSeverity::INFORMATION),\n            source: Some(\"napl\".to_string()),\n            message: format!(\"prompt changed since last gen ({detail}) \\u{2014} run napl gen\"),\n            ..Default::default()\n        }),\n        PromptStatus::Clean | PromptStatus::Unattributed => None,\n    }\n}\n\n/// The prompt's module name, or an empty string when its frontmatter is invalid.\npub fn module_of(text: &str) -> String {\n    parse_frontmatter(text)\n        .map(|parsed| parsed.frontmatter.module)\n        .unwrap_or_default()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    const VALID: &str = \"---\\nmodule: greeting\\ntargets: [rust]\\n---\\nSay hello.\\n\";\n\n    #[test]\n    fn missing_frontmatter_reports_one_error_at_the_document_start() {\n        let diagnostics = frontmatter_diagnostics(\"no frontmatter here\\n\").expect(\"diagnostics\");\n        assert_eq!(diagnostics.len(), 1);\n        let diagnostic = &diagnostics[0];\n        assert_eq!(\n            diagnostic.message,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n        );\n        assert_eq!(diagnostic.range, range(0, 0, 0, 1));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n    }\n\n    #[test]\n    fn valid_frontmatter_yields_no_diagnostics() {\n        assert!(frontmatter_diagnostics(VALID).is_none());\n    }\n\n    #[test]\n    fn an_empty_frontmatter_block_yields_no_diagnostics() {\n        assert!(frontmatter_diagnostics(\"---\\n---\\nbody\\n\").is_none());\n    }\n\n    #[test]\n    fn frontmatter_without_a_module_key_is_still_valid_yaml() {\n        assert!(frontmatter_diagnostics(\"---\\ndeps: []\\n---\\nbody\\n\").is_none());\n    }\n\n    #[test]\n    fn malformed_yaml_reports_a_line_offset_by_the_inner_start() {\n        let text = \"---\\nmodule: greeting\\n  bad: indent\\n---\\nbody\\n\";\n        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n        assert_eq!(diagnostics.len(), 1);\n        let diagnostic = &diagnostics[0];\n        assert!(diagnostic.message.starts_with(\"YAML frontmatter error: \"));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert!(diagnostic.range.start.line >= 1);\n        assert_eq!(diagnostic.range.start.line, diagnostic.range.end.line);\n        assert_eq!(\n            diagnostic.range.end.character,\n            diagnostic.range.start.character + 1\n        );\n    }\n\n    #[test]\n    fn malformed_yaml_points_at_the_offending_document_line() {\n        let text = \"---\\nmodule: greeting\\ndeps: [a, b\\n---\\nbody\\n\";\n        let diagnostics = frontmatter_diagnostics(text).expect(\"diagnostics\");\n        let diagnostic = &diagnostics[0];\n        let err = serde_yaml::from_str::<serde_yaml::Value>(\"module: greeting\\ndeps: [a, b\")\n            .expect_err(\"invalid yaml\");\n        let location = err.location().expect(\"location\");\n        assert_eq!(\n            diagnostic.range.start.line as usize,\n            1 + location.line().saturating_sub(1)\n        );\n        assert_eq!(\n            diagnostic.range.start.character as usize,\n            location.column().saturating_sub(1)\n        );\n    }\n\n    #[test]\n    fn drift_status_renders_the_full_resolution_message() {\n        let status = PromptStatus::Drift {\n            target: \"rust\".to_string(),\n            file: \"src/rust/greeting/src/lib.rs\".to_string(),\n        };\n        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n        assert_eq!(\n            diagnostic.message,\n            \"DRIFT: generated file src/rust/greeting/src/lib.rs was edited \\u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile greeting to fold the edit into your prompt (coming soon); (2) napl gen rust --module greeting --force to discard the edit; (3) edit the prompt to describe the change, then napl gen rust.\"\n        );\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n    }\n\n    #[test]\n    fn stale_status_renders_the_detail_and_the_run_hint() {\n        let status = PromptStatus::PromptStale {\n            detail: \"never generated\".to_string(),\n        };\n        let diagnostic = status_diagnostic(status, \"greeting\").expect(\"diagnostic\");\n        assert_eq!(\n            diagnostic.message,\n            \"prompt changed since last gen (never generated) \\u{2014} run napl gen\"\n        );\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.range, range(0, 0, 0, 3));\n    }\n\n    #[test]\n    fn clean_and_unattributed_statuses_report_nothing() {\n        assert!(status_diagnostic(PromptStatus::Clean, \"greeting\").is_none());\n        assert!(status_diagnostic(PromptStatus::Unattributed, \"greeting\").is_none());\n    }\n\n    #[test]\n    fn error_diagnostic_covers_a_single_line_span() {\n        let diagnostic = error_diagnostic(4, 2, 9, \"boom\".to_string());\n        assert_eq!(diagnostic.range, range(4, 2, 4, 9));\n        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));\n        assert_eq!(diagnostic.source.as_deref(), Some(\"napl\"));\n        assert_eq!(diagnostic.message, \"boom\");\n        assert_eq!(diagnostic.code, None);\n        assert_eq!(diagnostic.tags, None);\n        assert_eq!(diagnostic.related_information, None);\n    }\n\n    #[test]\n    fn module_of_reads_the_frontmatter_module() {\n        assert_eq!(module_of(VALID), \"greeting\");\n    }\n\n    #[test]\n    fn module_of_is_empty_for_invalid_frontmatter() {\n        assert_eq!(module_of(\"no frontmatter here\\n\"), \"\");\n        assert_eq!(module_of(\"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\"), \"\");\n        assert_eq!(module_of(\"---\\ndeps: []\\n---\\nbody\\n\"), \"\");\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "lsp_diagnostics_render",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              21,
+              23
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              4,
+              4
+            ],
+            "note": "imports Diagnostic and DiagnosticSeverity from tower-lsp-server ls_types"
+          },
+          {
+            "promptLines": [
+              30,
+              37
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              1,
+              3
+            ],
+            "note": "sibling crate imports for status, conversions, frontmatter parse"
+          },
+          {
+            "promptLines": [
+              41,
+              43
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              23,
+              23
+            ],
+            "note": "public frontmatter_diagnostics signature returning Option<Vec<Diagnostic>>"
+          },
+          {
+            "promptLines": [
+              45,
+              45
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              24,
+              26
+            ],
+            "note": "scans document and checks frontmatter presence"
+          },
+          {
+            "promptLines": [
+              47,
+              47
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              36,
+              37
+            ],
+            "note": "takes span or returns None, splits text into lines"
+          },
+          {
+            "promptLines": [
+              48,
+              48
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              38,
+              38
+            ],
+            "note": "inner start line from span start"
+          },
+          {
+            "promptLines": [
+              49,
+              50
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              39,
+              39
+            ],
+            "note": "inner end is min of span end and last line index, saturating"
+          },
+          {
+            "promptLines": [
+              51,
+              52
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              40,
+              43
+            ],
+            "note": "joins inner lines with newline, empty when slice out of range"
+          },
+          {
+            "promptLines": [
+              52,
+              53
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              45,
+              45
+            ],
+            "note": "parses inner block as one YAML value, keeps only the error"
+          },
+          {
+            "promptLines": [
+              53,
+              57
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              46,
+              52
+            ],
+            "note": "derives zero-based line/character from error location or falls back"
+          },
+          {
+            "promptLines": [
+              54,
+              55
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              48,
+              48
+            ],
+            "note": "line = inner start + one-based line - 1 saturating"
+          },
+          {
+            "promptLines": [
+              55,
+              56
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              49,
+              49
+            ],
+            "note": "character = one-based column - 1 saturating"
+          },
+          {
+            "promptLines": [
+              56,
+              57
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              51,
+              51
+            ],
+            "note": "no location -> inner start line, character zero"
+          },
+          {
+            "promptLines": [
+              57,
+              60
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              54,
+              59
+            ],
+            "note": "single error diagnostic spanning one char with prefixed YAML error message"
+          },
+          {
+            "promptLines": [
+              61,
+              62
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              36,
+              36
+            ],
+            "note": "no span -> None"
+          },
+          {
+            "promptLines": [
+              61,
+              62
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              45,
+              45
+            ],
+            "note": "clean parse -> None via err()?"
+          },
+          {
+            "promptLines": [
+              64,
+              68
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              26,
+              34
+            ],
+            "note": "missing frontmatter diagnostic at line 0, chars 0..1, with exact message"
+          },
+          {
+            "promptLines": [
+              72,
+              74
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              63,
+              64
+            ],
+            "note": "public status_diagnostic signature matching on PromptStatus"
+          },
+          {
+            "promptLines": [
+              76,
+              84
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              65,
+              73
+            ],
+            "note": "drift error diagnostic, range 0,0..0,3, source napl, defaults elsewhere"
+          },
+          {
+            "promptLines": [
+              78,
+              83
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              69,
+              71
+            ],
+            "note": "exact DRIFT remediation message with em-dash, target, file, module"
+          },
+          {
+            "promptLines": [
+              85,
+              88
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              74,
+              80
+            ],
+            "note": "prompt-stale information diagnostic, range 0,0..0,3, source napl"
+          },
+          {
+            "promptLines": [
+              87,
+              88
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              78,
+              78
+            ],
+            "note": "stale message with detail, em-dash, run napl gen hint"
+          },
+          {
+            "promptLines": [
+              89,
+              89
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              81,
+              81
+            ],
+            "note": "clean and unattributed yield None"
+          },
+          {
+            "promptLines": [
+              93,
+              93
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              7,
+              12
+            ],
+            "note": "public error_diagnostic signature"
+          },
+          {
+            "promptLines": [
+              94,
+              95
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "single-line range via sibling range helper"
+          },
+          {
+            "promptLines": [
+              93,
+              94
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              15,
+              15
+            ],
+            "note": "error severity"
+          },
+          {
+            "promptLines": [
+              95,
+              96
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              16,
+              17
+            ],
+            "note": "source napl and given message"
+          },
+          {
+            "promptLines": [
+              96,
+              97
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              18,
+              18
+            ],
+            "note": "remaining fields default"
+          },
+          {
+            "promptLines": [
+              101,
+              102
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              86,
+              89
+            ],
+            "note": "module name from frontmatter parse, empty string on invalid"
+          },
+          {
+            "promptLines": [
+              106,
+              108
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              6,
+              6
+            ],
+            "note": "doc-comment on public error_diagnostic"
+          },
+          {
+            "promptLines": [
+              106,
+              108
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              22,
+              22
+            ],
+            "note": "doc-comment on public frontmatter_diagnostics"
+          },
+          {
+            "promptLines": [
+              106,
+              108
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              62,
+              62
+            ],
+            "note": "doc-comment on public status_diagnostic"
+          },
+          {
+            "promptLines": [
+              106,
+              108
+            ],
+            "file": "lsp_diagnostics_render/src/lib.rs",
+            "lines": [
+              85,
+              85
+            ],
+            "note": "doc-comment on public module_of"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            114
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — agent reports existing crate already satisfies whole prompt.",
+          "reasoning": "Changes were \"NO CHANGES\". Agent states the prompt diff was empty (no behavior change requested) and that `cargo test -p lsp_diagnostics_render` passed with 12 tests. So the compile was a no-op re-verification of an already-conforming module: crate layout, `frontmatter_diagnostics`, `status_diagnostic`, `error_diagnostic`, `module_of`, and the comment-ban rules were presumably already in place. Nothing in the prompt was acted on anew, so none of its requirements were re-verified line by line — only the test suite was run."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            18,
+            19
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Verification ran `cargo test -p lsp_diagnostics_render`, not `cargo test` from workspace root.",
+          "reasoning": "Prompt requires `cargo test` to pass from the workspace root, which covers sibling crates too. The agent ran only the single-package form. That is weaker evidence: a regression in a sibling crate, or a workspace-level build break caused by this crate's manifest, would not have been caught.",
+          "suggestion": "Ensure `cargo test` (unfiltered, from the workspace root) passes before finishing; report its output."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            28,
+            37
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Sibling crates are referenced but never named; \"declared siblings\" is undefined here.",
+          "reasoning": "The section says the conversion helpers, document scanner, frontmatter parse, and `PromptStatus` \"are all provided by declared siblings\" without naming any crate. The declaration must live outside this prompt body (workspace manifest or module registry). A reader — human or agent — cannot resolve which crates to depend on from this text alone. Since no changes were made, the resolution was never re-derived.",
+          "suggestion": "Name each sibling crate explicitly, e.g. `lsp_convert` (range helpers, line splitting), `prompt_scan` (document scanner), `frontmatter` (parse), `classify` (`PromptStatus`)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            50,
+            52
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"treating an out-of-range slice as empty\" conflicts with the clamping just described.",
+          "reasoning": "The inner end is already clamped to the last line index, so the only remaining out-of-range case is an inner start past the end of the document. The prompt does not say whether that yields an empty joined block that then parses as YAML null (returning `None`) or is treated as an error. Behavior for that edge is unspecified and untested by name.",
+          "suggestion": "State explicitly: when the inner start exceeds the last line index, the joined block is the empty string, which parses as YAML null and yields `None`."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            61,
+            62
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Frontmatter present but with no span silently returns `None` (treated as valid).",
+          "reasoning": "A scan reporting a present frontmatter region while giving no span is a suspicious state — the prompt chooses to treat it as valid and let classification proceed, rather than as a scanner inconsistency worth diagnosing. Whether that is intentional leniency or an oversight is not stated.",
+          "suggestion": "Clarify why a present-but-spanless frontmatter is treated as valid rather than diagnosed."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            79,
+            84
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Em-dash spelled out as `\\u{2014}` twice — an odd instruction for a prose spec.",
+          "reasoning": "Lines 80 and 88 instruct the em-dash \"written as the single character `\\u{2014}`\". Spelling out the escape suggests either a past encoding bug or a demand that the Rust source use the escape literal rather than a literal `—`. Which one is meant changes the generated source text (though not the runtime string).",
+          "suggestion": "Say whether the source must use the escape `\\u{2014}` literally or may contain the em-dash character directly (the runtime string is identical either way)."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            76,
+            84
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "DRIFT message is a single unbroken line assembled from many fragments; exact spacing assumed.",
+          "reasoning": "The message is specified as a chain of quoted fragments across nine wrapped prompt lines. Leading/trailing spaces inside each fragment are load-bearing and easy to lose to prompt reflow. Assumed the existing implementation's spacing is authoritative since no edit was made and tests pass.",
+          "suggestion": "Give the DRIFT message as one fenced format string with `{file}` / `{module}` / `{target}` placeholders instead of prose-concatenated fragments."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            99,
+            102
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`module_of` says \"empty string when the frontmatter is invalid\" but not when it is absent or lacks a module key.",
+          "reasoning": "Three distinct failure paths exist — no frontmatter region, unparseable YAML, and valid YAML with no `module` field. Only \"invalid\" is named. Assumed all three return the empty string.",
+          "suggestion": "Return the empty string when the frontmatter is absent, unparseable, or carries no module name."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_diagnostics_render.mapl",
+        "entry": {
+          "promptLines": [
+            104,
+            113
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Zero-comment rule is unverifiable from a no-op run.",
+          "reasoning": "The prompt bans all `//`, `/* */`, and `//!` comments in runtime code and tests. `cargo test` passing says nothing about comment presence. With no changes made and no lint reported, the rule was not re-checked this compile.",
+          "suggestion": "Add a check (e.g. a grep over `src/lib.rs`) that proves zero comments, and report its result."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "lsp_diagnostics_render",
+        "target": "rust",
+        "files": [
+          {
+            "path": "lsp_diagnostics_render/Cargo.toml",
+            "hash": "297e0aab0cd354edc0061e246446bee5ce99f1e22ee93b0ef8158f42e57bf458"
+          },
+          {
+            "path": "lsp_diagnostics_render/src/lib.rs",
+            "hash": "bf7ebe77f04d506fd4673a53025652ce274737909483a5ba4fe33e6fbe56d448"
+          }
+        ]
+      }
+    ]
+  }
+}

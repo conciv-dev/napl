@@ -1,0 +1,1144 @@
+{
+  "module": "lsp_classify",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "lsp_classify.napl",
+    "path": "lsp/lsp_classify.napl",
+    "content": "---\nmodule: lsp_classify\ndeps: [hash, schemas_frontmatter, schemas_map]\ntargets: [rust]\ntests: []\n---\n# Read-only prompt status classification for the language server\n\nThis module is the **pure** classifier the server uses to turn a prompt's state\ninto a diagnostic: is the prompt clean, stale, drifted, or unattributed. It mirrors\nthe CLI's status classifier but returns a value instead of printing, so the server\ncan render squiggles without depending on the CLI. It is pure: no filesystem access,\nno hashing of files on disk, no process spawning. The one expensive check, whether a\ngenerated file has drifted from its recorded hash, is performed by the server's read\npath and passed in as a precomputed value, so this module never reads a generated\nfile itself.\n\nClassification is staged in two calls so the read path only samples drift when it\ncan matter. Stage one (`prepare`) parses and validates the prompt's frontmatter and\nreports whether the map already holds a record for this prompt; the read path then\nsamples drift only when a record exists. Stage two (`finish`) combines the stage-one\nstate with the sampled drift result to produce the final status.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_classify/`: `lsp_classify/Cargo.toml` (package name\n`lsp_classify`) and `lsp_classify/src/lib.rs`. Touch nothing outside `lsp_classify/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ncrates.io dependency; use only the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or logic.\nRead each one's real public API from its own source rather than assuming a signature\nhere. The content hash of the raw prompt, the frontmatter parse that yields the\ndeclared `targets` list (or fails with its own frontmatter error, surfaced through\nthe contract below), and the map and record types the signatures below name are all\nprovided by declared siblings; take each from its owning crate. The map holds prompt\nrecords keyed by the prompt's project-relative path; each prompt record holds\nper-target records keyed by target name; each per-target record carries an optional\nrecorded prompt hash from its last generation and an optional unattributed flag.\nLook these up and iterate them through the types' public accessors.\n\n## The frontmatter error contract\n\nThe frontmatter parser's own error `Display` rewords the messages the server's\nobservable contract depends on, so this module does not surface that `Display`.\nInstead, when parsing fails, convert the frontmatter error into exactly these message\nstrings (this is the pinned observable contract) and return the string as the `Err`:\n\n- The missing-frontmatter case becomes exactly:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- The invalid-YAML case becomes `invalid YAML frontmatter: {inner}` where `{inner}`\n  is the inner YAML error's `Display`.\n- The empty-module case becomes exactly:\n\n        module must not be empty\n\n- The invalid-test-field case becomes `{field} must be a mapping` where `{field}` is\n  the offending field's name.\n\n## The status value\n\nExpose a public enum `PromptStatus` with exactly these variants:\n\n- `Clean` carries nothing: the prompt is locked, attributed, and matches its last\n  generation.\n- `PromptStale` carries a single named field `detail: String`: the prompt was never\n  generated, or a declared target was not generated, or the prompt changed since its\n  last generation.\n- `Drift` carries two named fields `target: String` and `file: String`: a generated\n  file was edited or deleted out from under its recorded hash.\n- `Unattributed` carries nothing: generated files exist but attribution failed.\n\n## Stage one: `Prepared` and `prepare`\n\nExpose a public struct `Prepared` that holds the stage-one state privately: the\nprompt's content hash, its declared targets, and whether the map already holds a\nrecord for this prompt. It exposes one public method:\n\n- `needs_drift(&self) -> bool`: whether the read path must sample drift for this\n  prompt, which is true exactly when the map already holds a record for it.\n\nExpose `prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String>`\nwhere `NaplMap` is the map type from the `schemas_map` crate. It:\n\n1. Parses the frontmatter of `raw`. On failure, returns the frontmatter-error message\n   from the contract above as the `Err`.\n2. Computes the prompt's content hash over the full `raw` string.\n3. Takes the declared targets from the parsed frontmatter.\n4. Records whether the map holds a record for `rel_path`.\n\nand returns the `Prepared` carrying those three pieces of state.\n\n## Stage two: `finish`\n\nExpose `finish(prepared: &Prepared, rel_path: &str, map: &NaplMap, drift: Option<(String, String)>) -> PromptStatus`,\nwhere `drift` is the `(target, file)` pair the read path sampled, or `None` when\nthere was no drift or no record. It classifies in exactly this order:\n\n1. Look up the map's record for `rel_path`. When a record is present:\n   - If `drift` is `Some((target, file))`, return `Drift { target, file }` at once\n     (drift wins over unattributed).\n   - Otherwise, if any of the record's per-target records has its unattributed flag\n     set to true, return `Unattributed`.\n2. When there is no record for `rel_path`, return `PromptStale` with the detail\n   exactly `never generated`.\n3. Otherwise, walk the prompt's declared targets in order against the present record:\n   - If the record has no per-target record for a declared target, return\n     `PromptStale` with the detail exactly `{target}: not generated`, where\n     `{target}` is that declared target, and stop.\n   - Otherwise, if that per-target record's recorded prompt hash is absent or differs\n     from the prompt's content hash, return `PromptStale` with the detail exactly\n     `prompt changed since gen`, and stop.\n4. When every declared target has a per-target record whose recorded prompt hash\n   equals the prompt's content hash, return `Clean`.\n\n## Public surface and comments\n\n`PromptStatus`, `Prepared`, `Prepared::needs_drift`, `prepare`, and `finish` are the\npublic surface. Documentation appears only as a `///` doc-comment on a public item;\nwhere the workspace convention earns a note, that is the only form it takes. The\ngenerated Rust carries no crate-level or module-level `//!` doc-comment anywhere, and\nzero ordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n"
+  },
+  "promptAtGen": "# Read-only prompt status classification for the language server\n\nThis module is the **pure** classifier the server uses to turn a prompt's state\ninto a diagnostic: is the prompt clean, stale, drifted, or unattributed. It mirrors\nthe CLI's status classifier but returns a value instead of printing, so the server\ncan render squiggles without depending on the CLI. It is pure: no filesystem access,\nno hashing of files on disk, no process spawning. The one expensive check, whether a\ngenerated file has drifted from its recorded hash, is performed by the server's read\npath and passed in as a precomputed value, so this module never reads a generated\nfile itself.\n\nClassification is staged in two calls so the read path only samples drift when it\ncan matter. Stage one (`prepare`) parses and validates the prompt's frontmatter and\nreports whether the map already holds a record for this prompt; the read path then\nsamples drift only when a record exists. Stage two (`finish`) combines the stage-one\nstate with the sampled drift result to produce the final status.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_classify/`: `lsp_classify/Cargo.toml` (package name\n`lsp_classify`) and `lsp_classify/src/lib.rs`. Touch nothing outside `lsp_classify/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ncrates.io dependency; use only the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or logic.\nRead each one's real public API from its own source rather than assuming a signature\nhere. The content hash of the raw prompt, the frontmatter parse that yields the\ndeclared `targets` list (or fails with its own frontmatter error, surfaced through\nthe contract below), and the map and record types the signatures below name are all\nprovided by declared siblings; take each from its owning crate. The map holds prompt\nrecords keyed by the prompt's project-relative path; each prompt record holds\nper-target records keyed by target name; each per-target record carries an optional\nrecorded prompt hash from its last generation and an optional unattributed flag.\nLook these up and iterate them through the types' public accessors.\n\n## The frontmatter error contract\n\nThe frontmatter parser's own error `Display` rewords the messages the server's\nobservable contract depends on, so this module does not surface that `Display`.\nInstead, when parsing fails, convert the frontmatter error into exactly these message\nstrings (this is the pinned observable contract) and return the string as the `Err`:\n\n- The missing-frontmatter case becomes exactly:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- The invalid-YAML case becomes `invalid YAML frontmatter: {inner}` where `{inner}`\n  is the inner YAML error's `Display`.\n- The empty-module case becomes exactly:\n\n        module must not be empty\n\n- The invalid-test-field case becomes `{field} must be a mapping` where `{field}` is\n  the offending field's name.\n\n## The status value\n\nExpose a public enum `PromptStatus` with exactly these variants:\n\n- `Clean` carries nothing: the prompt is locked, attributed, and matches its last\n  generation.\n- `PromptStale` carries a single named field `detail: String`: the prompt was never\n  generated, or a declared target was not generated, or the prompt changed since its\n  last generation.\n- `Drift` carries two named fields `target: String` and `file: String`: a generated\n  file was edited or deleted out from under its recorded hash.\n- `Unattributed` carries nothing: generated files exist but attribution failed.\n\n## Stage one: `Prepared` and `prepare`\n\nExpose a public struct `Prepared` that holds the stage-one state privately: the\nprompt's content hash, its declared targets, and whether the map already holds a\nrecord for this prompt. It exposes one public method:\n\n- `needs_drift(&self) -> bool`: whether the read path must sample drift for this\n  prompt, which is true exactly when the map already holds a record for it.\n\nExpose `prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String>`\nwhere `NaplMap` is the map type from the `schemas_map` crate. It:\n\n1. Parses the frontmatter of `raw`. On failure, returns the frontmatter-error message\n   from the contract above as the `Err`.\n2. Computes the prompt's content hash over the full `raw` string.\n3. Takes the declared targets from the parsed frontmatter.\n4. Records whether the map holds a record for `rel_path`.\n\nand returns the `Prepared` carrying those three pieces of state.\n\n## Stage two: `finish`\n\nExpose `finish(prepared: &Prepared, rel_path: &str, map: &NaplMap, drift: Option<(String, String)>) -> PromptStatus`,\nwhere `drift` is the `(target, file)` pair the read path sampled, or `None` when\nthere was no drift or no record. It classifies in exactly this order:\n\n1. Look up the map's record for `rel_path`. When a record is present:\n   - If `drift` is `Some((target, file))`, return `Drift { target, file }` at once\n     (drift wins over unattributed).\n   - Otherwise, if any of the record's per-target records has its unattributed flag\n     set to true, return `Unattributed`.\n2. When there is no record for `rel_path`, return `PromptStale` with the detail\n   exactly `never generated`.\n3. Otherwise, walk the prompt's declared targets in order against the present record:\n   - If the record has no per-target record for a declared target, return\n     `PromptStale` with the detail exactly `{target}: not generated`, where\n     `{target}` is that declared target, and stop.\n   - Otherwise, if that per-target record's recorded prompt hash is absent or differs\n     from the prompt's content hash, return `PromptStale` with the detail exactly\n     `prompt changed since gen`, and stop.\n4. When every declared target has a per-target record whose recorded prompt hash\n   equals the prompt's content hash, return `Clean`.\n\n## Public surface and comments\n\n`PromptStatus`, `Prepared`, `Prepared::needs_drift`, `prepare`, and `finish` are the\npublic surface. Documentation appears only as a `///` doc-comment on a public item;\nwhere the workspace convention earns a note, that is the only form it takes. The\ngenerated Rust carries no crate-level or module-level `//!` doc-comment anywhere, and\nzero ordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n",
+  "summary": "Read-only prompt status classification for the language server",
+  "files": [
+    {
+      "path": "lsp_classify/Cargo.toml",
+      "journalPath": ".napl/src/rust/lsp_classify/Cargo.toml",
+      "content": "[package]\nname = \"lsp_classify\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhash = { path = \"../hash\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "lsp_classify/src/lib.rs",
+      "journalPath": ".napl/src/rust/lsp_classify/src/lib.rs",
+      "content": "use hash::content_hash;\nuse schemas_frontmatter::{parse_frontmatter, FrontmatterError};\nuse schemas_map::NaplMap;\n\n/// The diagnostic-facing status of a single prompt.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum PromptStatus {\n    Clean,\n    PromptStale { detail: String },\n    Drift { target: String, file: String },\n    Unattributed,\n}\n\n/// Stage-one state: everything the classifier can decide without sampling drift.\n#[derive(Debug, Clone)]\npub struct Prepared {\n    prompt_hash: String,\n    targets: Vec<String>,\n    has_record: bool,\n}\n\nimpl Prepared {\n    /// Whether the read path must sample drift before calling [`finish`].\n    pub fn needs_drift(&self) -> bool {\n        self.has_record\n    }\n}\n\nfn frontmatter_message(err: FrontmatterError) -> String {\n    match err {\n        FrontmatterError::MissingFrontmatter => {\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n                .to_string()\n        }\n        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n        FrontmatterError::EmptyModule => \"module must not be empty\".to_string(),\n        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n    }\n}\n\n/// Parse and validate a prompt, capturing the state stage two needs.\npub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {\n    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;\n\n    Ok(Prepared {\n        prompt_hash: content_hash(raw),\n        targets: parsed.frontmatter.targets,\n        has_record: map.prompts.contains_key(rel_path),\n    })\n}\n\n/// Combine the stage-one state with the sampled drift into a final status.\npub fn finish(\n    prepared: &Prepared,\n    rel_path: &str,\n    map: &NaplMap,\n    drift: Option<(String, String)>,\n) -> PromptStatus {\n    let Some(record) = map.prompts.get(rel_path) else {\n        return PromptStatus::PromptStale {\n            detail: \"never generated\".to_string(),\n        };\n    };\n\n    if let Some((target, file)) = drift {\n        return PromptStatus::Drift { target, file };\n    }\n\n    if record\n        .targets\n        .values()\n        .any(|target_record| target_record.unattributed == Some(true))\n    {\n        return PromptStatus::Unattributed;\n    }\n\n    for target in &prepared.targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return PromptStatus::PromptStale {\n                detail: format!(\"{target}: not generated\"),\n            };\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prepared.prompt_hash.as_str()) {\n            return PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string(),\n            };\n        }\n    }\n\n    PromptStatus::Clean\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};\n\n    const REL: &str = \"prompts/greeting.napl\";\n    const RAW: &str = \"---\\nmodule: greeting\\ntargets: [ts]\\n---\\nSay hello.\\n\";\n\n    fn target_record(hash_at_gen: Option<&str>, unattributed: Option<bool>) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: hash_at_gen.map(|h| h.to_string()),\n            files: vec![\"src/ts/greeting.ts\".to_string()],\n            unattributed,\n        }\n    }\n\n    fn map_with(targets: &[(&str, PromptTargetRecord)]) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        for (name, target) in targets {\n            record.targets.insert(name.to_string(), target.clone());\n        }\n        map.prompts.insert(REL.to_string(), record);\n        map\n    }\n\n    fn clean_map() -> NaplMap {\n        map_with(&[(\"ts\", target_record(Some(&content_hash(RAW)), None))])\n    }\n\n    #[test]\n    fn prepare_reports_no_drift_sampling_without_a_record() {\n        let prepared = prepare(REL, RAW, &empty_map()).unwrap();\n        assert!(!prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_reports_drift_sampling_when_a_record_exists() {\n        let prepared = prepare(REL, RAW, &clean_map()).unwrap();\n        assert!(prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_rejects_missing_frontmatter() {\n        let err = prepare(REL, \"no frontmatter here\", &empty_map()).unwrap_err();\n        assert_eq!(\n            err,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n        );\n    }\n\n    #[test]\n    fn prepare_rejects_empty_module() {\n        let err = prepare(REL, \"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\", &empty_map()).unwrap_err();\n        assert_eq!(err, \"module must not be empty\");\n    }\n\n    #[test]\n    fn prepare_rejects_invalid_yaml_with_the_inner_message() {\n        let raw = \"---\\ndeps: []\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert!(err.starts_with(\"invalid YAML frontmatter: \"));\n        assert!(err.len() > \"invalid YAML frontmatter: \".len());\n    }\n\n    #[test]\n    fn prepare_rejects_a_non_mapping_test_field() {\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    given: [1, 2]\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"given must be a mapping\");\n\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    expect: 5\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"expect must be a mapping\");\n    }\n\n    #[test]\n    fn missing_record_is_never_generated() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn sampled_drift_wins_over_unattributed() {\n        let map = map_with(&[(\n            \"ts\",\n            target_record(Some(&content_hash(RAW)), Some(true)),\n        )]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::Drift {\n                target: \"ts\".to_string(),\n                file: \"src/ts/greeting.ts\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn unattributed_flag_beats_a_stale_hash() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"stale\"), Some(true)))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn unattributed_is_detected_on_any_target() {\n        let map = map_with(&[\n            (\"ts\", target_record(Some(&content_hash(RAW)), None)),\n            (\"rust\", target_record(Some(&content_hash(RAW)), Some(true))),\n        ]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn a_declared_target_without_a_record_is_not_generated() {\n        let map = map_with(&[(\"rust\", target_record(Some(&content_hash(RAW)), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn a_differing_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"other-hash\"), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn an_absent_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(None, None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn declared_targets_are_walked_in_order() {\n        let raw = \"---\\nmodule: greeting\\ntargets: [ts, rust]\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(raw),\n            declared_targets: vec![\"ts\".to_string(), \"rust\".to_string()],\n            targets: Default::default(),\n        };\n        record\n            .targets\n            .insert(\"rust\".to_string(), target_record(Some(\"other\"), None));\n        map.prompts.insert(REL.to_string(), record);\n\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn every_target_matching_its_recorded_hash_is_clean() {\n        let map = clean_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn a_prompt_declaring_no_targets_is_clean_once_recorded() {\n        let raw = \"---\\nmodule: greeting\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        map.prompts.insert(\n            REL.to_string(),\n            PromptRecord {\n                module: \"greeting\".to_string(),\n                prompt_hash: content_hash(raw),\n                declared_targets: Vec::new(),\n                targets: Default::default(),\n            },\n        );\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn drift_is_ignored_when_there_is_no_record() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        31,
+        33
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        1,
+        3
+      ],
+      "note": "imports content hash, frontmatter parser, and map type from sibling crates"
+    },
+    {
+      "promptLines": [
+        62,
+        62
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        7,
+        12
+      ],
+      "note": "public PromptStatus enum"
+    },
+    {
+      "promptLines": [
+        64,
+        65
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        8,
+        8
+      ],
+      "note": "Clean variant carries nothing"
+    },
+    {
+      "promptLines": [
+        66,
+        68
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        9,
+        9
+      ],
+      "note": "PromptStale with named detail field"
+    },
+    {
+      "promptLines": [
+        69,
+        70
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        10,
+        10
+      ],
+      "note": "Drift with named target and file fields"
+    },
+    {
+      "promptLines": [
+        71,
+        71
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        11,
+        11
+      ],
+      "note": "Unattributed variant carries nothing"
+    },
+    {
+      "promptLines": [
+        75,
+        77
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        16,
+        20
+      ],
+      "note": "Prepared struct holds hash, targets, has_record privately"
+    },
+    {
+      "promptLines": [
+        79,
+        80
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        22,
+        27
+      ],
+      "note": "needs_drift returns whether a record exists"
+    },
+    {
+      "promptLines": [
+        44,
+        46
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        29,
+        39
+      ],
+      "note": "converts frontmatter error into pinned message strings"
+    },
+    {
+      "promptLines": [
+        47,
+        49
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        31,
+        34
+      ],
+      "note": "missing-frontmatter message"
+    },
+    {
+      "promptLines": [
+        51,
+        52
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        35,
+        35
+      ],
+      "note": "invalid-YAML message with inner Display"
+    },
+    {
+      "promptLines": [
+        53,
+        55
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        36,
+        36
+      ],
+      "note": "empty-module message"
+    },
+    {
+      "promptLines": [
+        57,
+        58
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        37,
+        37
+      ],
+      "note": "invalid-test-field message with field name"
+    },
+    {
+      "promptLines": [
+        82,
+        83
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        42,
+        42
+      ],
+      "note": "prepare signature over rel_path, raw, NaplMap"
+    },
+    {
+      "promptLines": [
+        85,
+        86
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        43,
+        43
+      ],
+      "note": "parses frontmatter, mapping error to contract message"
+    },
+    {
+      "promptLines": [
+        87,
+        87
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        46,
+        46
+      ],
+      "note": "content hash over full raw string"
+    },
+    {
+      "promptLines": [
+        88,
+        88
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        47,
+        47
+      ],
+      "note": "takes declared targets from parsed frontmatter"
+    },
+    {
+      "promptLines": [
+        89,
+        89
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        48,
+        48
+      ],
+      "note": "records whether map holds record for rel_path"
+    },
+    {
+      "promptLines": [
+        91,
+        91
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        45,
+        49
+      ],
+      "note": "returns Prepared carrying the three pieces of state"
+    },
+    {
+      "promptLines": [
+        95,
+        96
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        53,
+        58
+      ],
+      "note": "finish signature with sampled drift pair"
+    },
+    {
+      "promptLines": [
+        99,
+        99
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        59,
+        59
+      ],
+      "note": "looks up the map record for rel_path"
+    },
+    {
+      "promptLines": [
+        104,
+        105
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        59,
+        63
+      ],
+      "note": "no record yields PromptStale never-generated detail"
+    },
+    {
+      "promptLines": [
+        100,
+        101
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        65,
+        67
+      ],
+      "note": "drift returns Drift immediately, before unattributed"
+    },
+    {
+      "promptLines": [
+        102,
+        103
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        69,
+        75
+      ],
+      "note": "any per-target unattributed flag true yields Unattributed"
+    },
+    {
+      "promptLines": [
+        106,
+        106
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        77,
+        77
+      ],
+      "note": "walks declared targets in order"
+    },
+    {
+      "promptLines": [
+        107,
+        109
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        78,
+        82
+      ],
+      "note": "missing per-target record yields not-generated detail"
+    },
+    {
+      "promptLines": [
+        110,
+        112
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        83,
+        87
+      ],
+      "note": "absent or differing recorded hash yields prompt-changed detail"
+    },
+    {
+      "promptLines": [
+        113,
+        114
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        90,
+        90
+      ],
+      "note": "all targets match recorded hash yields Clean"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        5,
+        5
+      ],
+      "note": "doc-comment on public enum"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        14,
+        14
+      ],
+      "note": "doc-comment on public struct"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        23,
+        23
+      ],
+      "note": "doc-comment on needs_drift"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        41,
+        41
+      ],
+      "note": "doc-comment on prepare"
+    },
+    {
+      "promptLines": [
+        119,
+        120
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        52,
+        52
+      ],
+      "note": "doc-comment on finish"
+    },
+    {
+      "promptLines": [
+        24,
+        24
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        93,
+        316
+      ],
+      "note": "test module covering classifier behavior"
+    },
+    {
+      "promptLines": [
+        12,
+        16
+      ],
+      "file": "lsp_classify/src/lib.rs",
+      "lines": [
+        128,
+        138
+      ],
+      "note": "tests that drift sampling is signalled only when record exists"
+    }
+  ],
+  "attributionYaml": "module: lsp_classify\ntarget: rust\nentries:\n  - promptLines:\n      - 31\n      - 33\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 1\n      - 3\n    note: imports content hash, frontmatter parser, and map type from sibling crates\n  - promptLines:\n      - 62\n      - 62\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 7\n      - 12\n    note: public PromptStatus enum\n  - promptLines:\n      - 64\n      - 65\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 8\n      - 8\n    note: Clean variant carries nothing\n  - promptLines:\n      - 66\n      - 68\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 9\n      - 9\n    note: PromptStale with named detail field\n  - promptLines:\n      - 69\n      - 70\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 10\n      - 10\n    note: Drift with named target and file fields\n  - promptLines:\n      - 71\n      - 71\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 11\n      - 11\n    note: Unattributed variant carries nothing\n  - promptLines:\n      - 75\n      - 77\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 16\n      - 20\n    note: Prepared struct holds hash, targets, has_record privately\n  - promptLines:\n      - 79\n      - 80\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 22\n      - 27\n    note: needs_drift returns whether a record exists\n  - promptLines:\n      - 44\n      - 46\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 29\n      - 39\n    note: converts frontmatter error into pinned message strings\n  - promptLines:\n      - 47\n      - 49\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 31\n      - 34\n    note: missing-frontmatter message\n  - promptLines:\n      - 51\n      - 52\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 35\n      - 35\n    note: invalid-YAML message with inner Display\n  - promptLines:\n      - 53\n      - 55\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 36\n      - 36\n    note: empty-module message\n  - promptLines:\n      - 57\n      - 58\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 37\n      - 37\n    note: invalid-test-field message with field name\n  - promptLines:\n      - 82\n      - 83\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 42\n      - 42\n    note: prepare signature over rel_path, raw, NaplMap\n  - promptLines:\n      - 85\n      - 86\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: parses frontmatter, mapping error to contract message\n  - promptLines:\n      - 87\n      - 87\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 46\n      - 46\n    note: content hash over full raw string\n  - promptLines:\n      - 88\n      - 88\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 47\n      - 47\n    note: takes declared targets from parsed frontmatter\n  - promptLines:\n      - 89\n      - 89\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 48\n      - 48\n    note: records whether map holds record for rel_path\n  - promptLines:\n      - 91\n      - 91\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 45\n      - 49\n    note: returns Prepared carrying the three pieces of state\n  - promptLines:\n      - 95\n      - 96\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 53\n      - 58\n    note: finish signature with sampled drift pair\n  - promptLines:\n      - 99\n      - 99\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 59\n      - 59\n    note: looks up the map record for rel_path\n  - promptLines:\n      - 104\n      - 105\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 59\n      - 63\n    note: no record yields PromptStale never-generated detail\n  - promptLines:\n      - 100\n      - 101\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 65\n      - 67\n    note: drift returns Drift immediately, before unattributed\n  - promptLines:\n      - 102\n      - 103\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 69\n      - 75\n    note: any per-target unattributed flag true yields Unattributed\n  - promptLines:\n      - 106\n      - 106\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 77\n      - 77\n    note: walks declared targets in order\n  - promptLines:\n      - 107\n      - 109\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 78\n      - 82\n    note: missing per-target record yields not-generated detail\n  - promptLines:\n      - 110\n      - 112\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 83\n      - 87\n    note: absent or differing recorded hash yields prompt-changed detail\n  - promptLines:\n      - 113\n      - 114\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 90\n      - 90\n    note: all targets match recorded hash yields Clean\n  - promptLines:\n      - 119\n      - 120\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 5\n      - 5\n    note: doc-comment on public enum\n  - promptLines:\n      - 119\n      - 120\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 14\n      - 14\n    note: doc-comment on public struct\n  - promptLines:\n      - 119\n      - 120\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 23\n      - 23\n    note: doc-comment on needs_drift\n  - promptLines:\n      - 119\n      - 120\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 41\n      - 41\n    note: doc-comment on prepare\n  - promptLines:\n      - 119\n      - 120\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 52\n      - 52\n    note: doc-comment on finish\n  - promptLines:\n      - 24\n      - 24\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 93\n      - 316\n    note: test module covering classifier behavior\n  - promptLines:\n      - 12\n      - 16\n    file: lsp_classify/src/lib.rs\n    lines:\n      - 128\n      - 138\n    note: tests that drift sampling is signalled only when record exists\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        126
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — agent reports existing lsp_classify crate already satisfies whole prompt.",
+      "reasoning": "Coding agent reported the prompt diff was empty and existing source already implements staged `prepare`/`finish`, the pinned frontmatter messages, drift-over-unattributed ordering, and the comment ban. It made no edits and verified with `cargo test -p lsp_classify` (17 passed) plus a clean workspace `cargo test`. Nothing in the prompt was acted on because nothing needed acting on; no independent confirmation of clause-by-clause coverage was produced beyond the agent's claim."
+    },
+    {
+      "promptLines": [
+        95,
+        97
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "`drift` param typed as bare `Option<(String, String)>` with tuple order only stated in prose.",
+      "reasoning": "The `(target, file)` ordering of the tuple is a positional contract carried only by prose, and the same two `String` fields appear named in `Drift { target, file }`. A caller swapping them compiles fine and silently mislabels diagnostics. A named struct or newtype would pin it.",
+      "suggestion": "…`drift: Option<DriftSample>` where `DriftSample` is a struct with named `target: String` and `file: String` fields, or keep the tuple and state that position 0 is the target name and position 1 is the generated file path."
+    },
+    {
+      "promptLines": [
+        99,
+        105
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Step ordering is stated as \"exactly this order\" but step 2 handles the case step 1 already branched on.",
+      "reasoning": "Step 1 says \"when a record is present\", step 2 says \"when there is no record\". Read literally as sequential steps, step 2's condition can never be reached after step 1's branch falls through, and step 3 (\"against the present record\") re-enters the record-present branch. The intended control flow is a single match on record presence, not four ordered checks. Behavior is unambiguous, but the numbering misleads.",
+      "suggestion": "Restructure as: if no record for `rel_path`, return `PromptStale { detail: \"never generated\" }`. Otherwise, with the record present, check in order: drift → unattributed → per-target walk → `Clean`."
+    },
+    {
+      "promptLines": [
+        12,
+        16
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Two-stage split lets `map` change between `prepare` and `finish`; prompt does not say what happens then.",
+      "reasoning": "`prepare` records whether the map holds a record, and `finish` looks the record up again from a `map` argument. If the read path passes a different or mutated map, `needs_drift()` and `finish`'s lookup can disagree — e.g. `needs_drift()` false so no drift sampled, but a record now exists. The prompt neither forbids this nor specifies which observation wins; the classification in step 1–2 is driven by `finish`'s fresh lookup, so the stale `Prepared` flag is effectively advisory.",
+      "suggestion": "Add: callers must pass the same map to `prepare` and `finish`; `finish` classifies from its own lookup and the `Prepared` record flag is advisory for drift sampling only."
+    },
+    {
+      "promptLines": [
+        40,
+        58
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Frontmatter error variants assumed to map 1:1 onto the four listed cases with no fallback.",
+      "reasoning": "The contract lists exactly four cases (missing frontmatter, invalid YAML, empty module, invalid test field) and says \"convert the frontmatter error into exactly these message strings\". It does not say what to emit if the sibling crate's error enum has a fifth variant now or later. Assumed the sibling's variants are exhaustively covered by these four; any added variant would be a compile error rather than a silent wrong message, which is the safer default.",
+      "suggestion": "State whether the four cases are exhaustive over the sibling error enum, and what message to use if a new variant is added."
+    },
+    {
+      "promptLines": [
+        116,
+        125
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"where the workspace convention earns a note\" is vague about when a `///` doc-comment is required.",
+      "reasoning": "The paragraph bans every comment form except `///` on public items, then adds a clause implying doc-comments should appear only when some unstated \"workspace convention earns a note\". It gives no test for when that is earned, so whether each of the five public items must carry a doc-comment, or may carry none, is left open. Since no changes were made, whatever the existing code does stands.",
+      "suggestion": "Replace with an explicit rule, e.g. \"each of the five public items carries a one-line `///` doc-comment; no other comments of any kind appear.\""
+    }
+  ],
+  "maplContent": "module: lsp_classify\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 126\n    kind: no-op\n    message: No changes — agent reports existing lsp_classify crate already satisfies whole prompt.\n    reasoning: Coding agent reported the prompt diff was empty and existing source already implements staged `prepare`/`finish`, the pinned frontmatter messages, drift-over-unattributed ordering, and the comment ban. It made no edits and verified with `cargo test -p lsp_classify` (17 passed) plus a clean workspace `cargo test`. Nothing in the prompt was acted on because nothing needed acting on; no independent confirmation of clause-by-clause coverage was produced beyond the agent's claim.\n  - promptLines:\n      - 95\n      - 97\n    kind: ambiguity\n    message: \"`drift` param typed as bare `Option<(String, String)>` with tuple order only stated in prose.\"\n    reasoning: The `(target, file)` ordering of the tuple is a positional contract carried only by prose, and the same two `String` fields appear named in `Drift { target, file }`. A caller swapping them compiles fine and silently mislabels diagnostics. A named struct or newtype would pin it.\n    suggestion: \"…`drift: Option<DriftSample>` where `DriftSample` is a struct with named `target: String` and `file: String` fields, or keep the tuple and state that position 0 is the target name and position 1 is the generated file path.\"\n  - promptLines:\n      - 99\n      - 105\n    kind: ambiguity\n    message: Step ordering is stated as \"exactly this order\" but step 2 handles the case step 1 already branched on.\n    reasoning: Step 1 says \"when a record is present\", step 2 says \"when there is no record\". Read literally as sequential steps, step 2's condition can never be reached after step 1's branch falls through, and step 3 (\"against the present record\") re-enters the record-present branch. The intended control flow is a single match on record presence, not four ordered checks. Behavior is unambiguous, but the numbering misleads.\n    suggestion: 'Restructure as: if no record for `rel_path`, return `PromptStale { detail: \"never generated\" }`. Otherwise, with the record present, check in order: drift → unattributed → per-target walk → `Clean`.'\n  - promptLines:\n      - 12\n      - 16\n    kind: note\n    message: Two-stage split lets `map` change between `prepare` and `finish`; prompt does not say what happens then.\n    reasoning: \"`prepare` records whether the map holds a record, and `finish` looks the record up again from a `map` argument. If the read path passes a different or mutated map, `needs_drift()` and `finish`'s lookup can disagree — e.g. `needs_drift()` false so no drift sampled, but a record now exists. The prompt neither forbids this nor specifies which observation wins; the classification in step 1–2 is driven by `finish`'s fresh lookup, so the stale `Prepared` flag is effectively advisory.\"\n    suggestion: \"Add: callers must pass the same map to `prepare` and `finish`; `finish` classifies from its own lookup and the `Prepared` record flag is advisory for drift sampling only.\"\n  - promptLines:\n      - 40\n      - 58\n    kind: assumption\n    message: Frontmatter error variants assumed to map 1:1 onto the four listed cases with no fallback.\n    reasoning: The contract lists exactly four cases (missing frontmatter, invalid YAML, empty module, invalid test field) and says \"convert the frontmatter error into exactly these message strings\". It does not say what to emit if the sibling crate's error enum has a fifth variant now or later. Assumed the sibling's variants are exhaustively covered by these four; any added variant would be a compile error rather than a silent wrong message, which is the safer default.\n    suggestion: State whether the four cases are exhaustive over the sibling error enum, and what message to use if a new variant is added.\n  - promptLines:\n      - 116\n      - 125\n    kind: ambiguity\n    message: '\"where the workspace convention earns a note\" is vague about when a `///` doc-comment is required.'\n    reasoning: The paragraph bans every comment form except `///` on public items, then adds a clause implying doc-comments should appear only when some unstated \"workspace convention earns a note\". It gives no test for when that is earned, so whether each of the five public items must carry a doc-comment, or may carry none, is left open. Since no changes were made, whatever the existing code does stands.\n    suggestion: Replace with an explicit rule, e.g. \"each of the five public items carries a one-line `///` doc-comment; no other comments of any kind appear.\"\n",
+  "maplFile": "lsp_classify.mapl",
+  "journal": [
+    {
+      "gen": 135,
+      "timestamp": "2026-07-25T02:26:52.193Z",
+      "mode": "full",
+      "promptHash": "1615e94c0e521359e62bca516f92bce27576577464f13d748b5338a05b3eaae1",
+      "files": [
+        {
+          "path": "lsp_classify/Cargo.toml",
+          "journalPath": ".napl/src/rust/lsp_classify/Cargo.toml",
+          "patch": "@@ -0,0 +1,9 @@\n+[package]\n+name = \"lsp_classify\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+hash = { path = \"../hash\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }"
+        },
+        {
+          "path": "lsp_classify/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_classify/src/lib.rs",
+          "patch": "@@ -0,0 +1,323 @@\n+//! Read-only prompt status classification for the language server.\n+//!\n+//! The classifier is pure: it never touches the filesystem. Drift, the one\n+//! expensive check, is sampled by the server's read path and handed to\n+//! [`finish`] as a precomputed value. Classification is staged so that read\n+//! path only samples drift when [`Prepared::needs_drift`] says it can matter.\n+\n+use hash::content_hash;\n+use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n+use schemas_map::NaplMap;\n+\n+/// The diagnostic-facing status of a single prompt.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub enum PromptStatus {\n+    Clean,\n+    PromptStale { detail: String },\n+    Drift { target: String, file: String },\n+    Unattributed,\n+}\n+\n+/// Stage-one state: everything the classifier can decide without sampling drift.\n+#[derive(Debug, Clone)]\n+pub struct Prepared {\n+    prompt_hash: String,\n+    targets: Vec<String>,\n+    has_record: bool,\n+}\n+\n+impl Prepared {\n+    /// Whether the read path must sample drift before calling [`finish`].\n+    pub fn needs_drift(&self) -> bool {\n+        self.has_record\n+    }\n+}\n+\n+fn frontmatter_message(err: FrontmatterError) -> String {\n+    match err {\n+        FrontmatterError::MissingFrontmatter => {\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+                .to_string()\n+        }\n+        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n+        FrontmatterError::EmptyModule => \"module must not be empty\".to_string(),\n+        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n+    }\n+}\n+\n+/// Parse and validate a prompt, capturing the state stage two needs.\n+pub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {\n+    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;\n+\n+    Ok(Prepared {\n+        prompt_hash: content_hash(raw),\n+        targets: parsed.frontmatter.targets,\n+        has_record: map.prompts.contains_key(rel_path),\n+    })\n+}\n+\n+/// Combine the stage-one state with the sampled drift into a final status.\n+pub fn finish(\n+    prepared: &Prepared,\n+    rel_path: &str,\n+    map: &NaplMap,\n+    drift: Option<(String, String)>,\n+) -> PromptStatus {\n+    let Some(record) = map.prompts.get(rel_path) else {\n+        return PromptStatus::PromptStale {\n+            detail: \"never generated\".to_string(),\n+        };\n+    };\n+\n+    if let Some((target, file)) = drift {\n+        return PromptStatus::Drift { target, file };\n+    }\n+\n+    if record\n+        .targets\n+        .values()\n+        .any(|target_record| target_record.unattributed == Some(true))\n+    {\n+        return PromptStatus::Unattributed;\n+    }\n+\n+    for target in &prepared.targets {\n+        let Some(target_record) = record.targets.get(target) else {\n+            return PromptStatus::PromptStale {\n+                detail: format!(\"{target}: not generated\"),\n+            };\n+        };\n+        if target_record.prompt_hash_at_gen.as_deref() != Some(prepared.prompt_hash.as_str()) {\n+            return PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string(),\n+            };\n+        }\n+    }\n+\n+    PromptStatus::Clean\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};\n+\n+    const REL: &str = \"prompts/greeting.napl\";\n+    const RAW: &str = \"---\\nmodule: greeting\\ntargets: [ts]\\n---\\nSay hello.\\n\";\n+\n+    fn target_record(hash_at_gen: Option<&str>, unattributed: Option<bool>) -> PromptTargetRecord {\n+        PromptTargetRecord {\n+            prompt_hash_at_gen: hash_at_gen.map(|h| h.to_string()),\n+            files: vec![\"src/ts/greeting.ts\".to_string()],\n+            unattributed,\n+        }\n+    }\n+\n+    fn map_with(targets: &[(&str, PromptTargetRecord)]) -> NaplMap {\n+        let mut map = empty_map();\n+        let mut record = PromptRecord {\n+            module: \"greeting\".to_string(),\n+            prompt_hash: content_hash(RAW),\n+            declared_targets: vec![\"ts\".to_string()],\n+            targets: Default::default(),\n+        };\n+        for (name, target) in targets {\n+            record.targets.insert(name.to_string(), target.clone());\n+        }\n+        map.prompts.insert(REL.to_string(), record);\n+        map\n+    }\n+\n+    fn clean_map() -> NaplMap {\n+        map_with(&[(\"ts\", target_record(Some(&content_hash(RAW)), None))])\n+    }\n+\n+    #[test]\n+    fn prepare_reports_no_drift_sampling_without_a_record() {\n+        let prepared = prepare(REL, RAW, &empty_map()).unwrap();\n+        assert!(!prepared.needs_drift());\n+    }\n+\n+    #[test]\n+    fn prepare_reports_drift_sampling_when_a_record_exists() {\n+        let prepared = prepare(REL, RAW, &clean_map()).unwrap();\n+        assert!(prepared.needs_drift());\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_missing_frontmatter() {\n+        let err = prepare(REL, \"no frontmatter here\", &empty_map()).unwrap_err();\n+        assert_eq!(\n+            err,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+        );\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_empty_module() {\n+        let err = prepare(REL, \"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\", &empty_map()).unwrap_err();\n+        assert_eq!(err, \"module must not be empty\");\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_invalid_yaml_with_the_inner_message() {\n+        let raw = \"---\\ndeps: []\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert!(err.starts_with(\"invalid YAML frontmatter: \"));\n+        assert!(err.len() > \"invalid YAML frontmatter: \".len());\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_a_non_mapping_test_field() {\n+        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    given: [1, 2]\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert_eq!(err, \"given must be a mapping\");\n+\n+        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    expect: 5\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert_eq!(err, \"expect must be a mapping\");\n+    }\n+\n+    #[test]\n+    fn missing_record_is_never_generated() {\n+        let map = empty_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"never generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn sampled_drift_wins_over_unattributed() {\n+        let map = map_with(&[(\n+            \"ts\",\n+            target_record(Some(&content_hash(RAW)), Some(true)),\n+        )]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n+        assert_eq!(\n+            finish(&prepared, REL, &map, drift),\n+            PromptStatus::Drift {\n+                target: \"ts\".to_string(),\n+                file: \"src/ts/greeting.ts\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn unattributed_flag_beats_a_stale_hash() {\n+        let map = map_with(&[(\"ts\", target_record(Some(\"stale\"), Some(true)))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n+    }\n+\n+    #[test]\n+    fn unattributed_is_detected_on_any_target() {\n+        let map = map_with(&[\n+            (\"ts\", target_record(Some(&content_hash(RAW)), None)),\n+            (\"rust\", target_record(Some(&content_hash(RAW)), Some(true))),\n+        ]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n+    }\n+\n+    #[test]\n+    fn a_declared_target_without_a_record_is_not_generated() {\n+        let map = map_with(&[(\"rust\", target_record(Some(&content_hash(RAW)), None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"ts: not generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn a_differing_recorded_hash_is_a_changed_prompt() {\n+        let map = map_with(&[(\"ts\", target_record(Some(\"other-hash\"), None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn an_absent_recorded_hash_is_a_changed_prompt() {\n+        let map = map_with(&[(\"ts\", target_record(None, None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn declared_targets_are_walked_in_order() {\n+        let raw = \"---\\nmodule: greeting\\ntargets: [ts, rust]\\n---\\nSay hello.\\n\";\n+        let mut map = empty_map();\n+        let mut record = PromptRecord {\n+            module: \"greeting\".to_string(),\n+            prompt_hash: content_hash(raw),\n+            declared_targets: vec![\"ts\".to_string(), \"rust\".to_string()],\n+            targets: Default::default(),\n+        };\n+        record\n+            .targets\n+            .insert(\"rust\".to_string(), target_record(Some(\"other\"), None));\n+        map.prompts.insert(REL.to_string(), record);\n+\n+        let prepared = prepare(REL, raw, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"ts: not generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn every_target_matching_its_recorded_hash_is_clean() {\n+        let map = clean_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n+    }\n+\n+    #[test]\n+    fn a_prompt_declaring_no_targets_is_clean_once_recorded() {\n+        let raw = \"---\\nmodule: greeting\\n---\\nSay hello.\\n\";\n+        let mut map = empty_map();\n+        map.prompts.insert(\n+            REL.to_string(),\n+            PromptRecord {\n+                module: \"greeting\".to_string(),\n+                prompt_hash: content_hash(raw),\n+                declared_targets: Vec::new(),\n+                targets: Default::default(),\n+            },\n+        );\n+        let prepared = prepare(REL, raw, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n+    }\n+\n+    #[test]\n+    fn drift_is_ignored_when_there_is_no_record() {\n+        let map = empty_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n+        assert_eq!(\n+            finish(&prepared, REL, &map, drift),\n+            PromptStatus::PromptStale {\n+                detail: \"never generated\".to_string()\n+            }\n+        );\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 136,
+      "timestamp": "2026-07-25T02:39:01.750Z",
+      "mode": "incremental",
+      "promptHash": "1ecfba6c39e4b5f13fe42e67c407c4963c70d792ef9121a012f46fad0f0dfe94",
+      "files": [
+        {
+          "path": "lsp_classify/src/lib.rs",
+          "journalPath": ".napl/src/rust/lsp_classify/src/lib.rs",
+          "patch": "@@ -1,10 +1,3 @@\n-//! Read-only prompt status classification for the language server.\n-//!\n-//! The classifier is pure: it never touches the filesystem. Drift, the one\n-//! expensive check, is sampled by the server's read path and handed to\n-//! [`finish`] as a precomputed value. Classification is staged so that read\n-//! path only samples drift when [`Prepared::needs_drift`] says it can matter.\n-\n use hash::content_hash;\n use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n use schemas_map::NaplMap;"
+        }
+      ]
+    },
+    {
+      "gen": 201,
+      "timestamp": "2026-07-25T07:41:23.056Z",
+      "mode": "incremental",
+      "promptHash": "1ecfba6c39e4b5f13fe42e67c407c4963c70d792ef9121a012f46fad0f0dfe94",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "lsp_classify/Cargo.toml",
+      "hash": "51900d6024e91f23b71a859174066febac9277411480e089eaf5612a5b72844e"
+    },
+    {
+      "path": "lsp_classify/src/lib.rs",
+      "hash": "e4d417f803e3a4e6ed4157dc2a0c6c2c8cb484a615e11a19988ab594d16cc799"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → lsp_classify",
+    "files": {
+      "lsp_classify.napl": "---\nmodule: lsp_classify\ndeps: [hash, schemas_frontmatter, schemas_map]\ntargets: [rust]\ntests: []\n---\n# Read-only prompt status classification for the language server\n\nThis module is the **pure** classifier the server uses to turn a prompt's state\ninto a diagnostic: is the prompt clean, stale, drifted, or unattributed. It mirrors\nthe CLI's status classifier but returns a value instead of printing, so the server\ncan render squiggles without depending on the CLI. It is pure: no filesystem access,\nno hashing of files on disk, no process spawning. The one expensive check, whether a\ngenerated file has drifted from its recorded hash, is performed by the server's read\npath and passed in as a precomputed value, so this module never reads a generated\nfile itself.\n\nClassification is staged in two calls so the read path only samples drift when it\ncan matter. Stage one (`prepare`) parses and validates the prompt's frontmatter and\nreports whether the map already holds a record for this prompt; the read path then\nsamples drift only when a record exists. Stage two (`finish`) combines the stage-one\nstate with the sampled drift result to produce the final status.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `lsp_classify/`: `lsp_classify/Cargo.toml` (package name\n`lsp_classify`) and `lsp_classify/src/lib.rs`. Touch nothing outside `lsp_classify/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ncrates.io dependency; use only the declared sibling crates.\n\n## Builds on other modules of this workspace\n\nUse each declared sibling crate's public API; do not reimplement its types or logic.\nRead each one's real public API from its own source rather than assuming a signature\nhere. The content hash of the raw prompt, the frontmatter parse that yields the\ndeclared `targets` list (or fails with its own frontmatter error, surfaced through\nthe contract below), and the map and record types the signatures below name are all\nprovided by declared siblings; take each from its owning crate. The map holds prompt\nrecords keyed by the prompt's project-relative path; each prompt record holds\nper-target records keyed by target name; each per-target record carries an optional\nrecorded prompt hash from its last generation and an optional unattributed flag.\nLook these up and iterate them through the types' public accessors.\n\n## The frontmatter error contract\n\nThe frontmatter parser's own error `Display` rewords the messages the server's\nobservable contract depends on, so this module does not surface that `Display`.\nInstead, when parsing fails, convert the frontmatter error into exactly these message\nstrings (this is the pinned observable contract) and return the string as the `Err`:\n\n- The missing-frontmatter case becomes exactly:\n\n        missing YAML frontmatter: a prompt file must start with a --- delimited block\n\n- The invalid-YAML case becomes `invalid YAML frontmatter: {inner}` where `{inner}`\n  is the inner YAML error's `Display`.\n- The empty-module case becomes exactly:\n\n        module must not be empty\n\n- The invalid-test-field case becomes `{field} must be a mapping` where `{field}` is\n  the offending field's name.\n\n## The status value\n\nExpose a public enum `PromptStatus` with exactly these variants:\n\n- `Clean` carries nothing: the prompt is locked, attributed, and matches its last\n  generation.\n- `PromptStale` carries a single named field `detail: String`: the prompt was never\n  generated, or a declared target was not generated, or the prompt changed since its\n  last generation.\n- `Drift` carries two named fields `target: String` and `file: String`: a generated\n  file was edited or deleted out from under its recorded hash.\n- `Unattributed` carries nothing: generated files exist but attribution failed.\n\n## Stage one: `Prepared` and `prepare`\n\nExpose a public struct `Prepared` that holds the stage-one state privately: the\nprompt's content hash, its declared targets, and whether the map already holds a\nrecord for this prompt. It exposes one public method:\n\n- `needs_drift(&self) -> bool`: whether the read path must sample drift for this\n  prompt, which is true exactly when the map already holds a record for it.\n\nExpose `prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String>`\nwhere `NaplMap` is the map type from the `schemas_map` crate. It:\n\n1. Parses the frontmatter of `raw`. On failure, returns the frontmatter-error message\n   from the contract above as the `Err`.\n2. Computes the prompt's content hash over the full `raw` string.\n3. Takes the declared targets from the parsed frontmatter.\n4. Records whether the map holds a record for `rel_path`.\n\nand returns the `Prepared` carrying those three pieces of state.\n\n## Stage two: `finish`\n\nExpose `finish(prepared: &Prepared, rel_path: &str, map: &NaplMap, drift: Option<(String, String)>) -> PromptStatus`,\nwhere `drift` is the `(target, file)` pair the read path sampled, or `None` when\nthere was no drift or no record. It classifies in exactly this order:\n\n1. Look up the map's record for `rel_path`. When a record is present:\n   - If `drift` is `Some((target, file))`, return `Drift { target, file }` at once\n     (drift wins over unattributed).\n   - Otherwise, if any of the record's per-target records has its unattributed flag\n     set to true, return `Unattributed`.\n2. When there is no record for `rel_path`, return `PromptStale` with the detail\n   exactly `never generated`.\n3. Otherwise, walk the prompt's declared targets in order against the present record:\n   - If the record has no per-target record for a declared target, return\n     `PromptStale` with the detail exactly `{target}: not generated`, where\n     `{target}` is that declared target, and stop.\n   - Otherwise, if that per-target record's recorded prompt hash is absent or differs\n     from the prompt's content hash, return `PromptStale` with the detail exactly\n     `prompt changed since gen`, and stop.\n4. When every declared target has a per-target record whose recorded prompt hash\n   equals the prompt's content hash, return `Clean`.\n\n## Public surface and comments\n\n`PromptStatus`, `Prepared`, `Prepared::needs_drift`, `prepare`, and `finish` are the\npublic surface. Documentation appears only as a `///` doc-comment on a public item;\nwhere the workspace convention earns a note, that is the only form it takes. The\ngenerated Rust carries no crate-level or module-level `//!` doc-comment anywhere, and\nzero ordinary code comments: no `//` line comments and no `/* */` block comments\nanywhere, in runtime code or tests, including no `//!` header on the file. The code\nmust be self-explanatory; every other explanation of how or why the code works is\nomitted rather than written as a comment.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → lsp_classify"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_classify/Cargo.toml",
+        "patch": "@@ -0,0 +1,9 @@\n+[package]\n+name = \"lsp_classify\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+hash = { path = \"../hash\" }\n+schemas_frontmatter = { path = \"../schemas_frontmatter\" }\n+schemas_map = { path = \"../schemas_map\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_classify/Cargo.toml",
+        "content": "[package]\nname = \"lsp_classify\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhash = { path = \"../hash\" }\nschemas_frontmatter = { path = \"../schemas_frontmatter\" }\nschemas_map = { path = \"../schemas_map\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_classify/src/lib.rs",
+        "patch": "@@ -0,0 +1,323 @@\n+//! Read-only prompt status classification for the language server.\n+//!\n+//! The classifier is pure: it never touches the filesystem. Drift, the one\n+//! expensive check, is sampled by the server's read path and handed to\n+//! [`finish`] as a precomputed value. Classification is staged so that read\n+//! path only samples drift when [`Prepared::needs_drift`] says it can matter.\n+\n+use hash::content_hash;\n+use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n+use schemas_map::NaplMap;\n+\n+/// The diagnostic-facing status of a single prompt.\n+#[derive(Debug, Clone, PartialEq, Eq)]\n+pub enum PromptStatus {\n+    Clean,\n+    PromptStale { detail: String },\n+    Drift { target: String, file: String },\n+    Unattributed,\n+}\n+\n+/// Stage-one state: everything the classifier can decide without sampling drift.\n+#[derive(Debug, Clone)]\n+pub struct Prepared {\n+    prompt_hash: String,\n+    targets: Vec<String>,\n+    has_record: bool,\n+}\n+\n+impl Prepared {\n+    /// Whether the read path must sample drift before calling [`finish`].\n+    pub fn needs_drift(&self) -> bool {\n+        self.has_record\n+    }\n+}\n+\n+fn frontmatter_message(err: FrontmatterError) -> String {\n+    match err {\n+        FrontmatterError::MissingFrontmatter => {\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+                .to_string()\n+        }\n+        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n+        FrontmatterError::EmptyModule => \"module must not be empty\".to_string(),\n+        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n+    }\n+}\n+\n+/// Parse and validate a prompt, capturing the state stage two needs.\n+pub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {\n+    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;\n+\n+    Ok(Prepared {\n+        prompt_hash: content_hash(raw),\n+        targets: parsed.frontmatter.targets,\n+        has_record: map.prompts.contains_key(rel_path),\n+    })\n+}\n+\n+/// Combine the stage-one state with the sampled drift into a final status.\n+pub fn finish(\n+    prepared: &Prepared,\n+    rel_path: &str,\n+    map: &NaplMap,\n+    drift: Option<(String, String)>,\n+) -> PromptStatus {\n+    let Some(record) = map.prompts.get(rel_path) else {\n+        return PromptStatus::PromptStale {\n+            detail: \"never generated\".to_string(),\n+        };\n+    };\n+\n+    if let Some((target, file)) = drift {\n+        return PromptStatus::Drift { target, file };\n+    }\n+\n+    if record\n+        .targets\n+        .values()\n+        .any(|target_record| target_record.unattributed == Some(true))\n+    {\n+        return PromptStatus::Unattributed;\n+    }\n+\n+    for target in &prepared.targets {\n+        let Some(target_record) = record.targets.get(target) else {\n+            return PromptStatus::PromptStale {\n+                detail: format!(\"{target}: not generated\"),\n+            };\n+        };\n+        if target_record.prompt_hash_at_gen.as_deref() != Some(prepared.prompt_hash.as_str()) {\n+            return PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string(),\n+            };\n+        }\n+    }\n+\n+    PromptStatus::Clean\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};\n+\n+    const REL: &str = \"prompts/greeting.napl\";\n+    const RAW: &str = \"---\\nmodule: greeting\\ntargets: [ts]\\n---\\nSay hello.\\n\";\n+\n+    fn target_record(hash_at_gen: Option<&str>, unattributed: Option<bool>) -> PromptTargetRecord {\n+        PromptTargetRecord {\n+            prompt_hash_at_gen: hash_at_gen.map(|h| h.to_string()),\n+            files: vec![\"src/ts/greeting.ts\".to_string()],\n+            unattributed,\n+        }\n+    }\n+\n+    fn map_with(targets: &[(&str, PromptTargetRecord)]) -> NaplMap {\n+        let mut map = empty_map();\n+        let mut record = PromptRecord {\n+            module: \"greeting\".to_string(),\n+            prompt_hash: content_hash(RAW),\n+            declared_targets: vec![\"ts\".to_string()],\n+            targets: Default::default(),\n+        };\n+        for (name, target) in targets {\n+            record.targets.insert(name.to_string(), target.clone());\n+        }\n+        map.prompts.insert(REL.to_string(), record);\n+        map\n+    }\n+\n+    fn clean_map() -> NaplMap {\n+        map_with(&[(\"ts\", target_record(Some(&content_hash(RAW)), None))])\n+    }\n+\n+    #[test]\n+    fn prepare_reports_no_drift_sampling_without_a_record() {\n+        let prepared = prepare(REL, RAW, &empty_map()).unwrap();\n+        assert!(!prepared.needs_drift());\n+    }\n+\n+    #[test]\n+    fn prepare_reports_drift_sampling_when_a_record_exists() {\n+        let prepared = prepare(REL, RAW, &clean_map()).unwrap();\n+        assert!(prepared.needs_drift());\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_missing_frontmatter() {\n+        let err = prepare(REL, \"no frontmatter here\", &empty_map()).unwrap_err();\n+        assert_eq!(\n+            err,\n+            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n+        );\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_empty_module() {\n+        let err = prepare(REL, \"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\", &empty_map()).unwrap_err();\n+        assert_eq!(err, \"module must not be empty\");\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_invalid_yaml_with_the_inner_message() {\n+        let raw = \"---\\ndeps: []\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert!(err.starts_with(\"invalid YAML frontmatter: \"));\n+        assert!(err.len() > \"invalid YAML frontmatter: \".len());\n+    }\n+\n+    #[test]\n+    fn prepare_rejects_a_non_mapping_test_field() {\n+        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    given: [1, 2]\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert_eq!(err, \"given must be a mapping\");\n+\n+        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    expect: 5\\n---\\nbody\\n\";\n+        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n+        assert_eq!(err, \"expect must be a mapping\");\n+    }\n+\n+    #[test]\n+    fn missing_record_is_never_generated() {\n+        let map = empty_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"never generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn sampled_drift_wins_over_unattributed() {\n+        let map = map_with(&[(\n+            \"ts\",\n+            target_record(Some(&content_hash(RAW)), Some(true)),\n+        )]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n+        assert_eq!(\n+            finish(&prepared, REL, &map, drift),\n+            PromptStatus::Drift {\n+                target: \"ts\".to_string(),\n+                file: \"src/ts/greeting.ts\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn unattributed_flag_beats_a_stale_hash() {\n+        let map = map_with(&[(\"ts\", target_record(Some(\"stale\"), Some(true)))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n+    }\n+\n+    #[test]\n+    fn unattributed_is_detected_on_any_target() {\n+        let map = map_with(&[\n+            (\"ts\", target_record(Some(&content_hash(RAW)), None)),\n+            (\"rust\", target_record(Some(&content_hash(RAW)), Some(true))),\n+        ]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n+    }\n+\n+    #[test]\n+    fn a_declared_target_without_a_record_is_not_generated() {\n+        let map = map_with(&[(\"rust\", target_record(Some(&content_hash(RAW)), None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"ts: not generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn a_differing_recorded_hash_is_a_changed_prompt() {\n+        let map = map_with(&[(\"ts\", target_record(Some(\"other-hash\"), None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn an_absent_recorded_hash_is_a_changed_prompt() {\n+        let map = map_with(&[(\"ts\", target_record(None, None))]);\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"prompt changed since gen\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn declared_targets_are_walked_in_order() {\n+        let raw = \"---\\nmodule: greeting\\ntargets: [ts, rust]\\n---\\nSay hello.\\n\";\n+        let mut map = empty_map();\n+        let mut record = PromptRecord {\n+            module: \"greeting\".to_string(),\n+            prompt_hash: content_hash(raw),\n+            declared_targets: vec![\"ts\".to_string(), \"rust\".to_string()],\n+            targets: Default::default(),\n+        };\n+        record\n+            .targets\n+            .insert(\"rust\".to_string(), target_record(Some(\"other\"), None));\n+        map.prompts.insert(REL.to_string(), record);\n+\n+        let prepared = prepare(REL, raw, &map).unwrap();\n+        assert_eq!(\n+            finish(&prepared, REL, &map, None),\n+            PromptStatus::PromptStale {\n+                detail: \"ts: not generated\".to_string()\n+            }\n+        );\n+    }\n+\n+    #[test]\n+    fn every_target_matching_its_recorded_hash_is_clean() {\n+        let map = clean_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n+    }\n+\n+    #[test]\n+    fn a_prompt_declaring_no_targets_is_clean_once_recorded() {\n+        let raw = \"---\\nmodule: greeting\\n---\\nSay hello.\\n\";\n+        let mut map = empty_map();\n+        map.prompts.insert(\n+            REL.to_string(),\n+            PromptRecord {\n+                module: \"greeting\".to_string(),\n+                prompt_hash: content_hash(raw),\n+                declared_targets: Vec::new(),\n+                targets: Default::default(),\n+            },\n+        );\n+        let prepared = prepare(REL, raw, &map).unwrap();\n+        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n+    }\n+\n+    #[test]\n+    fn drift_is_ignored_when_there_is_no_record() {\n+        let map = empty_map();\n+        let prepared = prepare(REL, RAW, &map).unwrap();\n+        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n+        assert_eq!(\n+            finish(&prepared, REL, &map, drift),\n+            PromptStatus::PromptStale {\n+                detail: \"never generated\".to_string()\n+            }\n+        );\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_classify/src/lib.rs",
+        "content": "//! Read-only prompt status classification for the language server.\n//!\n//! The classifier is pure: it never touches the filesystem. Drift, the one\n//! expensive check, is sampled by the server's read path and handed to\n//! [`finish`] as a precomputed value. Classification is staged so that read\n//! path only samples drift when [`Prepared::needs_drift`] says it can matter.\n\nuse hash::content_hash;\nuse schemas_frontmatter::{parse_frontmatter, FrontmatterError};\nuse schemas_map::NaplMap;\n\n/// The diagnostic-facing status of a single prompt.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum PromptStatus {\n    Clean,\n    PromptStale { detail: String },\n    Drift { target: String, file: String },\n    Unattributed,\n}\n\n/// Stage-one state: everything the classifier can decide without sampling drift.\n#[derive(Debug, Clone)]\npub struct Prepared {\n    prompt_hash: String,\n    targets: Vec<String>,\n    has_record: bool,\n}\n\nimpl Prepared {\n    /// Whether the read path must sample drift before calling [`finish`].\n    pub fn needs_drift(&self) -> bool {\n        self.has_record\n    }\n}\n\nfn frontmatter_message(err: FrontmatterError) -> String {\n    match err {\n        FrontmatterError::MissingFrontmatter => {\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n                .to_string()\n        }\n        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n        FrontmatterError::EmptyModule => \"module must not be empty\".to_string(),\n        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n    }\n}\n\n/// Parse and validate a prompt, capturing the state stage two needs.\npub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {\n    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;\n\n    Ok(Prepared {\n        prompt_hash: content_hash(raw),\n        targets: parsed.frontmatter.targets,\n        has_record: map.prompts.contains_key(rel_path),\n    })\n}\n\n/// Combine the stage-one state with the sampled drift into a final status.\npub fn finish(\n    prepared: &Prepared,\n    rel_path: &str,\n    map: &NaplMap,\n    drift: Option<(String, String)>,\n) -> PromptStatus {\n    let Some(record) = map.prompts.get(rel_path) else {\n        return PromptStatus::PromptStale {\n            detail: \"never generated\".to_string(),\n        };\n    };\n\n    if let Some((target, file)) = drift {\n        return PromptStatus::Drift { target, file };\n    }\n\n    if record\n        .targets\n        .values()\n        .any(|target_record| target_record.unattributed == Some(true))\n    {\n        return PromptStatus::Unattributed;\n    }\n\n    for target in &prepared.targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return PromptStatus::PromptStale {\n                detail: format!(\"{target}: not generated\"),\n            };\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prepared.prompt_hash.as_str()) {\n            return PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string(),\n            };\n        }\n    }\n\n    PromptStatus::Clean\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};\n\n    const REL: &str = \"prompts/greeting.napl\";\n    const RAW: &str = \"---\\nmodule: greeting\\ntargets: [ts]\\n---\\nSay hello.\\n\";\n\n    fn target_record(hash_at_gen: Option<&str>, unattributed: Option<bool>) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: hash_at_gen.map(|h| h.to_string()),\n            files: vec![\"src/ts/greeting.ts\".to_string()],\n            unattributed,\n        }\n    }\n\n    fn map_with(targets: &[(&str, PromptTargetRecord)]) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        for (name, target) in targets {\n            record.targets.insert(name.to_string(), target.clone());\n        }\n        map.prompts.insert(REL.to_string(), record);\n        map\n    }\n\n    fn clean_map() -> NaplMap {\n        map_with(&[(\"ts\", target_record(Some(&content_hash(RAW)), None))])\n    }\n\n    #[test]\n    fn prepare_reports_no_drift_sampling_without_a_record() {\n        let prepared = prepare(REL, RAW, &empty_map()).unwrap();\n        assert!(!prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_reports_drift_sampling_when_a_record_exists() {\n        let prepared = prepare(REL, RAW, &clean_map()).unwrap();\n        assert!(prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_rejects_missing_frontmatter() {\n        let err = prepare(REL, \"no frontmatter here\", &empty_map()).unwrap_err();\n        assert_eq!(\n            err,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n        );\n    }\n\n    #[test]\n    fn prepare_rejects_empty_module() {\n        let err = prepare(REL, \"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\", &empty_map()).unwrap_err();\n        assert_eq!(err, \"module must not be empty\");\n    }\n\n    #[test]\n    fn prepare_rejects_invalid_yaml_with_the_inner_message() {\n        let raw = \"---\\ndeps: []\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert!(err.starts_with(\"invalid YAML frontmatter: \"));\n        assert!(err.len() > \"invalid YAML frontmatter: \".len());\n    }\n\n    #[test]\n    fn prepare_rejects_a_non_mapping_test_field() {\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    given: [1, 2]\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"given must be a mapping\");\n\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    expect: 5\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"expect must be a mapping\");\n    }\n\n    #[test]\n    fn missing_record_is_never_generated() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn sampled_drift_wins_over_unattributed() {\n        let map = map_with(&[(\n            \"ts\",\n            target_record(Some(&content_hash(RAW)), Some(true)),\n        )]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::Drift {\n                target: \"ts\".to_string(),\n                file: \"src/ts/greeting.ts\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn unattributed_flag_beats_a_stale_hash() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"stale\"), Some(true)))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn unattributed_is_detected_on_any_target() {\n        let map = map_with(&[\n            (\"ts\", target_record(Some(&content_hash(RAW)), None)),\n            (\"rust\", target_record(Some(&content_hash(RAW)), Some(true))),\n        ]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn a_declared_target_without_a_record_is_not_generated() {\n        let map = map_with(&[(\"rust\", target_record(Some(&content_hash(RAW)), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn a_differing_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"other-hash\"), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn an_absent_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(None, None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn declared_targets_are_walked_in_order() {\n        let raw = \"---\\nmodule: greeting\\ntargets: [ts, rust]\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(raw),\n            declared_targets: vec![\"ts\".to_string(), \"rust\".to_string()],\n            targets: Default::default(),\n        };\n        record\n            .targets\n            .insert(\"rust\".to_string(), target_record(Some(\"other\"), None));\n        map.prompts.insert(REL.to_string(), record);\n\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn every_target_matching_its_recorded_hash_is_clean() {\n        let map = clean_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn a_prompt_declaring_no_targets_is_clean_once_recorded() {\n        let raw = \"---\\nmodule: greeting\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        map.prompts.insert(\n            REL.to_string(),\n            PromptRecord {\n                module: \"greeting\".to_string(),\n                prompt_hash: content_hash(raw),\n                declared_targets: Vec::new(),\n                targets: Default::default(),\n            },\n        );\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn drift_is_ignored_when_there_is_no_record() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n}"
+      },
+      {
+        "type": "diff",
+        "path": "lsp_classify/src/lib.rs",
+        "patch": "@@ -1,10 +1,3 @@\n-//! Read-only prompt status classification for the language server.\n-//!\n-//! The classifier is pure: it never touches the filesystem. Drift, the one\n-//! expensive check, is sampled by the server's read path and handed to\n-//! [`finish`] as a precomputed value. Classification is staged so that read\n-//! path only samples drift when [`Prepared::needs_drift`] says it can matter.\n-\n use hash::content_hash;\n use schemas_frontmatter::{parse_frontmatter, FrontmatterError};\n use schemas_map::NaplMap;"
+      },
+      {
+        "type": "file-edit",
+        "path": "lsp_classify/src/lib.rs",
+        "content": "use hash::content_hash;\nuse schemas_frontmatter::{parse_frontmatter, FrontmatterError};\nuse schemas_map::NaplMap;\n\n/// The diagnostic-facing status of a single prompt.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum PromptStatus {\n    Clean,\n    PromptStale { detail: String },\n    Drift { target: String, file: String },\n    Unattributed,\n}\n\n/// Stage-one state: everything the classifier can decide without sampling drift.\n#[derive(Debug, Clone)]\npub struct Prepared {\n    prompt_hash: String,\n    targets: Vec<String>,\n    has_record: bool,\n}\n\nimpl Prepared {\n    /// Whether the read path must sample drift before calling [`finish`].\n    pub fn needs_drift(&self) -> bool {\n        self.has_record\n    }\n}\n\nfn frontmatter_message(err: FrontmatterError) -> String {\n    match err {\n        FrontmatterError::MissingFrontmatter => {\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n                .to_string()\n        }\n        FrontmatterError::InvalidYaml(inner) => format!(\"invalid YAML frontmatter: {inner}\"),\n        FrontmatterError::EmptyModule => \"module must not be empty\".to_string(),\n        FrontmatterError::InvalidTestField { field, .. } => format!(\"{field} must be a mapping\"),\n    }\n}\n\n/// Parse and validate a prompt, capturing the state stage two needs.\npub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {\n    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;\n\n    Ok(Prepared {\n        prompt_hash: content_hash(raw),\n        targets: parsed.frontmatter.targets,\n        has_record: map.prompts.contains_key(rel_path),\n    })\n}\n\n/// Combine the stage-one state with the sampled drift into a final status.\npub fn finish(\n    prepared: &Prepared,\n    rel_path: &str,\n    map: &NaplMap,\n    drift: Option<(String, String)>,\n) -> PromptStatus {\n    let Some(record) = map.prompts.get(rel_path) else {\n        return PromptStatus::PromptStale {\n            detail: \"never generated\".to_string(),\n        };\n    };\n\n    if let Some((target, file)) = drift {\n        return PromptStatus::Drift { target, file };\n    }\n\n    if record\n        .targets\n        .values()\n        .any(|target_record| target_record.unattributed == Some(true))\n    {\n        return PromptStatus::Unattributed;\n    }\n\n    for target in &prepared.targets {\n        let Some(target_record) = record.targets.get(target) else {\n            return PromptStatus::PromptStale {\n                detail: format!(\"{target}: not generated\"),\n            };\n        };\n        if target_record.prompt_hash_at_gen.as_deref() != Some(prepared.prompt_hash.as_str()) {\n            return PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string(),\n            };\n        }\n    }\n\n    PromptStatus::Clean\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};\n\n    const REL: &str = \"prompts/greeting.napl\";\n    const RAW: &str = \"---\\nmodule: greeting\\ntargets: [ts]\\n---\\nSay hello.\\n\";\n\n    fn target_record(hash_at_gen: Option<&str>, unattributed: Option<bool>) -> PromptTargetRecord {\n        PromptTargetRecord {\n            prompt_hash_at_gen: hash_at_gen.map(|h| h.to_string()),\n            files: vec![\"src/ts/greeting.ts\".to_string()],\n            unattributed,\n        }\n    }\n\n    fn map_with(targets: &[(&str, PromptTargetRecord)]) -> NaplMap {\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(RAW),\n            declared_targets: vec![\"ts\".to_string()],\n            targets: Default::default(),\n        };\n        for (name, target) in targets {\n            record.targets.insert(name.to_string(), target.clone());\n        }\n        map.prompts.insert(REL.to_string(), record);\n        map\n    }\n\n    fn clean_map() -> NaplMap {\n        map_with(&[(\"ts\", target_record(Some(&content_hash(RAW)), None))])\n    }\n\n    #[test]\n    fn prepare_reports_no_drift_sampling_without_a_record() {\n        let prepared = prepare(REL, RAW, &empty_map()).unwrap();\n        assert!(!prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_reports_drift_sampling_when_a_record_exists() {\n        let prepared = prepare(REL, RAW, &clean_map()).unwrap();\n        assert!(prepared.needs_drift());\n    }\n\n    #[test]\n    fn prepare_rejects_missing_frontmatter() {\n        let err = prepare(REL, \"no frontmatter here\", &empty_map()).unwrap_err();\n        assert_eq!(\n            err,\n            \"missing YAML frontmatter: a prompt file must start with a --- delimited block\"\n        );\n    }\n\n    #[test]\n    fn prepare_rejects_empty_module() {\n        let err = prepare(REL, \"---\\nmodule: \\\"\\\"\\n---\\nbody\\n\", &empty_map()).unwrap_err();\n        assert_eq!(err, \"module must not be empty\");\n    }\n\n    #[test]\n    fn prepare_rejects_invalid_yaml_with_the_inner_message() {\n        let raw = \"---\\ndeps: []\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert!(err.starts_with(\"invalid YAML frontmatter: \"));\n        assert!(err.len() > \"invalid YAML frontmatter: \".len());\n    }\n\n    #[test]\n    fn prepare_rejects_a_non_mapping_test_field() {\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    given: [1, 2]\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"given must be a mapping\");\n\n        let raw = \"---\\nmodule: m\\ntests:\\n  - name: t\\n    expect: 5\\n---\\nbody\\n\";\n        let err = prepare(REL, raw, &empty_map()).unwrap_err();\n        assert_eq!(err, \"expect must be a mapping\");\n    }\n\n    #[test]\n    fn missing_record_is_never_generated() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn sampled_drift_wins_over_unattributed() {\n        let map = map_with(&[(\n            \"ts\",\n            target_record(Some(&content_hash(RAW)), Some(true)),\n        )]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::Drift {\n                target: \"ts\".to_string(),\n                file: \"src/ts/greeting.ts\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn unattributed_flag_beats_a_stale_hash() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"stale\"), Some(true)))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn unattributed_is_detected_on_any_target() {\n        let map = map_with(&[\n            (\"ts\", target_record(Some(&content_hash(RAW)), None)),\n            (\"rust\", target_record(Some(&content_hash(RAW)), Some(true))),\n        ]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Unattributed);\n    }\n\n    #[test]\n    fn a_declared_target_without_a_record_is_not_generated() {\n        let map = map_with(&[(\"rust\", target_record(Some(&content_hash(RAW)), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn a_differing_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(Some(\"other-hash\"), None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn an_absent_recorded_hash_is_a_changed_prompt() {\n        let map = map_with(&[(\"ts\", target_record(None, None))]);\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"prompt changed since gen\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn declared_targets_are_walked_in_order() {\n        let raw = \"---\\nmodule: greeting\\ntargets: [ts, rust]\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        let mut record = PromptRecord {\n            module: \"greeting\".to_string(),\n            prompt_hash: content_hash(raw),\n            declared_targets: vec![\"ts\".to_string(), \"rust\".to_string()],\n            targets: Default::default(),\n        };\n        record\n            .targets\n            .insert(\"rust\".to_string(), target_record(Some(\"other\"), None));\n        map.prompts.insert(REL.to_string(), record);\n\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(\n            finish(&prepared, REL, &map, None),\n            PromptStatus::PromptStale {\n                detail: \"ts: not generated\".to_string()\n            }\n        );\n    }\n\n    #[test]\n    fn every_target_matching_its_recorded_hash_is_clean() {\n        let map = clean_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn a_prompt_declaring_no_targets_is_clean_once_recorded() {\n        let raw = \"---\\nmodule: greeting\\n---\\nSay hello.\\n\";\n        let mut map = empty_map();\n        map.prompts.insert(\n            REL.to_string(),\n            PromptRecord {\n                module: \"greeting\".to_string(),\n                prompt_hash: content_hash(raw),\n                declared_targets: Vec::new(),\n                targets: Default::default(),\n            },\n        );\n        let prepared = prepare(REL, raw, &map).unwrap();\n        assert_eq!(finish(&prepared, REL, &map, None), PromptStatus::Clean);\n    }\n\n    #[test]\n    fn drift_is_ignored_when_there_is_no_record() {\n        let map = empty_map();\n        let prepared = prepare(REL, RAW, &map).unwrap();\n        let drift = Some((\"ts\".to_string(), \"src/ts/greeting.ts\".to_string()));\n        assert_eq!(\n            finish(&prepared, REL, &map, drift),\n            PromptStatus::PromptStale {\n                detail: \"never generated\".to_string()\n            }\n        );\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "lsp_classify",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              31,
+              33
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              1,
+              3
+            ],
+            "note": "imports content hash, frontmatter parser, and map type from sibling crates"
+          },
+          {
+            "promptLines": [
+              62,
+              62
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              7,
+              12
+            ],
+            "note": "public PromptStatus enum"
+          },
+          {
+            "promptLines": [
+              64,
+              65
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              8,
+              8
+            ],
+            "note": "Clean variant carries nothing"
+          },
+          {
+            "promptLines": [
+              66,
+              68
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              9,
+              9
+            ],
+            "note": "PromptStale with named detail field"
+          },
+          {
+            "promptLines": [
+              69,
+              70
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              10,
+              10
+            ],
+            "note": "Drift with named target and file fields"
+          },
+          {
+            "promptLines": [
+              71,
+              71
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              11,
+              11
+            ],
+            "note": "Unattributed variant carries nothing"
+          },
+          {
+            "promptLines": [
+              75,
+              77
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              16,
+              20
+            ],
+            "note": "Prepared struct holds hash, targets, has_record privately"
+          },
+          {
+            "promptLines": [
+              79,
+              80
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              22,
+              27
+            ],
+            "note": "needs_drift returns whether a record exists"
+          },
+          {
+            "promptLines": [
+              44,
+              46
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              29,
+              39
+            ],
+            "note": "converts frontmatter error into pinned message strings"
+          },
+          {
+            "promptLines": [
+              47,
+              49
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              31,
+              34
+            ],
+            "note": "missing-frontmatter message"
+          },
+          {
+            "promptLines": [
+              51,
+              52
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              35,
+              35
+            ],
+            "note": "invalid-YAML message with inner Display"
+          },
+          {
+            "promptLines": [
+              53,
+              55
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              36,
+              36
+            ],
+            "note": "empty-module message"
+          },
+          {
+            "promptLines": [
+              57,
+              58
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              37,
+              37
+            ],
+            "note": "invalid-test-field message with field name"
+          },
+          {
+            "promptLines": [
+              82,
+              83
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              42,
+              42
+            ],
+            "note": "prepare signature over rel_path, raw, NaplMap"
+          },
+          {
+            "promptLines": [
+              85,
+              86
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              43,
+              43
+            ],
+            "note": "parses frontmatter, mapping error to contract message"
+          },
+          {
+            "promptLines": [
+              87,
+              87
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              46,
+              46
+            ],
+            "note": "content hash over full raw string"
+          },
+          {
+            "promptLines": [
+              88,
+              88
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              47,
+              47
+            ],
+            "note": "takes declared targets from parsed frontmatter"
+          },
+          {
+            "promptLines": [
+              89,
+              89
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              48,
+              48
+            ],
+            "note": "records whether map holds record for rel_path"
+          },
+          {
+            "promptLines": [
+              91,
+              91
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              45,
+              49
+            ],
+            "note": "returns Prepared carrying the three pieces of state"
+          },
+          {
+            "promptLines": [
+              95,
+              96
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              53,
+              58
+            ],
+            "note": "finish signature with sampled drift pair"
+          },
+          {
+            "promptLines": [
+              99,
+              99
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              59,
+              59
+            ],
+            "note": "looks up the map record for rel_path"
+          },
+          {
+            "promptLines": [
+              104,
+              105
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              59,
+              63
+            ],
+            "note": "no record yields PromptStale never-generated detail"
+          },
+          {
+            "promptLines": [
+              100,
+              101
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              65,
+              67
+            ],
+            "note": "drift returns Drift immediately, before unattributed"
+          },
+          {
+            "promptLines": [
+              102,
+              103
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              69,
+              75
+            ],
+            "note": "any per-target unattributed flag true yields Unattributed"
+          },
+          {
+            "promptLines": [
+              106,
+              106
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              77,
+              77
+            ],
+            "note": "walks declared targets in order"
+          },
+          {
+            "promptLines": [
+              107,
+              109
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              78,
+              82
+            ],
+            "note": "missing per-target record yields not-generated detail"
+          },
+          {
+            "promptLines": [
+              110,
+              112
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              83,
+              87
+            ],
+            "note": "absent or differing recorded hash yields prompt-changed detail"
+          },
+          {
+            "promptLines": [
+              113,
+              114
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              90,
+              90
+            ],
+            "note": "all targets match recorded hash yields Clean"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              5,
+              5
+            ],
+            "note": "doc-comment on public enum"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              14,
+              14
+            ],
+            "note": "doc-comment on public struct"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              23,
+              23
+            ],
+            "note": "doc-comment on needs_drift"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              41,
+              41
+            ],
+            "note": "doc-comment on prepare"
+          },
+          {
+            "promptLines": [
+              119,
+              120
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              52,
+              52
+            ],
+            "note": "doc-comment on finish"
+          },
+          {
+            "promptLines": [
+              24,
+              24
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              93,
+              316
+            ],
+            "note": "test module covering classifier behavior"
+          },
+          {
+            "promptLines": [
+              12,
+              16
+            ],
+            "file": "lsp_classify/src/lib.rs",
+            "lines": [
+              128,
+              138
+            ],
+            "note": "tests that drift sampling is signalled only when record exists"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            126
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — agent reports existing lsp_classify crate already satisfies whole prompt.",
+          "reasoning": "Coding agent reported the prompt diff was empty and existing source already implements staged `prepare`/`finish`, the pinned frontmatter messages, drift-over-unattributed ordering, and the comment ban. It made no edits and verified with `cargo test -p lsp_classify` (17 passed) plus a clean workspace `cargo test`. Nothing in the prompt was acted on because nothing needed acting on; no independent confirmation of clause-by-clause coverage was produced beyond the agent's claim."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            95,
+            97
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "`drift` param typed as bare `Option<(String, String)>` with tuple order only stated in prose.",
+          "reasoning": "The `(target, file)` ordering of the tuple is a positional contract carried only by prose, and the same two `String` fields appear named in `Drift { target, file }`. A caller swapping them compiles fine and silently mislabels diagnostics. A named struct or newtype would pin it.",
+          "suggestion": "…`drift: Option<DriftSample>` where `DriftSample` is a struct with named `target: String` and `file: String` fields, or keep the tuple and state that position 0 is the target name and position 1 is the generated file path."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            99,
+            105
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Step ordering is stated as \"exactly this order\" but step 2 handles the case step 1 already branched on.",
+          "reasoning": "Step 1 says \"when a record is present\", step 2 says \"when there is no record\". Read literally as sequential steps, step 2's condition can never be reached after step 1's branch falls through, and step 3 (\"against the present record\") re-enters the record-present branch. The intended control flow is a single match on record presence, not four ordered checks. Behavior is unambiguous, but the numbering misleads.",
+          "suggestion": "Restructure as: if no record for `rel_path`, return `PromptStale { detail: \"never generated\" }`. Otherwise, with the record present, check in order: drift → unattributed → per-target walk → `Clean`."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            12,
+            16
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Two-stage split lets `map` change between `prepare` and `finish`; prompt does not say what happens then.",
+          "reasoning": "`prepare` records whether the map holds a record, and `finish` looks the record up again from a `map` argument. If the read path passes a different or mutated map, `needs_drift()` and `finish`'s lookup can disagree — e.g. `needs_drift()` false so no drift sampled, but a record now exists. The prompt neither forbids this nor specifies which observation wins; the classification in step 1–2 is driven by `finish`'s fresh lookup, so the stale `Prepared` flag is effectively advisory.",
+          "suggestion": "Add: callers must pass the same map to `prepare` and `finish`; `finish` classifies from its own lookup and the `Prepared` record flag is advisory for drift sampling only."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            40,
+            58
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Frontmatter error variants assumed to map 1:1 onto the four listed cases with no fallback.",
+          "reasoning": "The contract lists exactly four cases (missing frontmatter, invalid YAML, empty module, invalid test field) and says \"convert the frontmatter error into exactly these message strings\". It does not say what to emit if the sibling crate's error enum has a fifth variant now or later. Assumed the sibling's variants are exhaustively covered by these four; any added variant would be a compile error rather than a silent wrong message, which is the safer default.",
+          "suggestion": "State whether the four cases are exhaustive over the sibling error enum, and what message to use if a new variant is added."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "lsp_classify.mapl",
+        "entry": {
+          "promptLines": [
+            116,
+            125
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"where the workspace convention earns a note\" is vague about when a `///` doc-comment is required.",
+          "reasoning": "The paragraph bans every comment form except `///` on public items, then adds a clause implying doc-comments should appear only when some unstated \"workspace convention earns a note\". It gives no test for when that is earned, so whether each of the five public items must carry a doc-comment, or may carry none, is left open. Since no changes were made, whatever the existing code does stands.",
+          "suggestion": "Replace with an explicit rule, e.g. \"each of the five public items carries a one-line `///` doc-comment; no other comments of any kind appear.\""
+        }
+      },
+      {
+        "type": "lock",
+        "module": "lsp_classify",
+        "target": "rust",
+        "files": [
+          {
+            "path": "lsp_classify/Cargo.toml",
+            "hash": "51900d6024e91f23b71a859174066febac9277411480e089eaf5612a5b72844e"
+          },
+          {
+            "path": "lsp_classify/src/lib.rs",
+            "hash": "e4d417f803e3a4e6ed4157dc2a0c6c2c8cb484a615e11a19988ab594d16cc799"
+          }
+        ]
+      }
+    ]
+  }
+}

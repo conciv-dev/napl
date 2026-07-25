@@ -1,0 +1,1095 @@
+{
+  "module": "cmd_blame_io",
+  "collection": "source",
+  "target": "rust",
+  "targets": [
+    "rust"
+  ],
+  "prompt": {
+    "file": "cmd_blame_io.napl",
+    "path": "cli/cmd_blame_io.napl",
+    "content": "---\nmodule: cmd_blame_io\ndeps: [paths_core, state_io, schemas_journal, blame, blame_render]\ntargets: [rust]\ntests: []\n---\n# The `napl blame` command\n\nThis module is the command shell for `napl blame`: git-blame-style line history for\na generated file. It reads the generation journal, then either prints a single gen's\nsummary, or blames a file line by line by reconstructing each line's origin from the\njournal and the file's current contents. Every path reads the real filesystem, so\nthis is an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the blame scenarios) and must match the\nhand-written `cmd_blame.rs` byte for byte: the same printed lines, the same ordering,\nand the same exit codes.\n\nThe one error-carrying I/O operation returns `Result<i32, String>` where the\n`String` is the bare error message. The CLI shell that wraps this module maps that\nstring into its own error type unchanged: a journal-read failure is the string\n`state_io` returns, and a file-read failure is the I/O error's display (`to_string`),\nwith no prefix or wrapping. Every user-facing `napl blame:` diagnostic is not an\nerror return: it is printed to standard output and the function returns an exit code.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_blame_io/`: `cmd_blame_io/Cargo.toml` (package name\n`cmd_blame_io`) and `cmd_blame_io/src/lib.rs`. Touch nothing outside `cmd_blame_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `journal_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`state_io`** (`../state_io`): `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal into its valid\n  entries and its skip-warnings.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n  `file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`\n  returns the per-gen history for one file path.\n- **`blame`** (`../blame`): `BlameSourceEntry` is one file-history record, with public\n  fields `gen: i64` and `prompt_diff: String`. `blame_file(history:\n  &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>` attributes each line\n  of the current content to the gen that last wrote it. `BlameLine` has public fields\n  `line: usize` and `gen: i64`.\n- **`blame_render`** (`../blame_render`): `format_blame_row(entry: &BlameLine) ->\n  String` renders one blame row. `why_line(prompt_diff: &str) -> String` renders the\n  one-line reason for a gen. `render_blame_gen(entries: &[JournalEntry], gen: i64) ->\n  BlameGenRender` renders a single gen's summary; `BlameGenRender` has public fields\n  `text: String` and `exit_code: i32`.\n\n## The blame arguments\n\nDefine the public argument struct exactly as the caller constructs it, with a\nlifetime for the borrowed file path:\n\n    pub struct BlameArgs<'a> {\n        pub file: Option<&'a str>,\n        pub line: Option<usize>,\n        pub gen: Option<i64>,\n        pub verbose: bool,\n    }\n\n`file` is the generated file path (relative or absolute); `line` restricts output to\na single 1-based line; `gen` prints a single gen's summary instead of blaming a file;\n`verbose` also shows the prompt edit that caused each line.\n\n## Normalizing the file argument\n\nGiven `root` and a file string: build a path from the string; if it is absolute, use\nit as is, otherwise join it onto `root`; then render it relative to `root` with\n`rel_to`. Call this the relative path.\n\n## `run(root, args) -> Result<i32, String>`\n\n`run(root: &std::path::Path, args: &BlameArgs) -> Result<i32, String>`. Run blame.\nProceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`. Read the journal with\n   `read_journal(journal_path)`, returning its `Err` string unchanged on failure.\n   Print each skip-warning as its own line, in order.\n\n2. If there are no journal entries, print exactly this line (it contains an em dash,\n   and backticks around `napl gen`), and return `Ok(1)`:\n\n        napl blame: no gen journal found — run `napl gen` to start recording line history.\n\n3. If `args.gen` is `Some(gen)`, render it with `render_blame_gen(&entries, gen)`,\n   print the render's `text` on its own line, and return `Ok` of the render's\n   `exit_code`.\n\n4. If `args.file` is `None`, print exactly this line and return `Ok(1)`:\n\n        napl blame: provide a generated file path, or --gen <n>.\n\n5. Normalize the file argument (as above) into the relative path. Compute the history\n   with `file_history(&entries, &rel_path)`. If it is empty, print exactly this line\n   with the relative path substituted (it contains an em dash), and return `Ok(1)`:\n\n        napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\n\n6. Form the absolute path by joining `root` with the relative path. If it does not\n   exist on disk, print exactly this line with the relative path substituted, and\n   return `Ok(1)`:\n\n        napl blame: file not found on disk: {rel_path}\n\n7. Read the file's contents, returning the I/O error's display string on failure.\n   Blame it with `blame_file(&history, &content)`, giving the blamed lines.\n\n8. Select the rows to print: if `args.line` is `Some(line)`, keep only the blamed\n   lines whose `line` equals it; otherwise keep every blamed line. If `args.line` is\n   `Some(line)` and no rows were selected, print exactly this line with `line`, the\n   relative path, and the total blamed line count substituted, and return `Ok(1)`:\n\n        napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\n\n9. Print the selected rows. Keep a set of gen numbers already explained, starting\n   empty. For each selected row in order: print `format_blame_row(row)` on its own\n   line. Then, only when `args.verbose` is set and this row's `gen` is not already in\n   the explained set, add its `gen` to the explained set, look up the history record\n   whose `gen` equals this row's `gen` and take its `prompt_diff` (the empty string\n   when there is no such record), and print exactly this line (four leading spaces\n   before `why`), with the row's `gen` and `why_line(prompt_diff)` substituted:\n\n        why (gen #{gen}): {why_line}\n\n10. Return `Ok(0)`.\n"
+  },
+  "promptAtGen": "# The `napl blame` command\n\nThis module is the command shell for `napl blame`: git-blame-style line history for\na generated file. It reads the generation journal, then either prints a single gen's\nsummary, or blames a file line by line by reconstructing each line's origin from the\njournal and the file's current contents. Every path reads the real filesystem, so\nthis is an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the blame scenarios) and must match the\nhand-written `cmd_blame.rs` byte for byte: the same printed lines, the same ordering,\nand the same exit codes.\n\nThe one error-carrying I/O operation returns `Result<i32, String>` where the\n`String` is the bare error message. The CLI shell that wraps this module maps that\nstring into its own error type unchanged: a journal-read failure is the string\n`state_io` returns, and a file-read failure is the I/O error's display (`to_string`),\nwith no prefix or wrapping. Every user-facing `napl blame:` diagnostic is not an\nerror return: it is printed to standard output and the function returns an exit code.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_blame_io/`: `cmd_blame_io/Cargo.toml` (package name\n`cmd_blame_io`) and `cmd_blame_io/src/lib.rs`. Touch nothing outside `cmd_blame_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `journal_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`state_io`** (`../state_io`): `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal into its valid\n  entries and its skip-warnings.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n  `file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`\n  returns the per-gen history for one file path.\n- **`blame`** (`../blame`): `BlameSourceEntry` is one file-history record, with public\n  fields `gen: i64` and `prompt_diff: String`. `blame_file(history:\n  &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>` attributes each line\n  of the current content to the gen that last wrote it. `BlameLine` has public fields\n  `line: usize` and `gen: i64`.\n- **`blame_render`** (`../blame_render`): `format_blame_row(entry: &BlameLine) ->\n  String` renders one blame row. `why_line(prompt_diff: &str) -> String` renders the\n  one-line reason for a gen. `render_blame_gen(entries: &[JournalEntry], gen: i64) ->\n  BlameGenRender` renders a single gen's summary; `BlameGenRender` has public fields\n  `text: String` and `exit_code: i32`.\n\n## The blame arguments\n\nDefine the public argument struct exactly as the caller constructs it, with a\nlifetime for the borrowed file path:\n\n    pub struct BlameArgs<'a> {\n        pub file: Option<&'a str>,\n        pub line: Option<usize>,\n        pub gen: Option<i64>,\n        pub verbose: bool,\n    }\n\n`file` is the generated file path (relative or absolute); `line` restricts output to\na single 1-based line; `gen` prints a single gen's summary instead of blaming a file;\n`verbose` also shows the prompt edit that caused each line.\n\n## Normalizing the file argument\n\nGiven `root` and a file string: build a path from the string; if it is absolute, use\nit as is, otherwise join it onto `root`; then render it relative to `root` with\n`rel_to`. Call this the relative path.\n\n## `run(root, args) -> Result<i32, String>`\n\n`run(root: &std::path::Path, args: &BlameArgs) -> Result<i32, String>`. Run blame.\nProceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`. Read the journal with\n   `read_journal(journal_path)`, returning its `Err` string unchanged on failure.\n   Print each skip-warning as its own line, in order.\n\n2. If there are no journal entries, print exactly this line (it contains an em dash,\n   and backticks around `napl gen`), and return `Ok(1)`:\n\n        napl blame: no gen journal found — run `napl gen` to start recording line history.\n\n3. If `args.gen` is `Some(gen)`, render it with `render_blame_gen(&entries, gen)`,\n   print the render's `text` on its own line, and return `Ok` of the render's\n   `exit_code`.\n\n4. If `args.file` is `None`, print exactly this line and return `Ok(1)`:\n\n        napl blame: provide a generated file path, or --gen <n>.\n\n5. Normalize the file argument (as above) into the relative path. Compute the history\n   with `file_history(&entries, &rel_path)`. If it is empty, print exactly this line\n   with the relative path substituted (it contains an em dash), and return `Ok(1)`:\n\n        napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\n\n6. Form the absolute path by joining `root` with the relative path. If it does not\n   exist on disk, print exactly this line with the relative path substituted, and\n   return `Ok(1)`:\n\n        napl blame: file not found on disk: {rel_path}\n\n7. Read the file's contents, returning the I/O error's display string on failure.\n   Blame it with `blame_file(&history, &content)`, giving the blamed lines.\n\n8. Select the rows to print: if `args.line` is `Some(line)`, keep only the blamed\n   lines whose `line` equals it; otherwise keep every blamed line. If `args.line` is\n   `Some(line)` and no rows were selected, print exactly this line with `line`, the\n   relative path, and the total blamed line count substituted, and return `Ok(1)`:\n\n        napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\n\n9. Print the selected rows. Keep a set of gen numbers already explained, starting\n   empty. For each selected row in order: print `format_blame_row(row)` on its own\n   line. Then, only when `args.verbose` is set and this row's `gen` is not already in\n   the explained set, add its `gen` to the explained set, look up the history record\n   whose `gen` equals this row's `gen` and take its `prompt_diff` (the empty string\n   when there is no such record), and print exactly this line (four leading spaces\n   before `why`), with the row's `gen` and `why_line(prompt_diff)` substituted:\n\n        why (gen #{gen}): {why_line}\n\n10. Return `Ok(0)`.\n",
+  "summary": "The `napl blame` command",
+  "files": [
+    {
+      "path": "cmd_blame_io/Cargo.toml",
+      "journalPath": ".napl/src/rust/cmd_blame_io/Cargo.toml",
+      "content": "[package]\nname = \"cmd_blame_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\nschemas_journal = { path = \"../schemas_journal\" }\nblame = { path = \"../blame\" }\nblame_render = { path = \"../blame_render\" }\n",
+      "language": "toml"
+    },
+    {
+      "path": "cmd_blame_io/src/lib.rs",
+      "journalPath": ".napl/src/rust/cmd_blame_io/src/lib.rs",
+      "content": "//! The `napl blame` command.\n//!\n//! The I/O shell for `napl blame`: it reads the generation journal and the\n//! generated file off disk, then either prints one gen's summary or blames the\n//! file line by line. Every user-facing `napl blame:` diagnostic is printed and\n//! paired with an exit code; only journal and file reads return `Err`.\n\nuse std::collections::HashSet;\nuse std::path::{Path, PathBuf};\n\nuse blame::blame_file;\nuse blame_render::{format_blame_row, render_blame_gen, why_line};\nuse paths_core::{rel_to, resolve_paths};\nuse schemas_journal::file_history;\nuse state_io::read_journal;\n\n/// The arguments of `napl blame`.\npub struct BlameArgs<'a> {\n    /// The generated file to blame, relative or absolute.\n    pub file: Option<&'a str>,\n    /// Restrict output to this single 1-based line.\n    pub line: Option<usize>,\n    /// Print this gen's summary instead of blaming a file.\n    pub gen: Option<i64>,\n    /// Also show the prompt edit that caused each line.\n    pub verbose: bool,\n}\n\n/// Render `file` relative to `root`, resolving it against `root` when relative.\nfn relative_file(root: &Path, file: &str) -> String {\n    let raw = PathBuf::from(file);\n    let absolute = if raw.is_absolute() {\n        raw\n    } else {\n        root.join(raw)\n    };\n    rel_to(root, &absolute)\n}\n\n/// Run `napl blame`, emitting each output line through `out`.\nfn blame(root: &Path, args: &BlameArgs, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n    let (entries, warnings) = read_journal(&paths.journal_path)?;\n    for warning in &warnings {\n        out(warning);\n    }\n\n    if entries.is_empty() {\n        out(\"napl blame: no gen journal found — run `napl gen` to start recording line history.\");\n        return Ok(1);\n    }\n\n    if let Some(gen) = args.gen {\n        let render = render_blame_gen(&entries, gen);\n        out(&render.text);\n        return Ok(render.exit_code);\n    }\n\n    let Some(file) = args.file else {\n        out(\"napl blame: provide a generated file path, or --gen <n>.\");\n        return Ok(1);\n    };\n\n    let rel_path = relative_file(root, file);\n    let history = file_history(&entries, &rel_path);\n    if history.is_empty() {\n        out(&format!(\n            \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\"\n        ));\n        return Ok(1);\n    }\n\n    let absolute = root.join(&rel_path);\n    if !absolute.exists() {\n        out(&format!(\"napl blame: file not found on disk: {rel_path}\"));\n        return Ok(1);\n    }\n\n    let content = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n    let blamed = blame_file(&history, &content);\n\n    let rows: Vec<&blame::BlameLine> = match args.line {\n        Some(line) => blamed.iter().filter(|row| row.line == line).collect(),\n        None => blamed.iter().collect(),\n    };\n\n    if let Some(line) = args.line {\n        if rows.is_empty() {\n            let count = blamed.len();\n            out(&format!(\n                \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\"\n            ));\n            return Ok(1);\n        }\n    }\n\n    let mut explained: HashSet<i64> = HashSet::new();\n    for row in rows {\n        out(&format_blame_row(row));\n        if args.verbose && explained.insert(row.gen) {\n            let prompt_diff = history\n                .iter()\n                .find(|h| h.gen == row.gen)\n                .map(|h| h.prompt_diff.as_str())\n                .unwrap_or(\"\");\n            out(&format!(\n                \"    why (gen #{}): {}\",\n                row.gen,\n                why_line(prompt_diff)\n            ));\n        }\n    }\n\n    Ok(0)\n}\n\n/// Run `napl blame` against `root`, printing to standard output.\npub fn run(root: &Path, args: &BlameArgs) -> Result<i32, String> {\n    blame(root, args, &mut |line| println!(\"{line}\"))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_journal::{file_patch, JournalEntry, JournalFile, JournalMode};\n    use std::fs;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-blame-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    /// Escape one string as a JSON string body.\n    fn esc(value: &str) -> String {\n        let mut out = String::new();\n        for ch in value.chars() {\n            match ch {\n                '\"' => out.push_str(\"\\\\\\\"\"),\n                '\\\\' => out.push_str(\"\\\\\\\\\"),\n                '\\n' => out.push_str(\"\\\\n\"),\n                '\\r' => out.push_str(\"\\\\r\"),\n                '\\t' => out.push_str(\"\\\\t\"),\n                _ => out.push(ch),\n            }\n        }\n        out\n    }\n\n    fn entry_json(entry: &JournalEntry) -> String {\n        let files: Vec<String> = entry\n            .files\n            .iter()\n            .map(|f| {\n                format!(\n                    r#\"{{\"path\":\"{}\",\"patch\":\"{}\",\"hashBefore\":null,\"hashAfter\":\"{}\"}}\"#,\n                    esc(&f.path),\n                    esc(&f.patch),\n                    esc(&f.hash_after)\n                )\n            })\n            .collect();\n        format!(\n            r#\"{{\"gen\":{},\"timestamp\":\"{}\",\"module\":\"{}\",\"target\":\"{}\",\"promptHash\":\"{}\",\"promptDiff\":\"{}\",\"mode\":\"{}\",\"files\":[{}]}}\"#,\n            entry.gen,\n            esc(&entry.timestamp),\n            esc(&entry.module),\n            esc(&entry.target),\n            esc(&entry.prompt_hash),\n            esc(&entry.prompt_diff),\n            blame_render::mode_str(entry.mode),\n            files.join(\",\")\n        )\n    }\n\n    fn entry(\n        gen: i64,\n        prompt_diff: &str,\n        path: &str,\n        before: Option<&str>,\n        after: &str,\n    ) -> JournalEntry {\n        JournalEntry {\n            gen,\n            timestamp: format!(\"2024-01-0{gen}T00:00:00Z\"),\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: format!(\"hash{gen}\"),\n            prompt_diff: prompt_diff.to_string(),\n            mode: if before.is_none() {\n                JournalMode::Full\n            } else {\n                JournalMode::Incremental\n            },\n            files: vec![JournalFile {\n                path: path.to_string(),\n                patch: file_patch(before, after),\n                hash_before: None,\n                hash_after: format!(\"after{gen}\"),\n            }],\n        }\n    }\n\n    fn write_journal(root: &Path, entries: &[JournalEntry]) {\n        let path = resolve_paths(root).journal_path;\n        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n        let mut body = String::new();\n        for e in entries {\n            body.push_str(&entry_json(e));\n            body.push('\\n');\n        }\n        fs::write(&path, body).expect(\"write journal\");\n    }\n\n    fn write_journal_raw(root: &Path, raw: &str) {\n        let path = resolve_paths(root).journal_path;\n        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n        fs::write(&path, raw).expect(\"write journal\");\n    }\n\n    fn write_generated(root: &Path, rel: &str, content: &str) {\n        let path = root.join(rel);\n        fs::create_dir_all(path.parent().expect(\"file parent\")).expect(\"mkdir\");\n        fs::write(&path, content).expect(\"write generated\");\n    }\n\n    fn capture(root: &Path, args: &BlameArgs) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = blame(root, args, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    fn args<'a>(file: Option<&'a str>) -> BlameArgs<'a> {\n        BlameArgs {\n            file,\n            line: None,\n            gen: None,\n            verbose: false,\n        }\n    }\n\n    const REL: &str = \".napl/src/rust/demo/src/lib.rs\";\n    const V1: &str = \"alpha\\nbeta\\n\";\n    const V2: &str = \"alpha\\ngamma\\ndelta\\n\";\n\n    /// A root with two gens of `REL` and the second version on disk.\n    fn two_gen_root(label: &str) -> PathBuf {\n        let root = temp_root(label);\n        write_journal(\n            &root,\n            &[\n                entry(1, \"\", REL, None, V1),\n                entry(\n                    2,\n                    \"@@ -1,1 +1,2 @@\\n+say gamma\\n+say delta\",\n                    REL,\n                    Some(V1),\n                    V2,\n                ),\n            ],\n        );\n        write_generated(&root, REL, V2);\n        root\n    }\n\n    #[test]\n    fn an_empty_journal_reports_no_history_and_exits_one() {\n        let root = temp_root(\"empty\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\n                \"napl blame: no gen journal found — run `napl gen` to start recording line history.\"\n            ]\n        );\n    }\n\n    #[test]\n    fn skip_warnings_print_before_the_empty_journal_notice() {\n        let root = temp_root(\"warn\");\n        write_journal_raw(&root, \"not json\\n\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines.len(), 2);\n        assert_eq!(lines[0], \"journal: skipping corrupt line 1 (invalid JSON)\");\n        assert!(lines[1].starts_with(\"napl blame: no gen journal found\"));\n    }\n\n    #[test]\n    fn a_gen_summary_is_rendered_and_carries_its_exit_code() {\n        let root = two_gen_root(\"gen\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: None,\n                line: None,\n                gen: Some(2),\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines.len(), 1);\n        assert!(\n            lines[0].starts_with(\"gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental\")\n        );\n    }\n\n    #[test]\n    fn an_unknown_gen_reports_and_exits_one() {\n        let root = two_gen_root(\"unknown-gen\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: None,\n                line: None,\n                gen: Some(9),\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines, vec![\"napl blame: no journal entry for gen #9\"]);\n    }\n\n    #[test]\n    fn a_missing_file_argument_reports_the_usage_line() {\n        let root = two_gen_root(\"no-file\");\n        let (code, lines) = capture(&root, &args(None));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\"napl blame: provide a generated file path, or --gen <n>.\"]\n        );\n    }\n\n    #[test]\n    fn a_file_without_history_reports_and_exits_one() {\n        let root = two_gen_root(\"no-history\");\n        let (code, lines) = capture(&root, &args(Some(\"src/other.rs\")));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\n                \"napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?\"\n            ]\n        );\n    }\n\n    #[test]\n    fn an_absolute_file_argument_normalizes_to_the_relative_path() {\n        let root = two_gen_root(\"absolute\");\n        let absolute = root.join(REL);\n        let (code, lines) = capture(&root, &args(Some(absolute.to_str().expect(\"utf8\"))));\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines.len(), 3);\n    }\n\n    #[test]\n    fn a_journaled_file_missing_from_disk_reports_and_exits_one() {\n        let root = temp_root(\"gone\");\n        write_journal(&root, &[entry(1, \"\", REL, None, V1)]);\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![format!(\"napl blame: file not found on disk: {REL}\")]\n        );\n    }\n\n    #[test]\n    fn every_line_is_blamed_to_the_gen_that_last_wrote_it() {\n        let root = two_gen_root(\"rows\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n            ]\n        );\n    }\n\n    #[test]\n    fn a_line_filter_keeps_only_that_row() {\n        let root = two_gen_root(\"line\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: Some(2),\n                gen: None,\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"gen #2  2024-01-02T00:00:00Z  demo  gamma\"]);\n    }\n\n    #[test]\n    fn an_out_of_range_line_reports_the_total_count_and_exits_one() {\n        let root = two_gen_root(\"range\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: Some(99),\n                gen: None,\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![format!(\n                \"napl blame: line 99 is out of range for {REL} (3 line(s)).\"\n            )]\n        );\n    }\n\n    #[test]\n    fn verbose_explains_each_gen_once_in_first_appearance_order() {\n        let root = two_gen_root(\"verbose\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: None,\n                gen: None,\n                verbose: true,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n                \"    why (gen #1): initial generation\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n                \"    why (gen #2): say gamma\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n            ]\n        );\n    }\n}\n",
+      "language": "rust"
+    }
+  ],
+  "attribution": [
+    {
+      "promptLines": [
+        12,
+        17
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        1,
+        6
+      ],
+      "note": "module docs: I/O shell, printed diagnostics vs Err"
+    },
+    {
+      "promptLines": [
+        33,
+        52
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        11,
+        15
+      ],
+      "note": "imports public APIs of dependency crates"
+    },
+    {
+      "promptLines": [
+        59,
+        64
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        18,
+        27
+      ],
+      "note": "public BlameArgs struct with borrowed file lifetime"
+    },
+    {
+      "promptLines": [
+        66,
+        66
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        19,
+        20
+      ],
+      "note": "file field: generated path, relative or absolute"
+    },
+    {
+      "promptLines": [
+        66,
+        67
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        21,
+        22
+      ],
+      "note": "line field: single 1-based line filter"
+    },
+    {
+      "promptLines": [
+        67,
+        67
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        23,
+        24
+      ],
+      "note": "gen field: print one gen summary"
+    },
+    {
+      "promptLines": [
+        68,
+        68
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        25,
+        26
+      ],
+      "note": "verbose field: show prompt edit per line"
+    },
+    {
+      "promptLines": [
+        70,
+        74
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        30,
+        38
+      ],
+      "note": "normalizes file arg to root-relative posix path"
+    },
+    {
+      "promptLines": [
+        72,
+        73
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        31,
+        36
+      ],
+      "note": "absolute path used as-is, else joined onto root"
+    },
+    {
+      "promptLines": [
+        74,
+        74
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        37,
+        37
+      ],
+      "note": "renders relative to root with rel_to"
+    },
+    {
+      "promptLines": [
+        76,
+        79
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        118,
+        120
+      ],
+      "note": "public run delegates to inner blame with println sink"
+    },
+    {
+      "promptLines": [
+        78,
+        79
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        41,
+        41
+      ],
+      "note": "inner run signature returning Result<i32, String>"
+    },
+    {
+      "promptLines": [
+        81,
+        81
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        42,
+        42
+      ],
+      "note": "resolves project paths"
+    },
+    {
+      "promptLines": [
+        81,
+        82
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        43,
+        43
+      ],
+      "note": "reads journal, propagating Err string unchanged"
+    },
+    {
+      "promptLines": [
+        83,
+        83
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        44,
+        46
+      ],
+      "note": "prints each skip-warning in order"
+    },
+    {
+      "promptLines": [
+        85,
+        88
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        48,
+        51
+      ],
+      "note": "empty journal notice, exit 1"
+    },
+    {
+      "promptLines": [
+        90,
+        92
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        53,
+        57
+      ],
+      "note": "renders single gen summary, returns its exit code"
+    },
+    {
+      "promptLines": [
+        94,
+        96
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        59,
+        62
+      ],
+      "note": "missing file argument usage line, exit 1"
+    },
+    {
+      "promptLines": [
+        98,
+        98
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        64,
+        65
+      ],
+      "note": "normalizes file arg then computes file history"
+    },
+    {
+      "promptLines": [
+        99,
+        102
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        66,
+        71
+      ],
+      "note": "empty history notice with rel path, exit 1"
+    },
+    {
+      "promptLines": [
+        104,
+        104
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        73,
+        73
+      ],
+      "note": "joins root with relative path"
+    },
+    {
+      "promptLines": [
+        104,
+        108
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        74,
+        77
+      ],
+      "note": "file-not-found-on-disk notice, exit 1"
+    },
+    {
+      "promptLines": [
+        110,
+        110
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        79,
+        79
+      ],
+      "note": "reads file, maps io error to display string"
+    },
+    {
+      "promptLines": [
+        111,
+        111
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        80,
+        80
+      ],
+      "note": "blames content against history"
+    },
+    {
+      "promptLines": [
+        113,
+        114
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        82,
+        85
+      ],
+      "note": "selects rows by line filter or all rows"
+    },
+    {
+      "promptLines": [
+        114,
+        118
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        87,
+        95
+      ],
+      "note": "out-of-range line notice with total count, exit 1"
+    },
+    {
+      "promptLines": [
+        120,
+        120
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        97,
+        97
+      ],
+      "note": "explained-gen set starts empty"
+    },
+    {
+      "promptLines": [
+        121,
+        122
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        98,
+        99
+      ],
+      "note": "prints each selected blame row"
+    },
+    {
+      "promptLines": [
+        122,
+        123
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        100,
+        100
+      ],
+      "note": "verbose and gen not yet explained; insert marks explained"
+    },
+    {
+      "promptLines": [
+        123,
+        125
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        101,
+        105
+      ],
+      "note": "looks up prompt_diff for gen, empty string when absent"
+    },
+    {
+      "promptLines": [
+        126,
+        128
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        106,
+        110
+      ],
+      "note": "prints four-space-indented why line"
+    },
+    {
+      "promptLines": [
+        130,
+        130
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        114,
+        114
+      ],
+      "note": "returns Ok(0)"
+    },
+    {
+      "promptLines": [
+        8,
+        10
+      ],
+      "file": "cmd_blame_io/src/lib.rs",
+      "lines": [
+        237,
+        241
+      ],
+      "note": "test capture harness pins printed lines and exit codes"
+    }
+  ],
+  "attributionYaml": "module: cmd_blame_io\ntarget: rust\nentries:\n  - promptLines:\n      - 12\n      - 17\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 1\n      - 6\n    note: \"module docs: I/O shell, printed diagnostics vs Err\"\n  - promptLines:\n      - 33\n      - 52\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 11\n      - 15\n    note: imports public APIs of dependency crates\n  - promptLines:\n      - 59\n      - 64\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 18\n      - 27\n    note: public BlameArgs struct with borrowed file lifetime\n  - promptLines:\n      - 66\n      - 66\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 19\n      - 20\n    note: \"file field: generated path, relative or absolute\"\n  - promptLines:\n      - 66\n      - 67\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 21\n      - 22\n    note: \"line field: single 1-based line filter\"\n  - promptLines:\n      - 67\n      - 67\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 23\n      - 24\n    note: \"gen field: print one gen summary\"\n  - promptLines:\n      - 68\n      - 68\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 25\n      - 26\n    note: \"verbose field: show prompt edit per line\"\n  - promptLines:\n      - 70\n      - 74\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 30\n      - 38\n    note: normalizes file arg to root-relative posix path\n  - promptLines:\n      - 72\n      - 73\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 31\n      - 36\n    note: absolute path used as-is, else joined onto root\n  - promptLines:\n      - 74\n      - 74\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 37\n      - 37\n    note: renders relative to root with rel_to\n  - promptLines:\n      - 76\n      - 79\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 118\n      - 120\n    note: public run delegates to inner blame with println sink\n  - promptLines:\n      - 78\n      - 79\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 41\n      - 41\n    note: inner run signature returning Result<i32, String>\n  - promptLines:\n      - 81\n      - 81\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 42\n      - 42\n    note: resolves project paths\n  - promptLines:\n      - 81\n      - 82\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 43\n      - 43\n    note: reads journal, propagating Err string unchanged\n  - promptLines:\n      - 83\n      - 83\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 44\n      - 46\n    note: prints each skip-warning in order\n  - promptLines:\n      - 85\n      - 88\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 48\n      - 51\n    note: empty journal notice, exit 1\n  - promptLines:\n      - 90\n      - 92\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 53\n      - 57\n    note: renders single gen summary, returns its exit code\n  - promptLines:\n      - 94\n      - 96\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 59\n      - 62\n    note: missing file argument usage line, exit 1\n  - promptLines:\n      - 98\n      - 98\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 64\n      - 65\n    note: normalizes file arg then computes file history\n  - promptLines:\n      - 99\n      - 102\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 66\n      - 71\n    note: empty history notice with rel path, exit 1\n  - promptLines:\n      - 104\n      - 104\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 73\n      - 73\n    note: joins root with relative path\n  - promptLines:\n      - 104\n      - 108\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 74\n      - 77\n    note: file-not-found-on-disk notice, exit 1\n  - promptLines:\n      - 110\n      - 110\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 79\n      - 79\n    note: reads file, maps io error to display string\n  - promptLines:\n      - 111\n      - 111\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 80\n      - 80\n    note: blames content against history\n  - promptLines:\n      - 113\n      - 114\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 82\n      - 85\n    note: selects rows by line filter or all rows\n  - promptLines:\n      - 114\n      - 118\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 87\n      - 95\n    note: out-of-range line notice with total count, exit 1\n  - promptLines:\n      - 120\n      - 120\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 97\n      - 97\n    note: explained-gen set starts empty\n  - promptLines:\n      - 121\n      - 122\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 98\n      - 99\n    note: prints each selected blame row\n  - promptLines:\n      - 122\n      - 123\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 100\n      - 100\n    note: verbose and gen not yet explained; insert marks explained\n  - promptLines:\n      - 123\n      - 125\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 101\n      - 105\n    note: looks up prompt_diff for gen, empty string when absent\n  - promptLines:\n      - 126\n      - 128\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 106\n      - 110\n    note: prints four-space-indented why line\n  - promptLines:\n      - 130\n      - 130\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 114\n      - 114\n    note: returns Ok(0)\n  - promptLines:\n      - 8\n      - 10\n    file: cmd_blame_io/src/lib.rs\n    lines:\n      - 237\n      - 241\n    note: test capture harness pins printed lines and exit codes\n",
+  "mapl": [
+    {
+      "promptLines": [
+        1,
+        131
+      ],
+      "kind": "no-op",
+      "severity": "warning",
+      "message": "No changes — existing cmd_blame_io already matches full prompt body; prompt diff empty.",
+      "reasoning": "The agent reports the prompt body was unchanged from the previous compile, so there was no behavior delta to realize. It audited cmd_blame_io/src/lib.rs against every section (BlameArgs struct, path normalization, all 10 run steps, exact diagnostic strings, exit codes, Err passthrough) and found them already conforming, then ran `cargo test -p cmd_blame_io` (12 passed) and full workspace `cargo test` (all ok). Nothing to emit."
+    },
+    {
+      "promptLines": [
+        8,
+        10
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "Byte-for-byte parity with `cmd_blame.rs` is asserted but not mechanically checked.",
+      "reasoning": "The prompt makes the hand-written `cmd_blame.rs` the authority for printed lines, ordering, and exit codes, but line 31 forbids depending on any hand-written crate. So parity can only be verified indirectly via the conformance suite. The agent verified via tests, not by diffing against `cmd_blame.rs`. If the conformance suite does not cover a branch (e.g. skip-warning ordering, verbose dedup), a drift would go undetected.",
+      "suggestion": "…and must match the hand-written `cmd_blame.rs` byte for byte for every case covered by the conformance suite; the suite is the operative check, since this crate may not depend on hand-written code."
+    },
+    {
+      "promptLines": [
+        12,
+        17
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "\"The one error-carrying I/O operation\" contradicts the two failure sources named right after.",
+      "reasoning": "Line 12 says there is exactly one error-carrying I/O operation, but lines 14-15 name two distinct Err sources — journal read (step 1) and file read (step 7). Read literally the sentence is self-contradictory. Interpreted as \"run is the one function returning Result\", which is consistent with the rest.",
+      "suggestion": "`run` is the module's only error-carrying entry point; it returns `Result<i32, String>` where the `String` is the bare error message from either failing I/O operation."
+    },
+    {
+      "promptLines": [
+        104,
+        105
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Existence check ambiguous between path-exists and is-file.",
+      "reasoning": "\"If it does not exist on disk\" was implemented as a plain existence check (`Path::exists`), not an is-regular-file check. A directory at that path therefore passes step 6 and fails in step 7 as an I/O error (returned as `Err`), rather than printing the `file not found on disk` diagnostic with `Ok(1)`.",
+      "suggestion": "Specify whether a directory at that path should take the not-found branch or fall through to the read error."
+    },
+    {
+      "promptLines": [
+        123,
+        125
+      ],
+      "kind": "assumption",
+      "severity": "warning",
+      "message": "Duplicate-gen history records: first match assumed.",
+      "reasoning": "\"look up the history record whose `gen` equals this row's `gen`\" does not say what to do if `file_history` returns more than one record for the same gen. Implemented as first match; empty string only when no record exists at all.",
+      "suggestion": "…take the first history record whose `gen` equals this row's `gen` (the empty string when there is no such record)…"
+    },
+    {
+      "promptLines": [
+        120,
+        126
+      ],
+      "kind": "ambiguity",
+      "severity": "error",
+      "message": "Explained-set is added to before printing, so ordering of the two effects is unstated.",
+      "reasoning": "The prompt says \"add its `gen` to the explained set, look up …, and print\", which fixes an order of side effects that is observationally irrelevant (nothing between them can fail or re-read the set within the same row). Flagged because the explicit sequencing suggests the author may have had a reason not captured here."
+    },
+    {
+      "promptLines": [
+        25,
+        26
+      ],
+      "kind": "note",
+      "severity": "info",
+      "message": "\"Ensure `cargo test` passes from the workspace root\" was satisfied without any code change.",
+      "reasoning": "The agent ran the full workspace suite (124 test-result groups ok) purely as verification. Since no edit was made, this line drove verification only, not production."
+    }
+  ],
+  "maplContent": "module: cmd_blame_io\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 131\n    kind: no-op\n    message: No changes — existing cmd_blame_io already matches full prompt body; prompt diff empty.\n    reasoning: The agent reports the prompt body was unchanged from the previous compile, so there was no behavior delta to realize. It audited cmd_blame_io/src/lib.rs against every section (BlameArgs struct, path normalization, all 10 run steps, exact diagnostic strings, exit codes, Err passthrough) and found them already conforming, then ran `cargo test -p cmd_blame_io` (12 passed) and full workspace `cargo test` (all ok). Nothing to emit.\n  - promptLines:\n      - 8\n      - 10\n    kind: note\n    message: Byte-for-byte parity with `cmd_blame.rs` is asserted but not mechanically checked.\n    reasoning: The prompt makes the hand-written `cmd_blame.rs` the authority for printed lines, ordering, and exit codes, but line 31 forbids depending on any hand-written crate. So parity can only be verified indirectly via the conformance suite. The agent verified via tests, not by diffing against `cmd_blame.rs`. If the conformance suite does not cover a branch (e.g. skip-warning ordering, verbose dedup), a drift would go undetected.\n    suggestion: …and must match the hand-written `cmd_blame.rs` byte for byte for every case covered by the conformance suite; the suite is the operative check, since this crate may not depend on hand-written code.\n  - promptLines:\n      - 12\n      - 17\n    kind: ambiguity\n    message: '\"The one error-carrying I/O operation\" contradicts the two failure sources named right after.'\n    reasoning: Line 12 says there is exactly one error-carrying I/O operation, but lines 14-15 name two distinct Err sources — journal read (step 1) and file read (step 7). Read literally the sentence is self-contradictory. Interpreted as \"run is the one function returning Result\", which is consistent with the rest.\n    suggestion: \"`run` is the module's only error-carrying entry point; it returns `Result<i32, String>` where the `String` is the bare error message from either failing I/O operation.\"\n  - promptLines:\n      - 104\n      - 105\n    kind: assumption\n    message: Existence check ambiguous between path-exists and is-file.\n    reasoning: '\"If it does not exist on disk\" was implemented as a plain existence check (`Path::exists`), not an is-regular-file check. A directory at that path therefore passes step 6 and fails in step 7 as an I/O error (returned as `Err`), rather than printing the `file not found on disk` diagnostic with `Ok(1)`.'\n    suggestion: Specify whether a directory at that path should take the not-found branch or fall through to the read error.\n  - promptLines:\n      - 123\n      - 125\n    kind: assumption\n    message: \"Duplicate-gen history records: first match assumed.\"\n    reasoning: \"\\\"look up the history record whose `gen` equals this row's `gen`\\\" does not say what to do if `file_history` returns more than one record for the same gen. Implemented as first match; empty string only when no record exists at all.\"\n    suggestion: …take the first history record whose `gen` equals this row's `gen` (the empty string when there is no such record)…\n  - promptLines:\n      - 120\n      - 126\n    kind: ambiguity\n    message: Explained-set is added to before printing, so ordering of the two effects is unstated.\n    reasoning: The prompt says \"add its `gen` to the explained set, look up …, and print\", which fixes an order of side effects that is observationally irrelevant (nothing between them can fail or re-read the set within the same row). Flagged because the explicit sequencing suggests the author may have had a reason not captured here.\n  - promptLines:\n      - 25\n      - 26\n    kind: note\n    message: '\"Ensure `cargo test` passes from the workspace root\" was satisfied without any code change.'\n    reasoning: The agent ran the full workspace suite (124 test-result groups ok) purely as verification. Since no edit was made, this line drove verification only, not production.\n",
+  "maplFile": "cmd_blame_io.mapl",
+  "journal": [
+    {
+      "gen": 126,
+      "timestamp": "2026-07-24T22:36:18.510Z",
+      "mode": "full",
+      "promptHash": "03e9ee3a861336e20f3527b08a6964ba08bfadf15bf1f35b25562bbfbefb9980",
+      "files": [
+        {
+          "path": "cmd_blame_io/Cargo.toml",
+          "journalPath": ".napl/src/rust/cmd_blame_io/Cargo.toml",
+          "patch": "@@ -0,0 +1,11 @@\n+[package]\n+name = \"cmd_blame_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+blame = { path = \"../blame\" }\n+blame_render = { path = \"../blame_render\" }"
+        },
+        {
+          "path": "cmd_blame_io/src/lib.rs",
+          "journalPath": ".napl/src/rust/cmd_blame_io/src/lib.rs",
+          "patch": "@@ -0,0 +1,456 @@\n+//! The `napl blame` command.\n+//!\n+//! The I/O shell for `napl blame`: it reads the generation journal and the\n+//! generated file off disk, then either prints one gen's summary or blames the\n+//! file line by line. Every user-facing `napl blame:` diagnostic is printed and\n+//! paired with an exit code; only journal and file reads return `Err`.\n+\n+use std::collections::HashSet;\n+use std::path::{Path, PathBuf};\n+\n+use blame::blame_file;\n+use blame_render::{format_blame_row, render_blame_gen, why_line};\n+use paths_core::{rel_to, resolve_paths};\n+use schemas_journal::file_history;\n+use state_io::read_journal;\n+\n+/// The arguments of `napl blame`.\n+pub struct BlameArgs<'a> {\n+    /// The generated file to blame, relative or absolute.\n+    pub file: Option<&'a str>,\n+    /// Restrict output to this single 1-based line.\n+    pub line: Option<usize>,\n+    /// Print this gen's summary instead of blaming a file.\n+    pub gen: Option<i64>,\n+    /// Also show the prompt edit that caused each line.\n+    pub verbose: bool,\n+}\n+\n+/// Render `file` relative to `root`, resolving it against `root` when relative.\n+fn relative_file(root: &Path, file: &str) -> String {\n+    let raw = PathBuf::from(file);\n+    let absolute = if raw.is_absolute() {\n+        raw\n+    } else {\n+        root.join(raw)\n+    };\n+    rel_to(root, &absolute)\n+}\n+\n+/// Run `napl blame`, emitting each output line through `out`.\n+fn blame(root: &Path, args: &BlameArgs, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+    let (entries, warnings) = read_journal(&paths.journal_path)?;\n+    for warning in &warnings {\n+        out(warning);\n+    }\n+\n+    if entries.is_empty() {\n+        out(\"napl blame: no gen journal found — run `napl gen` to start recording line history.\");\n+        return Ok(1);\n+    }\n+\n+    if let Some(gen) = args.gen {\n+        let render = render_blame_gen(&entries, gen);\n+        out(&render.text);\n+        return Ok(render.exit_code);\n+    }\n+\n+    let Some(file) = args.file else {\n+        out(\"napl blame: provide a generated file path, or --gen <n>.\");\n+        return Ok(1);\n+    };\n+\n+    let rel_path = relative_file(root, file);\n+    let history = file_history(&entries, &rel_path);\n+    if history.is_empty() {\n+        out(&format!(\n+            \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\"\n+        ));\n+        return Ok(1);\n+    }\n+\n+    let absolute = root.join(&rel_path);\n+    if !absolute.exists() {\n+        out(&format!(\"napl blame: file not found on disk: {rel_path}\"));\n+        return Ok(1);\n+    }\n+\n+    let content = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n+    let blamed = blame_file(&history, &content);\n+\n+    let rows: Vec<&blame::BlameLine> = match args.line {\n+        Some(line) => blamed.iter().filter(|row| row.line == line).collect(),\n+        None => blamed.iter().collect(),\n+    };\n+\n+    if let Some(line) = args.line {\n+        if rows.is_empty() {\n+            let count = blamed.len();\n+            out(&format!(\n+                \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\"\n+            ));\n+            return Ok(1);\n+        }\n+    }\n+\n+    let mut explained: HashSet<i64> = HashSet::new();\n+    for row in rows {\n+        out(&format_blame_row(row));\n+        if args.verbose && explained.insert(row.gen) {\n+            let prompt_diff = history\n+                .iter()\n+                .find(|h| h.gen == row.gen)\n+                .map(|h| h.prompt_diff.as_str())\n+                .unwrap_or(\"\");\n+            out(&format!(\n+                \"    why (gen #{}): {}\",\n+                row.gen,\n+                why_line(prompt_diff)\n+            ));\n+        }\n+    }\n+\n+    Ok(0)\n+}\n+\n+/// Run `napl blame` against `root`, printing to standard output.\n+pub fn run(root: &Path, args: &BlameArgs) -> Result<i32, String> {\n+    blame(root, args, &mut |line| println!(\"{line}\"))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_journal::{file_patch, JournalEntry, JournalFile, JournalMode};\n+    use std::fs;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-blame-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    /// Escape one string as a JSON string body.\n+    fn esc(value: &str) -> String {\n+        let mut out = String::new();\n+        for ch in value.chars() {\n+            match ch {\n+                '\"' => out.push_str(\"\\\\\\\"\"),\n+                '\\\\' => out.push_str(\"\\\\\\\\\"),\n+                '\\n' => out.push_str(\"\\\\n\"),\n+                '\\r' => out.push_str(\"\\\\r\"),\n+                '\\t' => out.push_str(\"\\\\t\"),\n+                _ => out.push(ch),\n+            }\n+        }\n+        out\n+    }\n+\n+    fn entry_json(entry: &JournalEntry) -> String {\n+        let files: Vec<String> = entry\n+            .files\n+            .iter()\n+            .map(|f| {\n+                format!(\n+                    r#\"{{\"path\":\"{}\",\"patch\":\"{}\",\"hashBefore\":null,\"hashAfter\":\"{}\"}}\"#,\n+                    esc(&f.path),\n+                    esc(&f.patch),\n+                    esc(&f.hash_after)\n+                )\n+            })\n+            .collect();\n+        format!(\n+            r#\"{{\"gen\":{},\"timestamp\":\"{}\",\"module\":\"{}\",\"target\":\"{}\",\"promptHash\":\"{}\",\"promptDiff\":\"{}\",\"mode\":\"{}\",\"files\":[{}]}}\"#,\n+            entry.gen,\n+            esc(&entry.timestamp),\n+            esc(&entry.module),\n+            esc(&entry.target),\n+            esc(&entry.prompt_hash),\n+            esc(&entry.prompt_diff),\n+            blame_render::mode_str(entry.mode),\n+            files.join(\",\")\n+        )\n+    }\n+\n+    fn entry(\n+        gen: i64,\n+        prompt_diff: &str,\n+        path: &str,\n+        before: Option<&str>,\n+        after: &str,\n+    ) -> JournalEntry {\n+        JournalEntry {\n+            gen,\n+            timestamp: format!(\"2024-01-0{gen}T00:00:00Z\"),\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: format!(\"hash{gen}\"),\n+            prompt_diff: prompt_diff.to_string(),\n+            mode: if before.is_none() {\n+                JournalMode::Full\n+            } else {\n+                JournalMode::Incremental\n+            },\n+            files: vec![JournalFile {\n+                path: path.to_string(),\n+                patch: file_patch(before, after),\n+                hash_before: None,\n+                hash_after: format!(\"after{gen}\"),\n+            }],\n+        }\n+    }\n+\n+    fn write_journal(root: &Path, entries: &[JournalEntry]) {\n+        let path = resolve_paths(root).journal_path;\n+        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n+        let mut body = String::new();\n+        for e in entries {\n+            body.push_str(&entry_json(e));\n+            body.push('\\n');\n+        }\n+        fs::write(&path, body).expect(\"write journal\");\n+    }\n+\n+    fn write_journal_raw(root: &Path, raw: &str) {\n+        let path = resolve_paths(root).journal_path;\n+        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n+        fs::write(&path, raw).expect(\"write journal\");\n+    }\n+\n+    fn write_generated(root: &Path, rel: &str, content: &str) {\n+        let path = root.join(rel);\n+        fs::create_dir_all(path.parent().expect(\"file parent\")).expect(\"mkdir\");\n+        fs::write(&path, content).expect(\"write generated\");\n+    }\n+\n+    fn capture(root: &Path, args: &BlameArgs) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = blame(root, args, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    fn args<'a>(file: Option<&'a str>) -> BlameArgs<'a> {\n+        BlameArgs {\n+            file,\n+            line: None,\n+            gen: None,\n+            verbose: false,\n+        }\n+    }\n+\n+    const REL: &str = \".napl/src/rust/demo/src/lib.rs\";\n+    const V1: &str = \"alpha\\nbeta\\n\";\n+    const V2: &str = \"alpha\\ngamma\\ndelta\\n\";\n+\n+    /// A root with two gens of `REL` and the second version on disk.\n+    fn two_gen_root(label: &str) -> PathBuf {\n+        let root = temp_root(label);\n+        write_journal(\n+            &root,\n+            &[\n+                entry(1, \"\", REL, None, V1),\n+                entry(\n+                    2,\n+                    \"@@ -1,1 +1,2 @@\\n+say gamma\\n+say delta\",\n+                    REL,\n+                    Some(V1),\n+                    V2,\n+                ),\n+            ],\n+        );\n+        write_generated(&root, REL, V2);\n+        root\n+    }\n+\n+    #[test]\n+    fn an_empty_journal_reports_no_history_and_exits_one() {\n+        let root = temp_root(\"empty\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"napl blame: no gen journal found — run `napl gen` to start recording line history.\"\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn skip_warnings_print_before_the_empty_journal_notice() {\n+        let root = temp_root(\"warn\");\n+        write_journal_raw(&root, \"not json\\n\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines.len(), 2);\n+        assert_eq!(lines[0], \"journal: skipping corrupt line 1 (invalid JSON)\");\n+        assert!(lines[1].starts_with(\"napl blame: no gen journal found\"));\n+    }\n+\n+    #[test]\n+    fn a_gen_summary_is_rendered_and_carries_its_exit_code() {\n+        let root = two_gen_root(\"gen\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: None,\n+                line: None,\n+                gen: Some(2),\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines.len(), 1);\n+        assert!(\n+            lines[0].starts_with(\"gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental\")\n+        );\n+    }\n+\n+    #[test]\n+    fn an_unknown_gen_reports_and_exits_one() {\n+        let root = two_gen_root(\"unknown-gen\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: None,\n+                line: None,\n+                gen: Some(9),\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines, vec![\"napl blame: no journal entry for gen #9\"]);\n+    }\n+\n+    #[test]\n+    fn a_missing_file_argument_reports_the_usage_line() {\n+        let root = two_gen_root(\"no-file\");\n+        let (code, lines) = capture(&root, &args(None));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\"napl blame: provide a generated file path, or --gen <n>.\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_file_without_history_reports_and_exits_one() {\n+        let root = two_gen_root(\"no-history\");\n+        let (code, lines) = capture(&root, &args(Some(\"src/other.rs\")));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?\"\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn an_absolute_file_argument_normalizes_to_the_relative_path() {\n+        let root = two_gen_root(\"absolute\");\n+        let absolute = root.join(REL);\n+        let (code, lines) = capture(&root, &args(Some(absolute.to_str().expect(\"utf8\"))));\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines.len(), 3);\n+    }\n+\n+    #[test]\n+    fn a_journaled_file_missing_from_disk_reports_and_exits_one() {\n+        let root = temp_root(\"gone\");\n+        write_journal(&root, &[entry(1, \"\", REL, None, V1)]);\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![format!(\"napl blame: file not found on disk: {REL}\")]\n+        );\n+    }\n+\n+    #[test]\n+    fn every_line_is_blamed_to_the_gen_that_last_wrote_it() {\n+        let root = two_gen_root(\"rows\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_line_filter_keeps_only_that_row() {\n+        let root = two_gen_root(\"line\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: Some(2),\n+                gen: None,\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"gen #2  2024-01-02T00:00:00Z  demo  gamma\"]);\n+    }\n+\n+    #[test]\n+    fn an_out_of_range_line_reports_the_total_count_and_exits_one() {\n+        let root = two_gen_root(\"range\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: Some(99),\n+                gen: None,\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![format!(\n+                \"napl blame: line 99 is out of range for {REL} (3 line(s)).\"\n+            )]\n+        );\n+    }\n+\n+    #[test]\n+    fn verbose_explains_each_gen_once_in_first_appearance_order() {\n+        let root = two_gen_root(\"verbose\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: None,\n+                gen: None,\n+                verbose: true,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n+                \"    why (gen #1): initial generation\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n+                \"    why (gen #2): say gamma\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n+            ]\n+        );\n+    }\n+}"
+        }
+      ]
+    },
+    {
+      "gen": 195,
+      "timestamp": "2026-07-25T07:23:58.977Z",
+      "mode": "incremental",
+      "promptHash": "03e9ee3a861336e20f3527b08a6964ba08bfadf15bf1f35b25562bbfbefb9980",
+      "files": []
+    }
+  ],
+  "lock": [
+    {
+      "path": "cmd_blame_io/Cargo.toml",
+      "hash": "705984d17ef450f48ee9e80f6946e779b23e23144781d66360f7e553bbdc57de"
+    },
+    {
+      "path": "cmd_blame_io/src/lib.rs",
+      "hash": "dab6d1d242cc1a84f431a2cdcf3e53b3aaf97c7cfbaf28f5b475d4d3cf3e0061"
+    }
+  ],
+  "session": {
+    "task": "napl gen rust → cmd_blame_io",
+    "files": {
+      "cmd_blame_io.napl": "---\nmodule: cmd_blame_io\ndeps: [paths_core, state_io, schemas_journal, blame, blame_render]\ntargets: [rust]\ntests: []\n---\n# The `napl blame` command\n\nThis module is the command shell for `napl blame`: git-blame-style line history for\na generated file. It reads the generation journal, then either prints a single gen's\nsummary, or blames a file line by line by reconstructing each line's origin from the\njournal and the file's current contents. Every path reads the real filesystem, so\nthis is an **I/O shell**, not a pure module: it declares no given/expect corpus. Its\nbehavior is pinned by the conformance suite (the blame scenarios) and must match the\nhand-written `cmd_blame.rs` byte for byte: the same printed lines, the same ordering,\nand the same exit codes.\n\nThe one error-carrying I/O operation returns `Result<i32, String>` where the\n`String` is the bare error message. The CLI shell that wraps this module maps that\nstring into its own error type unchanged: a journal-read failure is the string\n`state_io` returns, and a file-read failure is the I/O error's display (`to_string`),\nwith no prefix or wrapping. Every user-facing `napl blame:` diagnostic is not an\nerror return: it is printed to standard output and the function returns an exit code.\n\n## Where this code lives\n\nThe working directory is a Cargo workspace whose root manifest is written and owned\nby the toolchain. Leave it alone. Create this module as its own member crate in a\nsubdirectory named `cmd_blame_io/`: `cmd_blame_io/Cargo.toml` (package name\n`cmd_blame_io`) and `cmd_blame_io/src/lib.rs`. Touch nothing outside `cmd_blame_io/`.\nEnsure `cargo test` passes from the workspace root before finishing. Add no external\ndependencies.\n\n## Builds on other modules of this workspace\n\nUse each module's public API. Do not reimplement its types or logic, and do not\ndepend on any hand-written crate.\n\n- **`paths_core`** (`../paths_core`): `resolve_paths(root: &Path) -> NaplPaths`\n  resolves the project paths; `NaplPaths` has a public field `journal_path: PathBuf`.\n  `rel_to(root: &Path, path: &Path) -> String` renders a path relative to `root` in\n  posix form.\n- **`state_io`** (`../state_io`): `read_journal(journal_path: &Path) ->\n  Result<(Vec<JournalEntry>, Vec<String>), String>` reads the journal into its valid\n  entries and its skip-warnings.\n- **`schemas_journal`** (`../schemas_journal`): `JournalEntry` is one journal record.\n  `file_history(entries: &[JournalEntry], file_path: &str) -> Vec<BlameSourceEntry>`\n  returns the per-gen history for one file path.\n- **`blame`** (`../blame`): `BlameSourceEntry` is one file-history record, with public\n  fields `gen: i64` and `prompt_diff: String`. `blame_file(history:\n  &[BlameSourceEntry], current_content: &str) -> Vec<BlameLine>` attributes each line\n  of the current content to the gen that last wrote it. `BlameLine` has public fields\n  `line: usize` and `gen: i64`.\n- **`blame_render`** (`../blame_render`): `format_blame_row(entry: &BlameLine) ->\n  String` renders one blame row. `why_line(prompt_diff: &str) -> String` renders the\n  one-line reason for a gen. `render_blame_gen(entries: &[JournalEntry], gen: i64) ->\n  BlameGenRender` renders a single gen's summary; `BlameGenRender` has public fields\n  `text: String` and `exit_code: i32`.\n\n## The blame arguments\n\nDefine the public argument struct exactly as the caller constructs it, with a\nlifetime for the borrowed file path:\n\n    pub struct BlameArgs<'a> {\n        pub file: Option<&'a str>,\n        pub line: Option<usize>,\n        pub gen: Option<i64>,\n        pub verbose: bool,\n    }\n\n`file` is the generated file path (relative or absolute); `line` restricts output to\na single 1-based line; `gen` prints a single gen's summary instead of blaming a file;\n`verbose` also shows the prompt edit that caused each line.\n\n## Normalizing the file argument\n\nGiven `root` and a file string: build a path from the string; if it is absolute, use\nit as is, otherwise join it onto `root`; then render it relative to `root` with\n`rel_to`. Call this the relative path.\n\n## `run(root, args) -> Result<i32, String>`\n\n`run(root: &std::path::Path, args: &BlameArgs) -> Result<i32, String>`. Run blame.\nProceed in exactly this order.\n\n1. Resolve the paths with `resolve_paths(root)`. Read the journal with\n   `read_journal(journal_path)`, returning its `Err` string unchanged on failure.\n   Print each skip-warning as its own line, in order.\n\n2. If there are no journal entries, print exactly this line (it contains an em dash,\n   and backticks around `napl gen`), and return `Ok(1)`:\n\n        napl blame: no gen journal found — run `napl gen` to start recording line history.\n\n3. If `args.gen` is `Some(gen)`, render it with `render_blame_gen(&entries, gen)`,\n   print the render's `text` on its own line, and return `Ok` of the render's\n   `exit_code`.\n\n4. If `args.file` is `None`, print exactly this line and return `Ok(1)`:\n\n        napl blame: provide a generated file path, or --gen <n>.\n\n5. Normalize the file argument (as above) into the relative path. Compute the history\n   with `file_history(&entries, &rel_path)`. If it is empty, print exactly this line\n   with the relative path substituted (it contains an em dash), and return `Ok(1)`:\n\n        napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\n\n6. Form the absolute path by joining `root` with the relative path. If it does not\n   exist on disk, print exactly this line with the relative path substituted, and\n   return `Ok(1)`:\n\n        napl blame: file not found on disk: {rel_path}\n\n7. Read the file's contents, returning the I/O error's display string on failure.\n   Blame it with `blame_file(&history, &content)`, giving the blamed lines.\n\n8. Select the rows to print: if `args.line` is `Some(line)`, keep only the blamed\n   lines whose `line` equals it; otherwise keep every blamed line. If `args.line` is\n   `Some(line)` and no rows were selected, print exactly this line with `line`, the\n   relative path, and the total blamed line count substituted, and return `Ok(1)`:\n\n        napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\n\n9. Print the selected rows. Keep a set of gen numbers already explained, starting\n   empty. For each selected row in order: print `format_blame_row(row)` on its own\n   line. Then, only when `args.verbose` is set and this row's `gen` is not already in\n   the explained set, add its `gen` to the explained set, look up the history record\n   whose `gen` equals this row's `gen` and take its `prompt_diff` (the empty string\n   when there is no such record), and print exactly this line (four leading spaces\n   before `why`), with the row's `gen` and `why_line(prompt_diff)` substituted:\n\n        why (gen #{gen}): {why_line}\n\n10. Return `Ok(0)`.\n"
+    },
+    "events": [
+      {
+        "type": "task",
+        "task": "napl gen rust → cmd_blame_io"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_blame_io/Cargo.toml",
+        "patch": "@@ -0,0 +1,11 @@\n+[package]\n+name = \"cmd_blame_io\"\n+version = \"0.1.0\"\n+edition = \"2021\"\n+\n+[dependencies]\n+paths_core = { path = \"../paths_core\" }\n+state_io = { path = \"../state_io\" }\n+schemas_journal = { path = \"../schemas_journal\" }\n+blame = { path = \"../blame\" }\n+blame_render = { path = \"../blame_render\" }"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_blame_io/Cargo.toml",
+        "content": "[package]\nname = \"cmd_blame_io\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npaths_core = { path = \"../paths_core\" }\nstate_io = { path = \"../state_io\" }\nschemas_journal = { path = \"../schemas_journal\" }\nblame = { path = \"../blame\" }\nblame_render = { path = \"../blame_render\" }\n"
+      },
+      {
+        "type": "diff",
+        "path": "cmd_blame_io/src/lib.rs",
+        "patch": "@@ -0,0 +1,456 @@\n+//! The `napl blame` command.\n+//!\n+//! The I/O shell for `napl blame`: it reads the generation journal and the\n+//! generated file off disk, then either prints one gen's summary or blames the\n+//! file line by line. Every user-facing `napl blame:` diagnostic is printed and\n+//! paired with an exit code; only journal and file reads return `Err`.\n+\n+use std::collections::HashSet;\n+use std::path::{Path, PathBuf};\n+\n+use blame::blame_file;\n+use blame_render::{format_blame_row, render_blame_gen, why_line};\n+use paths_core::{rel_to, resolve_paths};\n+use schemas_journal::file_history;\n+use state_io::read_journal;\n+\n+/// The arguments of `napl blame`.\n+pub struct BlameArgs<'a> {\n+    /// The generated file to blame, relative or absolute.\n+    pub file: Option<&'a str>,\n+    /// Restrict output to this single 1-based line.\n+    pub line: Option<usize>,\n+    /// Print this gen's summary instead of blaming a file.\n+    pub gen: Option<i64>,\n+    /// Also show the prompt edit that caused each line.\n+    pub verbose: bool,\n+}\n+\n+/// Render `file` relative to `root`, resolving it against `root` when relative.\n+fn relative_file(root: &Path, file: &str) -> String {\n+    let raw = PathBuf::from(file);\n+    let absolute = if raw.is_absolute() {\n+        raw\n+    } else {\n+        root.join(raw)\n+    };\n+    rel_to(root, &absolute)\n+}\n+\n+/// Run `napl blame`, emitting each output line through `out`.\n+fn blame(root: &Path, args: &BlameArgs, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n+    let paths = resolve_paths(root);\n+    let (entries, warnings) = read_journal(&paths.journal_path)?;\n+    for warning in &warnings {\n+        out(warning);\n+    }\n+\n+    if entries.is_empty() {\n+        out(\"napl blame: no gen journal found — run `napl gen` to start recording line history.\");\n+        return Ok(1);\n+    }\n+\n+    if let Some(gen) = args.gen {\n+        let render = render_blame_gen(&entries, gen);\n+        out(&render.text);\n+        return Ok(render.exit_code);\n+    }\n+\n+    let Some(file) = args.file else {\n+        out(\"napl blame: provide a generated file path, or --gen <n>.\");\n+        return Ok(1);\n+    };\n+\n+    let rel_path = relative_file(root, file);\n+    let history = file_history(&entries, &rel_path);\n+    if history.is_empty() {\n+        out(&format!(\n+            \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\"\n+        ));\n+        return Ok(1);\n+    }\n+\n+    let absolute = root.join(&rel_path);\n+    if !absolute.exists() {\n+        out(&format!(\"napl blame: file not found on disk: {rel_path}\"));\n+        return Ok(1);\n+    }\n+\n+    let content = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n+    let blamed = blame_file(&history, &content);\n+\n+    let rows: Vec<&blame::BlameLine> = match args.line {\n+        Some(line) => blamed.iter().filter(|row| row.line == line).collect(),\n+        None => blamed.iter().collect(),\n+    };\n+\n+    if let Some(line) = args.line {\n+        if rows.is_empty() {\n+            let count = blamed.len();\n+            out(&format!(\n+                \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\"\n+            ));\n+            return Ok(1);\n+        }\n+    }\n+\n+    let mut explained: HashSet<i64> = HashSet::new();\n+    for row in rows {\n+        out(&format_blame_row(row));\n+        if args.verbose && explained.insert(row.gen) {\n+            let prompt_diff = history\n+                .iter()\n+                .find(|h| h.gen == row.gen)\n+                .map(|h| h.prompt_diff.as_str())\n+                .unwrap_or(\"\");\n+            out(&format!(\n+                \"    why (gen #{}): {}\",\n+                row.gen,\n+                why_line(prompt_diff)\n+            ));\n+        }\n+    }\n+\n+    Ok(0)\n+}\n+\n+/// Run `napl blame` against `root`, printing to standard output.\n+pub fn run(root: &Path, args: &BlameArgs) -> Result<i32, String> {\n+    blame(root, args, &mut |line| println!(\"{line}\"))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+    use schemas_journal::{file_patch, JournalEntry, JournalFile, JournalMode};\n+    use std::fs;\n+    use std::sync::atomic::{AtomicUsize, Ordering};\n+\n+    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n+\n+    fn temp_root(label: &str) -> PathBuf {\n+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n+        let dir = std::env::temp_dir().join(format!(\n+            \"napl-cmd-blame-io-{}-{}-{}\",\n+            std::process::id(),\n+            label,\n+            unique\n+        ));\n+        let _ = fs::remove_dir_all(&dir);\n+        fs::create_dir_all(&dir).expect(\"temp root\");\n+        dir\n+    }\n+\n+    /// Escape one string as a JSON string body.\n+    fn esc(value: &str) -> String {\n+        let mut out = String::new();\n+        for ch in value.chars() {\n+            match ch {\n+                '\"' => out.push_str(\"\\\\\\\"\"),\n+                '\\\\' => out.push_str(\"\\\\\\\\\"),\n+                '\\n' => out.push_str(\"\\\\n\"),\n+                '\\r' => out.push_str(\"\\\\r\"),\n+                '\\t' => out.push_str(\"\\\\t\"),\n+                _ => out.push(ch),\n+            }\n+        }\n+        out\n+    }\n+\n+    fn entry_json(entry: &JournalEntry) -> String {\n+        let files: Vec<String> = entry\n+            .files\n+            .iter()\n+            .map(|f| {\n+                format!(\n+                    r#\"{{\"path\":\"{}\",\"patch\":\"{}\",\"hashBefore\":null,\"hashAfter\":\"{}\"}}\"#,\n+                    esc(&f.path),\n+                    esc(&f.patch),\n+                    esc(&f.hash_after)\n+                )\n+            })\n+            .collect();\n+        format!(\n+            r#\"{{\"gen\":{},\"timestamp\":\"{}\",\"module\":\"{}\",\"target\":\"{}\",\"promptHash\":\"{}\",\"promptDiff\":\"{}\",\"mode\":\"{}\",\"files\":[{}]}}\"#,\n+            entry.gen,\n+            esc(&entry.timestamp),\n+            esc(&entry.module),\n+            esc(&entry.target),\n+            esc(&entry.prompt_hash),\n+            esc(&entry.prompt_diff),\n+            blame_render::mode_str(entry.mode),\n+            files.join(\",\")\n+        )\n+    }\n+\n+    fn entry(\n+        gen: i64,\n+        prompt_diff: &str,\n+        path: &str,\n+        before: Option<&str>,\n+        after: &str,\n+    ) -> JournalEntry {\n+        JournalEntry {\n+            gen,\n+            timestamp: format!(\"2024-01-0{gen}T00:00:00Z\"),\n+            module: \"demo\".to_string(),\n+            target: \"rust\".to_string(),\n+            prompt_hash: format!(\"hash{gen}\"),\n+            prompt_diff: prompt_diff.to_string(),\n+            mode: if before.is_none() {\n+                JournalMode::Full\n+            } else {\n+                JournalMode::Incremental\n+            },\n+            files: vec![JournalFile {\n+                path: path.to_string(),\n+                patch: file_patch(before, after),\n+                hash_before: None,\n+                hash_after: format!(\"after{gen}\"),\n+            }],\n+        }\n+    }\n+\n+    fn write_journal(root: &Path, entries: &[JournalEntry]) {\n+        let path = resolve_paths(root).journal_path;\n+        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n+        let mut body = String::new();\n+        for e in entries {\n+            body.push_str(&entry_json(e));\n+            body.push('\\n');\n+        }\n+        fs::write(&path, body).expect(\"write journal\");\n+    }\n+\n+    fn write_journal_raw(root: &Path, raw: &str) {\n+        let path = resolve_paths(root).journal_path;\n+        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n+        fs::write(&path, raw).expect(\"write journal\");\n+    }\n+\n+    fn write_generated(root: &Path, rel: &str, content: &str) {\n+        let path = root.join(rel);\n+        fs::create_dir_all(path.parent().expect(\"file parent\")).expect(\"mkdir\");\n+        fs::write(&path, content).expect(\"write generated\");\n+    }\n+\n+    fn capture(root: &Path, args: &BlameArgs) -> (Result<i32, String>, Vec<String>) {\n+        let mut lines = Vec::new();\n+        let code = blame(root, args, &mut |line| lines.push(line.to_string()));\n+        (code, lines)\n+    }\n+\n+    fn args<'a>(file: Option<&'a str>) -> BlameArgs<'a> {\n+        BlameArgs {\n+            file,\n+            line: None,\n+            gen: None,\n+            verbose: false,\n+        }\n+    }\n+\n+    const REL: &str = \".napl/src/rust/demo/src/lib.rs\";\n+    const V1: &str = \"alpha\\nbeta\\n\";\n+    const V2: &str = \"alpha\\ngamma\\ndelta\\n\";\n+\n+    /// A root with two gens of `REL` and the second version on disk.\n+    fn two_gen_root(label: &str) -> PathBuf {\n+        let root = temp_root(label);\n+        write_journal(\n+            &root,\n+            &[\n+                entry(1, \"\", REL, None, V1),\n+                entry(\n+                    2,\n+                    \"@@ -1,1 +1,2 @@\\n+say gamma\\n+say delta\",\n+                    REL,\n+                    Some(V1),\n+                    V2,\n+                ),\n+            ],\n+        );\n+        write_generated(&root, REL, V2);\n+        root\n+    }\n+\n+    #[test]\n+    fn an_empty_journal_reports_no_history_and_exits_one() {\n+        let root = temp_root(\"empty\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"napl blame: no gen journal found — run `napl gen` to start recording line history.\"\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn skip_warnings_print_before_the_empty_journal_notice() {\n+        let root = temp_root(\"warn\");\n+        write_journal_raw(&root, \"not json\\n\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines.len(), 2);\n+        assert_eq!(lines[0], \"journal: skipping corrupt line 1 (invalid JSON)\");\n+        assert!(lines[1].starts_with(\"napl blame: no gen journal found\"));\n+    }\n+\n+    #[test]\n+    fn a_gen_summary_is_rendered_and_carries_its_exit_code() {\n+        let root = two_gen_root(\"gen\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: None,\n+                line: None,\n+                gen: Some(2),\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines.len(), 1);\n+        assert!(\n+            lines[0].starts_with(\"gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental\")\n+        );\n+    }\n+\n+    #[test]\n+    fn an_unknown_gen_reports_and_exits_one() {\n+        let root = two_gen_root(\"unknown-gen\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: None,\n+                line: None,\n+                gen: Some(9),\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(lines, vec![\"napl blame: no journal entry for gen #9\"]);\n+    }\n+\n+    #[test]\n+    fn a_missing_file_argument_reports_the_usage_line() {\n+        let root = two_gen_root(\"no-file\");\n+        let (code, lines) = capture(&root, &args(None));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\"napl blame: provide a generated file path, or --gen <n>.\"]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_file_without_history_reports_and_exits_one() {\n+        let root = two_gen_root(\"no-history\");\n+        let (code, lines) = capture(&root, &args(Some(\"src/other.rs\")));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?\"\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn an_absolute_file_argument_normalizes_to_the_relative_path() {\n+        let root = two_gen_root(\"absolute\");\n+        let absolute = root.join(REL);\n+        let (code, lines) = capture(&root, &args(Some(absolute.to_str().expect(\"utf8\"))));\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines.len(), 3);\n+    }\n+\n+    #[test]\n+    fn a_journaled_file_missing_from_disk_reports_and_exits_one() {\n+        let root = temp_root(\"gone\");\n+        write_journal(&root, &[entry(1, \"\", REL, None, V1)]);\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![format!(\"napl blame: file not found on disk: {REL}\")]\n+        );\n+    }\n+\n+    #[test]\n+    fn every_line_is_blamed_to_the_gen_that_last_wrote_it() {\n+        let root = two_gen_root(\"rows\");\n+        let (code, lines) = capture(&root, &args(Some(REL)));\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n+            ]\n+        );\n+    }\n+\n+    #[test]\n+    fn a_line_filter_keeps_only_that_row() {\n+        let root = two_gen_root(\"line\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: Some(2),\n+                gen: None,\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(lines, vec![\"gen #2  2024-01-02T00:00:00Z  demo  gamma\"]);\n+    }\n+\n+    #[test]\n+    fn an_out_of_range_line_reports_the_total_count_and_exits_one() {\n+        let root = two_gen_root(\"range\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: Some(99),\n+                gen: None,\n+                verbose: false,\n+            },\n+        );\n+        assert_eq!(code, Ok(1));\n+        assert_eq!(\n+            lines,\n+            vec![format!(\n+                \"napl blame: line 99 is out of range for {REL} (3 line(s)).\"\n+            )]\n+        );\n+    }\n+\n+    #[test]\n+    fn verbose_explains_each_gen_once_in_first_appearance_order() {\n+        let root = two_gen_root(\"verbose\");\n+        let (code, lines) = capture(\n+            &root,\n+            &BlameArgs {\n+                file: Some(REL),\n+                line: None,\n+                gen: None,\n+                verbose: true,\n+            },\n+        );\n+        assert_eq!(code, Ok(0));\n+        assert_eq!(\n+            lines,\n+            vec![\n+                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n+                \"    why (gen #1): initial generation\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n+                \"    why (gen #2): say gamma\",\n+                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n+            ]\n+        );\n+    }\n+}"
+      },
+      {
+        "type": "file-edit",
+        "path": "cmd_blame_io/src/lib.rs",
+        "content": "//! The `napl blame` command.\n//!\n//! The I/O shell for `napl blame`: it reads the generation journal and the\n//! generated file off disk, then either prints one gen's summary or blames the\n//! file line by line. Every user-facing `napl blame:` diagnostic is printed and\n//! paired with an exit code; only journal and file reads return `Err`.\n\nuse std::collections::HashSet;\nuse std::path::{Path, PathBuf};\n\nuse blame::blame_file;\nuse blame_render::{format_blame_row, render_blame_gen, why_line};\nuse paths_core::{rel_to, resolve_paths};\nuse schemas_journal::file_history;\nuse state_io::read_journal;\n\n/// The arguments of `napl blame`.\npub struct BlameArgs<'a> {\n    /// The generated file to blame, relative or absolute.\n    pub file: Option<&'a str>,\n    /// Restrict output to this single 1-based line.\n    pub line: Option<usize>,\n    /// Print this gen's summary instead of blaming a file.\n    pub gen: Option<i64>,\n    /// Also show the prompt edit that caused each line.\n    pub verbose: bool,\n}\n\n/// Render `file` relative to `root`, resolving it against `root` when relative.\nfn relative_file(root: &Path, file: &str) -> String {\n    let raw = PathBuf::from(file);\n    let absolute = if raw.is_absolute() {\n        raw\n    } else {\n        root.join(raw)\n    };\n    rel_to(root, &absolute)\n}\n\n/// Run `napl blame`, emitting each output line through `out`.\nfn blame(root: &Path, args: &BlameArgs, out: &mut dyn FnMut(&str)) -> Result<i32, String> {\n    let paths = resolve_paths(root);\n    let (entries, warnings) = read_journal(&paths.journal_path)?;\n    for warning in &warnings {\n        out(warning);\n    }\n\n    if entries.is_empty() {\n        out(\"napl blame: no gen journal found — run `napl gen` to start recording line history.\");\n        return Ok(1);\n    }\n\n    if let Some(gen) = args.gen {\n        let render = render_blame_gen(&entries, gen);\n        out(&render.text);\n        return Ok(render.exit_code);\n    }\n\n    let Some(file) = args.file else {\n        out(\"napl blame: provide a generated file path, or --gen <n>.\");\n        return Ok(1);\n    };\n\n    let rel_path = relative_file(root, file);\n    let history = file_history(&entries, &rel_path);\n    if history.is_empty() {\n        out(&format!(\n            \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\"\n        ));\n        return Ok(1);\n    }\n\n    let absolute = root.join(&rel_path);\n    if !absolute.exists() {\n        out(&format!(\"napl blame: file not found on disk: {rel_path}\"));\n        return Ok(1);\n    }\n\n    let content = std::fs::read_to_string(&absolute).map_err(|e| e.to_string())?;\n    let blamed = blame_file(&history, &content);\n\n    let rows: Vec<&blame::BlameLine> = match args.line {\n        Some(line) => blamed.iter().filter(|row| row.line == line).collect(),\n        None => blamed.iter().collect(),\n    };\n\n    if let Some(line) = args.line {\n        if rows.is_empty() {\n            let count = blamed.len();\n            out(&format!(\n                \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\"\n            ));\n            return Ok(1);\n        }\n    }\n\n    let mut explained: HashSet<i64> = HashSet::new();\n    for row in rows {\n        out(&format_blame_row(row));\n        if args.verbose && explained.insert(row.gen) {\n            let prompt_diff = history\n                .iter()\n                .find(|h| h.gen == row.gen)\n                .map(|h| h.prompt_diff.as_str())\n                .unwrap_or(\"\");\n            out(&format!(\n                \"    why (gen #{}): {}\",\n                row.gen,\n                why_line(prompt_diff)\n            ));\n        }\n    }\n\n    Ok(0)\n}\n\n/// Run `napl blame` against `root`, printing to standard output.\npub fn run(root: &Path, args: &BlameArgs) -> Result<i32, String> {\n    blame(root, args, &mut |line| println!(\"{line}\"))\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use schemas_journal::{file_patch, JournalEntry, JournalFile, JournalMode};\n    use std::fs;\n    use std::sync::atomic::{AtomicUsize, Ordering};\n\n    static COUNTER: AtomicUsize = AtomicUsize::new(0);\n\n    fn temp_root(label: &str) -> PathBuf {\n        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);\n        let dir = std::env::temp_dir().join(format!(\n            \"napl-cmd-blame-io-{}-{}-{}\",\n            std::process::id(),\n            label,\n            unique\n        ));\n        let _ = fs::remove_dir_all(&dir);\n        fs::create_dir_all(&dir).expect(\"temp root\");\n        dir\n    }\n\n    /// Escape one string as a JSON string body.\n    fn esc(value: &str) -> String {\n        let mut out = String::new();\n        for ch in value.chars() {\n            match ch {\n                '\"' => out.push_str(\"\\\\\\\"\"),\n                '\\\\' => out.push_str(\"\\\\\\\\\"),\n                '\\n' => out.push_str(\"\\\\n\"),\n                '\\r' => out.push_str(\"\\\\r\"),\n                '\\t' => out.push_str(\"\\\\t\"),\n                _ => out.push(ch),\n            }\n        }\n        out\n    }\n\n    fn entry_json(entry: &JournalEntry) -> String {\n        let files: Vec<String> = entry\n            .files\n            .iter()\n            .map(|f| {\n                format!(\n                    r#\"{{\"path\":\"{}\",\"patch\":\"{}\",\"hashBefore\":null,\"hashAfter\":\"{}\"}}\"#,\n                    esc(&f.path),\n                    esc(&f.patch),\n                    esc(&f.hash_after)\n                )\n            })\n            .collect();\n        format!(\n            r#\"{{\"gen\":{},\"timestamp\":\"{}\",\"module\":\"{}\",\"target\":\"{}\",\"promptHash\":\"{}\",\"promptDiff\":\"{}\",\"mode\":\"{}\",\"files\":[{}]}}\"#,\n            entry.gen,\n            esc(&entry.timestamp),\n            esc(&entry.module),\n            esc(&entry.target),\n            esc(&entry.prompt_hash),\n            esc(&entry.prompt_diff),\n            blame_render::mode_str(entry.mode),\n            files.join(\",\")\n        )\n    }\n\n    fn entry(\n        gen: i64,\n        prompt_diff: &str,\n        path: &str,\n        before: Option<&str>,\n        after: &str,\n    ) -> JournalEntry {\n        JournalEntry {\n            gen,\n            timestamp: format!(\"2024-01-0{gen}T00:00:00Z\"),\n            module: \"demo\".to_string(),\n            target: \"rust\".to_string(),\n            prompt_hash: format!(\"hash{gen}\"),\n            prompt_diff: prompt_diff.to_string(),\n            mode: if before.is_none() {\n                JournalMode::Full\n            } else {\n                JournalMode::Incremental\n            },\n            files: vec![JournalFile {\n                path: path.to_string(),\n                patch: file_patch(before, after),\n                hash_before: None,\n                hash_after: format!(\"after{gen}\"),\n            }],\n        }\n    }\n\n    fn write_journal(root: &Path, entries: &[JournalEntry]) {\n        let path = resolve_paths(root).journal_path;\n        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n        let mut body = String::new();\n        for e in entries {\n            body.push_str(&entry_json(e));\n            body.push('\\n');\n        }\n        fs::write(&path, body).expect(\"write journal\");\n    }\n\n    fn write_journal_raw(root: &Path, raw: &str) {\n        let path = resolve_paths(root).journal_path;\n        fs::create_dir_all(path.parent().expect(\"journal parent\")).expect(\"mkdir\");\n        fs::write(&path, raw).expect(\"write journal\");\n    }\n\n    fn write_generated(root: &Path, rel: &str, content: &str) {\n        let path = root.join(rel);\n        fs::create_dir_all(path.parent().expect(\"file parent\")).expect(\"mkdir\");\n        fs::write(&path, content).expect(\"write generated\");\n    }\n\n    fn capture(root: &Path, args: &BlameArgs) -> (Result<i32, String>, Vec<String>) {\n        let mut lines = Vec::new();\n        let code = blame(root, args, &mut |line| lines.push(line.to_string()));\n        (code, lines)\n    }\n\n    fn args<'a>(file: Option<&'a str>) -> BlameArgs<'a> {\n        BlameArgs {\n            file,\n            line: None,\n            gen: None,\n            verbose: false,\n        }\n    }\n\n    const REL: &str = \".napl/src/rust/demo/src/lib.rs\";\n    const V1: &str = \"alpha\\nbeta\\n\";\n    const V2: &str = \"alpha\\ngamma\\ndelta\\n\";\n\n    /// A root with two gens of `REL` and the second version on disk.\n    fn two_gen_root(label: &str) -> PathBuf {\n        let root = temp_root(label);\n        write_journal(\n            &root,\n            &[\n                entry(1, \"\", REL, None, V1),\n                entry(\n                    2,\n                    \"@@ -1,1 +1,2 @@\\n+say gamma\\n+say delta\",\n                    REL,\n                    Some(V1),\n                    V2,\n                ),\n            ],\n        );\n        write_generated(&root, REL, V2);\n        root\n    }\n\n    #[test]\n    fn an_empty_journal_reports_no_history_and_exits_one() {\n        let root = temp_root(\"empty\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\n                \"napl blame: no gen journal found — run `napl gen` to start recording line history.\"\n            ]\n        );\n    }\n\n    #[test]\n    fn skip_warnings_print_before_the_empty_journal_notice() {\n        let root = temp_root(\"warn\");\n        write_journal_raw(&root, \"not json\\n\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines.len(), 2);\n        assert_eq!(lines[0], \"journal: skipping corrupt line 1 (invalid JSON)\");\n        assert!(lines[1].starts_with(\"napl blame: no gen journal found\"));\n    }\n\n    #[test]\n    fn a_gen_summary_is_rendered_and_carries_its_exit_code() {\n        let root = two_gen_root(\"gen\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: None,\n                line: None,\n                gen: Some(2),\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines.len(), 1);\n        assert!(\n            lines[0].starts_with(\"gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental\")\n        );\n    }\n\n    #[test]\n    fn an_unknown_gen_reports_and_exits_one() {\n        let root = two_gen_root(\"unknown-gen\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: None,\n                line: None,\n                gen: Some(9),\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(1));\n        assert_eq!(lines, vec![\"napl blame: no journal entry for gen #9\"]);\n    }\n\n    #[test]\n    fn a_missing_file_argument_reports_the_usage_line() {\n        let root = two_gen_root(\"no-file\");\n        let (code, lines) = capture(&root, &args(None));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\"napl blame: provide a generated file path, or --gen <n>.\"]\n        );\n    }\n\n    #[test]\n    fn a_file_without_history_reports_and_exits_one() {\n        let root = two_gen_root(\"no-history\");\n        let (code, lines) = capture(&root, &args(Some(\"src/other.rs\")));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![\n                \"napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?\"\n            ]\n        );\n    }\n\n    #[test]\n    fn an_absolute_file_argument_normalizes_to_the_relative_path() {\n        let root = two_gen_root(\"absolute\");\n        let absolute = root.join(REL);\n        let (code, lines) = capture(&root, &args(Some(absolute.to_str().expect(\"utf8\"))));\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines.len(), 3);\n    }\n\n    #[test]\n    fn a_journaled_file_missing_from_disk_reports_and_exits_one() {\n        let root = temp_root(\"gone\");\n        write_journal(&root, &[entry(1, \"\", REL, None, V1)]);\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![format!(\"napl blame: file not found on disk: {REL}\")]\n        );\n    }\n\n    #[test]\n    fn every_line_is_blamed_to_the_gen_that_last_wrote_it() {\n        let root = two_gen_root(\"rows\");\n        let (code, lines) = capture(&root, &args(Some(REL)));\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n            ]\n        );\n    }\n\n    #[test]\n    fn a_line_filter_keeps_only_that_row() {\n        let root = two_gen_root(\"line\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: Some(2),\n                gen: None,\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(lines, vec![\"gen #2  2024-01-02T00:00:00Z  demo  gamma\"]);\n    }\n\n    #[test]\n    fn an_out_of_range_line_reports_the_total_count_and_exits_one() {\n        let root = two_gen_root(\"range\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: Some(99),\n                gen: None,\n                verbose: false,\n            },\n        );\n        assert_eq!(code, Ok(1));\n        assert_eq!(\n            lines,\n            vec![format!(\n                \"napl blame: line 99 is out of range for {REL} (3 line(s)).\"\n            )]\n        );\n    }\n\n    #[test]\n    fn verbose_explains_each_gen_once_in_first_appearance_order() {\n        let root = two_gen_root(\"verbose\");\n        let (code, lines) = capture(\n            &root,\n            &BlameArgs {\n                file: Some(REL),\n                line: None,\n                gen: None,\n                verbose: true,\n            },\n        );\n        assert_eq!(code, Ok(0));\n        assert_eq!(\n            lines,\n            vec![\n                \"gen #1  2024-01-01T00:00:00Z  demo  alpha\",\n                \"    why (gen #1): initial generation\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  gamma\",\n                \"    why (gen #2): say gamma\",\n                \"gen #2  2024-01-02T00:00:00Z  demo  delta\",\n            ]\n        );\n    }\n}\n"
+      },
+      {
+        "type": "attribution",
+        "module": "cmd_blame_io",
+        "target": "rust",
+        "entries": [
+          {
+            "promptLines": [
+              12,
+              17
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              1,
+              6
+            ],
+            "note": "module docs: I/O shell, printed diagnostics vs Err"
+          },
+          {
+            "promptLines": [
+              33,
+              52
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              11,
+              15
+            ],
+            "note": "imports public APIs of dependency crates"
+          },
+          {
+            "promptLines": [
+              59,
+              64
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              18,
+              27
+            ],
+            "note": "public BlameArgs struct with borrowed file lifetime"
+          },
+          {
+            "promptLines": [
+              66,
+              66
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              19,
+              20
+            ],
+            "note": "file field: generated path, relative or absolute"
+          },
+          {
+            "promptLines": [
+              66,
+              67
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              21,
+              22
+            ],
+            "note": "line field: single 1-based line filter"
+          },
+          {
+            "promptLines": [
+              67,
+              67
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              23,
+              24
+            ],
+            "note": "gen field: print one gen summary"
+          },
+          {
+            "promptLines": [
+              68,
+              68
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              25,
+              26
+            ],
+            "note": "verbose field: show prompt edit per line"
+          },
+          {
+            "promptLines": [
+              70,
+              74
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              30,
+              38
+            ],
+            "note": "normalizes file arg to root-relative posix path"
+          },
+          {
+            "promptLines": [
+              72,
+              73
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              31,
+              36
+            ],
+            "note": "absolute path used as-is, else joined onto root"
+          },
+          {
+            "promptLines": [
+              74,
+              74
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              37,
+              37
+            ],
+            "note": "renders relative to root with rel_to"
+          },
+          {
+            "promptLines": [
+              76,
+              79
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              118,
+              120
+            ],
+            "note": "public run delegates to inner blame with println sink"
+          },
+          {
+            "promptLines": [
+              78,
+              79
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              41,
+              41
+            ],
+            "note": "inner run signature returning Result<i32, String>"
+          },
+          {
+            "promptLines": [
+              81,
+              81
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              42,
+              42
+            ],
+            "note": "resolves project paths"
+          },
+          {
+            "promptLines": [
+              81,
+              82
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              43,
+              43
+            ],
+            "note": "reads journal, propagating Err string unchanged"
+          },
+          {
+            "promptLines": [
+              83,
+              83
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              44,
+              46
+            ],
+            "note": "prints each skip-warning in order"
+          },
+          {
+            "promptLines": [
+              85,
+              88
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              48,
+              51
+            ],
+            "note": "empty journal notice, exit 1"
+          },
+          {
+            "promptLines": [
+              90,
+              92
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              53,
+              57
+            ],
+            "note": "renders single gen summary, returns its exit code"
+          },
+          {
+            "promptLines": [
+              94,
+              96
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              59,
+              62
+            ],
+            "note": "missing file argument usage line, exit 1"
+          },
+          {
+            "promptLines": [
+              98,
+              98
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              64,
+              65
+            ],
+            "note": "normalizes file arg then computes file history"
+          },
+          {
+            "promptLines": [
+              99,
+              102
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              66,
+              71
+            ],
+            "note": "empty history notice with rel path, exit 1"
+          },
+          {
+            "promptLines": [
+              104,
+              104
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              73,
+              73
+            ],
+            "note": "joins root with relative path"
+          },
+          {
+            "promptLines": [
+              104,
+              108
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              74,
+              77
+            ],
+            "note": "file-not-found-on-disk notice, exit 1"
+          },
+          {
+            "promptLines": [
+              110,
+              110
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              79,
+              79
+            ],
+            "note": "reads file, maps io error to display string"
+          },
+          {
+            "promptLines": [
+              111,
+              111
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              80,
+              80
+            ],
+            "note": "blames content against history"
+          },
+          {
+            "promptLines": [
+              113,
+              114
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              82,
+              85
+            ],
+            "note": "selects rows by line filter or all rows"
+          },
+          {
+            "promptLines": [
+              114,
+              118
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              87,
+              95
+            ],
+            "note": "out-of-range line notice with total count, exit 1"
+          },
+          {
+            "promptLines": [
+              120,
+              120
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              97,
+              97
+            ],
+            "note": "explained-gen set starts empty"
+          },
+          {
+            "promptLines": [
+              121,
+              122
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              98,
+              99
+            ],
+            "note": "prints each selected blame row"
+          },
+          {
+            "promptLines": [
+              122,
+              123
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              100,
+              100
+            ],
+            "note": "verbose and gen not yet explained; insert marks explained"
+          },
+          {
+            "promptLines": [
+              123,
+              125
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              101,
+              105
+            ],
+            "note": "looks up prompt_diff for gen, empty string when absent"
+          },
+          {
+            "promptLines": [
+              126,
+              128
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              106,
+              110
+            ],
+            "note": "prints four-space-indented why line"
+          },
+          {
+            "promptLines": [
+              130,
+              130
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              114,
+              114
+            ],
+            "note": "returns Ok(0)"
+          },
+          {
+            "promptLines": [
+              8,
+              10
+            ],
+            "file": "cmd_blame_io/src/lib.rs",
+            "lines": [
+              237,
+              241
+            ],
+            "note": "test capture harness pins printed lines and exit codes"
+          }
+        ]
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            1,
+            131
+          ],
+          "kind": "no-op",
+          "severity": "warning",
+          "message": "No changes — existing cmd_blame_io already matches full prompt body; prompt diff empty.",
+          "reasoning": "The agent reports the prompt body was unchanged from the previous compile, so there was no behavior delta to realize. It audited cmd_blame_io/src/lib.rs against every section (BlameArgs struct, path normalization, all 10 run steps, exact diagnostic strings, exit codes, Err passthrough) and found them already conforming, then ran `cargo test -p cmd_blame_io` (12 passed) and full workspace `cargo test` (all ok). Nothing to emit."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            8,
+            10
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "Byte-for-byte parity with `cmd_blame.rs` is asserted but not mechanically checked.",
+          "reasoning": "The prompt makes the hand-written `cmd_blame.rs` the authority for printed lines, ordering, and exit codes, but line 31 forbids depending on any hand-written crate. So parity can only be verified indirectly via the conformance suite. The agent verified via tests, not by diffing against `cmd_blame.rs`. If the conformance suite does not cover a branch (e.g. skip-warning ordering, verbose dedup), a drift would go undetected.",
+          "suggestion": "…and must match the hand-written `cmd_blame.rs` byte for byte for every case covered by the conformance suite; the suite is the operative check, since this crate may not depend on hand-written code."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            12,
+            17
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "\"The one error-carrying I/O operation\" contradicts the two failure sources named right after.",
+          "reasoning": "Line 12 says there is exactly one error-carrying I/O operation, but lines 14-15 name two distinct Err sources — journal read (step 1) and file read (step 7). Read literally the sentence is self-contradictory. Interpreted as \"run is the one function returning Result\", which is consistent with the rest.",
+          "suggestion": "`run` is the module's only error-carrying entry point; it returns `Result<i32, String>` where the `String` is the bare error message from either failing I/O operation."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            104,
+            105
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Existence check ambiguous between path-exists and is-file.",
+          "reasoning": "\"If it does not exist on disk\" was implemented as a plain existence check (`Path::exists`), not an is-regular-file check. A directory at that path therefore passes step 6 and fails in step 7 as an I/O error (returned as `Err`), rather than printing the `file not found on disk` diagnostic with `Ok(1)`.",
+          "suggestion": "Specify whether a directory at that path should take the not-found branch or fall through to the read error."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            123,
+            125
+          ],
+          "kind": "assumption",
+          "severity": "warning",
+          "message": "Duplicate-gen history records: first match assumed.",
+          "reasoning": "\"look up the history record whose `gen` equals this row's `gen`\" does not say what to do if `file_history` returns more than one record for the same gen. Implemented as first match; empty string only when no record exists at all.",
+          "suggestion": "…take the first history record whose `gen` equals this row's `gen` (the empty string when there is no such record)…"
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            120,
+            126
+          ],
+          "kind": "ambiguity",
+          "severity": "error",
+          "message": "Explained-set is added to before printing, so ordering of the two effects is unstated.",
+          "reasoning": "The prompt says \"add its `gen` to the explained set, look up …, and print\", which fixes an order of side effects that is observationally irrelevant (nothing between them can fail or re-read the set within the same row). Flagged because the explicit sequencing suggests the author may have had a reason not captured here."
+        }
+      },
+      {
+        "type": "mapl-entry",
+        "path": "cmd_blame_io.mapl",
+        "entry": {
+          "promptLines": [
+            25,
+            26
+          ],
+          "kind": "note",
+          "severity": "info",
+          "message": "\"Ensure `cargo test` passes from the workspace root\" was satisfied without any code change.",
+          "reasoning": "The agent ran the full workspace suite (124 test-result groups ok) purely as verification. Since no edit was made, this line drove verification only, not production."
+        }
+      },
+      {
+        "type": "lock",
+        "module": "cmd_blame_io",
+        "target": "rust",
+        "files": [
+          {
+            "path": "cmd_blame_io/Cargo.toml",
+            "hash": "705984d17ef450f48ee9e80f6946e779b23e23144781d66360f7e553bbdc57de"
+          },
+          {
+            "path": "cmd_blame_io/src/lib.rs",
+            "hash": "dab6d1d242cc1a84f431a2cdcf3e53b3aaf97c7cfbaf28f5b475d4d3cf3e0061"
+          }
+        ]
+      }
+    ]
+  }
+}
