@@ -37,7 +37,10 @@ export function TutorialNavSheet({currentId, completed}: TutorialNavSheetProps):
             <Dialog.Title className="text-[11px] font-semibold uppercase tracking-widest text-fd-muted-foreground">
               Lessons
             </Dialog.Title>
-            <Dialog.Close className="rounded-md p-1 text-fd-muted-foreground hover:text-fd-foreground" aria-label="Close">
+            <Dialog.Close
+              className="rounded-md p-1 text-fd-muted-foreground hover:text-fd-foreground"
+              aria-label="Close"
+            >
               <X className="size-4" />
             </Dialog.Close>
           </div>
