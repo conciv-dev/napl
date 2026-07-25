@@ -1,6 +1,13 @@
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactElement} from 'react'
-import {allPass, PlaygroundShell, runChecks, type CheckInput, type CheckResult, type PlaygroundFile} from '@napl/editor'
-import '@napl/editor/styles.css'
+import {
+  allPass,
+  PlaygroundShell,
+  runChecks,
+  type CheckInput,
+  type CheckResult,
+  type PlaygroundFile,
+} from '@napl-lang/editor'
+import '@napl-lang/editor/styles.css'
 import {parse as parseYaml} from 'yaml'
 import {RotateCcw, Wand2} from 'lucide-react'
 import {ensureNaplWasm, parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'

@@ -1,4 +1,4 @@
-import type {ReplayFixture, TutorialCheck} from '@napl/editor'
+import type {ReplayFixture, TutorialCheck} from '@napl-lang/editor'
 import bundle from '../fixtures/replay/preview.json'
 
 export interface ReplayPreviewBundle {

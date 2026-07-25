@@ -14,8 +14,8 @@ import {
   type ReplayFixture,
   type ResultClass,
   type TutorialCheck,
-} from '@napl/editor'
-import '@napl/editor/styles.css'
+} from '@napl-lang/editor'
+import '@napl-lang/editor/styles.css'
 import {Play, RotateCcw} from 'lucide-react'
 import {ensureNaplWasm, parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
 import {Button} from '@/components/ui/button'

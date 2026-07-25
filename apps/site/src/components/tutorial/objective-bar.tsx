@@ -1,5 +1,5 @@
 import type {ReactElement} from 'react'
-import type {CheckResult} from '@napl/editor'
+import type {CheckResult} from '@napl-lang/editor'
 import {Check, CircleDashed, Sparkles} from 'lucide-react'
 import {cn} from '@/lib/utils'
 

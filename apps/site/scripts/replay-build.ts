@@ -10,7 +10,7 @@ import {
   type ReplayFixture,
   type TraceStep,
   type TutorialCheck,
-} from '@napl/editor/replay'
+} from '@napl-lang/editor/replay'
 import {parse as parseYaml} from 'yaml'
 import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
 

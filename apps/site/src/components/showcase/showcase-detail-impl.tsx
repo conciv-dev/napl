@@ -9,8 +9,8 @@ import {
   type NaplEditorApi,
   type ReplayEngine,
   type ReplaySnapshot,
-} from '@napl/editor'
-import '@napl/editor/styles.css'
+} from '@napl-lang/editor'
+import '@napl-lang/editor/styles.css'
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactElement} from 'react'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {

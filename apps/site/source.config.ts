@@ -1,6 +1,6 @@
 import {defineConfig, defineDocs} from 'fumadocs-mdx/config'
 import {remarkMdxMermaid} from 'fumadocs-core/mdx-plugins'
-import {naplLanguage, maplLanguage, naplHelpLanguage} from '@napl/grammar'
+import {naplLanguage, maplLanguage, naplHelpLanguage} from '@napl-lang/grammar'
 
 export const docs = defineDocs({
   dir: 'content/docs',

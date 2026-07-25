@@ -1,7 +1,7 @@
 # napl-core (Rust)
 
 Phase 1 of an oxc-style Rust rewrite of the NAPL toolchain: a faithful port of
-the **pure** core algorithms from the TypeScript `@napl/core` and the LSP
+the **pure** core algorithms from the original TypeScript core and the LSP
 scanner. No I/O, no async, no agent runner, no CLI, no LSP server yet — those are
 later phases.
 

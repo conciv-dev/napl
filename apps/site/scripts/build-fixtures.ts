@@ -2,8 +2,8 @@ import {existsSync} from 'node:fs'
 import {mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises'
 import {basename, dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {initNaplWasm, maplParse} from '@napl/wasm'
-import type {AttributionEntryEvent, GenEvent, MaplEntryEvent, RecordedSession} from '@napl/editor'
+import {initNaplWasm, maplParse} from '@napl-lang/wasm'
+import type {AttributionEntryEvent, GenEvent, MaplEntryEvent, RecordedSession} from '@napl-lang/editor'
 import {z} from 'zod'
 
 const here = dirname(fileURLToPath(import.meta.url))

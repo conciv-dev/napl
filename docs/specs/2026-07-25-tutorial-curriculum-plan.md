@@ -38,7 +38,7 @@ CI validates deterministically and never re-runs a model:
 - Deterministic-stage replay: stored INPUT trees run through the toolchain's deterministic stages only (parse, frontmatter validation, gate predicate checks, state transitions) and must reproduce the stored deterministic outputs. Stored model output is data, separated in the fixture from deterministic post-processing, never re-derived.
 - Version gate: fixtures pin `toolchainContractVersion`. A toolchain release that changes any recorded surface bumps the contract version; CI rejects stale fixtures deterministically. The fix is human re-recording, producing a new fixture; no flag-list heuristic.
 
-### Check kinds (closed schema, implemented in @napl/editor)
+### Check kinds (closed schema, implemented in @napl-lang/editor)
 
 - `replay-node {nodeId}`: the learner's current normalized workspace matches the node AND the session's played-edge history reaches it. Any subsequent edit that leaves the node invalidates the check live.
 - `replay-sequence {steps: edgeIdGroup[]}`: each step is a group of edge ids, satisfied by playing ANY edge in the group; the steps were played this session in order and the final edge's target node currently holds. Groups express enumerated variants (the learner's chosen phrasing) without weakening the required path; a direct jump to a terminal state has not played the earlier steps and does not complete.

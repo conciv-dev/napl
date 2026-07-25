@@ -1,4 +1,4 @@
-import '@napl/editor/styles.css'
+import '@napl-lang/editor/styles.css'
 import {useId, type ReactElement} from 'react'
 import {displayTabName} from './napl-file-tabs'
 import {

@@ -3,7 +3,7 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import type {TraceStep} from '@napl/editor/replay'
+import type {TraceStep} from '@napl-lang/editor/replay'
 import {buildReplayGraph, eid, nid, trees} from './replay-graph.ts'
 import type {ReplayTraceDoc} from './replay-build.ts'
 

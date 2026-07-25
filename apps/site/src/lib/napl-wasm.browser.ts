@@ -4,9 +4,9 @@ import init, {
   body_line_to_doc_line,
   doc_line_to_body_line,
   parse_frontmatter_diagnostics,
-} from '@napl/wasm/pkg'
+} from '@napl-lang/wasm/pkg'
 import wasmUrl from '../../../../packages/napl-wasm/pkg/napl_wasm_bg.wasm?url'
-import type {AttributionSpan, Diagnostic} from '@napl/wasm'
+import type {AttributionSpan, Diagnostic} from '@napl-lang/wasm'
 
 let ready: Promise<void> | null = null
 

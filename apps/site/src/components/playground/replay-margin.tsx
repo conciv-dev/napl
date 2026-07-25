@@ -1,4 +1,4 @@
-import type {ProjectedState} from '@napl/editor'
+import type {ProjectedState} from '@napl-lang/editor'
 import type {ReactElement} from 'react'
 import {MARGIN_ENTRY, MARGIN_KIND, MARGIN_LABEL, MARGIN_LOCK, MARGIN_SECTION, MARGIN_TASK} from './playground-classes'
 

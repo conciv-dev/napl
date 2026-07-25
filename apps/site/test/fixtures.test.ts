@@ -1,8 +1,8 @@
 import {readFileSync, readdirSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {describe, expect, it} from 'vitest'
-import {createReplayEngine, projectState} from '@napl/editor'
-import type {RecordedSession} from '@napl/editor'
+import {createReplayEngine, projectState} from '@napl-lang/editor'
+import type {RecordedSession} from '@napl-lang/editor'
 
 const fixturesDir = resolve(__dirname, '../src/fixtures')
 
@@ -69,7 +69,7 @@ describe('generated showcase fixtures', () => {
 
 describe('attribution hover mapping (the wasm path the playground uses)', () => {
   it('maps a generated line back to its owning prompt sentence, both directions', async () => {
-    const wasm = await import('@napl/wasm')
+    const wasm = await import('@napl-lang/wasm')
     await wasm.initNaplWasm()
     const greeting = readJson<{attributionYaml: string; prompt: {content: string}}>(
       resolve(fixturesDir, 'modules', 'greeting.json'),

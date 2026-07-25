@@ -1,7 +1,7 @@
 import {readdir, readFile} from 'node:fs/promises'
 import {dirname, join, relative, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {hashTree, validateFixture, type ReplayFixture} from '@napl/editor/replay'
+import {hashTree, validateFixture, type ReplayFixture} from '@napl-lang/editor/replay'
 import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))

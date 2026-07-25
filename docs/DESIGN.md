@@ -27,22 +27,30 @@ The AI is not constrained to a pipeline. `napl gen` snapshots content hashes, ha
 A pnpm + turborepo monorepo (Node >= 22, pnpm pinned via the root `packageManager`).
 
 ```
-packages/core   @napl/core — the library: prompts, IR, attribution, journal/blame,
-                target adapters, and the LLM/agent backends (src/core/ + src/targets/,
-                re-exported from a single index barrel)
-packages/cli    @napl/cli  — the `napl` binary (init/gen/status/test/blame); depends on
-                @napl/core via workspace:*
-packages/lsp    @napl/lsp  — the language server (hover, go-to-def, reverse nav,
-                gen-on-save); depends on @napl/core
-apps/vscode     the VS Code extension; its esbuild step bundles the server from
-                @napl/lsp's source into a self-contained dist/server.js. Unpublished.
-examples/       greeting.🧑 and todo-app — real projects carrying their own
+src/            the toolchain's own `.napl` prompt sources, the source of truth;
+                src/.napl/ is the locked generated Rust crates and src/equivalence/
+                replays the behavioral corpus against them
+rust/crates     napl-core, napl-cli, napl-lsp: the shipping Rust toolchain, the `napl`
+                binary (init/gen/status/test/blame) and the language server (hover,
+                go-to-def, reverse nav, gen-on-save)
+rust/napl-wasm  wasm-bindgen bindings over napl-core for the site playground
+packages/napl-grammar   @napl-lang/grammar: TextMate grammars for .napl and .mapl
+packages/napl-wasm      @napl-lang/wasm: workspace wrapper over the generated wasm pkg
+packages/napl-editor    @napl-lang/editor: the CodeMirror playground and replay UI
+packages/bundle-size    @napl-lang/bundle-size: the CI bundle-size gate
+apps/site       the documentation site
+apps/vscode     the VS Code extension; its esbuild step bundles the language server
+                into a self-contained dist. Unpublished.
+npm/napl-lang   the published `napl` shim that resolves the platform binary via
+                optionalDependencies; npm/binary-* are the per-platform binaries
+                (@napl-lang/binary-<triple>)
+examples/       greeting.🧑 and todo-app: real projects carrying their own
                 committed .napl/ state (emoji + canonical spellings); not workspace packages.
 ```
 
-turbo tasks: `build` (`dependsOn ^build`, outputs `dist/**`), `typecheck`
-(`^build`), `test` (`^build` + `build`). `@napl/cli` and `@napl/lsp` import
-`@napl/core` by package specifier, never by relative cross-package path.
+Within the Rust workspace, `napl-cli` and `napl-lsp` depend on `napl-core` by
+crate path, never by relative cross-crate source path. The crates under
+`src/.napl/` are generated from the prompts in `src/` and locked.
 
 Agent decisions that go beyond the prompt (framework choice, added dependency) are captured in the gen report; `napl reconcile` proposes prompt amendments so prompts stay truthful — the tool never silently rewrites the user's words.
 
@@ -202,11 +210,11 @@ Free-form inverse compilation (guessing a prompt from arbitrary code with no bas
 - Prompt format: markdown + YAML frontmatter
 - IR: contract-level YAML, not AST
 - First target: TypeScript; Swift as agnosticism proof later
-- Identity: renamed to **NAPL** ("NAPL Ain't a Programming Language"). Canonical extensions are now `.napl` (human) and `.mapl` (machine); hidden state lives in `.napl/` with machine notes under `.napl/mapl/`; the CLI binary and npm scope are `napl` / `@napl/*`.
+- Identity: renamed to **NAPL** ("NAPL Ain't a Programming Language"). Canonical extensions are now `.napl` (human) and `.mapl` (machine); hidden state lives in `.napl/` with machine notes under `.napl/mapl/`; the CLI binary and npm scope are `napl` / `@napl-lang/*`.
 
 ## Conformance (the port gate)
 
-`conformance/` (`@napl/conformance`, unpublished) is a declarative golden-fixture
+`conformance/` (`@napl-lang/conformance`, unpublished) is a declarative golden-fixture
 corpus that freezes the toolchain's observable contract: for each scenario it
 pins exit code, exact stdout/stderr (with `{{CWD}}` path normalization and
 `re:`-marked regex lines), and the full byte content / file mode of the small

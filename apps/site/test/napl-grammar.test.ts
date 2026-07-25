@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {maplLanguage, naplLanguage} from '@napl/grammar'
+import {maplLanguage, naplLanguage} from '@napl-lang/grammar'
 
 describe('napl grammar wiring', () => {
   it('exposes the napl language with its scope and emoji alias', () => {

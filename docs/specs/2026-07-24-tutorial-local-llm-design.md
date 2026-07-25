@@ -92,7 +92,7 @@ Check kinds (v1, closed set, each a small pure function):
 | `mapl-entry`         | `kind`                                     | last run's machine layer contains an entry of that kind                                                                    |
 | `edited-since-solve` | —                                          | guard so Solve alone doesn't complete "write it yourself" lessons                                                          |
 
-The checker is unit-tested exhaustively in `@napl/editor` tests (it lives beside the playground code it reads from). Adding a check kind is a code change, not a content change — deliberate: the closed set keeps lessons honest and testable.
+The checker is unit-tested exhaustively in `@napl-lang/editor` tests (it lives beside the playground code it reads from). Adding a check kind is a code change, not a content change — deliberate: the closed set keeps lessons honest and testable.
 
 ## Curriculum — all 16 lessons
 

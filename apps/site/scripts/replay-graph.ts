@@ -17,7 +17,7 @@ import {
   type ResultClass,
   type TutorialCheck,
   type WorkflowActionId,
-} from '@napl/editor/replay'
+} from '@napl-lang/editor/replay'
 import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
 
 const PROMPT_START = '---\nmodule: greeting\ntargets: [typescript]\n---\n# Greeting\n\nSay hi.\n'

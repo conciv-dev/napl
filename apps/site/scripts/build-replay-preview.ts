@@ -1,7 +1,7 @@
 import {mkdir, writeFile} from 'node:fs/promises'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {validateFixture} from '@napl/editor/replay'
+import {validateFixture} from '@napl-lang/editor/replay'
 import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
 import {buildReplayGraph, previewChecks} from './replay-graph.ts'
 

@@ -392,29 +392,47 @@ is pinned via the root `packageManager` field.
 
 ```bash
 corepack pnpm install     # install all workspace packages
-corepack pnpm build       # turbo run build   — @napl/core → @napl/cli/@napl/lsp → vscode
-corepack pnpm typecheck   # turbo run typecheck
-corepack pnpm test        # turbo run test    — the tool's own unit tests (LLM backends mocked)
-corepack pnpm check       # build + typecheck + test in one turbo run
+corepack pnpm lint        # oxlint + the content checks
+corepack pnpm format      # oxfmt --write .
 ```
 
-To use the `napl` CLI globally from the local build:
+The shipping `napl` toolchain is Rust, under `rust/`:
 
 ```bash
-corepack pnpm build
-# link the built CLI onto your PATH (pnpm 11's global bin dir must be on PATH; or
-# symlink packages/cli/dist/cli.js into a PATH directory)
-ln -s "$PWD/packages/cli/dist/cli.js" ~/.local/bin/napl
+cd rust
+cargo build                              # builds the napl binary (crates/napl-cli)
+cargo test --workspace                   # napl-core, napl-cli, napl-lsp unit tests
+cargo clippy --workspace --all-targets
+```
+
+The conformance corpus is the acceptance gate for toolchain behavior:
+
+```bash
+cd conformance && node --experimental-strip-types runner/cli.ts
+```
+
+The documentation site runs on its own vite server:
+
+```bash
+corepack pnpm --filter site dev          # local site
+corepack pnpm --filter site build        # production build
 ```
 
 ### Repo layout
 
 ```
-packages/core   @napl/core — prompts, IR, attribution, journal/blame, targets, LLM/agent backends
-packages/cli    @napl/cli  — the `napl` command (bin), depends on @napl/core
-packages/lsp    @napl/lsp  — the language server, depends on @napl/core
-apps/vscode     the VS Code extension (bundles the LSP server from @napl/lsp; unpublished)
-examples/       greeting.🧑 + todo-app — real projects (emoji + canonical spellings), not workspace packages
+src/            the toolchain's own `.napl` prompt sources, the source of truth (see below)
+rust/crates     napl-core, napl-cli, napl-lsp: the shipping Rust toolchain, the `napl` binary and the language server
+rust/napl-wasm  wasm-bindgen bindings over napl-core for the site playground
+packages/napl-grammar   @napl-lang/grammar: TextMate grammars for .napl and .mapl
+packages/napl-wasm      @napl-lang/wasm: workspace wrapper over the generated wasm pkg
+packages/napl-editor    @napl-lang/editor: the CodeMirror playground and replay UI
+packages/bundle-size    @napl-lang/bundle-size: the CI bundle-size gate
+apps/site       the documentation site
+apps/vscode     the VS Code extension (bundles the language server; unpublished)
+npm/napl-lang   the published `napl` shim that resolves the platform binary
+npm/binary-*    per-platform binary packages (@napl-lang/binary-<triple>)
+examples/       greeting.🧑 + todo-app: real projects (emoji + canonical spellings), not workspace packages
 ```
 
 ### The src/ directory

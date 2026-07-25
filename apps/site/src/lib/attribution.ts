@@ -1,4 +1,4 @@
-import type {HighlightRange} from '@napl/editor'
+import type {HighlightRange} from '@napl-lang/editor'
 import {attributionAtFileLine, attributionAtPromptLine, bodyLineToDocLine, docLineToBodyLine} from './napl-wasm.browser'
 
 export interface ResolvedSpan {

@@ -1,4 +1,4 @@
-import type {ReplayFixture, TutorialCheck} from '@napl/editor'
+import type {ReplayFixture, TutorialCheck} from '@napl-lang/editor'
 
 export interface TutorialLessonFile {
   name: string

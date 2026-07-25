@@ -37,11 +37,11 @@ async function scaffold(entries: {dir: string; name: string; dist?: Record<strin
 
 test('measureSizes reports package dists with gzip and raw bytes', async () => {
   await scaffold([
-    {dir: 'packages/editor', name: '@napl/editor', dist: {'index.js': 'export const answer = 42\n'.repeat(50)}},
-    {dir: 'packages/empty', name: '@napl/empty'},
+    {dir: 'packages/editor', name: '@napl-lang/editor', dist: {'index.js': 'export const answer = 42\n'.repeat(50)}},
+    {dir: 'packages/empty', name: '@napl-lang/empty'},
   ])
   const sizes = measureSizes(root)
-  expect(sizes.map((size) => size.name)).toEqual(['@napl/editor'])
+  expect(sizes.map((size) => size.name)).toEqual(['@napl-lang/editor'])
   const editor = sizes[0]
   expect(editor?.files).toBe(1)
   expect(editor?.raw).toBe('export const answer = 42\n'.repeat(50).length)
@@ -52,7 +52,10 @@ test('measureSizes reports package dists with gzip and raw bytes', async () => {
 test('measureSizes lists the wasm pkg as its own entry, ahead of the packages', async () => {
   root = await mkdtemp(join(tmpdir(), 'napl-bundle-size-'))
   await mkdir(join(root, 'packages/napl-wasm/pkg'), {recursive: true})
-  await writeFile(join(root, 'packages/napl-wasm/package.json'), JSON.stringify({name: '@napl/wasm', private: true}))
+  await writeFile(
+    join(root, 'packages/napl-wasm/package.json'),
+    JSON.stringify({name: '@napl-lang/wasm', private: true}),
+  )
   await writeFile(join(root, 'packages/napl-wasm/pkg/napl_wasm_bg.wasm'), 'wasm'.repeat(100))
   await writeFile(join(root, 'packages/napl-wasm/pkg/napl_wasm.js'), 'glue'.repeat(100))
   const sizes = measureSizes(root)
@@ -67,10 +70,10 @@ test('measureSizes tolerates a repo without a packages directory', async () => {
 })
 
 test('renderSizes diffs gzip sizes against a baseline', () => {
-  const current = parseSizes(JSON.stringify([{name: '@napl/editor', raw: 10240, gzip: 3072, files: 1}]))
-  const baseline = parseSizes(JSON.stringify([{name: '@napl/editor', raw: 9216, gzip: 2048, files: 1}]))
+  const current = parseSizes(JSON.stringify([{name: '@napl-lang/editor', raw: 10240, gzip: 3072, files: 1}]))
+  const baseline = parseSizes(JSON.stringify([{name: '@napl-lang/editor', raw: 9216, gzip: 2048, files: 1}]))
   const output = renderSizes(current, baseline)
-  expect(output).toContain('| @napl/editor | 3.0 kB | +1.0 kB (+50.0%) | 10.0 kB | 1 |')
+  expect(output).toContain('| @napl-lang/editor | 3.0 kB | +1.0 kB (+50.0%) | 10.0 kB | 1 |')
   expect(output).toContain('**3.0 kB gzip total** (+1.0 kB (+50.0%) vs main)')
   expect(renderSizes(current, null)).toContain('**3.0 kB gzip total**\n')
   expect(renderSizes(current, [])).toContain('| new |')

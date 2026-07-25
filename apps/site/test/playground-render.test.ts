@@ -4,8 +4,8 @@ import {resolve} from 'node:path'
 import {createElement} from 'react'
 import {afterEach, describe, expect, it} from 'vitest'
 import {cleanup, fireEvent, render} from '@testing-library/react'
-import {PlaygroundShell, projectState, type PlaygroundFile} from '@napl/editor'
-import type {RecordedSession} from '@napl/editor'
+import {PlaygroundShell, projectState, type PlaygroundFile} from '@napl-lang/editor'
+import type {RecordedSession} from '@napl-lang/editor'
 
 interface FixtureModule {
   prompt: {file: string; content: string}

@@ -1,4 +1,4 @@
-import type {RecordedSession} from '@napl/editor'
+import type {RecordedSession} from '@napl-lang/editor'
 import indexData from '../fixtures/showcase-index.json'
 
 export type FixtureCollection = 'source' | 'example'

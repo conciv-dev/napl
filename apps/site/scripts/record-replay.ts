@@ -24,7 +24,7 @@ import {
   type ReplayFixture,
   type ResultClass,
   type WorkflowActionId,
-} from '@napl/editor'
+} from '@napl-lang/editor'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')

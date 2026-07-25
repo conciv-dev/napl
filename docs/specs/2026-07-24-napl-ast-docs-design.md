@@ -46,7 +46,7 @@ Not recognized in v1 — parsed as literal paragraph text: block quotes, HTML, l
 - The parser scans the RAW document bytes itself (it does not compose on `body_lines`, which strips `\r` — r2 finding 12). Every node: `{byte_start, byte_end}` end-exclusive UTF-8 byte offsets into the full document, plus `{line_start, line_end}` 1-based inclusive (the existing repo convention).
 - CRLF: `\r` belongs to its line; byte ranges include it. BOM: retained in offsets, skipped before frontmatter detection. Malformed/absent frontmatter: `frontmatter: null`, body starts at byte 0, diagnostics carried in a `problems` list (parse never fails — worst case one Paragraph).
 - Offsets are u64 in Rust, JSON numbers in wasm output; documents are far below the 2^53 JS-safe bound; the wasm binding rejects inputs > 64 MiB explicitly.
-- `@napl/editor` gets `byteToUtf16(text, offset)` with tests covering astral plane, CRLF, and offsets landing mid-scalar (mid-scalar input is a contract violation; helper clamps to scalar start and flags).
+- `@napl-lang/editor` gets `byteToUtf16(text, offset)` with tests covering astral plane, CRLF, and offsets landing mid-scalar (mid-scalar input is a contract violation; helper clamps to scalar start and flags).
 
 ### Sentences: display-only query layer (r1 finding 5/6 — resolution held in r2)
 

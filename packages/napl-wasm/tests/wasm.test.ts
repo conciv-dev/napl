@@ -31,7 +31,7 @@ beforeAll(async () => {
   await initNaplWasm()
 })
 
-describe('@napl/wasm bindings over real src fixtures', () => {
+describe('@napl-lang/wasm bindings over real src fixtures', () => {
   it('reports no frontmatter diagnostics for a valid prompt', async () => {
     const content = await readPrompt('body_lines')
     expect(parseFrontmatterDiagnostics(content)).toEqual([])
