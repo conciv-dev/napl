@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use napl_lsp::context::{
+use lsp_context::{
     fence_lang, mechanical_label, ordered_files, prompt_location_from_text, resolve_body_context,
     Mechanical,
 };
@@ -40,7 +40,7 @@ fn reverse_match(start: u32, end: u32) -> ReverseMatch {
 #[test]
 fn rel_to_strips_root_prefix() {
     assert_eq!(
-        napl_lsp::context::rel_to(Path::new("/root"), Path::new("/root/examples/greeting.napl")),
+        lsp_context::rel_to(Path::new("/root"), Path::new("/root/examples/greeting.napl")),
         "examples/greeting.napl"
     );
 }
@@ -48,7 +48,7 @@ fn rel_to_strips_root_prefix() {
 #[test]
 fn rel_to_handles_nested_path() {
     assert_eq!(
-        napl_lsp::context::rel_to(Path::new("/root"), Path::new("/root/a/b/c.ts")),
+        lsp_context::rel_to(Path::new("/root"), Path::new("/root/a/b/c.ts")),
         "a/b/c.ts"
     );
 }
@@ -56,7 +56,7 @@ fn rel_to_handles_nested_path() {
 #[test]
 fn rel_to_returns_full_path_when_not_under_root() {
     assert_eq!(
-        napl_lsp::context::rel_to(Path::new("/root"), Path::new("/other/x.ts")),
+        lsp_context::rel_to(Path::new("/root"), Path::new("/other/x.ts")),
         "/other/x.ts"
     );
 }

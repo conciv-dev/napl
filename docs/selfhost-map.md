@@ -365,10 +365,10 @@ Pure transforms (L1 targets):
 | -------------------- | --: | ----------------- | ---------------------------------- | ------------------------------------------ |
 | `convert`            |  61 | (none)            | position / URI / text conversions  | **generated** (`lsp_convert`, batch L1a)   |
 | `classify`           | 114 | (none)            | prompt status; staged prepare/finish | **generated** (`lsp_classify`, batch L1a) |
-| `ml`                 | 144 | convert           | machine-layer diagnostics + hover  | pending (batch L1b)                        |
-| `context`            | 133 | convert           | body / span / order / blame labels | pending (batch L1b)                        |
-| `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   | pending (batch L1b)                        |
-| `navigation_render`  |  77 | convert           | CodeLens + definition assembly     | pending (batch L1b)                        |
+| `ml`                 | 144 | convert           | machine-layer diagnostics + hover  | **generated** (`lsp_ml`, batch L1b)        |
+| `context`            | 133 | convert           | body / span / order / blame labels | **generated** (`lsp_context`, batch L1b)   |
+| `diagnostics_render` | 109 | convert, classify | frontmatter + status diagnostics   | **generated** (`lsp_diagnostics_render`, batch L1b) |
+| `navigation_render`  |  77 | convert           | CodeLens + definition assembly     | **generated** (`lsp_navigation_render`, batch L1b) |
 | `hover_render`       | 164 | convert, context  | reverse / module / attribution md  | pending (batch L1c)                        |
 
 Read shells (filesystem; stay hand-written into L2):

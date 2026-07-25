@@ -1,0 +1,57 @@
+module: lsp_diagnostics_render
+deps:
+  - lsp_classify
+  - lsp_convert
+  - schemas_frontmatter
+  - scanner
+types: []
+functions:
+  - name: error_diagnostic
+    signature: "error_diagnostic(line: unsigned integer, start_char: unsigned integer, end_char: unsigned integer, message: string) -> Diagnostic"
+    behavior: Returns an error-severity diagnostic whose range covers the single given line from start_char to end_char (built with the conversion sibling's range helper), whose source is exactly "napl", and whose message is the given message. All other diagnostic fields take their defaults (code, tags, related information absent).
+  - name: frontmatter_diagnostics
+    signature: "frontmatter_diagnostics(text: string) -> optional list of Diagnostic"
+    behavior: "Scans the document text. If no frontmatter region is present, returns a single diagnostic from error_diagnostic at line 0, characters 0 to 1, with message exactly \"missing YAML frontmatter: a prompt file must start with a --- delimited block\". If a frontmatter region is present but the scan gives no span, returns none. If a span is given, splits text into lines; inner start line is the span's start line and inner end line is the minimum of the span's end line and the last line index (line count minus one, saturating at zero); the lines from inner start through inner end inclusive are joined with a single newline (an out-of-range slice yields an empty block) and parsed as a single YAML value. If it parses cleanly, returns none. On a parse error, returns a single error_diagnostic where the line is inner start plus the error location's one-based line minus one (saturating) and the character is the location's one-based column minus one (saturating), or inner start and character 0 when the error carries no location; the range spans that character to that character plus one, and the message is \"YAML frontmatter error: \" followed by the error's display text. Pure: no filesystem, process, or global state access."
+  - name: status_diagnostic
+    signature: "status_diagnostic(status: PromptStatus, module: string) -> optional Diagnostic"
+    behavior: 'For a drift status carrying a target and a file, returns an error-severity diagnostic with range line 0 characters 0 to 3, source exactly "napl", and the one-line message "DRIFT: generated file {file} was edited \u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile {module} to fold the edit into your prompt (coming soon); (2) napl gen {target} --module {module} --force to discard the edit; (3) edit the prompt to describe the change, then napl gen {target}.". For a prompt-stale status carrying a detail, returns an information-severity diagnostic with the same range and source and message "prompt changed since last gen ({detail}) \u{2014} run napl gen". For a clean or unattributed status, returns none. All other diagnostic fields take their defaults.'
+  - name: module_of
+    signature: "module_of(text: string) -> string"
+    behavior: Parses the text's frontmatter and returns the prompt's module name; returns the empty string when the frontmatter is missing or invalid.
+tests:
+  - name: missing_frontmatter_reports_one_error_at_the_document_start
+    given: Text with no frontmatter, "no frontmatter here\n", passed to frontmatter_diagnostics.
+    expect: 'Exactly one diagnostic with message "missing YAML frontmatter: a prompt file must start with a --- delimited block", range line 0 characters 0 to 1, error severity, and source "napl".'
+  - name: valid_frontmatter_yields_no_diagnostics
+    given: 'A valid document "---\nmodule: greeting\ntargets: [rust]\n---\nSay hello.\n".'
+    expect: frontmatter_diagnostics returns none.
+  - name: an_empty_frontmatter_block_yields_no_diagnostics
+    given: The document "---\n---\nbody\n".
+    expect: frontmatter_diagnostics returns none.
+  - name: frontmatter_without_a_module_key_is_still_valid_yaml
+    given: 'The document "---\ndeps: []\n---\nbody\n".'
+    expect: frontmatter_diagnostics returns none.
+  - name: malformed_yaml_reports_a_line_offset_by_the_inner_start
+    given: 'The document "---\nmodule: greeting\n  bad: indent\n---\nbody\n".'
+    expect: 'Exactly one diagnostic whose message starts with "YAML frontmatter error: ", error severity, source "napl", start line at least 1, start and end line equal, and end character equal to start character plus one.'
+  - name: malformed_yaml_points_at_the_offending_document_line
+    given: 'The document "---\nmodule: greeting\ndeps: [a, b\n---\nbody\n", compared against parsing the inner block "module: greeting\ndeps: [a, b" directly.'
+    expect: The diagnostic's start line equals 1 plus the parse error location's one-based line minus one, and its start character equals the location's one-based column minus one.
+  - name: drift_status_renders_the_full_resolution_message
+    given: A drift status with target "rust" and file "src/rust/greeting/src/lib.rs", module "greeting".
+    expect: 'A diagnostic with message "DRIFT: generated file src/rust/greeting/src/lib.rs was edited \u{2014} it no longer matches the prompt. Resolve: (1) napl reconcile greeting to fold the edit into your prompt (coming soon); (2) napl gen rust --module greeting --force to discard the edit; (3) edit the prompt to describe the change, then napl gen rust.", error severity, source "napl", and range line 0 characters 0 to 3.'
+  - name: stale_status_renders_the_detail_and_the_run_hint
+    given: A prompt-stale status with detail "never generated", module "greeting".
+    expect: A diagnostic with message "prompt changed since last gen (never generated) \u{2014} run napl gen", information severity, source "napl", and range line 0 characters 0 to 3.
+  - name: clean_and_unattributed_statuses_report_nothing
+    given: A clean status and an unattributed status, module "greeting".
+    expect: status_diagnostic returns none for both.
+  - name: error_diagnostic_covers_a_single_line_span
+    given: error_diagnostic called with line 4, start_char 2, end_char 9, message "boom".
+    expect: Range covers line 4 characters 2 to 9, error severity, source "napl", message "boom", and code, tags, and related information all absent.
+  - name: module_of_reads_the_frontmatter_module
+    given: 'The valid document "---\nmodule: greeting\ntargets: [rust]\n---\nSay hello.\n".'
+    expect: module_of returns "greeting".
+  - name: module_of_is_empty_for_invalid_frontmatter
+    given: 'Documents "no frontmatter here\n", "---\nmodule: \"\"\n---\nbody\n", and "---\ndeps: []\n---\nbody\n".'
+    expect: module_of returns the empty string for each.

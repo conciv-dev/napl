@@ -1,5 +1,5 @@
-use napl_lsp::classify::PromptStatus;
-use napl_lsp::diagnostics_render::{
+use lsp_classify::PromptStatus;
+use lsp_diagnostics_render::{
     error_diagnostic, frontmatter_diagnostics, module_of, status_diagnostic,
 };
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, Range};

@@ -5,15 +5,15 @@
 
 mod backend;
 pub use lsp_classify as classify;
-pub mod context;
+pub use lsp_context as context;
 pub use lsp_convert as convert;
 mod diagnostics;
-pub mod diagnostics_render;
+pub use lsp_diagnostics_render as diagnostics_render;
 mod hover;
 pub mod hover_render;
-pub mod ml;
+pub use lsp_ml as ml;
 mod navigation;
-pub mod navigation_render;
+pub use lsp_navigation_render as navigation_render;
 mod state;
 
 #[cfg(test)]

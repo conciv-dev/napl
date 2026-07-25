@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use napl_lsp::convert::uri_for_path;
-use napl_lsp::navigation_render::{code_lenses, entry_location, LensInput};
+use lsp_convert::uri_for_path;
+use lsp_navigation_render::{code_lenses, entry_location, LensInput};
 
 use schemas_attribution::AttributionEntry;
 use schemas_line_range::LineRange;

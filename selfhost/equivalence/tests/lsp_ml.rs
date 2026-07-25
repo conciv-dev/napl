@@ -1,4 +1,4 @@
-use napl_lsp::ml::{ml_diagnostics, ml_hover_markdown, ml_severity};
+use lsp_ml::{ml_diagnostics, ml_hover_markdown, ml_severity};
 use schemas_ml::{validate_ml, MlEntry, MlKind};
 use serde_json::json;
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, Range};

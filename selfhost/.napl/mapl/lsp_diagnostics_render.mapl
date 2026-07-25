@@ -1,0 +1,63 @@
+module: lsp_diagnostics_render
+target: rust
+entries:
+  - promptLines:
+      - 30
+      - 37
+    kind: assumption
+    message: Sibling crate names/APIs were inferred from workspace source, not named in the prompt.
+    reasoning: The prompt names no sibling crates, only their roles. The agent resolved them to `lsp_convert::{range, split_lines}`, `scanner::scan`, `schemas_frontmatter::parse_frontmatter`, and `lsp_classify::PromptStatus` by reading workspace source. If any role maps to a different crate, the imports are wrong.
+    suggestion: Name each sibling crate explicitly, e.g. "conversions from `lsp_convert` (`range`, `split_lines`), scanning from `scanner::scan`, frontmatter parse from `schemas_frontmatter::parse_frontmatter`, status from `lsp_classify::PromptStatus`".
+  - promptLines:
+      - 47
+      - 52
+    kind: ambiguity
+    message: '"inner block" boundaries assume span start line already points at first inner line.'
+    reasoning: The prompt says inner start line IS the span's start line, but a frontmatter span could plausibly include the `---` delimiter lines. If the span starts at the delimiter, the parsed YAML would contain `---` and error line offsets would be off by one. The agent relied on the scanner's convention (span start already points at the first inner line) rather than the prompt.
+    suggestion: State whether the scanner's span covers the delimiters or only the inner body, and that no delimiter stripping is performed here.
+  - promptLines:
+      - 61
+      - 62
+    kind: ambiguity
+    message: Frontmatter "present but no span" returning None means unparsed frontmatter is treated as valid.
+    reasoning: Returning `None` for a present-but-spanless region tells the caller classification may proceed even though nothing was ever validated. This is a silent success path with no diagnostic; it may be intended (scanner never omits span in practice) or may mask a bug. Implemented literally via `let span = scan.frontmatter.span?;`.
+    suggestion: Clarify whether "present with no span" is unreachable, and if so state it, or specify the diagnostic to emit instead of silently returning None.
+  - promptLines:
+      - 102
+      - 102
+    kind: ambiguity
+    message: '"empty string when the frontmatter is invalid" leaves valid-but-module-less frontmatter unspecified.'
+    reasoning: "`module_of` is specified only for invalid frontmatter. Valid YAML with no `module` key is undefined by the prompt. The agent used `parse_frontmatter(text).map(|p| p.frontmatter.module).unwrap_or_default()`, so the outcome depends entirely on whether the sibling parse rejects a missing module — its test asserts `\"---\\ndeps: []\\n---\\nbody\\n\"` yields `\"\"`, but that behavior is the sibling's, not this module's contract."
+    suggestion: "Say: \"the module name from parsing `text`'s frontmatter, or the empty string when the parse fails or no module name is present\"."
+  - promptLines:
+      - 76
+      - 84
+    kind: note
+    message: Long DRIFT message specified as prose fragments; rendered as one format! string.
+    reasoning: The message is described as a concatenation of ~10 literal fragments plus interpolations, including an em-dash spelled as `\u{2014}`. Fragment-boundary whitespace (`" was edited "` then em-dash) is easy to get off by one space. The agent's test pins the full expected string, so the rendering is at least self-consistent, but the prompt is the only authority on exact spacing and there is no independent check that it matches the real CLI output.
+    suggestion: Give the message as one verbatim block with `{file}`/`{module}`/`{target}` placeholders rather than as a list of prose-joined fragments.
+  - promptLines:
+      - 85
+      - 88
+    kind: ambiguity
+    message: Stale message spells the space before the em-dash separately from the DRIFT message's style.
+    reasoning: The prompt describes the stale message as `...(detail)`, then "a space", then the em-dash, then `" run napl gen"` — a different fragmentation style than the DRIFT bullet, where spacing is baked into the fragments. Result is `"prompt changed since last gen (d) \u{2014} run napl gen"`, which is likely intended, but the mixed description style makes an off-by-one-space error easy to introduce silently.
+    suggestion: Quote both status messages verbatim in a code block with placeholders, and drop the "a space" prose.
+  - promptLines:
+      - 104
+      - 113
+    kind: note
+    message: Zero-comment rule verified by grep; only `///` doc-comments on the four public items.
+    reasoning: Agent reports grep-verified zero `//` and `/* */` occurrences, no `//!` header, and doc-comments only on the four public functions. Requirement satisfied as written.
+  - promptLines:
+      - 13
+      - 19
+    kind: note
+    message: Root workspace manifest already listed this crate as a member from a prior wave.
+    reasoning: The prompt says the root manifest is toolchain-owned and must be left alone. The agent reports the root `Cargo.toml` already contained `lsp_diagnostics_render` as a member before this task, so `cargo test` from the root works without touching it. Nothing outside `lsp_diagnostics_render/` was modified. Worth surfacing because the instruction only works given that pre-existing membership.
+  - promptLines:
+      - 5
+      - 6
+    kind: note
+    message: '"machine-layer squiggles are built elsewhere" is scoping context with no code effect.'
+    reasoning: This clause exists to bound the module, not to require anything. Recorded so a later reader does not go looking for the squiggle code in this crate.

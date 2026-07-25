@@ -1,0 +1,63 @@
+module: lsp_navigation_render
+deps:
+  - lsp_convert
+  - reverse
+  - schemas_attribution
+types:
+  - name: LensInput
+    description: 'One resolved backlink from a generated file to the prompt sentence that produced it. Public fields: "prompt_basename" (string), "code_lines_start" (unsigned integer, one-based line in the generated file where the code block starts), "note" (string), "location" (protocol Location pointing into the prompt file), and "mech_label" (optional string).'
+  - name: CodeLens
+    description: "Protocol code-lens type re-used from the language-server protocol types: carries a range, an optional command, and optional data."
+  - name: Command
+    description: "Protocol command type: a title, a command identifier string, and optional JSON arguments."
+  - name: Location
+    description: "Protocol location type: a document URI plus a range."
+  - name: AttributionEntry
+    description: Attribution entry type owned by the schema sibling; among its fields it carries a one-based line range over the generated file with a start line and an end line.
+functions:
+  - name: code_lenses
+    signature: "code_lenses(inputs: list of LensInput, drifted: boolean) -> list of CodeLens"
+    behavior: "Pure. Builds one CodeLens per input, preserving input order; an empty input list yields an empty list. For each input the semantic title is the sibling CodeLens title builder applied to the input's prompt basename, the input's location range start line as an unsigned integer plus one, and the input's note. The base title is the mechanical label, three spaces, then the semantic title when a mechanical label is present, otherwise the semantic title alone. The lens title prepends the sibling drift-lens banner constant followed by three spaces to the base title only for the first lens and only when \"drifted\" is true; all other lenses use the base title unchanged. The lens range is the anchor line \"code_lines_start\" minus one, from character zero to character zero on that same line, built via the conversion sibling's range helper. The command has the lens title, command identifier exactly \"napl.revealLocation\", and a two-element JSON argument array: the input location's URI in string form, then the input location's range serialized to JSON, falling back to JSON null on serialization failure. The CodeLens carries no data."
+  - name: entry_location
+    signature: "entry_location(abs: filesystem path, entry: AttributionEntry, code: string) -> optional Location"
+    behavior: Pure; "abs" is used only to build the URI. Splits "code" into lines using the conversion sibling's line splitter. The end index is the entry's end line as an unsigned integer, clamped to at most the number of code lines and at least one, then decremented by one. The end character is the UTF-16 length (conversion sibling's length helper) of the code line at that end index, or zero when the index is past the end. Returns a Location whose URI comes from the conversion sibling's path-to-URI helper applied to "abs", yielding none when the path cannot be encoded (for example a relative path), and whose range runs from the entry's start line as an unsigned integer minus one at character zero, to the end index at the end character.
+tests:
+  - name: code_lenses_is_empty_for_no_inputs
+    given: An empty input slice with drifted set to true.
+    expect: The resulting lens list is empty.
+  - name: lens_title_uses_the_one_based_location_line
+    given: One input whose location range starts at line 11, code_lines_start 3, no mechanical label, drifted false.
+    expect: The command title equals the sibling title builder applied to "demo.napl", line 12, and "the note".
+  - name: mechanical_label_precedes_the_semantic_title
+    given: One input with location start line 0, code_lines_start 1, mechanical label "mech", drifted false.
+    expect: The command title is "mech" followed by three spaces followed by the semantic title for line 1.
+  - name: drift_banner_prefixes_only_the_first_lens
+    given: Two inputs (location start lines 0 and 5; code starts 1 and 9), drifted true.
+    expect: The first command title is the drift banner constant, three spaces, then the semantic title for line 1; the second command title is the plain semantic title for line 6.
+  - name: drift_banner_is_absent_when_not_drifted
+    given: One input, drifted false.
+    expect: The command title does not start with the drift banner constant.
+  - name: lens_anchors_one_line_above_the_code_start
+    given: One input with code_lines_start 7, drifted false.
+    expect: The lens range spans line 6 character 0 to line 6 character 0, and the lens data is absent.
+  - name: lens_command_carries_the_uri_and_range_arguments
+    given: One input whose location is the URI for "/tmp/demo.napl" with range line 3 char 0 to line 3 char 4, drifted false.
+    expect: 'The command identifier is "napl.revealLocation"; the arguments are exactly two entries: the URI string form, then the JSON serialization of the range line 3 char 0 to line 3 char 4.'
+  - name: one_lens_is_built_per_input_in_order
+    given: Three inputs with code starts 1, 2 and 3, drifted false.
+    expect: Three lenses are produced; the second lens range anchors at line 1 and the third at line 2.
+  - name: entry_location_spans_to_the_end_of_the_last_line
+    given: Absolute path "/tmp/demo.rs", an entry with line range 2 to 3, and code "one\ntwo\nthree\n".
+    expect: A location whose URI is the URI for "/tmp/demo.rs" and whose range is line 1 char 0 to line 2 char 5.
+  - name: entry_end_line_is_clamped_to_the_code_length
+    given: An entry with line range 1 to 99 and code "one\ntwo" (two lines).
+    expect: The range is line 0 char 0 to line 1 char 3.
+  - name: entry_end_character_is_zero_for_empty_code
+    given: An entry with line range 1 to 1 and empty code.
+    expect: The range is line 0 char 0 to line 0 char 0.
+  - name: entry_end_character_counts_utf16_units
+    given: An entry with line range 1 to 1 and code consisting of the U+1D11E character followed by "ab".
+    expect: The range is line 0 char 0 to line 0 char 4, counting UTF-16 code units.
+  - name: entry_location_is_none_for_a_relative_path
+    given: A relative path "demo.rs", an entry with line range 1 to 1, and code "one".
+    expect: No location is returned.
