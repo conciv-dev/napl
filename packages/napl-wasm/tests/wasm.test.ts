@@ -65,23 +65,24 @@ describe('@napl-lang/wasm bindings over real src fixtures', () => {
       'no-op': 'warning',
       note: 'info',
     }
-    const nonEmptyModules = ['body_lines', 'schemas_journal', 'targets']
-    const modules = [...nonEmptyModules, 'reverse']
+    const modules = ['body_lines', 'schemas_journal', 'targets', 'reverse']
     const seenKinds = new Set<string>()
     for (const moduleName of modules) {
       const entries = maplParse(await read(`src/.napl/mapl/${moduleName}.mapl`))
-      if (nonEmptyModules.includes(moduleName)) {
-        expect(entries.length).toBeGreaterThan(0)
-      } else {
-        expect(entries).toEqual([])
-      }
+      expect(entries.length).toBeGreaterThan(0)
       for (const entry of entries) {
         seenKinds.add(entry.kind)
         expect(entry.severity).toBe(severityForKind[entry.kind])
         expect(entry.prompt_lines.start).toBeGreaterThanOrEqual(1)
+        expect(entry.prompt_lines.end).toBeGreaterThanOrEqual(entry.prompt_lines.start)
+        expect(typeof entry.message).toBe('string')
+        expect(entry.suggestion === null || typeof entry.suggestion === 'string').toBe(true)
       }
     }
     expect(seenKinds.size).toBeGreaterThan(1)
+
+    const documentWithNoEntries = 'module: sample\ntarget: rust\nentries: []\n'
+    expect(maplParse(documentWithNoEntries)).toEqual([])
   })
 
   it('looks up attribution in both directions', async () => {
