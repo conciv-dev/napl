@@ -154,6 +154,18 @@ The janitor (`napl store clean`, also run opportunistically): under its own lock
 
 The global gen.lock survives until the parallel-execution phase of the rewrite, where per-domain locks plus this protocol replace it.
 
+## The end goal: whole-changeset compilation (maintainer, 2026-07-25)
+
+The user-facing point of all of this: edit any number of prompts across any number of modules, then compile the whole change in one operation. No more one-module-at-a-time serial gens. `napl gen` with no arguments becomes the changeset compiler:
+
+1. **Stale-set discovery**: structural diff of the working tree's prompt blobs against HEAD module-states. O(changed), no scanning of content that did not move.
+2. **Batch planning**: a pure planner orders the stale set by the `deps:` graph (dependents after dependencies) and groups it into concurrent **waves**: modules in the same wave have disjoint conflict domains and no dependency edge between them.
+3. **Wave execution**: every module in a wave runs its gen transaction concurrently (the Phase D machinery: per-domain locks, CAS with disjoint rebase, monotonic install). Waves run in sequence; a failed module halts its dependents but not unrelated chains, and the report says exactly what ran, what passed, what halted and why.
+4. **Changeset identity**: all events of one sweep share a `batchId` (the field reword already carries becomes universal on `gen` events), so provenance, blame, and the site can render "this changeset" as one unit.
+5. **One report**: a single per-module verdict table for the whole changeset, the same shape reword's batch UX defined.
+
+This is the acceptance bar for the rewrite as a whole: the em-dash pass that took a multi-agent day of serial gens should be expressible as "edit 50 prompts, run `napl gen`, read one report".
+
 ## Reverts
 
 A revert is a new forward snapshot: the selected module's entry points to an earlier module-state, every other module keeps its HEAD state, and a `revert` event records what was reverted and why. Moving HEAD backward is not a revert and exists only as an explicit destructive `napl store reset`, if ever. This replaces surgical line removal with an honest, append-only operation.
@@ -212,7 +224,7 @@ Build order (ordering only, not staged authority):
 1. **Store core**: objects, envelope, publication protocol, HEAD with lock-based CAS, the reducer with its full query matrix, `migrate --audit` then `napl migrate`.
 2. **Transactions**: staging workspaces, attempt and commit markers, monotonic serialized install, path classification, map.json and manifest as stamped views, `interrupted` status class, journal.jsonl retired.
 3. **Block index and bundles**: two-level segmentation, occurrence alignment, `store_diff`, bundle rendering into incremental gen tasks; reword and audit build on this.
-4. **Parallel execution**: conflict domains live, per-domain locks, global gen.lock removed.
+4. **Parallel execution and the changeset compiler**: conflict domains live, per-domain locks, global gen.lock removed, and the batch planner plus wave driver land, making no-argument `napl gen` compile the whole edited changeset in one operation (see The end goal).
 
 Bootstrap invariant (self-hosting reality; the one enforced rule while everything else may break): the current shipping binary is what generates the new store modules, so the generator must have a protected path until the reseamed binary can take over. Enforcement, not declaration:
 
@@ -221,7 +233,7 @@ Bootstrap invariant (self-hosting reality; the one enforced rule while everythin
 - The authority seam swap and `napl migrate` run only after a reseamed candidate binary passes a bootstrap smoke: generating one disposable scratch module end to end.
 - If a reseam step breaks the candidate, the pinned binary remains the generator of record and the step is reverted; intermediate product behavior may stay red, the generator may not.
 
-End gates, all consolidated at the finish: full conformance corpus green from the reseamed binary (goldens sanctioned-rewritten), migration audit report sanctioned and `napl migrate` verified on the live ledger with CLI-output parity, crash-matrix scenarios, kill-at-every-window tests, bundle equivalence (expected-no-op asserted by empty bundles matches today's behavior), and a two-lane concurrent gen run. Reword implementation follows the rewrite.
+End gates, all consolidated at the finish: full conformance corpus green from the reseamed binary (goldens sanctioned-rewritten), migration audit report sanctioned and `napl migrate` verified on the live ledger with CLI-output parity, crash-matrix scenarios, kill-at-every-window tests, bundle equivalence (expected-no-op asserted by empty bundles matches today's behavior), a two-lane concurrent gen run, and the whole-changeset compile scenario (multiple edited prompts across dependency levels, one no-argument `napl gen`, one batchId, one report). Reword implementation follows the rewrite.
 
 ## Maintainer rulings (2026-07-25, closing the open questions)
 

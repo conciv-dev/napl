@@ -42,6 +42,7 @@ Tag `pre-store` immediately before this phase (rust-final pattern: single-revert
 ## Phase D: parallel execution
 
 13. Conflict domains live (planned-write-set function, revalidation), per-domain locks replace the global gen.lock, hermetic staging workspaces exercised under real concurrency.
+14. The changeset compiler (the rewrite's end goal): `gen_batch_core`, a pure planner (stale-set from structural diff, dependency ordering from `deps:`, concurrency waves by disjoint conflict domains), plus the wave driver in `cmd_gen_io`. No-argument `napl gen` compiles the whole edited changeset in one operation: parallel gens within waves, shared `batchId` on all events, halted dependents isolated from unrelated chains, one per-module verdict report.
 
 ## Phase E: migration cleanup (after the end gates pass)
 
@@ -55,6 +56,7 @@ Maintainer ruling: the migration machinery is one-shot (v0, no external users). 
 - Crash matrix: kill-at-every-window tests for the transaction protocol.
 - Bundle equivalence: expected-no-op asserted by empty bundles reproduces today's no-op verdicts across a force-regen sweep.
 - Two-lane concurrent gen conformance run (Phase D proof).
+- Whole-changeset compile scenario: multiple prompts edited across dependency levels (two modules sharing a wave, a dependent forced into a later wave), one no-argument `napl gen`, one batchId, one report, all green; plus the halted-dependent case proving unrelated chains complete. This is the acceptance bar that makes the language usable: whole-change compilation, not module-by-module gens.
 - `napl status` clean across all modules; store integrity walk (every reachable object hash-verified).
 - Measurements recorded: object counts (per gen and post-migration), commit critical-section latency against its pinned budget.
 
