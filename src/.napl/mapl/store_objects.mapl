@@ -1,0 +1,55 @@
+module: store_objects
+target: rust
+entries:
+  - promptLines:
+      - 232
+      - 236
+    kind: assumption
+    message: DerivationFields `error` defaults when absent but is always serialized, even when empty.
+    reasoning: The prompt says `error` defaults to the empty string when absent, but never says whether an empty `error` is skipped on serialization. Implemented as `#[serde(rename = "error", default)]` with no `skip_serializing_if`, so an empty `error` still appears in canonical bytes. The derivation round-trip fixture (error = empty string) therefore pins bytes containing `"error":""`.
+    suggestion: "`error: String` (`error`), defaulting to the empty string when absent and always serialized, including when empty."
+  - promptLines:
+      - 587
+      - 593
+    kind: ambiguity
+    message: Unclear whether a doc comment is required on every public field or merely permitted there.
+    reasoning: '"a `///` doc comment ... belongs only on a public item, the public types, their public fields, the public enum variants, and the public functions, where it earns its place" reads as a permission list plus an "earns its place" filter, not a mandate. Implemented as: doc comment on every public type, variant and function, and on public fields whose meaning is not obvious from the name (e.g. `GenFields::mode`, `verdict`, `batch_id`, `reason` carry none).'
+    suggestion: "State explicitly: every public type, variant, and function carries a `///` doc comment; public fields carry one only where the name alone does not convey the contract."
+  - promptLines:
+      - 302
+      - 303
+    kind: ambiguity
+    message: Parent count 1-or-2 leaves no representation for a genesis snapshot.
+    reasoning: "`parents` must have length 1 or 2, so the very first snapshot in a store has no legal encoding — it would need a zero-length parents list, which `validate_snapshot` rejects as `InvalidParentCount`. Implemented exactly as written; nothing special-cases a root commit. Worth confirming a genesis snapshot is intentionally impossible (or is written with a synthetic parent)."
+    suggestion: Say whether a genesis snapshot is expressible; if so, allow length 0 and name the variant it yields, otherwise state that the store never writes a parentless snapshot.
+  - promptLines:
+      - 286
+      - 286
+    kind: note
+    message: '`ordinal` is `u64`, so "at least 1" can only ever fail on exactly 0.'
+    reasoning: "Since `ordinal: u64` cannot be negative, the `InvalidOrdinal` check reduces to `ordinal == 0`. Implemented as `event.ordinal < 1` to mirror the prompt's wording literally; this is equivalent but reads as a redundant comparison and may draw a clippy `absurd_extreme_comparisons`-style lint in future toolchains."
+  - promptLines:
+      - 194
+      - 204
+    kind: note
+    message: Hand-written `EventPayload::Deserialize` collapses inner serde errors into `custom` strings.
+    reasoning: "The prompt requires explicit wrapper deserialization to reject a third sibling key. The implementation reads the payload into a `serde_json::Value`, then re-decodes `fields` via `serde_json::from_value` and remaps any failure through `D::Error::custom`. Consequence: the `Malformed(String)` message for an unknown field inside `fields` is the inner error's text re-wrapped, losing serde's path/line context. All prompt-pinned tests assert only the `Malformed` variant, never the message, so this is unobservable to the suite."
+  - promptLines:
+      - 405
+      - 585
+    kind: note
+    message: This compile changed tests only; `store_objects/src/lib.rs` was not modified.
+    reasoning: "The ~180 lines of test-and-code discipline dominate the prompt, and the delta in this pass fell entirely inside it: nine new dedicated tests (absent-target omission, six event round-trips, snapshot top-level extra field) and four rewrites (two-parent merge round-trip, three-parent `[H6, H7, H8]`, empty-target-key via MS_RICH rename, empty-root-key via SNAP rename). The library code already satisfied the type and validation sections unchanged. Test count went 105 → 114; `cargo test` passes workspace-wide."
+  - promptLines:
+      - 378
+      - 382
+    kind: note
+    message: Byte-pinned fixtures (envelope lengths 175 and 499, five object names) are hard-coded oracles.
+    reasoning: MS_MIN's envelope length `175`, EV_GEN's `499`, and the five pinned SHA-256 names are asserted verbatim against `store_hash` output. They hold only while `store_hash`'s canonical-JSON and envelope framing stay byte-identical; any change there (key ordering, trailing newline, envelope header spelling) breaks these tests without any change to this module. Flagging so the coupling is deliberate rather than discovered later.
+  - promptLines:
+      - 46
+      - 46
+    kind: ambiguity
+    message: '"do not depend on any hand-written crate" gives no way to tell hand-written from generated.'
+    reasoning: "The constraint is unenforceable from inside the module: nothing in a `Cargo.toml` marks a sibling crate as generated versus hand-written. Interpreted narrowly as: depend on `store_hash`, `serde`, and `serde_json` only, and on no other workspace member."
+    suggestion: Name the permitted dependencies exhaustively — `store_hash`, `serde`, `serde_json` — instead of describing the excluded set by provenance.

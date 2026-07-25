@@ -1,0 +1,390 @@
+module: store_objects
+deps:
+  - store_hash
+  - serde
+  - serde_json
+types:
+  - name: StoreObjectError
+    description: 'Validation failure enum with exactly these variants: "Malformed(String)" carrying the underlying serde deserialization message for any structural or type failure (unknown field, missing required field, unknown enum token, wrong JSON type); "EmptyModule" for an event whose module is empty; "InvalidOrdinal" for an event whose ordinal is less than 1; "MalformedHash" for a hash-typed field that is not sixty-four lowercase hex; "NonAdvancingOutcome" for a failed or interrupted step whose before and after states differ; "InvalidParentCount" for a snapshot whose parent count is not 1 or 2; "EmptyKey" for an empty key in a "targets" or "root" map. Comparable and cloneable.'
+  - name: ModuleState
+    description: "One module's authoritative state, serialized as a strict object rejecting unknown fields. Fields: \"promptBlob\" (string, the prompt blob's hash and the module's prompt identity), \"blockIndex\" (string, the block-index object's hash), \"mapl\" (optional string, the machine-layer document's hash, omitted from output when absent), \"ir\" (optional string, the contract-level IR document's hash, omitted when absent), \"targets\" (sorted map from target name to TargetArtifacts, always present, serializing as \"{}\" when empty). \"mapl\" and \"ir\" sit at the module level, not per target, because the generator keys those documents per module alone."
+  - name: TargetArtifacts
+    description: "The artifacts generated for one target, a strict object rejecting unknown fields. Fields: \"generatedTree\" (string, the generated directory tree object's hash for this target) and \"attribution\" (optional string, the attribution document's hash, omitted when absent)."
+  - name: StateRef
+    description: "A step's state reference with exactly two forms: \"State(hash)\", a concrete module-state object name, and \"Unknown\", the distinguished unknown sentinel used by migrated legacy steps. Serialized as a single JSON string, not an object: \"State(h)\" is the bare string h, \"Unknown\" is the exact literal \"unknown\". On decode the exact string \"unknown\" yields Unknown and any other string yields State carrying it verbatim; unambiguous because a well-formed object name is sixty-four lowercase hex."
+  - name: Event
+    description: "One provenance step for one module, a strict object rejecting unknown fields. Fields: \"parents\" (list of prior event hashes on this module's single linear chain, always present, \"[]\" when empty), \"module\" (string), \"target\" (optional string, omitted when absent, present only for target-scoped steps), \"ordinal\" (unsigned 64-bit integer, the global gen number allocated at commit), \"timestamp\" (string), \"engine\" (string, may be empty on a migrated legacy event), \"stateBefore\" (optional StateRef, omitted when absent), \"stateAfter\" (optional StateRef, omitted when absent), \"payload\" (EventPayload). Optional state fields keep three situations distinct: absent, unknown sentinel, and concrete."
+  - name: EventPayload
+    description: "The kind-specific event payload, serialized adjacently tagged as an object with exactly two keys: \"kind\" (the wire token) and \"fields\" (the kind's data object). Decoding is strict at the wrapper level: any third sibling key beside \"kind\" and \"fields\" is a deserialization failure, in addition to each fields object rejecting its own unknown fields. Variants and wire tokens: Gen/\"gen\", Reword/\"reword\", Reconcile/\"reconcile\", Move/\"move\", Derivation/\"derivation\", Audit/\"audit\", Revert/\"revert\", Legacy/\"legacy\"; an unrecognized token is a failure."
+  - name: GenFields
+    description: "Fields of a \"gen\" payload, strict against unknown fields: \"mode\" (GenMode), \"outcome\" (GenOutcome), \"attempts\" (unsigned 32-bit integer), \"taskBundle\" (string, the task bundle blob's hash)."
+  - name: RewordFields
+    description: "Fields of a \"reword\" payload, strict against unknown fields: \"verdict\" (string), \"batchId\" (string), \"bundle\" (string, the bundle blob's hash)."
+  - name: ReconcileFields
+    description: "Fields of a \"reconcile\" payload, strict against unknown fields: \"driftSummary\" (string), \"amendmentBundle\" (string, the amendment bundle blob's hash)."
+  - name: MoveFields
+    description: 'Fields of a "move" payload, strict against unknown fields: "context" (string, the location-heal context).'
+  - name: DerivationFields
+    description: "Fields of a \"derivation\" payload, strict against unknown fields: \"derivation\" (string, which derivation, for example \"mapl\" or \"ir\"), \"outcome\" (DerivationOutcome), \"attempts\" (unsigned 32-bit integer), \"error\" (string, defaulting to the empty string when absent), \"diagnostic\" (optional string, the diagnostic blob's hash on failure, omitted when absent)."
+  - name: AuditFields
+    description: 'Fields of an "audit" payload, strict against unknown fields: "noop" (boolean, the expected-no-op assertion result, true when the code-side bundle was empty).'
+  - name: RevertFields
+    description: "Fields of a \"revert\" payload, strict against unknown fields: \"reason\" (string, why the revert was made; the what is captured by the event's state fields)."
+  - name: LegacyFields
+    description: 'Fields of a "legacy" payload, strict against unknown fields: "originalLine" (string, the hash of the blob holding the original journal line verbatim), "classification" (LegacyClassification).'
+  - name: GenMode
+    description: 'How a generation step was requested; a copyable value serialized as a single JSON string pinned to its wire token: Full renders "full", Incremental renders "incremental", Force renders "force". Any other string is a deserialization failure.'
+  - name: GenOutcome
+    description: 'How a generation step ended; a copyable value serialized as a single JSON string: Ok renders "ok", Failed renders "failed", Interrupted renders "interrupted". Any other string is a deserialization failure.'
+  - name: DerivationOutcome
+    description: 'How a derivation step ended; a copyable value serialized as a single JSON string: Ok renders "ok", Retried renders "retried", Failed renders "failed", Interrupted renders "interrupted". Any other string is a deserialization failure.'
+  - name: LegacyClassification
+    description: 'How faithfully a migrated legacy entry could be reconstructed; a copyable value serialized as a single JSON string: Exact renders "exact", MissingPrefix renders "missing-prefix", InconsistentBefore renders "inconsistent-before", InconsistentAfter renders "inconsistent-after", Unreconstructable renders "unreconstructable". Any other string is a deserialization failure.'
+  - name: Snapshot
+    description: 'One commit, a strict object rejecting unknown fields. Fields: "parents" (list of parent hashes, one normally or two at a merge, always present), "seq" (unsigned 64-bit integer, the sequence number equal to the committed ordinal), "root" (sorted map from module name to RootEntry, serialized in sorted key order).'
+  - name: RootEntry
+    description: "One module's entry in a snapshot's root map, a strict object rejecting unknown fields. Fields: \"moduleState\" (string, the module-state object's hash) and \"eventHead\" (string, the module's event-head object hash)."
+functions:
+  - name: validate_module_state
+    signature: "(value: JsonValue) -> Result<ModuleState, StoreObjectError>"
+    behavior: 'Deserializes the JSON value into a ModuleState, returning Malformed carrying the serde message on any deserialization failure (unknown field, missing required field, wrong JSON type). Then applies semantic checks and returns the first failure: "promptBlob", "blockIndex", a present "mapl", a present "ir", and for every target record its "generatedTree" and a present "attribution" must each be a well-formed object name of sixty-four lowercase hex characters, else MalformedHash; every key of "targets" must be non-empty, else EmptyKey. On success returns the deserialized value unchanged.'
+  - name: validate_event
+    signature: "(value: JsonValue) -> Result<Event, StoreObjectError>"
+    behavior: "Deserializes the JSON value into an Event, returning Malformed on any deserialization failure (unknown top-level field, unknown field inside the payload's \"fields\", an extra sibling key beside \"kind\" and \"fields\", unknown kind token, unknown mode/outcome/classification token, wrong JSON type, an integer out of its declared width). Then applies semantic checks, returning the first failure: \"module\" must be non-empty else EmptyModule; \"ordinal\" must be at least 1 else InvalidOrdinal; every hash-typed reference must be sixty-four lowercase hex, namely each entry of \"parents\", each concrete State among stateBefore and stateAfter (the Unknown sentinel and absence are exempt), and the payload's hash fields (\"taskBundle\", \"bundle\", \"amendmentBundle\", a present \"diagnostic\", \"originalLine\"), else MalformedHash; and the non-advancing outcome rule must hold, else NonAdvancingOutcome. The non-advancing rule: for a Gen payload whose outcome is Failed or Interrupted, and for a Derivation payload whose outcome is Failed or Interrupted, stateBefore must equal stateAfter as options (both absent, or both present and equal). Gen with outcome Ok, and Derivation with outcome Ok or Retried, may advance and are unconstrained."
+  - name: validate_snapshot
+    signature: "(value: JsonValue) -> Result<Snapshot, StoreObjectError>"
+    behavior: "Deserializes the JSON value into a Snapshot, returning Malformed on any deserialization failure. Then applies semantic checks, returning the first failure: \"parents\" must have length 1 or 2, else InvalidParentCount; every parent hash and every root entry's \"moduleState\" and \"eventHead\" must be sixty-four lowercase hex, else MalformedHash; every key of \"root\" must be non-empty, else EmptyKey."
+  - name: module_state_object_name
+    signature: "(state: &ModuleState) -> String"
+    behavior: Serializes the module-state to a JSON value and returns the store_hash object name computed over the ModuleState-kind envelope framing of that value's canonical JSON bytes. Reimplements neither canonical JSON, envelope framing, nor hashing; delegates to store_hash. The resulting name matches what store_hash verification reports for the framed envelope.
+  - name: event_object_name
+    signature: "(event: &Event) -> String"
+    behavior: Serializes the event to a JSON value and returns the store_hash object name computed over the Event-kind envelope framing of that value's canonical JSON bytes, delegating all hashing and framing to store_hash.
+  - name: snapshot_object_name
+    signature: "(snapshot: &Snapshot) -> String"
+    behavior: Serializes the snapshot to a JSON value and returns the store_hash object name computed over the Snapshot-kind envelope framing of that value's canonical JSON bytes, delegating all hashing and framing to store_hash.
+tests:
+  - name: ms_min_canonical_bytes_are_pinned
+    given: "MS_MIN: a ModuleState with promptBlob A, blockIndex B, no mapl, no ir, empty targets."
+    expect: Its canonical JSON bytes equal exactly "{\"blockIndex\":\"<B>\",\"promptBlob\":\"<A>\",\"targets\":{}}" followed by one newline.
+  - name: ms_min_object_name_is_pinned
+    given: MS_MIN.
+    expect: module_state_object_name returns "ab63db013784f331f93f17786b8ea92f9a89736c44686ea112223ee03854dc94".
+  - name: ms_min_envelope_is_pinned
+    given: MS_MIN's canonical bytes framed through envelope_bytes with the module-state kind.
+    expect: The envelope begins with "napl-store module-state v1 175\n" followed by those canonical bytes.
+  - name: ms_min_omits_mapl_and_ir_keys
+    given: MS_MIN, whose mapl and ir are both absent.
+    expect: Its canonical bytes carry no "mapl" key and no "ir" key.
+  - name: ev_legacy_omits_the_absent_target_key
+    given: EV_LEGACY, whose target is absent.
+    expect: Its canonical bytes carry no "target" key.
+  - name: ms_rich_canonical_bytes_are_pinned
+    given: 'MS_RICH: promptBlob A, blockIndex B, mapl C, ir D, one target "rust" with generatedTree E and attribution F.'
+    expect: Its canonical bytes equal exactly "{\"blockIndex\":\"<B>\",\"ir\":\"<D>\",\"mapl\":\"<C>\",\"promptBlob\":\"<A>\",\"targets\":{\"rust\":{\"attribution\":\"<F>\",\"generatedTree\":\"<E>\"}}}" plus one newline.
+  - name: ms_rich_object_name_is_pinned
+    given: MS_RICH.
+    expect: module_state_object_name returns "9dca13259e9b91d24853a8b187dd9b309b2e2bd2c614c2edec089da5ad2fa9af".
+  - name: ev_gen_canonical_bytes_are_pinned
+    given: 'EV_GEN: parents [H1], module "greeting", target "rust", ordinal 5, timestamp "2026-07-25T00:00:00Z", engine "opus", stateBefore State(H2), stateAfter State(H3), gen payload with mode Full, outcome Ok, attempts 1, taskBundle H4.'
+    expect: Its canonical bytes equal the pinned sorted-key literal ending in one newline.
+  - name: ev_gen_object_name_is_pinned
+    given: EV_GEN.
+    expect: event_object_name returns "dc807c63cc0b542fde0132415814a66183931ce2b7334662dc8fb3810948ae9f".
+  - name: ev_gen_envelope_is_pinned
+    given: EV_GEN's canonical bytes framed through envelope_bytes with the event kind.
+    expect: The envelope begins with "napl-store event v1 499\n" followed by those canonical bytes.
+  - name: ev_legacy_canonical_bytes_are_pinned
+    given: 'EV_LEGACY: parents empty, module "greeting", no target, ordinal 1, timestamp "2026-07-25T00:00:00Z", engine empty, stateBefore Unknown, stateAfter Unknown, legacy payload with originalLine H5 and classification MissingPrefix.'
+    expect: Its canonical bytes equal the pinned literal, with both state fields rendered as the literal string "unknown".
+  - name: ev_legacy_object_name_is_pinned
+    given: EV_LEGACY.
+    expect: event_object_name returns "fba5e4f9532e4dd01d1f9571b46afafced354533db1730806acb703643fd05f4".
+  - name: snap_canonical_bytes_are_pinned
+    given: 'SNAP: parents [H6], seq 5, one root entry "greeting" with moduleState H7 and eventHead H8.'
+    expect: Its canonical bytes equal the pinned sorted-key literal ending in one newline.
+  - name: snap_object_name_is_pinned
+    given: SNAP.
+    expect: snapshot_object_name returns "cb82801a441f25b1a80aa310fe3d4b15c0c64cafff6b0be799c53d22649a1f64".
+  - name: module_state_round_trips_through_the_verifier
+    given: MS_MIN named through module_state_object_name and framed into its module-state envelope.
+    expect: store_hash verification succeeds and reports the module-state kind.
+  - name: event_round_trips_through_the_verifier
+    given: EV_GEN named through event_object_name and framed into its event envelope.
+    expect: store_hash verification succeeds and reports the event kind.
+  - name: snapshot_round_trips_through_the_verifier
+    given: SNAP named through snapshot_object_name and framed into its snapshot envelope.
+    expect: store_hash verification succeeds and reports the snapshot kind.
+  - name: gen_mode_full_renders_full
+    given: The GenMode value Full.
+    expect: It serializes to the JSON string "full".
+  - name: gen_mode_incremental_renders_incremental
+    given: The GenMode value Incremental.
+    expect: It serializes to the JSON string "incremental".
+  - name: gen_mode_force_renders_force
+    given: The GenMode value Force.
+    expect: It serializes to the JSON string "force".
+  - name: gen_outcome_ok_renders_ok
+    given: The GenOutcome value Ok.
+    expect: It serializes to the JSON string "ok".
+  - name: gen_outcome_failed_renders_failed
+    given: The GenOutcome value Failed.
+    expect: It serializes to the JSON string "failed".
+  - name: gen_outcome_interrupted_renders_interrupted
+    given: The GenOutcome value Interrupted.
+    expect: It serializes to the JSON string "interrupted".
+  - name: derivation_outcome_ok_renders_ok
+    given: The DerivationOutcome value Ok.
+    expect: It serializes to the JSON string "ok".
+  - name: derivation_outcome_retried_renders_retried
+    given: The DerivationOutcome value Retried.
+    expect: It serializes to the JSON string "retried".
+  - name: derivation_outcome_failed_renders_failed
+    given: The DerivationOutcome value Failed.
+    expect: It serializes to the JSON string "failed".
+  - name: derivation_outcome_interrupted_renders_interrupted
+    given: The DerivationOutcome value Interrupted.
+    expect: It serializes to the JSON string "interrupted".
+  - name: legacy_classification_exact_renders_exact
+    given: The LegacyClassification value Exact.
+    expect: It serializes to the JSON string "exact".
+  - name: legacy_classification_missing_prefix_renders_missing_prefix
+    given: The LegacyClassification value MissingPrefix.
+    expect: It serializes to the JSON string "missing-prefix".
+  - name: legacy_classification_inconsistent_before_renders_inconsistent_before
+    given: The LegacyClassification value InconsistentBefore.
+    expect: It serializes to the JSON string "inconsistent-before".
+  - name: legacy_classification_inconsistent_after_renders_inconsistent_after
+    given: The LegacyClassification value InconsistentAfter.
+    expect: It serializes to the JSON string "inconsistent-after".
+  - name: legacy_classification_unreconstructable_renders_unreconstructable
+    given: The LegacyClassification value Unreconstructable.
+    expect: It serializes to the JSON string "unreconstructable".
+  - name: payload_gen_renders_kind_gen
+    given: A Gen payload with mode Full, outcome Ok, attempts 1, taskBundle H4.
+    expect: Its serialized "kind" key is the token "gen".
+  - name: payload_reword_renders_kind_reword
+    given: A Reword payload with verdict "accepted", batchId "batch-1", bundle H4.
+    expect: Its serialized "kind" key is the token "reword".
+  - name: payload_reconcile_renders_kind_reconcile
+    given: A Reconcile payload with driftSummary "one file drifted", amendmentBundle H4.
+    expect: Its serialized "kind" key is the token "reconcile".
+  - name: payload_move_renders_kind_move
+    given: A Move payload with context "src/greeting.rs".
+    expect: Its serialized "kind" key is the token "move".
+  - name: payload_derivation_renders_kind_derivation
+    given: A Derivation payload with derivation "mapl", outcome Ok, attempts 1, empty error, no diagnostic.
+    expect: Its serialized "kind" key is the token "derivation".
+  - name: payload_audit_renders_kind_audit
+    given: An Audit payload with noop true.
+    expect: Its serialized "kind" key is the token "audit".
+  - name: payload_revert_renders_kind_revert
+    given: A Revert payload with reason "bad gen".
+    expect: Its serialized "kind" key is the token "revert".
+  - name: payload_legacy_renders_kind_legacy
+    given: A Legacy payload with originalLine H5 and classification Exact.
+    expect: Its serialized "kind" key is the token "legacy".
+  - name: state_ref_state_serializes_as_a_bare_hash_string
+    given: The state reference State(H2).
+    expect: It serializes to the bare JSON string H2, not an object.
+  - name: state_ref_unknown_serializes_as_the_literal_unknown
+    given: The state reference Unknown.
+    expect: It serializes to the exact JSON string "unknown".
+  - name: state_ref_unknown_string_deserializes_to_the_sentinel
+    given: The JSON string "unknown" decoded as a state reference.
+    expect: It yields the Unknown sentinel.
+  - name: state_ref_hash_string_deserializes_to_a_concrete_state
+    given: A hash JSON string decoded as a state reference.
+    expect: It yields State carrying that string verbatim.
+  - name: absent_versus_unknown_versus_known_states_are_distinct
+    given: "Three state situations: an absent state (none), an unknown state (the sentinel), and a known state carrying H2."
+    expect: The absent one is none, the unknown one is the sentinel, the known one carries H2, and all three are pairwise distinct.
+  - name: ms_rich_round_trips_through_validate_module_state
+    given: MS_RICH serialized and recovered through validate_module_state.
+    expect: The recovered module-state equals the original verbatim.
+  - name: ev_legacy_round_trips_preserving_both_unknown_sentinels
+    given: EV_LEGACY serialized and recovered through validate_event.
+    expect: The recovered event equals the original, both state fields still the Unknown sentinel.
+  - name: reword_event_round_trips
+    given: A reword event with verdict "approved", batchId H1, bundle H4.
+    expect: It round-trips through validate_event equal to the original.
+  - name: reconcile_event_round_trips
+    given: A reconcile event with driftSummary "one file" and amendmentBundle H4.
+    expect: It round-trips through validate_event equal to the original.
+  - name: move_event_round_trips
+    given: A move event with context "relocated greeting.rs".
+    expect: It round-trips through validate_event equal to the original.
+  - name: audit_event_round_trips
+    given: An audit event with noop true.
+    expect: It round-trips through validate_event equal to the original.
+  - name: revert_event_round_trips
+    given: A revert event with reason "superseded by newer gen".
+    expect: It round-trips through validate_event equal to the original.
+  - name: derivation_event_round_trips
+    given: A derivation event with derivation "mapl", outcome ok, attempts 1, empty error, diagnostic absent.
+    expect: It round-trips through validate_event equal to the original.
+  - name: two_parent_merge_snapshot_round_trips
+    given: A snapshot with parents [H6, H7], seq 6, and one root entry "greeting".
+    expect: It round-trips through validate_snapshot equal to the original, preserving both parents and the seq value 6.
+  - name: failed_gen_with_equal_states_is_accepted
+    given: A gen event with outcome failed whose stateBefore equals its stateAfter.
+    expect: validate_event accepts it.
+  - name: failed_gen_with_both_states_absent_is_accepted
+    given: A gen event with outcome failed whose stateBefore and stateAfter are both absent.
+    expect: validate_event accepts it.
+  - name: retried_derivation_may_advance
+    given: A derivation event with outcome retried whose stateBefore differs from its stateAfter.
+    expect: validate_event accepts it.
+  - name: ok_gen_may_advance
+    given: A gen event with outcome ok whose stateBefore differs from its stateAfter.
+    expect: validate_event accepts it.
+  - name: failed_gen_with_mismatched_states_is_rejected
+    given: A gen event with outcome failed whose stateBefore differs from its stateAfter.
+    expect: validate_event returns NonAdvancingOutcome.
+  - name: interrupted_gen_with_mismatched_states_is_rejected
+    given: A gen event with outcome interrupted whose stateBefore differs from its stateAfter.
+    expect: validate_event returns NonAdvancingOutcome.
+  - name: failed_derivation_with_mismatched_states_is_rejected
+    given: A derivation event with outcome failed whose stateBefore differs from its stateAfter.
+    expect: validate_event returns NonAdvancingOutcome.
+  - name: interrupted_derivation_with_mismatched_states_is_rejected
+    given: A derivation event with outcome interrupted whose stateBefore differs from its stateAfter.
+    expect: validate_event returns NonAdvancingOutcome.
+  - name: unknown_module_state_field_is_malformed
+    given: MS_MIN's JSON with the extra key "bogus" set to the integer 1 at the top level.
+    expect: validate_module_state returns Malformed.
+  - name: missing_prompt_blob_is_malformed
+    given: MS_MIN's JSON with "promptBlob" removed.
+    expect: validate_module_state returns Malformed.
+  - name: missing_block_index_is_malformed
+    given: MS_MIN's JSON with "blockIndex" removed.
+    expect: validate_module_state returns Malformed.
+  - name: wrong_typed_targets_is_malformed
+    given: MS_MIN's JSON with "targets" set to the empty JSON array.
+    expect: validate_module_state returns Malformed.
+  - name: unknown_target_artifacts_field_is_malformed
+    given: MS_RICH's JSON with "bogus" set to 1 inside its "rust" target record.
+    expect: validate_module_state returns Malformed.
+  - name: unknown_top_level_event_field_is_malformed
+    given: EV_GEN's JSON with "bogus" set to 1 at the top level.
+    expect: validate_event returns Malformed.
+  - name: unknown_payload_fields_field_is_malformed
+    given: EV_GEN's JSON with "bogus" set to 1 inside the payload's "fields" object.
+    expect: validate_event returns Malformed.
+  - name: unknown_payload_wrapper_sibling_key_is_malformed
+    given: EV_GEN's JSON with "bogus" set to 1 on the payload object itself, beside "kind" and "fields".
+    expect: validate_event returns Malformed, exercising the wrapper's own strictness.
+  - name: unknown_kind_token_is_malformed
+    given: EV_GEN's JSON with the payload's "kind" set to the token "frobnicate".
+    expect: validate_event returns Malformed.
+  - name: wrong_typed_ordinal_is_malformed
+    given: EV_GEN's JSON with "ordinal" set to the JSON string "5".
+    expect: validate_event returns Malformed.
+  - name: unknown_gen_mode_token_is_malformed
+    given: EV_GEN's JSON with the payload's "mode" set to the token "bogus".
+    expect: validate_event returns Malformed.
+  - name: unknown_gen_outcome_token_is_malformed
+    given: EV_GEN's JSON with the payload's "outcome" set to the token "bogus".
+    expect: validate_event returns Malformed.
+  - name: unknown_derivation_outcome_token_is_malformed
+    given: A derivation event's JSON with its "outcome" set to the token "bogus".
+    expect: validate_event returns Malformed.
+  - name: unknown_legacy_classification_token_is_malformed
+    given: EV_LEGACY's JSON with its "classification" set to the token "bogus".
+    expect: validate_event returns Malformed.
+  - name: unknown_snapshot_top_level_field_is_malformed
+    given: SNAP's JSON with "bogus" set to 1 at the top level.
+    expect: validate_snapshot returns Malformed.
+  - name: unknown_root_entry_field_is_malformed
+    given: SNAP's JSON with "bogus" set to 1 inside its one root entry.
+    expect: validate_snapshot returns Malformed.
+  - name: ordinal_at_the_largest_u64_is_accepted
+    given: EV_GEN's JSON with "ordinal" set to the literal 18446744073709551615.
+    expect: validate_event accepts it.
+  - name: ordinal_past_the_u64_range_is_malformed
+    given: EV_GEN's JSON with "ordinal" set to the literal 18446744073709551616.
+    expect: validate_event returns Malformed.
+  - name: attempts_at_the_largest_u32_is_accepted
+    given: EV_GEN's JSON with the payload's "attempts" set to the literal 4294967295.
+    expect: validate_event accepts it.
+  - name: attempts_past_the_u32_range_is_malformed
+    given: EV_GEN's JSON with the payload's "attempts" set to the literal 4294967296.
+    expect: validate_event returns Malformed.
+  - name: seq_at_the_largest_u64_is_accepted
+    given: SNAP's JSON with "seq" set to the literal 18446744073709551615.
+    expect: validate_snapshot accepts it.
+  - name: seq_past_the_u64_range_is_malformed
+    given: SNAP's JSON with "seq" set to the literal 18446744073709551616.
+    expect: validate_snapshot returns Malformed.
+  - name: empty_module_is_rejected
+    given: EV_GEN's JSON with "module" set to the empty string.
+    expect: validate_event returns EmptyModule.
+  - name: zero_ordinal_is_rejected
+    given: EV_GEN's JSON with "ordinal" set to 0.
+    expect: validate_event returns InvalidOrdinal.
+  - name: malformed_prompt_blob_hash_is_rejected
+    given: MS_MIN's JSON with "promptBlob" set to a string that is not sixty-four lowercase hex.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_block_index_hash_is_rejected
+    given: MS_MIN's JSON with "blockIndex" set to a string that is not sixty-four lowercase hex.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_mapl_hash_is_rejected
+    given: MS_RICH's JSON with "mapl" set to a malformed hash string.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_ir_hash_is_rejected
+    given: MS_RICH's JSON with "ir" set to a malformed hash string.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_generated_tree_hash_is_rejected
+    given: MS_RICH's JSON with its target's "generatedTree" set to a malformed hash string.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_attribution_hash_is_rejected
+    given: MS_RICH's JSON with its target's "attribution" set to a malformed hash string.
+    expect: validate_module_state returns MalformedHash.
+  - name: malformed_event_parent_hash_is_rejected
+    given: EV_GEN's JSON with a malformed hash in "parents".
+    expect: validate_event returns MalformedHash.
+  - name: malformed_state_before_hash_is_rejected
+    given: EV_GEN's JSON with "stateBefore" set to a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_state_after_hash_is_rejected
+    given: EV_GEN's JSON with "stateAfter" set to a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_task_bundle_hash_is_rejected
+    given: EV_GEN's JSON with the payload's "taskBundle" set to a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_reword_bundle_hash_is_rejected
+    given: A reword event whose "bundle" is a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_amendment_bundle_hash_is_rejected
+    given: A reconcile event whose "amendmentBundle" is a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_diagnostic_hash_is_rejected
+    given: A derivation event whose present "diagnostic" is a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: malformed_original_line_hash_is_rejected
+    given: EV_LEGACY's JSON with "originalLine" set to a malformed hash string.
+    expect: validate_event returns MalformedHash.
+  - name: uppercase_hash_is_rejected
+    given: A hash-typed field whose string is sixty-four uppercase hex characters.
+    expect: The validator returns MalformedHash, since only lowercase hex is well formed.
+  - name: malformed_snapshot_parent_hash_is_rejected
+    given: SNAP's JSON with a malformed hash in "parents".
+    expect: validate_snapshot returns MalformedHash.
+  - name: malformed_root_module_state_hash_is_rejected
+    given: SNAP's JSON with its root entry's "moduleState" set to a malformed hash string.
+    expect: validate_snapshot returns MalformedHash.
+  - name: malformed_root_event_head_hash_is_rejected
+    given: SNAP's JSON with its root entry's "eventHead" set to a malformed hash string.
+    expect: validate_snapshot returns MalformedHash.
+  - name: zero_parent_snapshot_is_rejected
+    given: SNAP's JSON with "parents" set to the empty list.
+    expect: validate_snapshot returns InvalidParentCount.
+  - name: three_parent_snapshot_is_rejected
+    given: SNAP's JSON with "parents" set to exactly the three distinct hashes [H6, H7, H8].
+    expect: validate_snapshot returns InvalidParentCount.
+  - name: empty_target_key_is_rejected
+    given: MS_RICH's JSON with its one target key "rust" renamed to the empty string.
+    expect: validate_module_state returns EmptyKey.
+  - name: empty_root_key_is_rejected
+    given: SNAP's JSON with its one root key "greeting" renamed to the empty string.
+    expect: validate_snapshot returns EmptyKey.
