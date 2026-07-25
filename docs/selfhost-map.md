@@ -11,6 +11,11 @@ The unit of self-hosting is a **module** (`rust/crates/napl-core/src/<m>.rs` or
 its **equivalence corpus** — the exact input→output cases the generated code must
 reproduce (behaviorally, not byte- or type-identically).
 
+After **rust-final** most of these hand-written module files no longer exist: the
+ones that only duplicated a generated crate are deleted, and each such module's
+corpus now lives in `selfhost/equivalence/`. The surviving hand-written files are
+the permanent glue inventoried in the closing section at the bottom of this file.
+
 ## The pure/IO split decides the phase order
 
 `napl-core` is **entirely pure**: no module under `napl-core/src/` touches
@@ -870,3 +875,111 @@ command crates are I/O shells with no pure equivalence surface) · `cargo test
 --workspace` **247/247** · clippy **clean** · `napl status` (selfhost) **53/53 clean** ·
 generated-tree `cargo test` all-ok (`cmd_reconcile_io` 13, `cmd_watch_io` 15) · every
 crate locked `0444`.
+
+## rust-final: the mechanical removal (closing state)
+
+This is the endgame of the shell wave. With the full fixpoint held (gens #146 to
+#207, **62/62 zero-patch no-ops**: every self-host module force-regenerated through
+the shipping binary reproduced its own source byte-for-byte), every hand-written
+`.rs` body that merely duplicated a generated crate was deleted, leaving only the
+permanent glue the generated crates require. The tag `rust-final` (at `e43500c`)
+marks the final mixed tree (generated crates shipping, residual duplicates still
+present); the removal is a single commit on top of it, and reverting that one
+commit restores the pre-deletion build.
+
+### The removal commit
+
+The mechanical removal (`6cc9849`) deletes **twenty** hand-written files that
+duplicate a generated module and applies **only** the retargeting those deletions
+force: **1,612 lines removed** against 27 lines of forced rewiring, all in one
+commit.
+
+- **napl-core re-export shims (12):** `blame`, `body_lines`, `drift`, `guard`,
+  `hash`, `incremental`, `parse_output`, `prompts`, `reverse`, `targets`,
+  `text_diff`, `yaml`. Each was a `pub use gen_X::{...}` file plus its regression
+  corpus; `lib.rs` now aliases the generated crate directly (`pub use gen_X as X`),
+  keeping `prompts` and `yaml` as selective inline lists so the exported name set
+  stays byte-identical to the tag.
+- **schemas re-export shims (3):** `journal`, `line_range`, `ordered_map` (pure
+  `pub use schemas_X::{...}`, no error bridge); `schemas/mod.rs` retargets them to
+  the generated crates.
+- **napl-cli shims and test-corpus files (5):** `fsutil`, `driftdetect`,
+  `snapshot`, `statusclass` (pure test-corpus, not on the dispatch path) and `paths`
+  (`pub use paths_core::resolve_paths`); `cmd_gen.rs`/`cmd_reconcile.rs` now
+  `use paths_core::resolve_paths` directly and `napl-cli/Cargo.toml` drops the nine
+  deps used only by the deleted files.
+
+The 116 in-file tests the deleted shims carried are not lost: they live on in the
+shared equivalence harness (`selfhost/equivalence/`), which remains the behavioral
+cross-module gate. Gate battery from the post-removal release binary: conformance
+**48/48 byte-identical** · `cargo test --workspace` **126/0** · clippy **clean** ·
+equivalence **337/0** · `napl status` (selfhost) **62 clean**, escape-hatch list
+**empty** · `napl-wasm` wasm32 build green · generated crates locked `0444`.
+
+### The permanent-glue inventory (as reality proved it)
+
+The checklist's responsibility-based inventory held, with the survey corrections a
+full-tree read surfaced. What stays hand-written, by responsibility:
+
+- **Binary entry and dispatch:** `napl-cli/src/main.rs` (clap schema, `--version`,
+  cwd resolution, dispatch) and `cmd_build.rs` (the deprecation notice).
+- **Error bridging:** `error.rs` (`CliError`/`CliResult` mapping at every
+  generated-crate seam).
+- **Clock:** `clock.rs` (`now()` wall-clock / `NAPL_FIXED_NOW` read; the corpus gap
+  documented earlier).
+- **napl-cli I/O seam shells (survey correction to the checklist's named subset):**
+  `cmd_gen.rs`, `cmd_reconcile.rs`, `cmd_watch.rs`, `process.rs`, `state.rs`. These
+  are the CLI analog of the LSP read shells: they sequence I/O, dispatch, the OS
+  watcher, and inject the seams the pure generated crates require. They are clearly
+  glue by the same sequence-and-inject responsibility, so they are kept, not
+  deleted; the checklist's named list (`main`/`cmd_build`/`error`/`clock`) was a
+  subset of the real napl-cli glue.
+- **napl-core facades and bridges:** `lib.rs` (the public module surface, retargeted
+  to `pub use gen_X as X`), `schemas/mod.rs` (the schemas facade plus `SchemaError`),
+  and `extensions.rs` (the `Vec<String>` versus `&str` type-seam bridge).
+- **schemas bridging submodules:** `frontmatter.rs`, `ir.rs`, `map.rs`, `lock.rs`,
+  `ml.rs`, `attribution.rs`, each of which maps a generated error enum onto
+  `SchemaError` and/or normalizes `LineRange`. These are permanent glue beyond the
+  singly-named `schemas/mod.rs` facade.
+- **scanner.rs, the rename bridge (reclassified, caught at first build):**
+  `pub use gen_scanner::{... scan as scan_document ...}`. The generated crate names
+  the entry `scan`; consumers (`hover`, `navigation`, wasm) expect `scan_document`.
+  A whole-crate alias cannot carry the rename, so `scanner.rs` stays as the exact
+  tagged bridge file, the same class as `extensions.rs`. It was the only rename among
+  the shims, which is why the final delete set is twenty, not twenty-one.
+- **napl-lsp glue shells (already final before rust-final):** `backend.rs`, `lib.rs`,
+  `hover.rs`, `navigation.rs`, `diagnostics.rs`. Each still sequences reads and
+  pure-render calls, so it carries real logic and stays.
+- **Test-only surfaces:** `napl-core/tests/cross_check.rs` (the TS-fixture
+  cross-check, driven through the facade), `napl-lsp/src/integration.rs`,
+  `napl-lsp/src/testkit.rs`, and `napl-lsp/tests/never_writes_state.rs`.
+- **Build wiring:** all `Cargo.toml` manifests, workspace membership, lockfiles.
+
+### Backlog surfaced (not acted on)
+
+`napl-cli/Cargo.toml` carries two path-deps unused by any `napl-cli` source file:
+`discovery_core` and `healing_io`. Both are **pre-existing at the `rust-final` tag**
+(not caused by the removal) and were left untouched under the removal's
+nothing-else-may-change rule; they are noted here as backlog.
+
+### Loop proof (gen #208)
+
+The removal is proven live, not just by rebuild. `napl gen rust --module cmd_gen_io
+--force` was run through the **post-removal** release binary (`71d6d63`). The
+dependency-rich orchestrator module ran the full agent loop (generated tests, the
+IR/attribution/ML derivations) and produced **zero source patches** with an honest
+journal/map entry (gen #208), `napl status` clean before and after. The generated
+source is a literal fixed point of the generator built from the reduced tree.
+
+### Hand-written LOC after removal
+
+The residual hand-written surface is the glue inventory above and nothing else:
+**3,933 LOC across 28 files**, split `napl-core` **1,380** (facades, the schema
+error/type bridges, `scanner`, `cross_check`), `napl-cli` **970** (entry, error,
+clock, and the five I/O seam shells, `cmd_gen.rs` now a 207-LOC shell), and
+`napl-lsp` **1,583** (the JSON-RPC server shells plus harness and corpus). Every
+other `.rs` body that once lived under `rust/crates/` is now a generated crate under
+`selfhost/.napl/src/rust/`, consumed by path. This closing state supersedes the
+earlier "thin adapter" descriptions in the Stage1 and shell-wave sections above:
+the pure re-export adapter files are gone, and `lib.rs` / `schemas/mod.rs` now alias
+the generated crates directly.

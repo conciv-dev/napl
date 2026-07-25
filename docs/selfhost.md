@@ -1545,3 +1545,26 @@ command crates are I/O shells with no pure equivalence surface) · `cargo test
 generated-tree `cargo test` all-ok (`cmd_reconcile_io` 13, `cmd_watch_io` 15) · every
 crate locked `0444`. Escape-hatch list still **empty**. What remains is batch 6: the
 `cmd_gen` skeleton plus the `main`/`error`/`clock` glue-collapse.
+
+## Closing state: fixpoint held, rust-final done
+
+The campaign is complete. The full fixpoint held (gens #146 to #207, **62/62
+zero-patch no-ops**: every self-host module force-regenerated through the shipping
+binary reproduced its own source byte-for-byte), and **rust-final** followed: every
+hand-written `.rs` body that only duplicated a generated crate was deleted in one
+single-revert-safe commit (twenty files, 1,612 lines). The `napl` toolchain now
+builds its `napl-core` and `napl-cli` logic, and the pure `napl-lsp` transforms,
+from prompts in `selfhost/`; the generated crates ship and are consumed by path.
+
+The documented remainder is permanent glue and nothing else: **3,933 LOC across 28
+files**, being the binary entry and dispatch, the `CliError` bridging and clock
+seam, the napl-cli I/O seam shells (`cmd_gen`, `cmd_reconcile`, `cmd_watch`,
+`process`, `state`), the napl-core facades and schema error/type bridges,
+`scanner`'s `scan`-to-`scan_document` rename bridge, the napl-lsp JSON-RPC server
+shells, the build manifests, and the test surfaces. The removal was proven live:
+gen #208 forced `cmd_gen_io` through the post-removal binary and the full agent loop
+returned zero source patches. Gate battery green from the reduced tree (conformance
+48/48 byte-identical, workspace 126/0, equivalence 337/0, status 62 clean,
+escape-hatch list empty). The per-file glue inventory lives in
+`docs/selfhost-map.md`; what remains beyond rust-final is the selfhost rename, then
+the AST and docs work.

@@ -376,8 +376,13 @@ paths are normalized to `{{CWD}}`.
 corepack pnpm turbo run conformance   # run the whole corpus against the current CLI
 ```
 
-This corpus is the **acceptance gate for the upcoming Rust rewrite**: the port
-must execute these same fixtures unchanged and match them byte-for-byte.
+This corpus was the **acceptance gate for the Rust rewrite**, which has since
+landed: the shipping `napl` is a native Rust binary that executes these same
+fixtures byte-for-byte, and its own `napl-core` and `napl-cli` logic is itself
+generated from `.napl` prompts. The prompts are the source, the generated crates
+ship, and what stays hand-written is a small glue inventory (binary entry, error
+and clock seams, I/O shells, facades, the JSON-RPC server). See
+[`docs/selfhost.md`](docs/selfhost.md) and [`docs/selfhost-map.md`](docs/selfhost-map.md).
 
 ## Development
 
