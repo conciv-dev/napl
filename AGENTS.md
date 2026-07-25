@@ -28,6 +28,7 @@ Operational rules for agents and contributors in this repo. The product story li
 - User-facing copy: no "tab/pane/panel", no slop, destination-named actions ("Go to src/greeting.ts:1"), real-editor language. If a label wouldn't appear in VS Code or a well-edited book, rewrite it.
 - Verification is visual: playwright e2e (aidx vitest.e2e pattern) plus screenshots at 1440×900 and 1280×720 in BOTH site themes, and you must actually look at every screenshot. curl/status-codes are banned as UI evidence. jsdom green means nothing.
 - Never touch the dev server on :4600, run your own vite on a free port.
+- New `useState`/`useEffect`/`useRef` usage requires maintainer or orchestrator approval, enforced by `napl/approved-react-hooks`; approval is recorded as an allowlist addition in `tools/oxlint`.
 
 ## Toolchain work
 
