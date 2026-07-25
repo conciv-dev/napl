@@ -371,19 +371,58 @@ Pure transforms (L1 targets):
 | `navigation_render`  |  77 | convert           | CodeLens + definition assembly     | **generated** (`lsp_navigation_render`, batch L1b) |
 | `hover_render`       | 164 | convert, context  | reverse / module / attribution md  | **generated** (`lsp_hover_render`, batch L1c) |
 
-Read shells (filesystem; stay hand-written into L2):
+Read shells (filesystem):
 
-| Module        | LOC | Internal deps                                   | Character                      |
-| ------------- | --: | ----------------------------------------------- | ------------------------------ |
-| `state`       | 210 | classify, context                               | `.napl/` load family + drift   |
-| `diagnostics` |  69 | state, context, convert, ml, diagnostics_render | diagnostics read path          |
-| `navigation`  | 216 | state, context, convert, navigation_render      | definition / references / lens |
-| `hover`       | 177 | state, context, convert, ml, hover_render       | hover read path                |
-| `backend`     | 226 | diagnostics, hover, navigation                  | `LanguageServer` impl          |
-| `lib` / `testkit` / `integration` | 262 | (entry / harness / corpus) | run(), fixtures, 12+4 tests |
+| Module        | LOC | Internal deps                                   | Character                      | Status                                          |
+| ------------- | --: | ----------------------------------------------- | ------------------------------ | ----------------------------------------------- |
+| `state`       | 210 | classify, context                               | `.napl/` load family + drift   | **generated** (`lsp_state_io`, L2p1, gen #144)  |
+| `diagnostics` |  69 | state, context, convert, ml, diagnostics_render | diagnostics read path          | hand-written shell (sequences reads + pure)     |
+| `navigation`  | 216 | state, context, convert, navigation_render      | definition / references / lens | hand-written shell (sequences reads + pure)     |
+| `hover`       | 177 | state, context, convert, ml, hover_render       | hover read path                | hand-written shell (sequences reads + pure)     |
+| `backend`     | 226 | diagnostics, hover, navigation                  | `LanguageServer` impl          | hand-written (JSON-RPC surface, recorded gap)   |
+| `lib` / `testkit` / `integration` | 262 | (entry / harness / corpus) | run(), fixtures, 12 tests | hand-written (entry / harness / corpus) |
 
 L1 batch order (pure only, leaves first): (a) `convert`, `classify`; (b) `ml`,
 `context`, `diagnostics_render`, `navigation_render`; (c) `hover_render`.
+
+### L2 phase 1 — `lsp_state_io`, the read-only state shell (DONE)
+
+`state.rs` (210 LOC) self-hosted as `lsp_state_io` (gen #144, converged on
+**attempt 1 of 3**), swapped in behind the unchanged public surface, all gates
+green. It is the first `napl-lsp` **shell** self-host: the generated crate owns its
+own `std::fs` reads (workspace-root find, map read, attribution/ml/ir load, the
+attribution-sources aggregate, mechanical/blame load, generated-context resolution,
+prompt-file location read) and the YAML-to-JSON bridge, composing on the generated
+pure lsp crates (`lsp_classify`, `lsp_context`) plus seven generated `napl-core`
+crates (`blame`, `extensions`, `hash`, `reverse`, `schemas_map`,
+`schemas_attribution`, `schemas_ir`, `schemas_ml`, `schemas_journal`). No frozen
+oracle applies (fs-coupled by design); the gates are `integration.rs` 12/12
+UNCHANGED, the full equivalence suite (337/0, all frozen oracles still green),
+conformance 48/48 byte-identical, and `lsp_state_io`'s own 34 fs round-trip tests.
+
+The load-bearing sequences are spec'd exactly as the pre-split code did them: the
+staged classification runs `prepare` first, samples drift from disk **only** when
+`Prepared::needs_drift()` and a record is present, then `finish`; `load_ml` commits
+to the first readable machine-layer extension; `detect_drift` walks per-target
+records in order, skipping unattributed targets, and reports the first missing or
+hash-mismatched file.
+
+**Swap = zero shell edits.** `lib.rs` replaced `mod state;` with
+`pub use lsp_state_io as state;` and `napl-lsp/Cargo.toml` gained the path-dep;
+`state.rs` was deleted. Because `lsp_state_io` exports state.rs's exact public
+surface and returns the same generated sibling types `napl_core`/`lsp_context`
+re-export, `hover.rs`, `navigation.rs`, `diagnostics.rs`, and `backend.rs` compiled
+**unchanged** against `crate::state::*`.
+
+**Adapter collapse — nothing trivial to delete.** `hover.rs` (177),
+`navigation.rs` (216), and `diagnostics.rs` (69) each still sequence filesystem
+reads (through `lsp_state_io`) and pure-render calls (through the generated pure
+crates), so they carry real logic and **stay** hand-written; `backend.rs` (226)
+dispatches into them and owns the JSON-RPC surface (recorded gap); `lib.rs` (45),
+`testkit.rs` (63), and `integration.rs` (154) stay as entry/harness/corpus. Final
+hand-written `napl-lsp` inventory: 950 LOC across 7 files (was 1160 across 8;
+`state.rs`'s 210 LOC became the generated crate). This is what item 2 anticipated:
+"a shell that still sequences reads + pure calls has real logic and STAYS."
 
 ## Fixpoint definition
 

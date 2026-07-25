@@ -14,7 +14,7 @@ pub use lsp_hover_render as hover_render;
 pub use lsp_ml as ml;
 mod navigation;
 pub use lsp_navigation_render as navigation_render;
-mod state;
+pub use lsp_state_io as state;
 
 #[cfg(test)]
 mod integration;
