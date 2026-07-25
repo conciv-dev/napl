@@ -43,6 +43,10 @@ Tag `pre-store` immediately before this phase (rust-final pattern: single-revert
 
 13. Conflict domains live (planned-write-set function, revalidation), per-domain locks replace the global gen.lock, hermetic staging workspaces exercised under real concurrency.
 
+## Phase E: migration cleanup (after the end gates pass)
+
+Maintainer ruling: the migration machinery is one-shot (v0, no external users). Tag `pre-migrate-removal`, then one cleanup commit: delete the `migrate_core` and `migrate_io` prompts and crates, the `migrate` command seam, their conformance scenarios (sanctioned removal), and `journal.jsonl.migrated`. Legacy-event read support in `store_objects` and `store_reduce` stays permanently, with its scenarios, because the migrated ledger carries legacy events forever. Gate: full corpus green after removal.
+
 ## End gate battery (the finish line, all from the reseamed binary)
 
 - Full conformance corpus green, byte-identical under the sanctioned goldens.
