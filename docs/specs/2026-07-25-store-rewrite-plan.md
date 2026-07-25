@@ -1,70 +1,129 @@
 # Store rewrite implementation plan
 
-Date: 2026-07-25. Status: rev 1, awaiting adversarial review. Design of record: `docs/specs/2026-07-25-journal-store-design.md` (rev 4 plus maintainer rulings: two-level block index, direct-rewrite execution model). This plan turns the design into an executable prompts-only campaign. Everything new is authored as `.napl` prompts targeting rust; hand-written change is limited to the existing glue seams. Precedence: where this plan and the design disagree, the design wins and the plan is corrected.
+Date: 2026-07-25. Status: rev 2. Rev 1 was reviewed adversarially (codex, RETHINK, 6 findings, transcript `store-plan-codex-r1.txt`); rev 2 folds all of them: the authority seam now lands atomically in one commit instead of per-consumer flips, Phase A is reordered so the reducer is generated after the diff engine against a pinned provider interface, migration gets a recovery package with a defined rollback boundary, the design's full scenario inventory is mapped into the plan with owners, the transaction protocol is decomposed into named obligations, and hand-written non-Rust work is declared honestly. Design of record: `docs/specs/2026-07-25-journal-store-design.md` (rev 5). Where this plan and the design disagree, the design wins and the plan is corrected.
+
+## The data structure being built (recap; the design is normative)
+
+The store is a **content-addressed Merkle DAG**, git's model generalized to NAPL provenance:
+
+- **Objects**, immutable files named by the SHA-256 of their typed envelope (`napl-store <kind> v<hashFormatVersion> <len>\n<payload>`): `blob` (raw bytes: prompt files, generated files, derivations, bundles, diagnostics), `block-index` (the two-level prompt segmentation: atom records `(contentHash, atomIndex)` plus sentence sub-span records `(parentAtomIndex, subIndex, contentHash)`, all with byte and line spans), `tree` (git-style Merkle directory trees over generated files), `module-state` (one module's complete state as hashes: prompt blob, block-index, mapl, per-target generated tree, attribution, ir), `event` (one provenance step: gen, reword, reconcile, move, derivation, audit, revert, legacy; parents, target, ordinal, outcome, stateBefore, stateAfter), `snapshot` (a commit: parents, seq, sorted root map module to module-state plus event-head).
+- **One mutable ref**: `HEAD`, the current snapshot hash, updated by lock-based compare-and-swap.
+- **Merkle property**: every hash covers its children's hashes, so one changed sentence changes one path of hashes to the root, and every diff walks only hash-differing paths, O(changed). Prompt bodies deliberately use the flat two-level index instead of a balanced tree (small documents; duplicate-content leaves make tree shape ambiguous); the DAG is Merkle everywhere else it pays.
+- **Views, never authority**: `map.json`, the workspace manifest, and the live tree are materialized from HEAD by a monotonic serialized installer with a durable `INSTALLED` stamp.
+- **Concurrency**: object writes are lock-free (grow-only content-addressed set); coordination lives only in the HEAD lock, per-module conflict-domain locks, and the INSTALL lock.
 
 ## Ground rules
 
-- **Execution model**: direct rewrite. Intermediate conformance red is acceptable; the finish line is the consolidated gate battery. No shadow store, no dual-write.
-- **Bootstrap invariant** (the one hard constraint, enforced per the design's Execution model): the current shipping binary generates the new modules, and the toolchain is self-hosted. Step zero of the campaign pins a copy of the shipping binary at an independent path outside the cargo workspace and verifies it runs; it is re-verified before every generation batch until handover. All new store crates are ADDITIVE until the reseam step: they join the generated workspace as new members without touching any existing seam, and the pinned binary's legacy state inputs (journal.jsonl, map.json, prompts-at-gen) are not migrated, moved, or reformatted before the handover checkpoint. Handover: the reseamed candidate must pass a bootstrap smoke (generate one disposable scratch module end to end) before the authority seam swap and `napl migrate` run. A reseam step that breaks the candidate is reverted; the pinned binary stays the generator of record.
-- **Lane discipline**: this campaign owns `src/` exclusively (prompts, generated workspace, `.napl` state) plus, at the end, the conformance corpus, the wasm bindings, and the site fixture builder. It is serial with the em-dash lane and starts only after that lane lands. Site and docs surfaces stay untouched until the fixture-builder step.
-- **Orchestration**: napl-gen opus agents, one at a time on `src/` (shared state is inherently serial), 170k/205k watchdogs, running checkpoint files, codex review before every commit, orchestrator verifies and commits with explicit paths.
-- **Gens**: foreground, timeout 600000, always from `src/`. Expected-no-op discipline everywhere it applies.
+- **Execution model**: direct rewrite. Intermediate conformance red is acceptable; the finish line is the consolidated gate battery. No shadow store, no dual-write, and, per the design's authority rule, **no interim authority states**: the seam swap is atomic (Phase C).
+- **Bootstrap invariant** (the one hard constraint, enforced per the design): step zero pins a copy of the current shipping binary at an independent path outside the cargo workspace and verifies it runs; it is re-verified before every generation batch until handover. All new store crates are ADDITIVE until the landing: new workspace members, no existing seam touched, and the pinned binary's legacy state inputs (journal.jsonl, map.json, prompts-at-gen) are not migrated, moved, or reformatted before the handover checkpoint. Handover requires the candidate binary to pass a full disposable-copy smoke (below). A landing that fails is rolled back per the recovery package; the pinned binary stays the generator of record.
+- **Prompts-only, honestly scoped**: all Rust deliverables are `.napl` prompts targeting rust, hand-written change limited to the existing glue seams (dispatch lines in main, re-export adapters). Declared hand-written non-Rust surfaces (the policy's site exemption plus conformance infrastructure, which has always been hand-written TS): the conformance harness gains crash-injection and synchronized-barrier support; the site replay fixture builder and its validator move to `eventGraph`; the wasm pkg is rebuilt (binary artifact, committed as today). These are enumerated deliverables with their own review, not incidental.
+- **Lane discipline**: this campaign owns `src/` exclusively, plus the conformance corpus, wasm bindings, and site fixture builder at their assigned steps. Serial with the em-dash lane; starts after it lands. One napl-gen opus agent at a time on `src/`, 170k/205k watchdogs, running checkpoints, codex review before every commit, orchestrator verifies and commits explicit paths.
+- **Gens**: foreground, timeout 600000, always from `src/`. Expected-no-op discipline where it applies.
 
 ## Phase A: pure store core (additive, zero risk to the binary)
 
-New generated member crates, dependency order. Each is a normal prompt-authored module: frontmatter tests, gen, equivalence-style unit corpus where the logic is intricate (segmentation, alignment, reduction).
+Dependency order, corrected per review: the reducer is generated LAST, after the diff engine, so its `bundleSince` query composes on real alignment logic instead of a forward promise.
 
-1. `store_hash`: the envelope (`napl-store <kind> v<hashFormatVersion> <len>\n<payload>`), SHA-256 naming, canonical JSON rules (sorted keys, single line, trailing LF), the read verifier (used later by both read and any future receive path). Pure.
-2. `store_objects`: serde types for every object kind (blob is bytes-only and bypasses JSON; block-index, tree, module-state, event with all kind payloads and the non-advancing rule, snapshot, the `unknown` state sentinel, legacy events). Strict parsing, deny unknown fields. Pure.
-3. `store_blocks`: the two-level segmentation. Level one: frontmatter per top-level field plus markdown block boundaries. Level two: sentence sub-spans with the pinned rule set (terminator plus whitespace plus opener; protected spans: backticked code, fenced blocks, version and path patterns, pinned abbreviation list; uncertain splits degrade to the enclosing atom). Byte and line spans against the prompt blob; exact reconstruction property tested. This module carries the largest hand-authored test corpus of the campaign (the splitter's protected-span cases).
-4. `store_tree`: git-style tree objects over generated files, build and diff. Pure.
-5. `store_reduce`: the typed query layer per the design's consumer matrix, including legacy capabilities (exact, partial, unsupported). Spine-walking only, never full-scan. Pure over an object-provider trait so unit tests feed in-memory objects.
-6. `store_diff`: occurrence alignment (LCS over content hashes, nearest-index tie-break, old and new indices reported), sub-span level with atom fallback, attribution intersection, bundle rendering. Pure.
+1. `store_hash`: envelope, SHA-256 naming, canonical JSON rules, the read verifier. Pure.
+2. `store_objects`: strict serde types for every object kind, the `unknown` state sentinel, legacy events, the non-advancing outcome rule. Pure.
+3. `store_blocks`: two-level segmentation (atoms, sentence sub-spans, protected spans, conservative degradation), exact byte reconstruction. Carries the campaign's largest hand-authored test corpus (protected-span and boundary cases).
+4. `store_tree`: Merkle directory trees, build and diff. Pure.
+5. `store_diff`: hierarchical alignment (atoms-first LCS, sub-spans within matched prose atoms, nearest-index tie-break, old and new indices at both levels), attribution intersection with deliberate same-line coarsening, bundle rendering. Pure.
+6. `store_reduce`: the typed query layer per the design's consumer matrix with legacy capabilities, spine-walking only. Generated against the **pinned provider interface** (below), composing on `store_diff` for bundle queries.
 
-Phase A gate (internal, not the end battery): all new crates green in the generated workspace, existing conformance corpus still fully green because nothing existing changed.
+**Pinned provider interface** (fixed in this plan before any Phase A prompt is authored, so no prompt invents a cross-crate contract): a synchronous read trait exposing exactly `objectBytes(hash) -> Option<bytes>` (envelope bytes, caller verifies via `store_hash`) and `headSnapshotHash() -> Option<hash>`. `store_reduce` and `store_diff` depend only on this trait; unit corpora feed in-memory providers; Phase B's `store_io` implements the same trait, with an integration test proving both providers answer identically over a fixture store.
+
+Phase A gate: all new crates green in the generated workspace; existing conformance corpus untouched and fully green.
 
 ## Phase B: store I/O and migration (additive still)
 
-7. `store_io`: object publication (no-replace link, EEXIST verify), HEAD read and lock-based CAS with the normative durability order, the three lock kinds, per-transaction commit markers, attempt markers with completed records, the monotonic stabilized installer with the INSTALLED stamp, the janitor. This is the largest I/O shell of the campaign; its pure decision logic (marker classification, recovery decisions, install-step planning) is factored into a `store_txn_core` sibling pure crate so the shell stays thin, matching the campaign's shell pattern.
-8. `migrate_core` plus `migrate_io`: the audit classifier (exact, missing-prefix, inconsistent-before, inconsistent-after, unreconstructable; both hashes verified; moves, deletions, multi-entry paths, corrupt lines) and the two commands. `napl migrate --audit` runs against the LIVE ledger as soon as this lands; its report on the real 231-entry journal (with the two known scars as pinned expected findings) is presented to the maintainer for sanctioning before the reseam phase begins. This is the plan's first hard checkpoint.
+The transaction protocol is decomposed into named obligations, each a distinct prompt section with named tests; a plausible shell that silently misses one cannot pass its corpus:
 
-Phase B gate: audit report sanctioned by the maintainer; migration of a fixture ledger round-trips; crash-window unit scenarios for the transaction core pass.
+7. `store_txn_core` (pure): marker classification and the recovery decision table (ancestor tests, pre-HEAD-window preservation, dead-owner rules, idempotent attempt-to-event conversion keyed by attempt id), install-step planning (tree diff to ordered steps, stamp-last), lock-payload validation (owner token, pid plus start-time, malformed-lock handling), the three-way path classification as a total function.
+8. `store_io` (shell over the core), obligations enumerated: object publication (single no-replace-link primitive, EEXIST verify); HEAD read and lock-based CAS with the normative fsync order; per-transaction commit markers; attempt markers with completed records; copy-based hermetic staging (transitive path-dep closure, manifest projection with workspace inheritance, unique CARGO_TARGET_DIR, seeded staging lockfile, no-hardlink enforcement with an inode-separation test); the monotonic stabilized installer (install-side fsync rules, INSTALLED stamp written last, reader behavior when INSTALLED differs from HEAD); startup recovery invoked by every command; the janitor.
+9. `migrate_core` plus `migrate_io`: the audit classifier and both commands. Migration output is staged in a sibling temporary directory and verified before any activation; activation itself happens only inside the Phase C landing.
 
-## Phase C: the reseam (the risky step, one commit chain, tagged)
+Hard checkpoint: `napl migrate --audit` runs against the LIVE ledger (with the two known scars as pinned expected findings) and its report is sanctioned by the maintainer before Phase C begins.
 
-Tag `pre-store` immediately before this phase (rust-final pattern: single-revert safety).
+Phase B gate: audit sanctioned; fixture-ledger migration round-trips in the staging directory; the transaction core's decision-table corpus passes; the provider integration test passes.
 
-9. Consumer flips, one commit each where separable, binary rebuilt and smoke-tested after every commit (`napl status` plus one expected-no-op gen on a scratch module; a broken smoke test halts the phase and reverts the commit): `cmd_gen_io` (transaction protocol replaces journal append and direct tree writes), `cmd_status_io` and `statusclass_io`, `cmd_blame_io`, `cmd_reconcile_io`, `incremental` and `gen_prompt_diff` (bundle rendering), `driftdetect_replay` and healing consumers, `lsp_state_io` (fail-soft reads through the reducer), watch path. `map.json` becomes the stamped view; the manifest writer moves into the installer; prompts-at-gen directory retired behind `promptBytesAtHead`.
-10. `napl migrate` on the live ledger (per the sanctioned audit), journal.jsonl to `journal.jsonl.migrated`.
-11. Conformance corpus rewrite: goldens sanctioned per scenario family; the new families from the design (envelope pinning, CAS conflict, marker semantics, install stabilization, stamp durability, interrupted events, hermetic staging, migration classifications, legacy capabilities, revert snapshots, segmentation stability, alignment under insertion, ordinal contention) authored as scenarios with the fake-agent harness.
-12. Downstream consumers: wasm bindings (`blameReplay`, `driftDetect`) re-pointed at reducer queries; site replay fixture builder re-pointed at `eventGraph` (legacy nodes render from payloads); fixtures regenerated; site e2e rerun.
+## Phase C: the atomic landing (one commit, one authority)
 
-## Phase D: parallel execution
+Corrected per review: consumer changes are generated and reviewed separately but land together. There is no window where the binary writes state some reader cannot read.
 
-13. Conflict domains live (planned-write-set function, revalidation), per-domain locks replace the global gen.lock, hermetic staging workspaces exercised under real concurrency.
-14. The changeset compiler (the rewrite's end goal): `gen_batch_core`, a pure planner (stale-set from structural diff, dependency ordering from `deps:`, concurrency waves by disjoint conflict domains), plus the wave driver in `cmd_gen_io`. No-argument `napl gen` compiles the whole edited changeset in one operation: parallel gens within waves, shared `batchId` on all events, halted dependents isolated from unrelated chains, one per-module verdict report.
+- **C1, additive preparation**: generate every consumer's store-backed variant behind the seam without wiring it: `cmd_gen_io` (full transaction protocol), `cmd_status_io` and `statusclass_io`, `cmd_blame_io`, `cmd_reconcile_io`, `incremental` and `gen_prompt_diff` (bundle rendering), `driftdetect_replay` and healing, `lsp_state_io`, watch. Each is a reviewed commit; none is reachable from the dispatch yet; the shipping binary is untouched.
+- **C2, recovery package**: byte-for-byte backups of every legacy authority input (journal.jsonl, map.json, prompts-at-gen, current generated tree manifest hashes) recorded with tree-cleanliness state; a written, tested restore procedure (exercised on a disposable copy); an explicit rollback boundary: before the landing commit, rollback is `git revert` plus restore-package; after the landing and migration verification, rollback means store-level revert snapshots, never resurrecting the journal.
+- **C3, disposable-copy smoke**: clone the repo to a scratch path, build the candidate binary with the complete prospective seam, run there: `napl migrate --audit` (must match the sanctioned report), `napl migrate`, `status`, `blame`, a scratch-module gen end to end, LSP startup. Only a fully green disposable run authorizes the landing.
+- **C4, the landing commit**: tag `pre-store`, then ONE commit: dispatch swap for all commands simultaneously, migration executed on the live ledger from its staged output, map.json and manifest become HEAD-stamped installed views, prompts-at-gen retired, journal.jsonl to `journal.jsonl.migrated`, help and command surfaces updated. Bootstrap smoke on the landed binary immediately after.
+- **C5, conformance golden rewrite**: sanctioned per family against the scenario inventory below, with the traceability table (see Test traceability).
+- **C6, downstream consumers**: wasm bindings re-pointed at reducer queries and pkg rebuilt; site fixture builder and validator moved to `eventGraph` (legacy nodes render from payloads); fixtures regenerated; site e2e rerun.
+
+## Phase D: parallel execution and the changeset compiler
+
+10. Conflict domains live (planned-write-set function, commit-time revalidation), per-domain locks replace the global gen.lock, hermetic staging under real concurrency.
+11. The changeset compiler (the rewrite's end goal): `gen_batch_core`, a pure planner (stale-set from structural diff, dependency ordering from `deps:`, concurrency waves by disjoint conflict domains), plus the wave driver in `cmd_gen_io`. No-argument `napl gen` compiles the whole edited changeset in one operation: parallel gens within waves, shared `batchId` on all events, halted dependents isolated from unrelated chains, one per-module verdict report.
 
 ## Phase E: migration cleanup (after the end gates pass)
 
-Maintainer ruling: the migration machinery is one-shot (v0, no external users). Tag `pre-migrate-removal`, then one cleanup commit: delete the `migrate_core` and `migrate_io` prompts and crates, the `migrate` command seam, their conformance scenarios (sanctioned removal), and `journal.jsonl.migrated`. Legacy-event read support in `store_objects` and `store_reduce` stays permanently, with its scenarios, because the migrated ledger carries legacy events forever. Gate: full corpus green after removal.
+Maintainer ruling: migration machinery is one-shot (v0, no external users). Tag `pre-migrate-removal`, then one cleanup commit: delete the `migrate_core` and `migrate_io` prompts and crates, the `migrate` dispatch, their conformance scenarios (sanctioned removal), the recovery-package backups, and `journal.jsonl.migrated` (git history is the archive). Legacy-event read support in `store_objects` and `store_reduce` stays permanently, with its scenarios. Gate: full corpus green after removal.
 
-## End gate battery (the finish line, all from the reseamed binary)
+## Scenario inventory mapping (binding; from design rev 5)
+
+Every family, its owner, and its harness needs. TS-harness column marks families needing hand-written harness support (crash injection, barriers).
+
+| Family | Owner phase / crate | Harness |
+|---|---|---|
+| Object round-trip, envelope pinning | A: store_hash, store_objects | standard |
+| Block segmentation stability, protected spans | A: store_blocks | standard |
+| segVersion rebuild | A: store_blocks | standard |
+| Occurrence alignment under insertion; hierarchical alignment after paragraph re-split | A: store_diff | standard |
+| Attribution coarsening, two sentences one line | A: store_diff | standard |
+| Legacy capability answers (exact, partial, unsupported) | A: store_reduce | standard |
+| HEAD CAS conflict, disjoint rebase | B: store_io | barriers |
+| Domain revalidation abort | B/D: store_io | standard |
+| Integrity failure on corruption (loud, no skip) | B: store_io | standard |
+| Interrupted-install roll-forward | B: store_io | crash injection |
+| Installed-stamp-written-last durability | B: store_io | crash injection |
+| Install stabilization loop, HEAD advances mid-install | B: store_io | barriers |
+| Marker-ancestor cleanup; pre-HEAD-window preservation | B: store_txn_core | crash injection |
+| Monotonic install under two committed markers | B: store_io | barriers |
+| Attempt-marker to interrupted-event recovery, duplicate prevention | B: store_txn_core | crash injection |
+| Interrupted gen and derivation outcome events | B: store_io | crash injection |
+| Staged-dependency mutation cannot reach the store | B: store_io | standard |
+| Hermetic staging: path deps, workspace inheritance, target-dir isolation | B: store_io | standard |
+| Migration audit classifications; migration abort | B: migrate_core (removed in E) | standard |
+| Revert snapshots | B: store_io | standard |
+| Ordinal allocation under contention | B: store_io | barriers |
+| Grouped-crate domain collision | D | barriers |
+| New-module (unborn crate) domain discovery | D | standard |
+| Two-lane run with forced commit/install overlap | D | barriers |
+| Whole-changeset compile (waves, batchId, halted dependents) | D: gen_batch_core | standard |
+| Kill-at-every-window crash matrix | B/C | crash injection |
+| CLI-output parity on the migrated store | C | standard |
+| Path-classification totality (every pipeline write classified) | B | standard |
+
+## End gate battery (the finish line, all from the landed binary)
 
 - Full conformance corpus green, byte-identical under the sanctioned goldens.
 - Workspace tests, generated-workspace tests, equivalence harness, clippy on toolchain crates.
-- Migration verified on the live ledger: CLI-output parity per the design's parity rule, audit report matching the sanctioned version.
-- Crash matrix: kill-at-every-window tests for the transaction protocol.
+- Migration verified on the live ledger: CLI-output parity, audit report matching the sanctioned version.
+- Crash matrix: kill-at-every-window tests green.
 - Bundle equivalence: expected-no-op asserted by empty bundles reproduces today's no-op verdicts across a force-regen sweep.
-- Two-lane concurrent gen conformance run (Phase D proof).
-- Whole-changeset compile scenario: multiple prompts edited across dependency levels (two modules sharing a wave, a dependent forced into a later wave), one no-argument `napl gen`, one batchId, one report, all green; plus the halted-dependent case proving unrelated chains complete. This is the acceptance bar that makes the language usable: whole-change compilation, not module-by-module gens.
+- Two-lane concurrent gen run with forced overlap.
+- Whole-changeset compile scenario green: multiple prompts edited across dependency levels, one no-argument `napl gen`, one batchId, one report; halted-dependent case proves unrelated chains complete. This is the acceptance bar that makes the language usable.
 - `napl status` clean across all modules; store integrity walk (every reachable object hash-verified).
 - Measurements recorded: object counts (per gen and post-migration), commit critical-section latency against its pinned budget.
+
+## Test traceability (binding)
+
+This is a complex data type; coverage is enforced, not aspirational. The scenario inventory above is the checklist: at C5 a traceability table maps every family to its concrete scenario files, one to many, no family uncovered; the adversarial reviewer verifies the table before the checkpoint is sanctioned. Layered under it: every pure crate ships its frontmatter given/expect suite; the intricate cores (`store_blocks`, `store_diff`, `store_reduce`, `store_txn_core`, `gen_batch_core`) each get a dedicated hand-authored unit corpus in the equivalence-harness style; every object kind has round-trip plus envelope pinning. A family with no failing-case test (not just happy path) does not count as covered.
 
 ## Checkpoints requiring the maintainer
 
 1. Sanction the live-ledger audit report (end of Phase B).
-2. Sanction the conformance golden rewrite (Phase C step 11).
-3. Final review of the gate battery results before the campaign's closing commit.
+2. Authorize the landing after the disposable-copy smoke (C3 to C4).
+3. Sanction the conformance golden rewrite (C5).
+4. Final review of the gate battery before the closing commit; then authorize Phase E cleanup.
 
 ## Explicitly deferred (recorded, not in this campaign)
 
@@ -72,6 +131,6 @@ Reword implementation (builds on the bundle engine, next campaign), `formatter:`
 
 ## Open verification tasks folded into Phase A prompts
 
-- Grep-verify the 16-consumer list against every prompt touching journal, map, or prompts-at-gen state before writing `store_reduce`'s prompt, so the query matrix is complete at authoring time.
-- Inspect the derivation writers to fix whether mapl and IR sit per module or per target in `module-state` (design left the slot mobile).
+- Grep-verify the 16-consumer list against every prompt touching journal, map, or prompts-at-gen state before writing `store_reduce`'s prompt.
+- Inspect the derivation writers to fix whether mapl and IR sit per module or per target in `module-state`.
 - Measure the live ledger (object-count estimate) before authoring conformance goldens.
