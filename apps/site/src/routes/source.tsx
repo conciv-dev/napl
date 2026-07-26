@@ -1,13 +1,41 @@
-import {createFileRoute, Link} from '@tanstack/react-router'
+import {createFileRoute, Link, useRouter} from '@tanstack/react-router'
+import {useCallback} from 'react'
 import {HomeLayout} from 'fumadocs-ui/layouts/home'
 import {baseOptions} from '@/lib/layout.shared'
+import {showcaseIndex} from '@/lib/fixtures'
+import {getPrefs, updatePrefs} from '@/server/session'
+import {resolveShowcaseModule, showcaseSearchFor, validateShowcaseSearch} from '@/lib/showcase-search'
 import {ShowcaseBrowser} from '@/components/showcase/showcase-browser'
 
+const moduleIds = showcaseIndex.map((entry) => entry.module)
+
 export const Route = createFileRoute('/source')({
+  validateSearch: validateShowcaseSearch,
+  loader: async () => {
+    const prefs = await getPrefs()
+    return {hintDismissed: prefs.hintDismissed}
+  },
   component: Source,
 })
 
 function Source() {
+  const {hintDismissed} = Route.useLoaderData()
+  const {module} = Route.useSearch()
+  const navigate = Route.useNavigate()
+  const router = useRouter()
+  const selected = resolveShowcaseModule(module, moduleIds)
+
+  const onSelect = useCallback(
+    (next: string) => {
+      void navigate({search: showcaseSearchFor(next, moduleIds), replace: true, resetScroll: false})
+    },
+    [navigate],
+  )
+
+  const onDismissHint = useCallback(() => {
+    void updatePrefs({data: {hintDismissed: true}}).then(() => router.invalidate())
+  }, [router])
+
   return (
     <HomeLayout {...baseOptions()}>
       <main className="flex w-full flex-col gap-3 px-4 py-4 lg:px-6">
@@ -25,7 +53,12 @@ function Source() {
             How the toolchain builds →
           </Link>
         </header>
-        <ShowcaseBrowser />
+        <ShowcaseBrowser
+          selected={selected}
+          onSelect={onSelect}
+          hintDismissed={hintDismissed}
+          onDismissHint={onDismissHint}
+        />
       </main>
     </HomeLayout>
   )

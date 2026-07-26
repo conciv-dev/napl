@@ -1,4 +1,5 @@
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser} from 'playwright'
 
 const E2E_ORIGIN = inject('e2eOrigin')

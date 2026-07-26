@@ -1,4 +1,5 @@
-import {describe, expect, inject, it} from 'vitest'
+import {describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 
 const E2E_ORIGIN = inject('e2eOrigin')
 

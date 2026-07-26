@@ -1,4 +1,5 @@
-import {useEffect, useState, type ReactElement} from 'react'
+import {useMemo, type ReactElement} from 'react'
+import {useQuery} from '@tanstack/react-query'
 import {loadShowcaseModule} from '@/lib/fixtures'
 import type {ShowcaseModule} from '@/lib/fixtures'
 import {NaplPlaygroundClient} from '@/components/playground/napl-playground-impl'
@@ -53,28 +54,25 @@ export function NaplExampleClient({
   readOnly = false,
   showGen = false,
 }: NaplExampleImplProps): ReactElement {
-  const [data, setData] = useState<ShowcaseModule | null>(files ? synthModule(files) : null)
+  const inline = useMemo(() => (files ? synthModule(files) : null), [files])
+  const query = useQuery({
+    queryKey: ['showcase-module', moduleName],
+    queryFn: () => {
+      if (!moduleName) throw new Error('missing module')
+      return loadShowcaseModule(moduleName)
+    },
+    enabled: Boolean(moduleName) && !inline && typeof window !== 'undefined',
+    staleTime: Number.POSITIVE_INFINITY,
+  })
 
-  useEffect(() => {
-    if (!moduleName) return undefined
-    let active = true
-    loadShowcaseModule(moduleName)
-      .then((loaded) => {
-        if (active) setData(loaded)
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [moduleName])
-
+  const data = inline ?? query.data ?? null
   if (!data) {
     return <div className="napl-example__placeholder">Loading example…</div>
   }
 
   return (
     <div className="napl-example [&_.napl-playground_.cm-editor]:max-h-[440px]!" data-testid="napl-example">
-      <NaplPlaygroundClient module={data} compact={compact} readOnly={readOnly} showGen={showGen} />
+      <NaplPlaygroundClient key={data.module} module={data} compact={compact} readOnly={readOnly} showGen={showGen} />
     </div>
   )
 }

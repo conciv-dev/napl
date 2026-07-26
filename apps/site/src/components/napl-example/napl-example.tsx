@@ -1,6 +1,11 @@
-import {Suspense, lazy, useEffect, useRef, useState, type ComponentType, type ReactElement, type ReactNode} from 'react'
+import {Suspense, lazy, type ReactElement, type ReactNode} from 'react'
 import {ClientOnly} from '@tanstack/react-router'
-import type {InlineFile, NaplExampleImplProps} from './napl-example-impl'
+import {LazyMount} from '@/lib/lazy-mount'
+import type {InlineFile} from './napl-example-impl'
+
+const NaplExampleClient = lazy(() =>
+  import('./napl-example-impl').then((module) => ({default: module.NaplExampleClient})),
+)
 
 const NaplExampleFallback = lazy(() =>
   import('./napl-example-fallback').then((module) => ({default: module.NaplExampleFallback})),
@@ -16,8 +21,6 @@ export interface NaplExampleProps {
   readOnly?: boolean
   showGen?: boolean
 }
-
-type Impl = ComponentType<NaplExampleImplProps>
 
 const toText = (value: string): string => value.replace(/\n$/, '')
 
@@ -39,52 +42,34 @@ function ExamplePlaceholder(): ReactElement {
 export function NaplExample(props: NaplExampleProps): ReactElement {
   const {module, filename} = props
   const inlineFiles = resolveFiles(props)
-  const mountRef = useRef<HTMLDivElement | null>(null)
-  const [Client, setClient] = useState<Impl | null>(null)
-
-  useEffect(() => {
-    const element = mountRef.current
-    if (!element) return undefined
-    const load = () => import('./napl-example-impl').then((m) => setClient(() => m.NaplExampleClient))
-    if (typeof IntersectionObserver === 'undefined') {
-      load()
-      return undefined
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          observer.disconnect()
-          load()
-        }
-      },
-      {rootMargin: '240px'},
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
   const fallbackSource = inlineFiles?.[0]?.content ?? ''
   const fallbackName = filename ?? inlineFiles?.[0]?.name ?? 'example.napl'
 
+  const staticFallback = fallbackSource ? (
+    <ClientOnly fallback={<ExamplePlaceholder />}>
+      <Suspense fallback={<ExamplePlaceholder />}>
+        <NaplExampleFallback code={fallbackSource} name={fallbackName} title={filename ?? inlineFiles?.[0]?.name} />
+      </Suspense>
+    </ClientOnly>
+  ) : (
+    <ExamplePlaceholder />
+  )
+
   return (
-    <div ref={mountRef} className="napl-example-mount" data-napl-example={module ?? filename ?? 'snippet'}>
-      {Client ? (
-        <Client
+    <LazyMount
+      className="napl-example-mount"
+      dataAttributes={{'data-napl-example': module ?? filename ?? 'snippet'}}
+      fallback={staticFallback}
+    >
+      <Suspense fallback={staticFallback}>
+        <NaplExampleClient
           module={module}
           files={inlineFiles}
           compact={props.compact ?? true}
           readOnly={props.readOnly ?? false}
           showGen={props.showGen ?? false}
         />
-      ) : fallbackSource ? (
-        <ClientOnly fallback={<ExamplePlaceholder />}>
-          <Suspense fallback={<ExamplePlaceholder />}>
-            <NaplExampleFallback code={fallbackSource} name={fallbackName} title={filename ?? inlineFiles?.[0]?.name} />
-          </Suspense>
-        </ClientOnly>
-      ) : (
-        <ExamplePlaceholder />
-      )}
-    </div>
+      </Suspense>
+    </LazyMount>
   )
 }

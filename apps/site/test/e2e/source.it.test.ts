@@ -1,4 +1,5 @@
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser, type Locator, type Page} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
@@ -36,8 +37,8 @@ const coloredTokenCount = (region: Locator): Promise<number> =>
 
 const openSource = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/source`, {waitUntil: 'domcontentloaded', timeout: 60_000})
-  await replayButton(page).waitFor({state: 'visible', timeout: 30_000})
-  await promptEditor(page).waitFor({state: 'visible', timeout: 30_000})
+  await expect(replayButton(page)).toBeVisible({timeout: 30_000})
+  await expect(promptEditor(page)).toBeVisible({timeout: 30_000})
 }
 
 describe('/source workbench interactions', () => {
@@ -45,12 +46,12 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     const file = treeFile(page, 'scanner.napl')
-    await expect.poll(() => file.isVisible(), {timeout: 15_000}).toBe(true)
+    await expect(file).toBeVisible({timeout: 15_000})
     const folder = page.getByRole('button', {name: /core\//})
     await folder.click()
-    await expect.poll(() => file.isVisible()).toBe(false)
+    await expect(file).toBeHidden()
     await folder.click()
-    await expect.poll(() => file.isVisible()).toBe(true)
+    await expect(file).toBeVisible()
     await page.close()
   })
 
@@ -58,8 +59,8 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
-    await moduleHeading(page, 'gen_prompt_diff').waitFor({state: 'visible', timeout: 15_000})
-    await expect.poll(() => promptEditor(page).textContent(), {timeout: 15_000}).toContain('gen_prompt_diff')
+    await expect(moduleHeading(page, 'gen_prompt_diff')).toBeVisible({timeout: 15_000})
+    await expect(promptEditor(page)).toContainText('gen_prompt_diff', {timeout: 15_000})
     await page.close()
   })
 
@@ -85,11 +86,11 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
-    await moduleHeading(page, 'gen_prompt_diff').waitFor({state: 'visible', timeout: 15_000})
+    await expect(moduleHeading(page, 'gen_prompt_diff')).toBeVisible({timeout: 15_000})
     const replay = replayButton(page)
-    await expect.poll(() => replay.isEnabled(), {timeout: 15_000}).toBe(true)
+    await expect(replay).toBeEnabled({timeout: 15_000})
     await replay.click()
-    await expect.poll(() => generatedEditor(page).textContent(), {timeout: 20_000}).toContain('compute_prompt_diff')
+    await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 20_000})
     await page.close()
   })
 
@@ -97,14 +98,14 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
-    await expect.poll(() => generatedEditor(page).textContent(), {timeout: 15_000}).toContain('compute_prompt_diff')
+    await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 15_000})
     await generatedEditor(page)
       .getByText(/compute_prompt_diff/)
       .first()
       .hover()
-    await attributionCard(page).waitFor({state: 'visible', timeout: 10_000})
+    await expect(attributionCard(page)).toBeVisible({timeout: 10_000})
     const jump = page.getByRole('button', {name: /Go to/})
-    await jump.first().waitFor({state: 'visible', timeout: 10_000})
+    await expect(jump.first()).toBeVisible({timeout: 10_000})
     await jump.first().click()
     await page.close()
   })
@@ -126,13 +127,12 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'body_lines.napl').click()
-    await moduleHeading(page, 'body_lines').waitFor({state: 'visible', timeout: 15_000})
+    await expect(moduleHeading(page, 'body_lines')).toBeVisible({timeout: 15_000})
     const maplTab = page.getByRole('button', {name: /\.mapl$/}).first()
-    await maplTab.waitFor({state: 'visible', timeout: 15_000})
+    await expect(maplTab).toBeVisible({timeout: 15_000})
     await maplTab.click()
-    await expect.poll(() => generatedEditor(page).textContent(), {timeout: 15_000}).toContain('kind')
-    const content = await generatedEditor(page).textContent()
-    expect(content).toContain('entries')
+    await expect(generatedEditor(page)).toContainText('kind', {timeout: 15_000})
+    await expect(generatedEditor(page)).toContainText('entries')
     await page.close()
   })
 
@@ -140,18 +140,16 @@ describe('/source workbench interactions', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
-    await expect.poll(() => generatedEditor(page).textContent(), {timeout: 15_000}).toContain('compute_prompt_diff')
+    await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 15_000})
     await generatedEditor(page)
       .getByText(/compute_prompt_diff/)
       .first()
       .hover()
     const card = attributionCard(page)
-    await card.waitFor({state: 'visible', timeout: 10_000})
-    const box = await card.boundingBox()
-    expect(box).not.toBeNull()
-    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2, {steps: 8})
+    await expect(card).toBeVisible({timeout: 10_000})
+    await card.hover()
     const jump = page.getByRole('button', {name: /Go to/})
-    await jump.first().waitFor({state: 'visible', timeout: 5_000})
+    await expect(jump.first()).toBeVisible({timeout: 5_000})
     await jump.first().click()
     await page.close()
   })
@@ -161,13 +159,13 @@ describe('/source workbench interactions', () => {
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
     const editor = generatedEditor(page)
-    await expect.poll(() => editor.textContent(), {timeout: 15_000}).toContain('compute_prompt_diff')
+    await expect(editor).toContainText('compute_prompt_diff', {timeout: 15_000})
     await editor
       .getByText(/compute_prompt_diff/)
       .first()
       .hover()
     const card = attributionCard(page)
-    await card.waitFor({state: 'visible', timeout: 10_000})
+    await expect(card).toBeVisible({timeout: 10_000})
     const cardBox = await card.boundingBox()
     const editorBox = await editor.boundingBox()
     expect(cardBox).not.toBeNull()
@@ -192,10 +190,7 @@ describe('/source workbench interactions', () => {
       ['dark', true],
       ['light', false],
     ] as const) {
-      const page = await browser.newPage({viewport: {width: 1440, height: 900}})
-      await page.addInitScript((value) => {
-        window.localStorage.setItem('theme', value)
-      }, theme)
+      const page = await browser.newPage({viewport: {width: 1440, height: 900}, colorScheme: theme})
       await openSource(page)
       const isDark = await page.evaluate(() => document.documentElement.classList.contains('dark'))
       expect(isDark).toBe(expectDark)

@@ -2,12 +2,13 @@ export const TOOLBAR =
   'flex items-center gap-2.5 px-3.5 py-[9px] bg-[var(--napl-chrome)] border-b border-[var(--napl-border)] flex-wrap'
 
 export const GEN_BUTTON =
-  'inline-flex items-center gap-1.5 px-[15px] py-1.5 border border-transparent rounded-lg bg-[var(--napl-accent)] text-[var(--fd-primary-foreground,#ffffff)] text-[12.5px] font-medium cursor-pointer transition-[transform,filter,opacity] duration-[160ms] ease-[var(--napl-ease)] hover:brightness-[1.06] active:scale-[0.97] disabled:opacity-50 disabled:cursor-default disabled:transform-none motion-reduce:transition-none'
+  'inline-flex items-center gap-1.5 h-auto px-[15px] py-1.5 border border-transparent rounded-lg bg-[var(--napl-accent)] text-[var(--fd-primary-foreground,#ffffff)] text-[12.5px] font-medium cursor-pointer transition-[transform,filter,opacity] duration-[160ms] ease-[var(--napl-ease)] hover:bg-[var(--napl-accent)] hover:brightness-[1.06] active:scale-[0.97] disabled:opacity-50 disabled:cursor-default disabled:transform-none motion-reduce:transition-none'
 
 export const GHOST_BUTTON =
-  'inline-flex items-center gap-[5px] px-3 py-1.5 border border-[var(--napl-border)] rounded-lg bg-[var(--napl-bg)] text-[var(--napl-text)] text-[12.5px] cursor-pointer transition-[transform,border-color] duration-[160ms] ease-[var(--napl-ease)] hover:border-[color-mix(in_srgb,var(--napl-accent)_50%,var(--napl-border))] active:scale-[0.97] motion-reduce:transition-none'
+  'inline-flex items-center gap-[5px] h-auto px-3 py-1.5 border border-[var(--napl-border)] rounded-lg bg-[var(--napl-bg)] text-[var(--napl-text)] text-[12.5px] font-normal cursor-pointer transition-[transform,border-color] duration-[160ms] ease-[var(--napl-ease)] hover:bg-[var(--napl-bg)] hover:border-[color-mix(in_srgb,var(--napl-accent)_50%,var(--napl-border))] active:scale-[0.97] motion-reduce:transition-none'
 
-export const SCRUB = 'flex-1 min-w-[120px] h-1 [accent-color:var(--napl-accent)] cursor-pointer'
+export const SCRUB =
+  'flex-1 min-w-[120px] cursor-pointer [&_[data-slot=slider-track]]:bg-[var(--napl-border)] [&_[data-slot=slider-range]]:bg-[var(--napl-accent)] [&_[data-slot=slider-thumb]]:size-3.5 [&_[data-slot=slider-thumb]]:border-[var(--napl-accent)] [&_[data-slot=slider-thumb]]:bg-[var(--napl-accent)]'
 
 export const STATUS = 'text-[11px] text-[var(--napl-muted)] [font-variant-numeric:tabular-nums]'
 

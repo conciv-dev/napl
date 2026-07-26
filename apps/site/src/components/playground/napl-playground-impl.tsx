@@ -1,5 +1,4 @@
 import {
-  createReplayEngine,
   languageForFilename,
   NaplEditor,
   type EditorDiagnostic,
@@ -8,29 +7,23 @@ import {
   type HoverCard,
   type HoverContext,
   type PlaygroundFile,
-  type ReplayEngine,
-  type ReplaySnapshot,
 } from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactElement,
-  type ReactNode,
-} from 'react'
-import {ensureNaplWasm, parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
+import {useCallback, useId, useMemo, useSyncExternalStore, type ReactElement, type ReactNode} from 'react'
+import {parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
 import {excerptFromContent, promptHighlightsFor, resolveGeneratedHover, resolvePromptHover} from '@/lib/attribution'
 import type {ShowcaseModule} from '@/lib/fixtures'
+import {useContainerOrientation} from '@/lib/container-orientation-store'
+import {useNaplWasmReady} from '@/lib/use-napl-wasm'
+import {useStable} from '@/lib/use-stable'
 import {Group, Panel} from 'react-resizable-panels'
 import {ReplayMargin} from './replay-margin'
 import {NaplMotionProvider} from './napl-motion-provider'
 import {NaplResizeHandle} from './napl-resize-handle'
 import {NaplFileTabs, type NaplTab} from './napl-file-tabs'
+import {createPlaygroundStore} from './playground-store'
+import {Button} from '@/components/ui/button'
+import {Slider} from '@/components/ui/slider'
 import {
   GEN_BUTTON,
   GHOST_BUTTON,
@@ -52,22 +45,8 @@ const editorLanguageForFile = (file: PlaygroundFile): EditorLanguage => {
   return languageForFilename(file.name)
 }
 
-const PANES_BREAKPOINT = 720
-
 function PlaygroundPanes({langPane, genPane}: {langPane: ReactNode; genPane: ReactNode | null}): ReactElement {
-  const hostRef = useRef<HTMLDivElement | null>(null)
-  const [wide, setWide] = useState(true)
-
-  useLayoutEffect(() => {
-    const host = hostRef.current
-    if (!host) return undefined
-    const measure = () => setWide(host.getBoundingClientRect().width >= PANES_BREAKPOINT)
-    measure()
-    if (typeof ResizeObserver === 'undefined') return undefined
-    const observer = new ResizeObserver(measure)
-    observer.observe(host)
-    return () => observer.disconnect()
-  }, [])
+  const {attach, horizontal} = useContainerOrientation()
 
   let content: ReactNode
   if (!genPane) {
@@ -76,7 +55,7 @@ function PlaygroundPanes({langPane, genPane}: {langPane: ReactNode; genPane: Rea
         {langPane}
       </div>
     )
-  } else if (!wide) {
+  } else if (!horizontal) {
     content = (
       <div className={PANES}>
         <div className={PANE} data-pane="language">
@@ -106,7 +85,7 @@ function PlaygroundPanes({langPane, genPane}: {langPane: ReactNode; genPane: Rea
   }
 
   return (
-    <div className={PANES_HOST} ref={hostRef}>
+    <div className={PANES_HOST} ref={attach}>
       {content}
     </div>
   )
@@ -118,7 +97,6 @@ export interface NaplPlaygroundClientProps {
   speed?: number
   showGen?: boolean
   readOnly?: boolean
-  onReady?: () => void
 }
 
 export function NaplPlaygroundClient({
@@ -127,50 +105,30 @@ export function NaplPlaygroundClient({
   speed = 1,
   showGen = true,
   readOnly = false,
-  onReady,
 }: NaplPlaygroundClientProps): ReactElement {
   const langEditorId = useId()
   const genEditorId = useId()
-  const [wasmReady, setWasmReady] = useState(false)
-  const [prompt, setPrompt] = useState(module.prompt.content)
-  const [snapshot, setSnapshot] = useState<ReplaySnapshot | null>(null)
-  const [activeLangFile, setActiveLangFile] = useState(module.prompt.file)
-  const [activeGenFile, setActiveGenFile] = useState(module.files[0]?.path ?? '')
-  const [promptHighlight, setPromptHighlight] = useState<HighlightRange[]>([])
-  const [genHighlight, setGenHighlight] = useState<Record<string, HighlightRange[]>>({})
-  const activeGenFileRef = useRef(activeGenFile)
-  activeGenFileRef.current = activeGenFile
-  const promptRef = useRef(prompt)
-  promptRef.current = prompt
+  const wasm = useNaplWasmReady()
+  const wasmReady = wasm.ready
 
-  const engineRef = useRef<ReplayEngine | null>(null)
-  if (!engineRef.current) {
-    engineRef.current = createReplayEngine(module.session, {speed})
-  }
-  const engine = engineRef.current
+  const store = useStable(() =>
+    createPlaygroundStore(module.session, {
+      prompt: module.prompt.content,
+      activeLangFile: module.prompt.file,
+      defaultLangFile: module.prompt.file,
+      defaultGenFile: module.files[0]?.path ?? '',
+      speed,
+    }),
+  )
 
-  useEffect(() => {
-    let active = true
-    ensureNaplWasm().then(() => {
-      if (active) setWasmReady(true)
-    })
-    return () => {
-      active = false
-    }
-  }, [])
+  const subscribe = useCallback((onChange: () => void) => store.subscribe(onChange), [store])
+  const snap = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot)
+  const {prompt, activeLangFile, activeGenFile, promptHighlight, genHighlight} = snap
+  const snapshot = snap.replay
 
-  useEffect(() => engine.subscribe(setSnapshot), [engine])
-
-  const onReadyRef = useRef(onReady)
-  onReadyRef.current = onReady
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => onReadyRef.current?.())
-    return () => cancelAnimationFrame(raf)
-  }, [])
-
-  const state = snapshot?.state ?? null
-  const running = snapshot?.playing ?? false
-  const started = (snapshot?.position ?? 0) > 0
+  const state = snapshot.state
+  const running = snapshot.playing
+  const started = snapshot.position > 0
 
   const diagnostics = useCallback(
     (content: string): EditorDiagnostic[] => {
@@ -192,12 +150,11 @@ export function NaplPlaygroundClient({
       const spans = resolvePromptHover(context.content, module.attributionYaml, module.promptAtGen, context.line)
       const chosen = spans[0]
       if (!chosen) return null
-      setPromptHighlight(promptHighlightsFor(spans))
       const grouped: Record<string, HighlightRange[]> = {}
       for (const span of spans) {
         ;(grouped[span.file] ??= []).push(span.lines)
       }
-      setGenHighlight(grouped)
+      store.setHighlights(promptHighlightsFor(spans), grouped)
       const excerptFile = module.files.find((file) => file.path === chosen.file)
       return {
         kind: 'card',
@@ -209,27 +166,26 @@ export function NaplPlaygroundClient({
             }
           : undefined,
         meta: `${chosen.file} · lines ${chosen.lines[0]}–${chosen.lines[1]}`,
-        jump: {label: `Go to ${chosen.file}:${chosen.lines[0]} ↵`, onJump: () => setActiveGenFile(chosen.file)},
+        jump: {label: `Go to ${chosen.file}:${chosen.lines[0]} ↵`, onJump: () => store.setActiveGenFile(chosen.file)},
       }
     },
-    [wasmReady, module.attributionYaml, module.promptAtGen, module.files],
+    [wasmReady, module.attributionYaml, module.promptAtGen, module.files, store],
   )
 
   const generatedHover = useCallback(
     (context: HoverContext): HoverCard | null => {
       if (!wasmReady || !module.attributionYaml) return null
-      const active = activeGenFileRef.current
+      const current = store.getState()
       const spans = resolveGeneratedHover(
-        promptRef.current,
+        current.prompt,
         module.attributionYaml,
         module.promptAtGen,
-        active,
+        current.activeGenFile,
         context.line,
       )
       const chosen = spans[0]
       if (!chosen) return null
-      setPromptHighlight([chosen.promptDocLines])
-      setGenHighlight({[active]: [chosen.lines]})
+      store.setHighlights([chosen.promptDocLines], {[current.activeGenFile]: [chosen.lines]})
       return {
         kind: 'card',
         heading: 'Comes from the prompt',
@@ -237,11 +193,11 @@ export function NaplPlaygroundClient({
         meta: `${module.prompt.file} · lines ${chosen.promptLines[0]}–${chosen.promptLines[1]} · ${chosen.note}`,
         jump: {
           label: `Go to ${module.prompt.file}:${chosen.promptDocLines[0]} ↵`,
-          onJump: () => setActiveLangFile(module.prompt.file),
+          onJump: () => store.setActiveLangFile(module.prompt.file),
         },
       }
     },
-    [wasmReady, module.attributionYaml, module.prompt.file, module.promptAtGen],
+    [wasmReady, module.attributionYaml, module.prompt.file, module.promptAtGen, store],
   )
 
   const editedPaths = useMemo(
@@ -249,14 +205,14 @@ export function NaplPlaygroundClient({
     [module.session],
   )
 
-  const replaying = snapshot ? snapshot.playing || (snapshot.position > 0 && !snapshot.done) : false
+  const replaying = snapshot.playing || (snapshot.position > 0 && !snapshot.done)
 
   const genFiles = useMemo<PlaygroundFile[]>(
     () =>
       module.files.map((file) => ({
         name: file.path,
         language: 'source' as const,
-        content: editedPaths.has(file.path) && replaying ? (state?.files[file.path] ?? '') : file.content,
+        content: editedPaths.has(file.path) && replaying ? (state.files[file.path] ?? '') : file.content,
         readOnly: true,
       })),
     [module.files, state, editedPaths, replaying],
@@ -286,28 +242,24 @@ export function NaplPlaygroundClient({
 
   const onGen = useCallback(() => {
     if (running) {
-      engine.pause()
+      store.pause()
       return
     }
     const firstGenerated = module.files[0]?.path
-    if (firstGenerated) setActiveGenFile(firstGenerated)
-    void engine.play()
-  }, [engine, running, module.files])
+    if (firstGenerated) store.setActiveGenFile(firstGenerated)
+    void store.play()
+  }, [store, running, module.files])
 
   const onScrub = useCallback(
     (position: number) => {
-      engine.pause()
-      engine.seek(position)
+      store.seek(position)
     },
-    [engine],
+    [store],
   )
 
   const onReset = useCallback(() => {
-    engine.pause()
-    engine.reset()
-    setActiveLangFile(module.prompt.file)
-    setActiveGenFile(module.files[0]?.path ?? '')
-  }, [engine, module.prompt.file, module.files])
+    store.reset()
+  }, [store])
 
   return (
     <div
@@ -319,25 +271,35 @@ export function NaplPlaygroundClient({
     >
       {showGen ? (
         <div className={TOOLBAR}>
-          <button type="button" className={GEN_BUTTON} onClick={onGen} disabled={!wasmReady || engine.length === 0}>
-            {running ? 'Pause' : started && !snapshot?.done ? 'Resume' : 'Generate'}
-          </button>
-          <button type="button" className={GHOST_BUTTON} onClick={onReset}>
+          <Button
+            type="button"
+            className={GEN_BUTTON}
+            onClick={onGen}
+            disabled={!wasmReady || store.length === 0}
+          >
+            {running ? 'Pause' : started && !snapshot.done ? 'Resume' : 'Generate'}
+          </Button>
+          <Button type="button" className={GHOST_BUTTON} onClick={onReset}>
             Reset
-          </button>
-          <input
+          </Button>
+          <Slider
             className={SCRUB}
-            type="range"
             min={0}
-            max={engine.length}
-            value={snapshot?.position ?? 0}
-            onChange={(event) => onScrub(Number(event.target.value))}
+            max={store.length}
+            value={[snapshot.position]}
+            onValueChange={(value) => onScrub(Array.isArray(value) ? (value[0] ?? 0) : value)}
             aria-label="Replay position"
           />
           <span className={STATUS}>
-            {wasmReady
-              ? `${snapshot?.position ?? 0}/${engine.length}${module.target ? ` · ${module.target}` : ''}`
-              : 'loading wasm…'}
+            {wasm.failed ? (
+              <Button type="button" className={GHOST_BUTTON} onClick={wasm.retry}>
+                Reload language server
+              </Button>
+            ) : wasmReady ? (
+              `${snapshot.position}/${store.length}${module.target ? ` · ${module.target}` : ''}`
+            ) : (
+              'loading language server…'
+            )}
           </span>
         </div>
       ) : null}
@@ -364,7 +326,7 @@ export function NaplPlaygroundClient({
                   activeFile={activeLangFile}
                   label="Prompt and machine layer"
                   controls={langEditorId}
-                  onSelect={setActiveLangFile}
+                  onSelect={store.setActiveLangFile}
                 />
                 <div
                   id={langEditorId}
@@ -383,7 +345,7 @@ export function NaplPlaygroundClient({
                       hover={isPromptActive ? promptHover : undefined}
                       highlightRanges={isPromptActive ? promptHighlight : []}
                       onChange={(next) => {
-                        if (currentLang.name === module.prompt.file) setPrompt(next)
+                        if (currentLang.name === module.prompt.file) store.setPrompt(next)
                       }}
                     />
                   ) : null}
@@ -398,7 +360,7 @@ export function NaplPlaygroundClient({
                     activeFile={currentGenName}
                     label="Generated code"
                     controls={genEditorId}
-                    onSelect={setActiveGenFile}
+                    onSelect={store.setActiveGenFile}
                   />
                   <div id={genEditorId} className="napl-playground__editor" role="region" aria-label="Generated source">
                     {currentGen ? (

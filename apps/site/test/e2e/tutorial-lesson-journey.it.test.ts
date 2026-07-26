@@ -1,6 +1,7 @@
 import {platform, tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser, type Locator, type Page} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
@@ -61,7 +62,7 @@ describe('tutorial phase 1', () => {
     await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
 
     await page.getByRole('button', {name: 'Reset'}).click()
-    await expect.poll(() => completeBanner(page).count(), {timeout: SETTLE}).toBe(0)
+    await expect(completeBanner(page)).toHaveCount(0, {timeout: SETTLE})
     await railTick(page, 'Make it parse').waitFor({state: 'visible', timeout: TICK})
     await page.close()
   })
@@ -114,9 +115,7 @@ describe('tutorial phase 1', () => {
     await page.getByRole('button', {name: 'Solve'}).click()
     await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
 
-    const editorBox = await editorOf(page).boundingBox()
-    expect(editorBox).not.toBeNull()
-    if (editorBox) expect(editorBox.height).toBeLessThanOrEqual(900)
+    await expect(editorOf(page)).toBeInViewport({ratio: 0.99, timeout: SETTLE})
 
     await page.reload({waitUntil: 'domcontentloaded'})
     await railTick(page, 'The body is the spec').waitFor({state: 'visible', timeout: MOUNT})
@@ -129,8 +128,13 @@ describe('tutorial phase 1', () => {
     await openLesson(page, 'what-is-a-prompt', 'What is a prompt?')
     await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
 
-    await page.goto(`${E2E_ORIGIN}/tutorial`, {waitUntil: 'domcontentloaded'})
-    await page.waitForURL(`${E2E_ORIGIN}/tutorial/frontmatter`, {timeout: SETTLE})
+    await expect(page).toHaveURL(/[?&]p=/, {timeout: SETTLE})
+    const progressParam = new URL(page.url()).searchParams.get('p') ?? ''
+
+    await page.goto(`${E2E_ORIGIN}/tutorial?p=${encodeURIComponent(progressParam)}`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await page.waitForURL((url) => url.pathname === '/tutorial/frontmatter', {timeout: SETTLE})
     await page.getByRole('heading', {name: 'Make it parse'}).waitFor({state: 'visible', timeout: MOUNT})
     await page.close()
   })
@@ -164,10 +168,7 @@ describe('tutorial phase 1', () => {
       {width: 1280, height: 720},
     ]) {
       for (const theme of ['light', 'dark'] as const) {
-        const page = await browser.newPage({viewport: {width, height}})
-        await page.addInitScript((value) => {
-          window.localStorage.setItem('theme', value)
-        }, theme)
+        const page = await browser.newPage({viewport: {width, height}, colorScheme: theme})
         await openLesson(page, 'the-body-is-the-spec', 'The body is the spec')
         const isDark = await page.evaluate(() => document.documentElement.classList.contains('dark'))
         expect(isDark).toBe(theme === 'dark')

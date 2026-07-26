@@ -1,4 +1,5 @@
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser, type Locator, type Page} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
@@ -19,10 +20,8 @@ const editorOf = (page: Page): Locator => page.getByRole('textbox').first()
 
 const openHarness = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/replay-harness`, {waitUntil: 'domcontentloaded'})
-  await page
-    .getByRole('heading', {name: 'A recorded state graph you can drive'})
-    .waitFor({state: 'visible', timeout: MOUNT})
-  await editorOf(page).waitFor({state: 'visible', timeout: MOUNT})
+  await expect(page.getByRole('heading', {name: 'A recorded state graph you can drive'})).toBeVisible({timeout: MOUNT})
+  await expect(editorOf(page)).toBeVisible({timeout: MOUNT})
 }
 
 const runGen = (page: Page): Locator => page.getByRole('button', {name: 'Run gen on typescript'})
@@ -34,16 +33,16 @@ const playedCommands = (page: Page): Locator =>
 
 const openTraceCard = async (page: Page): Promise<void> => {
   const sentence = editorOf(page).getByText('Say hi.').first()
-  await sentence.waitFor({state: 'visible', timeout: SETTLE})
+  await expect(sentence).toBeVisible({timeout: SETTLE})
   await sentence.hover({position: {x: 12, y: 8}})
-  await page.getByRole('dialog', {name: 'Line trace'}).waitFor({state: 'visible', timeout: SETTLE})
+  await expect(page.getByRole('dialog', {name: 'Line trace'})).toBeVisible({timeout: SETTLE})
 }
 
 const clickTraceJump = async (page: Page): Promise<void> => {
   const button = page.getByRole('button', {name: /Go to src\/greeting\.ts/}).first()
-  await button.waitFor({state: 'visible', timeout: SETTLE})
+  await expect(button).toBeVisible({timeout: SETTLE})
   await button.click()
-  await expect.poll(() => generatedView(page).getAttribute('aria-selected'), {timeout: SETTLE}).toBe('true')
+  await expect(generatedView(page)).toHaveAttribute('aria-selected', 'true', {timeout: SETTLE})
 }
 
 describe('replay harness deletion journey', () => {
@@ -52,28 +51,18 @@ describe('replay harness deletion journey', () => {
     await openHarness(page)
 
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
-    await generatedView(page).waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
+    await expect(generatedView(page)).toBeVisible({timeout: SETTLE})
 
     await deleteGenerated(page).click()
-    await expect.poll(() => generatedView(page).count(), {timeout: SETTLE}).toBe(0)
-    expect(await deleteGenerated(page).count()).toBe(0)
+    await expect(generatedView(page)).toHaveCount(0, {timeout: SETTLE})
+    await expect(deleteGenerated(page)).toHaveCount(0)
 
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
-    await generatedView(page).waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
+    await expect(generatedView(page)).toBeVisible({timeout: SETTLE})
 
-    await expect
-      .poll(
-        () =>
-          playedCommands(page)
-            .allTextContents()
-            .then((items) => items.map((item) => item.trim())),
-        {
-          timeout: SETTLE,
-        },
-      )
-      .toEqual(['1. gen', '2. gen'])
+    await expect(playedCommands(page)).toHaveText(['1. gen', '2. gen'], {timeout: SETTLE})
     await page.close()
   })
 })
@@ -84,14 +73,14 @@ describe('replay harness selection surface', () => {
     await openHarness(page)
 
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
 
     await openTraceCard(page)
     await clickTraceJump(page)
 
-    await page
-      .getByText('This generated range traces to the prompt sentence you selected.')
-      .waitFor({state: 'visible', timeout: SETTLE})
+    await expect(
+      page.getByText('This generated range traces to the prompt sentence you selected.'),
+    ).toBeVisible({timeout: SETTLE})
     await page.close()
   })
 
@@ -100,20 +89,20 @@ describe('replay harness selection surface', () => {
     await openHarness(page)
 
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
 
     await openTraceCard(page)
     await clickTraceJump(page)
 
     const trace = page.getByText('This generated range traces to the prompt sentence you selected.')
-    await trace.waitFor({state: 'visible', timeout: SETTLE})
+    await expect(trace).toBeVisible({timeout: SETTLE})
 
     await promptView(page).click()
     const editor = editorOf(page)
     await editor.click()
     await page.keyboard.press('End')
     await page.keyboard.type(' edited')
-    await expect.poll(() => trace.count(), {timeout: SETTLE}).toBe(0)
+    await expect(trace).toHaveCount(0, {timeout: SETTLE})
     await page.close()
   })
 })

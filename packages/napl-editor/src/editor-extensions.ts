@@ -164,35 +164,41 @@ const paneTooltipSpace = tooltips({
   },
 })
 
+const isThenable = (value: unknown): value is Promise<HoverResult> =>
+  value != null && typeof (value as {then?: unknown}).then === 'function'
+
 const hoverExtension = (source: HoverSource): Extension =>
   hoverTooltip(
-    async (view, pos) => {
+    (view, pos) => {
       const line = view.state.doc.lineAt(pos)
-      const result = await source({
+      const toTooltip = (result: HoverResult) => {
+        if (!result) {
+          return null
+        }
+        const word = view.state.wordAt(pos)
+        return {
+          pos: word ? word.from : pos,
+          end: word ? word.to : pos,
+          above: true,
+          create: () => {
+            if (typeof result === 'string') {
+              const dom = document.createElement('div')
+              dom.className = 'cm-napl-tooltip'
+              dom.setAttribute('role', 'tooltip')
+              dom.setAttribute('aria-label', 'Line trace')
+              dom.textContent = result
+              return {dom}
+            }
+            return buildCardDom(result)
+          },
+        }
+      }
+      const result = source({
         line: line.number - 1,
         column: pos - line.from,
         content: view.state.doc.toString(),
       })
-      if (!result) {
-        return null
-      }
-      const word = view.state.wordAt(pos)
-      return {
-        pos: word ? word.from : pos,
-        end: word ? word.to : pos,
-        above: true,
-        create: () => {
-          if (typeof result === 'string') {
-            const dom = document.createElement('div')
-            dom.className = 'cm-napl-tooltip'
-            dom.setAttribute('role', 'tooltip')
-            dom.setAttribute('aria-label', 'Line trace')
-            dom.textContent = result
-            return {dom}
-          }
-          return buildCardDom(result)
-        },
-      }
+      return isThenable(result) ? result.then(toTooltip) : toTooltip(result)
     },
     {hoverTime: 120},
   )

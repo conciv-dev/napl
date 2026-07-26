@@ -17,19 +17,8 @@ function isDirective(comment) {
 const APPROVED_REACT_HOOKS = new Set(['useState', 'useEffect', 'useRef'])
 
 const APPROVED_REACT_HOOKS_ALLOWLIST = new Set([
-  'apps/site/src/components/napl-example/napl-example-impl.tsx',
-  'apps/site/src/components/napl-example/napl-example.tsx',
-  'apps/site/src/components/playground/napl-file-tabs.tsx',
-  'apps/site/src/components/playground/napl-playground-impl.tsx',
-  'apps/site/src/components/playground/napl-playground.tsx',
-  'apps/site/src/components/replay/replay-playground.tsx',
-  'apps/site/src/components/showcase/showcase-browser.tsx',
-  'apps/site/src/components/showcase/showcase-detail-impl.tsx',
-  'apps/site/src/components/tutorial/tutorial-nav-sheet.tsx',
-  'apps/site/src/components/tutorial/tutorial-playground.tsx',
-  'apps/site/src/lib/tutorial-progress.ts',
   'apps/site/src/routes/tutorial/$lessonId.tsx',
-  'apps/site/src/routes/tutorial/index.tsx',
+  'apps/site/src/components/tutorial/tutorial-nav-sheet.tsx',
   'packages/napl-editor/src/napl-editor.tsx',
   'packages/napl-editor/src/playground-shell.tsx',
 ])
@@ -48,6 +37,68 @@ function toRepoRelativePath(filename) {
 
 function isApprovedReactHooksAllowlisted(filename) {
   return APPROVED_REACT_HOOKS_ALLOWLIST.has(toRepoRelativePath(filename))
+}
+
+const ROUTER_NATIVE_URLS_SCOPE_PREFIXES = ['apps/site/', 'packages/']
+
+const ROUTER_NATIVE_URLS_SCOPE_SEGMENTS = ['/apps/site/', '/packages/']
+
+function isRouterNativeUrlsInScope(filename) {
+  const relative = toRepoRelativePath(filename)
+  for (const prefix of ROUTER_NATIVE_URLS_SCOPE_PREFIXES) {
+    if (relative.startsWith(prefix)) return true
+  }
+  const normalized = normalizeAllowlistPath(filename)
+  for (const segment of ROUTER_NATIVE_URLS_SCOPE_SEGMENTS) {
+    if (normalized.includes(segment)) return true
+  }
+  return false
+}
+
+function nodeStartOffset(node) {
+  if (Array.isArray(node.range)) return node.range[0]
+  return node.start
+}
+
+function staticPropertyKey(property, computed) {
+  if (property === null || typeof property !== 'object') return null
+  if (computed === false) {
+    if (property.type === 'Identifier') return property.name
+    return null
+  }
+  if (property.type === 'Literal' && typeof property.value === 'string') return property.value
+  if (
+    property.type === 'TemplateLiteral' &&
+    Array.isArray(property.expressions) &&
+    property.expressions.length === 0 &&
+    Array.isArray(property.quasis) &&
+    property.quasis.length === 1
+  ) {
+    const cooked = property.quasis[0].value?.cooked
+    if (typeof cooked === 'string') return cooked
+  }
+  return null
+}
+
+function resolveStaticMemberPath(node) {
+  if (node === null || typeof node !== 'object') return null
+  if (node.type === 'Identifier') return node.name
+  if (node.type === 'MemberExpression') {
+    const objectPath = resolveStaticMemberPath(node.object)
+    if (objectPath === null) return null
+    const key = staticPropertyKey(node.property, node.computed)
+    if (key === null) return null
+    return `${objectPath}.${key}`
+  }
+  return null
+}
+
+const ROUTER_LOCATION_WRITE_METHODS = new Set(['window.location.assign', 'window.location.replace'])
+
+const ROUTER_BARE_HISTORY_MUTATIONS = new Set(['history.pushState', 'history.replaceState'])
+
+function isWindowLocationWriteTarget(path) {
+  return path === 'window.location' || path.startsWith('window.location.')
 }
 
 function approvedReactHooksNodeStart(node) {
@@ -251,7 +302,60 @@ const approvedReactHooks = {
   },
 }
 
-export {isApprovedReactHooksAllowlisted, toRepoRelativePath, APPROVED_REACT_HOOKS_ALLOWLIST}
+const routerNativeUrls = {
+  meta: {
+    type: 'problem',
+    messages: {
+      locationWrite:
+        'Do not write to window.location. Route every URL change through the router navigate API (replace, resetScroll false, hashScrollIntoView false).',
+      historyMutation:
+        'Do not call history.pushState or history.replaceState. Route every URL change through the router navigate API.',
+      historyAccess: 'Do not access window.history. Route every URL change through the router navigate API.',
+    },
+    schema: [],
+  },
+  createOnce(context) {
+    let inScope = false
+    let reported = new Set()
+    function report(node, messageId) {
+      const start = nodeStartOffset(node)
+      if (reported.has(start)) return
+      reported.add(start)
+      context.report({node, messageId})
+    }
+    return {
+      Program() {
+        const filename = context.filename ?? context.physicalFilename ?? ''
+        inScope = isRouterNativeUrlsInScope(filename)
+        reported = new Set()
+      },
+      AssignmentExpression(node) {
+        if (!inScope) return
+        const left = node.left
+        if (!left || left.type !== 'MemberExpression') return
+        const path = resolveStaticMemberPath(left)
+        if (path === null) return
+        if (isWindowLocationWriteTarget(path)) report(left, 'locationWrite')
+      },
+      MemberExpression(node) {
+        if (!inScope) return
+        const path = resolveStaticMemberPath(node)
+        if (path === null) return
+        if (path === 'window.history') {
+          report(node, 'historyAccess')
+          return
+        }
+        if (ROUTER_LOCATION_WRITE_METHODS.has(path)) {
+          report(node, 'locationWrite')
+          return
+        }
+        if (ROUTER_BARE_HISTORY_MUTATIONS.has(path)) report(node, 'historyMutation')
+      },
+    }
+  },
+}
+
+export {isApprovedReactHooksAllowlisted, toRepoRelativePath, APPROVED_REACT_HOOKS_ALLOWLIST, isRouterNativeUrlsInScope}
 
 export default {
   meta: {name: 'napl'},
@@ -260,5 +364,6 @@ export default {
     'no-em-dash': noEmDash,
     'no-emoji': noEmoji,
     'approved-react-hooks': approvedReactHooks,
+    'router-native-urls': routerNativeUrls,
   },
 }

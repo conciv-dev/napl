@@ -1,26 +1,30 @@
-import {createFileRoute, useNavigate} from '@tanstack/react-router'
-import {useEffect, type ReactElement} from 'react'
+import {createFileRoute, redirect} from '@tanstack/react-router'
+import type {ReactNode} from 'react'
 import {HomeLayout} from 'fumadocs-ui/layouts/home'
 import {baseOptions} from '@/lib/layout.shared'
 import {firstLessonId, tutorialLessons} from '@/lib/tutorial-index.gen'
-import {firstIncompleteLesson, readCompleted} from '@/lib/tutorial-progress'
+import {decodeProgress} from '@/lib/state-codecs/p-codec'
+import {progressRegistry} from '@/lib/state-codecs/progress-registry'
 
 export const Route = createFileRoute('/tutorial/')({
+  validateSearch: (search: Record<string, unknown>): {p?: string} => ({
+    p: typeof search.p === 'string' ? search.p : undefined,
+  }),
+  loaderDeps: ({search}) => ({p: search.p}),
+  loader: ({deps}) => {
+    const progress = decodeProgress(deps.p ?? '', progressRegistry)
+    const target = tutorialLessons.map((lesson) => lesson.id).find((id) => !progress.completed.has(id)) ?? firstLessonId
+    throw redirect({
+      to: '/tutorial/$lessonId',
+      params: {lessonId: target},
+      search: {p: deps.p},
+      replace: true,
+    })
+  },
   component: TutorialIndex,
 })
 
-function TutorialIndex(): ReactElement {
-  const navigate = useNavigate()
-
-  useEffect(() => {
-    const target =
-      firstIncompleteLesson(
-        tutorialLessons.map((lesson) => lesson.id),
-        readCompleted(),
-      ) || firstLessonId
-    void navigate({to: '/tutorial/$lessonId', params: {lessonId: target}, replace: true})
-  }, [navigate])
-
+function TutorialIndex(): ReactNode {
   return (
     <HomeLayout {...baseOptions()}>
       <div className="mx-auto flex min-h-[40vh] w-full max-w-[1400px] items-center justify-center px-4 py-8">

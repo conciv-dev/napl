@@ -1,17 +1,14 @@
 import {
-  createReplayEngine,
   languageForFilename,
   NaplEditor,
   type EditorTheme,
-  type HighlightRange,
   type HoverCard,
   type HoverContext,
   type NaplEditorApi,
-  type ReplayEngine,
-  type ReplaySnapshot,
 } from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
-import {useCallback, useEffect, useMemo, useRef, useState, type ReactElement} from 'react'
+import {useCallback, useMemo, useSyncExternalStore, type ReactElement} from 'react'
+import {useQuery} from '@tanstack/react-query'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {
   Bot,
@@ -27,7 +24,8 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import {ensureNaplWasm} from '@/lib/napl-wasm.browser'
+import {useNaplWasmReady} from '@/lib/use-napl-wasm'
+import {useStable} from '@/lib/use-stable'
 import {
   excerptFromContent,
   fileHighlightsFor,
@@ -39,13 +37,15 @@ import {loadShowcaseModule} from '@/lib/fixtures'
 import type {ShowcaseModule} from '@/lib/fixtures'
 import {cn} from '@/lib/utils'
 import {Button} from '@/components/ui/button'
+import {ToggleGroup, ToggleGroupItem} from '@/components/ui/toggle-group'
+import {createShowcaseDetailStore} from './showcase-detail-store'
 
 export interface ShowcaseDetailProps {
   name: string
   theme: EditorTheme
+  hintDismissed: boolean
+  onDismissHint: () => void
 }
-
-const HINT_KEY = 'napl-showcase-hover-hint-dismissed'
 
 const KIND_LABEL: Record<string, string> = {
   'no-op': 'No change needed',
@@ -72,95 +72,95 @@ const severityIcon = (severity: string) => {
 const severityClass = (severity: string) =>
   severity === 'error' ? 'text-red-500' : severity === 'warning' ? 'text-amber-500' : 'text-fd-primary'
 
-export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement {
-  const [wasmReady, setWasmReady] = useState(false)
-  const [data, setData] = useState<ShowcaseModule | null>(null)
-  const [fileIndex, setFileIndex] = useState(0)
-  const [promptHighlight, setPromptHighlight] = useState<HighlightRange[]>([])
-  const [genHighlight, setGenHighlight] = useState<HighlightRange[]>([])
-  const [snapshot, setSnapshot] = useState<ReplaySnapshot | null>(null)
-  const [hintDismissed, setHintDismissed] = useState(true)
-  const engineRef = useRef<ReplayEngine | null>(null)
-  const promptApiRef = useRef<NaplEditorApi | null>(null)
-  const genApiRef = useRef<NaplEditorApi | null>(null)
+const preferredFileIndex = (data: ShowcaseModule): number => {
+  const preferred = data.files.findIndex((file) => file.path.endsWith('.rs'))
+  return preferred >= 0 ? preferred : Math.max(0, data.files.length - 1)
+}
 
-  useEffect(() => {
-    setHintDismissed(typeof window !== 'undefined' && window.localStorage.getItem(HINT_KEY) === '1')
-  }, [])
+export function ShowcaseDetailClient({name, hintDismissed, onDismissHint}: ShowcaseDetailProps): ReactElement {
+  const wasm = useNaplWasmReady()
+  const moduleQuery = useQuery({
+    queryKey: ['showcase-module', name],
+    queryFn: () => loadShowcaseModule(name),
+    enabled: typeof window !== 'undefined',
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+  })
 
-  const dismissHint = useCallback(() => {
-    setHintDismissed(true)
-    if (typeof window !== 'undefined') window.localStorage.setItem(HINT_KEY, '1')
-  }, [])
+  const data = moduleQuery.data
+  if (!data) {
+    return (
+      <div className="flex h-full items-center justify-center text-sm text-fd-muted-foreground">Loading {name}…</div>
+    )
+  }
 
-  useEffect(() => {
-    let active = true
-    ensureNaplWasm().then(() => {
-      if (active) setWasmReady(true)
-    })
-    return () => {
-      active = false
-    }
-  }, [])
+  return (
+    <ShowcaseDetailView
+      data={data}
+      wasmReady={wasm.ready}
+      hintDismissed={hintDismissed}
+      onDismissHint={onDismissHint}
+    />
+  )
+}
 
-  useEffect(() => {
-    let active = true
-    setData(null)
-    setSnapshot(null)
-    setPromptHighlight([])
-    setGenHighlight([])
-    setFileIndex(0)
-    loadShowcaseModule(name).then((loaded) => {
-      if (!active) return
-      setData(loaded)
-      const preferred = loaded.files.findIndex((file) => file.path.endsWith('.rs'))
-      setFileIndex(preferred >= 0 ? preferred : Math.max(0, loaded.files.length - 1))
-      engineRef.current = createReplayEngine(loaded.session, {speed: 1.3})
-    })
-    return () => {
-      active = false
-    }
-  }, [name])
+interface ShowcaseDetailViewProps {
+  data: ShowcaseModule
+  wasmReady: boolean
+  hintDismissed: boolean
+  onDismissHint: () => void
+}
 
-  useEffect(() => {
-    const engine = engineRef.current
-    if (!engine) return undefined
-    return engine.subscribe(setSnapshot)
-  }, [data])
+function ShowcaseDetailView({data, wasmReady, hintDismissed, onDismissHint}: ShowcaseDetailViewProps): ReactElement {
+  const store = useStable(() => createShowcaseDetailStore(data.session, preferredFileIndex(data)))
+  const promptApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
+  const genApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
+
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const unsubscribe = store.subscribe(onChange)
+      return () => {
+        unsubscribe()
+        store.dispose()
+      }
+    },
+    [store],
+  )
+  const snap = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot)
+  const {fileIndex, promptHighlight, genHighlight} = snap
+  const snapshot = snap.replay
 
   const viewFiles = useMemo(() => {
-    if (!data) return []
     if (!data.maplContent) return data.files
     return [...data.files, {path: data.maplFile, journalPath: '', content: data.maplContent, language: 'mapl'}]
   }, [data])
 
   const activeFile = viewFiles[fileIndex] ?? null
-  const isMaplView = Boolean(activeFile && data && activeFile.path === data.maplFile)
+  const isMaplView = Boolean(activeFile && activeFile.path === data.maplFile)
 
   const generatedContent = useMemo(() => {
     if (!activeFile) return ''
     if (isMaplView) return activeFile.content
-    const edited = data?.session.events.some((event) => event.type === 'file-edit' && event.path === activeFile.path)
-    const replayed = snapshot?.state.files[activeFile.path]
-    if (edited && snapshot && (snapshot.playing || (snapshot.position > 0 && !snapshot.done))) {
+    const edited = data.session.events.some((event) => event.type === 'file-edit' && event.path === activeFile.path)
+    const replayed = snapshot.state.files[activeFile.path]
+    if (edited && (snapshot.playing || (snapshot.position > 0 && !snapshot.done))) {
       return replayed ?? ''
     }
     return activeFile.content
-  }, [activeFile, snapshot, data])
+  }, [activeFile, isMaplView, snapshot, data])
 
   const promptHover = useCallback(
     (context: HoverContext): HoverCard | null => {
-      if (!wasmReady || !data?.attributionYaml || !activeFile) return null
+      if (!wasmReady || !data.attributionYaml || !activeFile) return null
       const spans = resolvePromptHover(data.prompt.content, data.attributionYaml, data.promptAtGen, context.line)
       if (spans.length === 0) {
-        setGenHighlight([])
+        store.setGenHighlight([])
         return null
       }
       const chosen = spans.find((span) => span.file === activeFile.path) ?? spans[0]
       if (!chosen) return null
-      setPromptHighlight(promptHighlightsFor(spans))
       const activeLines = fileHighlightsFor(spans, activeFile.path)
-      setGenHighlight(activeLines.length > 0 ? activeLines : [chosen.lines])
+      store.setHighlights(promptHighlightsFor(spans), activeLines.length > 0 ? activeLines : [chosen.lines])
       const excerptFile = data.files.find((file) => file.path === chosen.file)
       return {
         kind: 'card',
@@ -175,20 +175,20 @@ export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement 
         jump: {
           label: `Go to ${chosen.file}:${chosen.lines[0]} ↵`,
           onJump: () => {
-            const index = data.files.findIndex((file) => file.path === chosen.file)
-            if (index >= 0) setFileIndex(index)
-            setGenHighlight([chosen.lines])
+            const index = viewFiles.findIndex((file) => file.path === chosen.file)
+            if (index >= 0) store.setFileIndex(index)
+            store.setGenHighlight([chosen.lines])
             requestAnimationFrame(() => genApiRef.current?.scrollToLine(chosen.lines[0]))
           },
         },
       }
     },
-    [wasmReady, data, activeFile],
+    [wasmReady, data, activeFile, store, viewFiles, genApiRef],
   )
 
   const generatedHover = useCallback(
     (context: HoverContext): HoverCard | null => {
-      if (!wasmReady || !data?.attributionYaml || !activeFile) return null
+      if (!wasmReady || !data.attributionYaml || !activeFile) return null
       const spans = resolveGeneratedHover(
         data.prompt.content,
         data.attributionYaml,
@@ -198,11 +198,10 @@ export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement 
       )
       const chosen = spans[0]
       if (!chosen) {
-        setPromptHighlight([])
+        store.setPromptHighlight([])
         return null
       }
-      setPromptHighlight(promptHighlightsFor(spans))
-      setGenHighlight([chosen.lines])
+      store.setHighlights(promptHighlightsFor(spans), [chosen.lines])
       return {
         kind: 'card',
         heading: 'Comes from the prompt',
@@ -211,32 +210,24 @@ export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement 
         jump: {
           label: `Go to ${data.prompt.file}:${chosen.promptDocLines[0]} ↵`,
           onJump: () => {
-            setPromptHighlight([chosen.promptDocLines])
+            store.setHighlights([chosen.promptDocLines], genHighlight)
             requestAnimationFrame(() => promptApiRef.current?.scrollToLine(chosen.promptDocLines[0]))
           },
         },
       }
     },
-    [wasmReady, data, activeFile],
+    [wasmReady, data, activeFile, store, genHighlight, promptApiRef],
   )
 
   const onReplay = useCallback(() => {
-    const engine = engineRef.current
-    if (!engine) return
-    if (engine.playing()) {
-      engine.pause()
+    if (store.playing()) {
+      store.pause()
       return
     }
-    void engine.play()
-  }, [])
+    void store.play()
+  }, [store])
 
-  if (!data) {
-    return (
-      <div className="flex h-full items-center justify-center text-sm text-fd-muted-foreground">Loading {name}…</div>
-    )
-  }
-
-  const playing = snapshot?.playing ?? false
+  const playing = snapshot.playing
   const genCount = data.journal.length
   const targetLabel = data.target.charAt(0).toUpperCase() + data.target.slice(1)
   const genHistory =
@@ -271,27 +262,30 @@ export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement 
         ) : null}
         <div className="ml-auto flex items-center gap-1.5">
           {viewFiles.length > 1 ? (
-            <div className="flex items-center gap-1 rounded-lg border border-fd-border bg-fd-card p-0.5">
+            <ToggleGroup
+              value={[String(fileIndex)]}
+              onValueChange={(groupValue) => {
+                const next = Number(groupValue[0])
+                if (!Number.isNaN(next)) store.setFileIndex(next)
+              }}
+              spacing={1}
+              className="rounded-lg border border-fd-border bg-fd-card p-0.5"
+            >
               {viewFiles.map((file, index) => {
                 const Icon = fileIcon(file.path)
                 return (
-                  <button
+                  <ToggleGroupItem
                     key={file.path}
-                    type="button"
-                    onClick={() => setFileIndex(index)}
-                    className={cn(
-                      'flex items-center gap-1 rounded-md px-2 py-1 font-mono text-xs transition-colors',
-                      index === fileIndex
-                        ? 'bg-fd-primary/10 font-medium text-fd-primary'
-                        : 'text-fd-muted-foreground hover:bg-fd-accent hover:text-fd-foreground',
-                    )}
+                    value={String(index)}
+                    size="sm"
+                    className="h-auto gap-1 rounded-md px-2 py-1 font-mono text-xs font-normal text-fd-muted-foreground aria-pressed:bg-fd-primary/10 aria-pressed:font-medium aria-pressed:text-fd-primary"
                   >
-                    <Icon className="size-3" />
+                    <Icon className="size-3" aria-hidden />
                     <span className="max-w-[11rem] truncate">{file.path}</span>
-                  </button>
+                  </ToggleGroupItem>
                 )
               })}
-            </div>
+            </ToggleGroup>
           ) : null}
           <Button
             size="sm"
@@ -340,14 +334,16 @@ export function ShowcaseDetailClient({name}: ShowcaseDetailProps): ReactElement 
               <div className="flex shrink-0 items-center gap-2 border-b border-fd-border/70 bg-fd-primary/5 px-4 py-1.5 text-xs text-fd-muted-foreground">
                 <MousePointerClick className="size-3.5 shrink-0 text-fd-primary" />
                 <span className="flex-1">Hover any line to trace it back to the prompt sentence that produced it.</span>
-                <button
+                <Button
                   type="button"
-                  onClick={dismissHint}
+                  variant="ghost"
+                  size="icon"
+                  onClick={onDismissHint}
                   aria-label="Dismiss hint"
-                  className="rounded p-0.5 text-fd-muted-foreground hover:bg-fd-accent hover:text-fd-foreground"
+                  className="size-6 text-fd-muted-foreground"
                 >
                   <X className="size-3.5" />
-                </button>
+                </Button>
               </div>
             ) : null}
             <div

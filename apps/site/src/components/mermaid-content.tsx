@@ -1,5 +1,5 @@
 import {use, useId} from 'react'
-import {useTheme} from 'next-themes'
+import {useResolvedTheme} from '@/components/theme/theme-context'
 
 const cache = new Map<string, Promise<unknown>>()
 
@@ -14,7 +14,7 @@ function cachePromise<T>(key: string, setPromise: () => Promise<T>): Promise<T> 
 
 export function MermaidContent({chart}: {chart: string}) {
   const id = useId()
-  const {resolvedTheme} = useTheme()
+  const resolvedTheme = useResolvedTheme()
   const {default: mermaid} = use(cachePromise('mermaid', () => import('mermaid')))
 
   mermaid.initialize({

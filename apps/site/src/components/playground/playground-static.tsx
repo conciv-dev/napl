@@ -1,6 +1,8 @@
 import '@napl-lang/editor/styles.css'
 import {useId, type ReactElement} from 'react'
-import {displayTabName} from './napl-file-tabs'
+import {displayTabName} from './tab-name'
+import {Button} from '@/components/ui/button'
+import {Slider} from '@/components/ui/slider'
 import {
   GEN_BUTTON,
   GHOST_BUTTON,
@@ -100,13 +102,13 @@ export function PlaygroundStatic({data}: {data: HeroFallbackData}): ReactElement
   return (
     <div className="napl-playground" data-hero-fallback={data.module} role="region" aria-label="Interactive example">
       <div className={TOOLBAR}>
-        <button type="button" className={GEN_BUTTON} disabled>
+        <Button type="button" className={GEN_BUTTON} disabled>
           Generate
-        </button>
-        <button type="button" className={GHOST_BUTTON} disabled>
+        </Button>
+        <Button type="button" className={GHOST_BUTTON} disabled>
           Reset
-        </button>
-        <input className={SCRUB} type="range" min={0} max={0} defaultValue={0} disabled aria-label="Replay position" />
+        </Button>
+        <Slider className={SCRUB} min={0} max={1} value={[0]} disabled aria-label="Replay position" />
         <span className={STATUS}>loading wasm…</span>
       </div>
       <div className="napl-playground dark">

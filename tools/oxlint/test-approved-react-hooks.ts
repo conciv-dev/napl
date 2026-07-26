@@ -126,7 +126,7 @@ check('two file run resets per file state', () => {
   )
 })
 
-const sampleEntry = 'apps/site/src/lib/tutorial-progress.ts'
+const sampleEntry = 'apps/site/src/components/tutorial/tutorial-nav-sheet.tsx'
 
 check('allowlist contains the sample entry', () => {
   expect(APPROVED_REACT_HOOKS_ALLOWLIST.has(sampleEntry), 'sample entry missing from allowlist')

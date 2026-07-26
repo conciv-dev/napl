@@ -2,15 +2,17 @@ import type {ReactElement} from 'react'
 import {Link} from '@tanstack/react-router'
 import {Check} from 'lucide-react'
 import {tutorialLessons, tutorialParts} from '@/lib/tutorial-index.gen'
+import type {TutorialLessonLinkProps} from '@/lib/lesson-draft/controller-types'
 import {cn} from '@/lib/utils'
 
 export interface TutorialRailProps {
   currentId: string
   completed: string[]
+  linkProps: (lessonId: string) => TutorialLessonLinkProps
   onNavigate?: () => void
 }
 
-export function TutorialRail({currentId, completed, onNavigate}: TutorialRailProps): ReactElement {
+export function TutorialRail({currentId, completed, linkProps, onNavigate}: TutorialRailProps): ReactElement {
   const byId = new Map(tutorialLessons.map((lesson) => [lesson.id, lesson]))
   const completedSet = new Set(completed)
 
@@ -30,8 +32,7 @@ export function TutorialRail({currentId, completed, onNavigate}: TutorialRailPro
               return (
                 <li key={id}>
                   <Link
-                    to="/tutorial/$lessonId"
-                    params={{lessonId: id}}
+                    {...linkProps(id)}
                     aria-current={active ? 'page' : undefined}
                     onClick={onNavigate}
                     className={cn(

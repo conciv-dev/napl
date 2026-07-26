@@ -1,5 +1,6 @@
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
-import {chromium, type Browser, type Locator} from 'playwright'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
+import {chromium, type Browser} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
 let browser: Browser
@@ -18,45 +19,34 @@ describe('landing hero', () => {
     await page.goto(E2E_ORIGIN, {waitUntil: 'domcontentloaded'})
 
     const editor = page.getByRole('textbox').first()
-    await editor.waitFor({state: 'visible', timeout: 30_000})
+    await expect(editor).toBeVisible({timeout: 30_000})
 
     const generate = page.getByRole('button', {name: 'Generate'})
-    await expect.poll(() => generate.count(), {timeout: 30_000}).toBe(1)
-    await expect.poll(() => generate.isEnabled(), {timeout: 15_000}).toBe(true)
+    await expect(generate).toHaveCount(1, {timeout: 30_000})
+    await expect(generate).toBeEnabled({timeout: 15_000})
     await generate.click()
 
-    await page.getByRole('link', {name: /Read the docs/i}).waitFor({state: 'visible', timeout: 10_000})
+    await expect(page.getByRole('link', {name: /Read the docs/i})).toBeVisible({timeout: 10_000})
     await page.close()
   })
 
-  it('moves tab selection with the scroll settled immediately under reduced motion', async () => {
+  it('settles the selected generated tab fully into the strip immediately under reduced motion', async () => {
     const context = await browser.newContext({
       viewport: {width: 1440, height: 1000},
       reducedMotion: 'reduce',
     })
     const page = await context.newPage()
     await page.goto(E2E_ORIGIN, {waitUntil: 'domcontentloaded'})
-    await page.getByRole('textbox').first().waitFor({state: 'visible', timeout: 30_000})
+    await expect(page.getByRole('textbox').first()).toBeVisible({timeout: 30_000})
 
     const strip = page.getByRole('tablist', {name: 'Generated code'})
-    await strip.waitFor({state: 'visible', timeout: 20_000})
+    await expect(strip).toBeVisible({timeout: 20_000})
     const lastTab = strip.getByRole('tab').last()
     await lastTab.click()
 
-    await expect.poll(() => lastTab.getAttribute('aria-selected'), {timeout: 10_000}).toBe('true')
+    await expect(lastTab).toHaveAttribute('aria-selected', 'true', {timeout: 10_000})
 
-    const settledInStrip = async (tab: Locator): Promise<boolean> => {
-      const tabBox = await tab.boundingBox()
-      const stripBox = await strip.boundingBox()
-      if (!tabBox || !stripBox) return false
-      return tabBox.x >= stripBox.x - 1 && tabBox.x + tabBox.width <= stripBox.x + stripBox.width + 1
-    }
-
-    await expect.poll(() => settledInStrip(lastTab), {timeout: 10_000}).toBe(true)
-    const first = await settledInStrip(lastTab)
-    const second = await settledInStrip(lastTab)
-    expect(first).toBe(true)
-    expect(second).toBe(true)
+    await expect(lastTab).toBeInViewport({ratio: 0.99, timeout: 10_000})
     await context.close()
   })
 })

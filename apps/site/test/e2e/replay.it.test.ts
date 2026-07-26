@@ -1,5 +1,6 @@
 import {platform} from 'node:os'
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser, type Locator, type Page} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
@@ -24,10 +25,8 @@ const editorOf = (page: Page): Locator => page.getByRole('textbox').first()
 
 const openHarness = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/replay-harness`, {waitUntil: 'domcontentloaded'})
-  await page
-    .getByRole('heading', {name: 'A recorded state graph you can drive'})
-    .waitFor({state: 'visible', timeout: MOUNT})
-  await editorOf(page).waitFor({state: 'visible', timeout: MOUNT})
+  await expect(page.getByRole('heading', {name: 'A recorded state graph you can drive'})).toBeVisible({timeout: MOUNT})
+  await expect(editorOf(page)).toBeVisible({timeout: MOUNT})
 }
 
 const setPrompt = async (page: Page, content: string): Promise<void> => {
@@ -45,24 +44,24 @@ describe('replay harness', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openHarness(page)
     await runGen(page).click()
-    await page.getByText('Recorded reply').waitFor({state: 'visible', timeout: SETTLE})
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
-    await page.getByText('Generated files').waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('Recorded reply')).toBeVisible({timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
+    await expect(page.getByText('Generated files')).toBeVisible({timeout: SETTLE})
     await page.close()
   })
 
   it('completes the replay-sequence only after the flagged run and the clean run in order', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openHarness(page)
-    expect(await completeBanner(page).count()).toBe(0)
+    await expect(completeBanner(page)).toHaveCount(0)
 
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
-    expect(await completeBanner(page).count()).toBe(0)
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
+    await expect(completeBanner(page)).toHaveCount(0)
 
     await setPrompt(page, FIXED_PROMPT)
     await runGen(page).click()
-    await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
+    await expect(completeBanner(page)).toBeVisible({timeout: SETTLE})
     await page.close()
   })
 
@@ -71,12 +70,11 @@ describe('replay harness', () => {
     await openHarness(page)
     await setPrompt(page, FIXED_PROMPT)
     await runGen(page).click()
-    await page.getByText('gen: clean reply').waitFor({state: 'visible', timeout: SETTLE})
-    expect(await completeBanner(page).count()).toBe(0)
-    await page
-      .getByRole('listitem')
-      .filter({hasText: 'Reach the clean generated state'})
-      .waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: clean reply')).toBeVisible({timeout: SETTLE})
+    await expect(completeBanner(page)).toHaveCount(0)
+    await expect(
+      page.getByRole('listitem').filter({hasText: 'Reach the clean generated state'}),
+    ).toBeVisible({timeout: SETTLE})
     await page.close()
   })
 
@@ -84,13 +82,13 @@ describe('replay harness', () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openHarness(page)
     await runGen(page).click()
-    await page.getByText('gen: flagged reply').waitFor({state: 'visible', timeout: SETTLE})
+    await expect(page.getByText('gen: flagged reply')).toBeVisible({timeout: SETTLE})
     await setPrompt(page, FIXED_PROMPT)
     await runGen(page).click()
-    await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
+    await expect(completeBanner(page)).toBeVisible({timeout: SETTLE})
 
     await setPrompt(page, `${FIXED_PROMPT}\nchanged by hand\n`)
-    await expect.poll(() => completeBanner(page).count(), {timeout: SETTLE}).toBe(0)
+    await expect(completeBanner(page)).toHaveCount(0, {timeout: SETTLE})
     await page.close()
   })
 
@@ -99,13 +97,11 @@ describe('replay harness', () => {
     await openHarness(page)
     await setPrompt(page, 'totally different prompt text\n')
     await runGen(page).click()
-    await page.getByText('No recorded run for this state').waitFor({state: 'visible', timeout: SETTLE})
-    await page
-      .getByRole('listitem')
-      .filter({hasText: 'greeting.napl'})
-      .first()
-      .waitFor({state: 'visible', timeout: SETTLE})
-    expect(await completeBanner(page).count()).toBe(0)
+    await expect(page.getByText('No recorded run for this state')).toBeVisible({timeout: SETTLE})
+    await expect(
+      page.getByRole('listitem').filter({hasText: 'greeting.napl'}).first(),
+    ).toBeVisible({timeout: SETTLE})
+    await expect(completeBanner(page)).toHaveCount(0)
     await page.close()
   })
 })

@@ -12,7 +12,12 @@ let ready: Promise<void> | null = null
 
 export function ensureNaplWasm(): Promise<void> {
   if (!ready) {
-    ready = init({module_or_path: wasmUrl}).then(() => undefined)
+    ready = init({module_or_path: wasmUrl})
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        ready = null
+        throw error
+      })
   }
   return ready
 }

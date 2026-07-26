@@ -1,4 +1,5 @@
-import {afterAll, beforeAll, describe, expect, inject, it} from 'vitest'
+import {afterAll, beforeAll, describe, inject, it} from 'vitest'
+import {expect} from 'playwright/test'
 import {chromium, type Browser} from 'playwright'
 const E2E_ORIGIN = inject('e2eOrigin')
 
@@ -22,15 +23,15 @@ describe('landing hero hydration', () => {
     await page.goto(E2E_ORIGIN, {waitUntil: 'domcontentloaded'})
 
     const region = page.getByRole('region', {name: 'Interactive example'})
-    await region.waitFor({state: 'visible', timeout: 15_000})
-    await page.getByText('module: greeting').first().waitFor({state: 'visible', timeout: 15_000})
+    await expect(region).toBeVisible({timeout: 15_000})
+    await expect(page.getByText('module: greeting').first()).toBeVisible({timeout: 15_000})
     const fallbackBox = await region.boundingBox()
     expect(fallbackBox).not.toBeNull()
 
     const editor = page.getByRole('textbox').first()
-    await editor.waitFor({state: 'visible', timeout: 20_000})
-    await expect.poll(() => editor.textContent(), {timeout: 20_000}).toContain('module: greeting')
-    await expect.poll(() => region.count(), {timeout: 20_000}).toBe(1)
+    await expect(editor).toBeVisible({timeout: 20_000})
+    await expect(editor).toContainText('module: greeting', {timeout: 20_000})
+    await expect(region).toHaveCount(1, {timeout: 20_000})
 
     const liveBox = await region.boundingBox()
     expect(liveBox).not.toBeNull()
