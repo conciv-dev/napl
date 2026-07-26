@@ -48,11 +48,21 @@ A **string scalar** renders as follows:
 - The empty string renders as `""` (two double quotes).
 - If the string is *plain-representable* (rules below), it renders verbatim, with
   no quoting.
-- Otherwise, if it contains a double-quote character and no apostrophe, it renders
-  single-quoted: wrap in `'…'`, doubling any apostrophe (there are none in this
-  branch). So `"loudly" is vague` → `'"loudly" is vague'`.
-- Otherwise it renders double-quoted: wrap in `"…"`, escaping `"`→`\"`, `\`→`\\`,
-  newline→`\n`, tab→`\t`, carriage-return→`\r`; other characters pass through.
+- Otherwise, if it contains a double-quote character, no apostrophe, no newline, and
+  no control character, it renders single-quoted: wrap in `'…'`, doubling any
+  apostrophe (there are none in this branch). So `"loudly" is vague` →
+  `'"loudly" is vague'`. A string carrying a newline or a control character never
+  takes this branch, because a single-quoted scalar cannot carry those safely; it
+  falls through to the double-quoted branch below.
+- Otherwise it renders double-quoted: wrap in `"…"` and escape its characters in a
+  single left-to-right pass so that no escape is ever re-escaped: `"`→`\"`,
+  `\`→`\\`, newline→`\n`, tab→`\t`, carriage-return→`\r`, and every remaining
+  control character (any codepoint below `0x20`, and `0x7f`) as `\x` followed by its
+  two lowercase hexadecimal digits; every other character passes through. This
+  branch is total and lossless for arbitrary content: embedded double quotes,
+  backticks, backslashes, literal `\n` two-character sequences, real newlines, and
+  control characters all survive it, so the emitted scalar always parses back to the
+  exact input string.
 
 A non-empty string is **plain-representable** only when ALL of these hold:
 
@@ -91,6 +101,54 @@ So `yes`, `on`, `Off`, `no`, `it's fine`, `colon:nospace`, and
 
 A **non-string** scalar renders as: `Null` → `null`; `Bool` → `true`/`false`;
 `Int` → its decimal form; `Float` → its Rust `f64` `to_string` form.
+
+## Round-trip safety for cited fixture content
+
+Machine-layer and IR derivation text (`message`, `reasoning`, `suggestion`,
+`description`) routinely cites fixture literals that carry double quotes, backticks,
+backslashes, literal `\n` two-character sequences, and real newline bytes. Every
+such scalar must serialize so that a YAML parser reads it back as the exact input,
+with no truncation, no folding of a newline into a space, and no scan failure. The
+frontmatter pins three of these content classes as dedicated cases, each carrying
+its exact input `scalar`, the exact `emitted` scalar bytes, and a `parses_back_to`
+input the emitted scalar must round-trip to: the case embeds the emitted scalar as a
+mapping value, parses that one-key document with a YAML parser, and asserts the
+recovered string equals the input verbatim. For those parse-back assertions bring in
+`serde_yaml` (version `0.9`) as a dev-dependency; add no other external dependency.
+Each of the three frontmatter round-trip cases is realized by exactly one dedicated
+verbatim test, bound to that case by name, and no representative, paraphrased,
+shortened, seeded-then-completed, or otherwise stand-in scalar discharges any of them.
+Inside its test each case hands `render_string_scalar` that case's exact input
+`scalar`, reproduced byte for byte as the frontmatter case writes it, asserts with
+`assert_eq` that the emitted result equals that case's exact `emitted` value,
+reproduced byte for byte as the frontmatter case writes it, and then parses the emitted
+scalar as the value of a one-key mapping document and asserts the recovered string
+equals that case's `parses_back_to` input verbatim. The frontmatter case's `scalar` and
+`emitted` are the sole source of both literals: copy every character of each, never
+just a leading fragment, and never invent, shorten, or paraphrase the remainder of the
+scalar. The exact input scalar each test must feed, character for character, is:
+
+- The `embedded-double-quote` case: the text `the mapl cites "error":"" here`, then a
+  real newline byte, then the text `and drops nothing`, and nothing else.
+- The `backtick-and-backslash-n` case: the text ``SEG_PROTECTED is "Keep `a.b` literal.
+  Fin.\n"`` where that `\n` is a literal two-character backslash-then-n sequence inside
+  the quoted citation, then a real newline byte, then the text `per its bytes`, and
+  nothing else.
+- The `quotes-plus-backslashes` case: the text `BD_RICH path is "a\b" and hash "xyz"`
+  where that `\b` is a literal two-character backslash-then-b sequence, then a real
+  newline byte, then the text `stays escaped`, and nothing else.
+
+The asserted `emitted` value in each test is exactly that case's frontmatter `emitted`
+field, not a re-derivation. Because every one of these three input scalars carries a
+real newline byte, each renders through the double-quoted branch: its `emitted` value
+begins and ends with a double-quote character, escapes each interior double quote as
+backslash-quote, each interior backslash as a doubled backslash, and the real newline
+as backslash-n. A test whose scalar omits that real newline, that stops at the leading
+words and continues with invented text, or that routes the case through the
+single-quoted branch and asserts a `'…'` emission, does not exercise the pinned case and
+does not discharge it. None of the three checks is ever weakened to a mere is_ok, an
+inequality, or a length-only assertion, and a neighboring or narrower test never counts
+as any of these three dedicated verbatim tests.
 
 ## Document rendering
 

@@ -2,40 +2,48 @@ module: yaml
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 174
-    kind: no-op
-    message: Prompt diff was punctuation-only (em-dashes → commas); existing yaml crate already satisfies it.
-    reasoning: "Every changed hunk replaced ` — ` with `,` in prose. No rule, key order, literal, or output byte changed, so the agent made no source edits. It cited yaml/src/lib.rs regions (float parse 50-74, indicator rules 97-103, seq map folding 184-191, ml entry keys 256-264) as already implementing the text, and reported `cargo test -p yaml`: 18 passed, 0 failed."
-  - promptLines:
-      - 86
-      - 90
+      - 112
+      - 129
     kind: ambiguity
-    message: Example list says single-quote-branch strings are "double-quoted", contradicting the single-quote rule.
-    reasoning: "Lines 51-53 say a string containing a double-quote and no apostrophe renders single-quoted. The example paragraph lumps everything after \"while\" under \"are double-quoted\", including cases like `only ' apostrophe: with colon` (has apostrophe → genuinely double-quoted) but the blanket wording invites misreading. Also `\" leadingspace\"` / `\"trailingspace \"` use surrounding quotes as delimiters, which is ambiguous about whether the quotes are part of the string value."
-    suggestion: "…stay plain; while `true`, `123`, … are quoted (double-quoted unless the single-quote branch of the rule above applies). Note: in ` leadingspace` and `trailingspace ` the backticks delimit the value; the quote characters are not part of it."
+    message: Prompt cites a "frontmatter" with pinned round-trip cases, but no frontmatter is readable from the allowed directory.
+    reasoning: 'Lines 112-129 make the frontmatter case fields (`scalar`, `emitted`, `parses_back_to`) the sole source of truth for the three test literals, and forbid re-derivation. Line 141 repeats: the asserted `emitted` is the frontmatter field, "not a re-derivation". But the prompt also confines all work to `yaml/` (line 14), and the agent reported the frontmatter file lives outside that dir (`src/.napl/*.napl`). The agent therefore derived each `emitted` literal from the escape rules in lines 57-65 and 143-145. Values match `render_string_scalar` output, but were never checked against the frontmatter fields.'
+    suggestion: State where the frontmatter lives and that reading it is permitted, e.g. "read the three round-trip cases from `<path>/yaml.napl` frontmatter"; or inline the exact `scalar`/`emitted`/`parses_back_to` byte sequences in the prompt body.
   - promptLines:
-      - 59
-      - 61
+      - 133
+      - 136
     kind: ambiguity
-    message: Whitespace-at-edges and control-char rules overlap and use different definitions of whitespace.
-    reasoning: Line 59 says first/last character must not be whitespace without defining whitespace (space and tab? all Unicode whitespace?), while line 61 defines control characters as codepoints below 0x20 except newline, plus 0x7f — which already excludes interior tabs. Implementation had to pick a whitespace predicate; interpreted as ASCII space plus the control set implied by 61.
-    suggestion: Its first and last characters are neither a space nor a tab.
+    message: The backtick case's input scalar is written across two prompt lines — unclear whether the line break is part of the string.
+    reasoning: The case text reads ``SEG_PROTECTED is "Keep `a.b` literal.\n  Fin.\n"`` wrapped across prompt lines 133-134, then "then a real newline byte, then `per its bytes`". So the prompt itself contains a wrap that is not one of the described bytes. Assumed the wrap is prose formatting only and the citation is a single line `Keep `a.b` literal. Fin.\n` with one space between `literal.` and `Fin.`, giving exactly one real newline in the whole scalar (before `per its bytes`).
+    suggestion: Write the case scalars as a fenced code block with real bytes, so no prose line-wrapping can be confused with content.
   - promptLines:
-      - 78
-      - 84
+      - 102
+      - 103
     kind: assumption
-    message: Core-float grammar leaves the `.inf` vs `.nan` sign asymmetry and empty-mantissa edge cases open.
-    reasoning: The rule allows a sign before `.inf` but states `.nan` matches only "the whole string", so `-.nan` is not a float. It also permits both integer and fraction parts to be empty as long as one digit exists overall, so `.5` and `5.` are floats but a bare `.` is not. Implemented exactly as literally written, including the sign asymmetry.
+    message: "`Float` uses Rust `f64::to_string`, which emits `inf`/`NaN` — not valid YAML floats."
+    reasoning: Line 103 pins Float rendering to Rust's `to_string`. For non-finite f64 that yields `inf`, `-inf`, `NaN`, which `eemeli/yaml` writes as `.inf`/`-.inf`/`.nan`. Implemented literally per the prompt; these values never appear in the pinned document shapes, so no divergence in the corpus.
+    suggestion: 'Add: "Float values are always finite for these documents; render with Rust `f64::to_string`."'
   - promptLines:
-      - 92
-      - 93
-    kind: note
-    message: Float rendering via Rust `f64::to_string` will not match JS `stringify` for all values.
-    reasoning: The module promises byte-for-byte parity with eemeli/yaml, but Rust's `f64::to_string` and JavaScript's number formatting differ for some values (e.g. exponent formatting, very large/small magnitudes) and Rust emits `inf`/`NaN` where YAML expects `.inf`/`.nan`. The prompt's explicit instruction was followed; parity holds only for the value shapes the corpus exercises.
+      - 88
+      - 94
+    kind: assumption
+    message: Core-float `.nan` check is specified against the whole string, unlike `.inf` which is checked after sign stripping.
+    reasoning: 'Line 89 says the body is `.inf`/`.Inf`/`.INF` "or the whole string is `.nan`/`.NaN`/`.NAN`". Taken literally: `-.inf` resolves as a float but `-.nan` does not (so `-.nan` stays plain). Implemented exactly as written since it matches `eemeli/yaml`, but the asymmetry reads like a typo.'
+    suggestion: 'If intentional, note why: "(deliberately asymmetric — a signed NaN is not a core-schema float)."'
   - promptLines:
-      - 14
-      - 15
+      - 52
+      - 56
     kind: note
-    message: Verification ran as `cargo test -p yaml`, not `cargo test` from the workspace root.
-    reasoning: Line 15 requires `cargo test` to pass from the workspace root before finishing. The agent reported only the package-scoped run (18 passed, 0 failed). Since no source changed, workspace-wide breakage from this compile is not possible, but the stated gate was not literally executed.
+    message: Single-quote branch is unreachable for apostrophe-doubling; the parenthetical acknowledges this.
+    reasoning: The branch requires the string contain a double quote and no apostrophe, so `.replace('\'', "''")` can never fire. Kept the replace for fidelity to the stated rule, per line 53's own aside "(there are none in this branch)". Dead code by construction.
+  - promptLines:
+      - 1
+      - 232
+    kind: note
+    message: No production code changed this compile — only the three round-trip tests were rewritten to exact pinned scalars.
+    reasoning: The emitter already satisfied the scalar, document, and serializer rules. The diff replaced representative/paraphrased scalars in the three round-trip tests with the byte-exact inputs from lines 131-139, plus their `emitted` assertions and `parse_back` checks. 21 tests pass.
+  - promptLines:
+      - 155
+      - 162
+    kind: assumption
+    message: Document root rendering assumes no scalar container can be non-empty-but-scalar; `render_scalar` panics on containers.
+    reasoning: "`render_scalar` uses `unreachable!()` for Seq/Map, guarded by `inline_scalar` and the match arms in `to_yaml_document`. The prompt never says what a container reaching a scalar slot should do because the arms are exhaustive; chose a panic over a silent fallback so a future rule gap fails loudly."

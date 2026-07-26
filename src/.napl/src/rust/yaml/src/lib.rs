@@ -117,9 +117,12 @@ fn render_string_scalar(s: &str) -> String {
     if is_plain_representable(s) {
         return s.to_string();
     }
-    if s.contains('"') && !s.contains('\'') {
+    // a single-quoted scalar cannot carry a newline or a control character, so those
+    // strings fall through to the double-quoted branch below.
+    if s.contains('"') && !s.contains('\'') && !s.chars().any(|c| c == '\n' || is_control_char(c)) {
         return format!("'{}'", s.replace('\'', "''"));
     }
+    // one left-to-right pass, so an emitted escape is never re-escaped.
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -128,6 +131,7 @@ fn render_string_scalar(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            c if is_control_char(c) => out.push_str(&format!("\\x{:02x}", c as u32)),
             _ => out.push(c),
         }
     }
@@ -407,6 +411,51 @@ mod tests {
             render_string_scalar("\"hi\" it's ok"),
             "\"\\\"hi\\\" it's ok\""
         );
+        // a remaining control character escapes as \x plus two lowercase hex digits.
+        assert_eq!(
+            render_string_scalar("bell\u{7}del\u{7f}"),
+            "\"bell\\x07del\\x7f\""
+        );
+    }
+
+    /// Parse the emitted scalar back as the single value of a one-key document.
+    fn parse_back(emitted: &str) -> String {
+        let doc = format!("value: {emitted}\n");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&doc).expect("emitted scalar parses");
+        parsed["value"].as_str().expect("value is a string").to_string()
+    }
+
+    #[test]
+    fn round_trips_embedded_double_quote_case() {
+        let scalar = "the mapl cites \"error\":\"\" here\nand drops nothing";
+        let emitted = render_string_scalar(scalar);
+        assert_eq!(
+            emitted,
+            "\"the mapl cites \\\"error\\\":\\\"\\\" here\\nand drops nothing\""
+        );
+        assert_eq!(parse_back(&emitted), scalar);
+    }
+
+    #[test]
+    fn round_trips_backtick_and_backslash_n_case() {
+        let scalar = "SEG_PROTECTED is \"Keep `a.b` literal. Fin.\\n\"\nper its bytes";
+        let emitted = render_string_scalar(scalar);
+        assert_eq!(
+            emitted,
+            "\"SEG_PROTECTED is \\\"Keep `a.b` literal. Fin.\\\\n\\\"\\nper its bytes\""
+        );
+        assert_eq!(parse_back(&emitted), scalar);
+    }
+
+    #[test]
+    fn round_trips_quotes_plus_backslashes_case() {
+        let scalar = "BD_RICH path is \"a\\b\" and hash \"xyz\"\nstays escaped";
+        let emitted = render_string_scalar(scalar);
+        assert_eq!(
+            emitted,
+            "\"BD_RICH path is \\\"a\\\\b\\\" and hash \\\"xyz\\\"\\nstays escaped\""
+        );
+        assert_eq!(parse_back(&emitted), scalar);
     }
 
     #[test]
