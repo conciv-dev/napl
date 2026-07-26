@@ -21,6 +21,7 @@ those paths. Site work stays under `apps/site`, `packages/`, `plans/`.
 | 004  | Fixtures served as static data, not JS chunks | P1 | M | 002 | TODO |
 | 005  | Site package split, aidx pattern (stages A-E, independently landable) | P1 | L | 001 (hard); 002-004 recommended first | TODO |
 | 006  | Client bundle gate in packages/bundle-size | P2 | S-M | 002, 003, 004 | TODO |
+| 007  | Spike @fumadocs/local-md as the tutorial content pipeline (go/no-go gate) | P2 | M | — (paths shift if 005E ran) | TODO |
 
 ## Dependency notes
 
@@ -88,6 +89,20 @@ Open library-first opportunities (investigate before any custom work):
 - llms.txt routes are hand-assembled; fumadocs-core ships LLM-text helpers —
   check whether the installed version's helpers cover `llms-full.txt`
   generation before ever extending the hand-rolled one.
+
+fumadocs-mdx facts pinned from the official docs (fumadocs.dev/docs/mdx,
+read 2026-07-26; plans must respect these, not invent around them):
+- The Vite integration compiles collections into a generated `.source/`
+  virtual module (`collections/server` import). Content collections are
+  therefore APP-BOUND by the plugin design — one more reason plan 005 keeps
+  `content/` and `source.config.ts` in apps/site and packages expose only
+  code (ui-kit-tutorial's `./schema` subpath, never the collection itself).
+- `defineConfig` has a `workspaces` option (multi-workspace configuration).
+  IF content ever needs to split across packages, that is the documented
+  mechanism to evaluate FIRST — never a hand-rolled content pipeline.
+- fumadocs-mdx has a dedicated lazy-loading mode for collections
+  (docs/mdx/async). If docs/tutorial content growth ever shows up in the
+  bundle gate (plan 006), evaluate that mode before any custom splitting.
 
 ## Findings considered and rejected
 
