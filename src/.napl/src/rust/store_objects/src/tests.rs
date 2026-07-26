@@ -22,6 +22,15 @@ const MS_RICH_NAME: &str = "9dca13259e9b91d24853a8b187dd9b309b2e2bd2c614c2edec08
 const EV_GEN_NAME: &str = "dc807c63cc0b542fde0132415814a66183931ce2b7334662dc8fb3810948ae9f";
 const EV_LEGACY_NAME: &str = "fba5e4f9532e4dd01d1f9571b46afafced354533db1730806acb703643fd05f4";
 const SNAP_NAME: &str = "cb82801a441f25b1a80aa310fe3d4b15c0c64cafff6b0be799c53d22649a1f64";
+const EV_GEN_INT_NAME: &str = "17f796f1f623dc65d2f596336befb1e062c619ca1d6f87aa3e76245c5e37420e";
+const DERIV_BOTH_NAME: &str = "2ac016d8ff0d0cd4f01ab9b383989ca448665cfc9fe14299d0d08e61a93cf56b";
+const EV_GEN_OPPRES_NAME: &str = "d894b56fc66567fac5290b7ffda3ccddcad0295741a459de417510dc824ac474";
+const EV_GEN_PROV_NAME: &str = "ba63bb11bc2e25378f533be8f8b5a019e12418f97c5050c068e28af75b391032";
+const EV_GEN_PROV_CACHE_NAME: &str =
+    "e1588ae3e90973e666629e4ec3873ed095a41df9806b9e229b16471c9acad3be";
+const EV_GEN_PROV_UNKNOWN_NAME: &str =
+    "6557d08b593fff22a1cbb29f5bdd7da893e42d87e42c3290043976668a00bbdf";
+const EV_DERIV_PROV_NAME: &str = "d084c97dd4de38f5974f5f8dabfb63e060378b872d6e3483780209b115f95bce";
 
 fn ms_min() -> ModuleState {
     ModuleState {
@@ -66,7 +75,170 @@ fn ev_gen() -> Event {
             outcome: GenOutcome::Ok,
             attempts: 1,
             task_bundle: H4.to_string(),
+            diagnostics: Vec::new(),
+            provenance: None,
         }),
+        attempt_id: None,
+    }
+}
+
+fn ev_gen_with_provenance(provenance: Provenance) -> Event {
+    Event {
+        payload: EventPayload::Gen(GenFields {
+            mode: GenMode::Full,
+            outcome: GenOutcome::Ok,
+            attempts: 1,
+            task_bundle: H4.to_string(),
+            diagnostics: Vec::new(),
+            provenance: Some(provenance),
+        }),
+        ..ev_gen()
+    }
+}
+
+fn ev_gen_prov() -> Event {
+    ev_gen_with_provenance(Provenance {
+        model: "claude-opus-4-8".to_string(),
+        tokens: TokenUsage {
+            input: 1000,
+            output: 500,
+            cache_read: None,
+            cache_write: None,
+        },
+        estimated_cost_usd: Some("0.0525".to_string()),
+        wall_ms: 12345,
+        price_table_version: 1,
+    })
+}
+
+fn ev_gen_prov_cache() -> Event {
+    ev_gen_with_provenance(Provenance {
+        model: "claude-opus-4-8".to_string(),
+        tokens: TokenUsage {
+            input: 1000,
+            output: 500,
+            cache_read: Some(2000),
+            cache_write: Some(100),
+        },
+        estimated_cost_usd: Some("0.084".to_string()),
+        wall_ms: 12345,
+        price_table_version: 1,
+    })
+}
+
+fn ev_gen_prov_unknown() -> Event {
+    ev_gen_with_provenance(Provenance {
+        model: "gpt-4o".to_string(),
+        tokens: TokenUsage {
+            input: 1000,
+            output: 500,
+            cache_read: None,
+            cache_write: None,
+        },
+        estimated_cost_usd: None,
+        wall_ms: 12345,
+        price_table_version: 1,
+    })
+}
+
+fn ev_deriv_prov() -> Event {
+    Event {
+        parents: vec![H1.to_string()],
+        module: "greeting".to_string(),
+        target: Some("rust".to_string()),
+        ordinal: 6,
+        timestamp: "2026-07-25T00:00:00Z".to_string(),
+        engine: "opus".to_string(),
+        state_before: Some(StateRef::State(H2.to_string())),
+        state_after: Some(StateRef::State(H3.to_string())),
+        payload: EventPayload::Derivation(DerivationFields {
+            derivation: "mapl".to_string(),
+            outcome: DerivationOutcome::Ok,
+            attempts: 1,
+            error: String::new(),
+            diagnostic: None,
+            diagnostics: Vec::new(),
+            provenance: Some(Provenance {
+                model: "claude-sonnet-4-5".to_string(),
+                tokens: TokenUsage {
+                    input: 2000,
+                    output: 800,
+                    cache_read: None,
+                    cache_write: None,
+                },
+                estimated_cost_usd: Some("0.018".to_string()),
+                wall_ms: 4096,
+                price_table_version: 1,
+            }),
+        }),
+        attempt_id: None,
+    }
+}
+
+fn ev_gen_int() -> Event {
+    Event {
+        parents: vec![H1.to_string()],
+        module: "greeting".to_string(),
+        target: Some("rust".to_string()),
+        ordinal: 5,
+        timestamp: "2026-07-25T00:00:00Z".to_string(),
+        engine: "opus".to_string(),
+        state_before: Some(StateRef::State(H2.to_string())),
+        state_after: Some(StateRef::State(H2.to_string())),
+        payload: EventPayload::Gen(GenFields {
+            mode: GenMode::Full,
+            outcome: GenOutcome::Interrupted,
+            attempts: 1,
+            task_bundle: H4.to_string(),
+            diagnostics: vec![H3.to_string()],
+            provenance: None,
+        }),
+        attempt_id: Some("att-0001".to_string()),
+    }
+}
+
+fn deriv_both() -> Event {
+    Event {
+        parents: vec![H1.to_string()],
+        module: "greeting".to_string(),
+        target: None,
+        ordinal: 6,
+        timestamp: "2026-07-25T00:00:00Z".to_string(),
+        engine: "opus".to_string(),
+        state_before: Some(StateRef::State(H2.to_string())),
+        state_after: Some(StateRef::State(H2.to_string())),
+        payload: EventPayload::Derivation(DerivationFields {
+            derivation: "mapl".to_string(),
+            outcome: DerivationOutcome::Interrupted,
+            attempts: 1,
+            error: String::new(),
+            diagnostic: Some(H5.to_string()),
+            diagnostics: vec![H6.to_string(), H7.to_string()],
+            provenance: None,
+        }),
+        attempt_id: Some("att-0002".to_string()),
+    }
+}
+
+fn ev_gen_oppres() -> Event {
+    Event {
+        parents: vec![H1.to_string()],
+        module: "greeting".to_string(),
+        target: Some("rust".to_string()),
+        ordinal: 7,
+        timestamp: "2026-07-25T00:00:00Z".to_string(),
+        engine: "opus".to_string(),
+        state_before: Some(StateRef::State(H2.to_string())),
+        state_after: Some(StateRef::State(H2.to_string())),
+        payload: EventPayload::Gen(GenFields {
+            mode: GenMode::Full,
+            outcome: GenOutcome::Interrupted,
+            attempts: 1,
+            task_bundle: H4.to_string(),
+            diagnostics: vec!["vendor-sync".to_string()],
+            provenance: None,
+        }),
+        attempt_id: Some("att-0003".to_string()),
     }
 }
 
@@ -84,6 +256,7 @@ fn ev_legacy() -> Event {
             original_line: H5.to_string(),
             classification: LegacyClassification::MissingPrefix,
         }),
+        attempt_id: None,
     }
 }
 
@@ -114,6 +287,7 @@ fn event_with(payload: EventPayload) -> Event {
         state_before: None,
         state_after: None,
         payload,
+        attempt_id: None,
     }
 }
 
@@ -132,7 +306,10 @@ fn gen_event(outcome: GenOutcome, before: Option<StateRef>, after: Option<StateR
             outcome,
             attempts: 1,
             task_bundle: H4.to_string(),
+            diagnostics: Vec::new(),
+            provenance: None,
         }),
+        attempt_id: None,
     }
 }
 
@@ -156,7 +333,10 @@ fn derivation_event(
             attempts: 1,
             error: String::new(),
             diagnostic: None,
+            diagnostics: Vec::new(),
+            provenance: None,
         }),
+        attempt_id: None,
     }
 }
 
@@ -424,6 +604,8 @@ fn payload_gen_renders_kind_gen() {
         outcome: GenOutcome::Ok,
         attempts: 1,
         task_bundle: H4.to_string(),
+        diagnostics: Vec::new(),
+        provenance: None,
     });
     assert_eq!(json_of(&payload)["kind"], json!("gen"));
 }
@@ -463,6 +645,8 @@ fn payload_derivation_renders_kind_derivation() {
         attempts: 1,
         error: String::new(),
         diagnostic: None,
+        diagnostics: Vec::new(),
+        provenance: None,
     });
     assert_eq!(json_of(&payload)["kind"], json!("derivation"));
 }
@@ -603,6 +787,8 @@ fn derivation_event_round_trips_equal() {
         attempts: 1,
         error: String::new(),
         diagnostic: None,
+        diagnostics: Vec::new(),
+        provenance: None,
     }));
     assert_eq!(validate_event(json_of(&event)).unwrap(), event);
 }
@@ -905,6 +1091,8 @@ fn malformed_diagnostic_is_rejected() {
         attempts: 1,
         error: String::new(),
         diagnostic: Some("xyz".to_string()),
+        diagnostics: Vec::new(),
+        provenance: None,
     }));
     assert_eq!(
         validate_event(json_of(&event)).unwrap_err(),
@@ -1154,4 +1342,397 @@ fn empty_targets_serialize_as_an_empty_object() {
 #[test]
 fn empty_parents_serialize_as_an_empty_array() {
     assert_eq!(json_of(&ev_legacy())["parents"], json!([]));
+}
+
+fn ev_gen_int_canonical() -> String {
+    String::from("{\"attemptId\":\"att-0001\",\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":5,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"diagnostics\":[\""
+        + H3
+        + "\"],\"mode\":\"full\",\"outcome\":\"interrupted\",\"taskBundle\":\""
+        + H4
+        + "\"},\"kind\":\"gen\"},\"stateAfter\":\""
+        + H2
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"target\":\"rust\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+fn deriv_both_canonical() -> String {
+    String::from("{\"attemptId\":\"att-0002\",\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":6,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"derivation\":\"mapl\",\"diagnostic\":\""
+        + H5
+        + "\",\"diagnostics\":[\""
+        + H6
+        + "\",\""
+        + H7
+        + "\"],\"error\":\"\",\"outcome\":\"interrupted\"},\"kind\":\"derivation\"},\"stateAfter\":\""
+        + H2
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+fn ev_gen_oppres_canonical() -> String {
+    String::from("{\"attemptId\":\"att-0003\",\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":7,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"diagnostics\":[\"vendor-sync\"],\"mode\":\"full\",\"outcome\":\"interrupted\",\"taskBundle\":\""
+        + H4
+        + "\"},\"kind\":\"gen\"},\"stateAfter\":\""
+        + H2
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"target\":\"rust\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+fn ev_gen_prov_canonical() -> String {
+    String::from("{\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":5,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"mode\":\"full\",\"outcome\":\"ok\",\"provenance\":{\"estimatedCostUsd\":\"0.0525\",\"model\":\"claude-opus-4-8\",\"priceTableVersion\":1,\"tokens\":{\"input\":1000,\"output\":500},\"wallMs\":12345},\"taskBundle\":\""
+        + H4
+        + "\"},\"kind\":\"gen\"},\"stateAfter\":\""
+        + H3
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"target\":\"rust\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+fn ev_gen_prov_cache_canonical() -> String {
+    String::from("{\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":5,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"mode\":\"full\",\"outcome\":\"ok\",\"provenance\":{\"estimatedCostUsd\":\"0.084\",\"model\":\"claude-opus-4-8\",\"priceTableVersion\":1,\"tokens\":{\"cacheRead\":2000,\"cacheWrite\":100,\"input\":1000,\"output\":500},\"wallMs\":12345},\"taskBundle\":\""
+        + H4
+        + "\"},\"kind\":\"gen\"},\"stateAfter\":\""
+        + H3
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"target\":\"rust\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+fn ev_gen_prov_unknown_canonical() -> String {
+    String::from("{\"engine\":\"opus\",\"module\":\"greeting\",\"ordinal\":5,\"parents\":[\"")
+        + H1
+        + "\"],\"payload\":{\"fields\":{\"attempts\":1,\"mode\":\"full\",\"outcome\":\"ok\",\"provenance\":{\"model\":\"gpt-4o\",\"priceTableVersion\":1,\"tokens\":{\"input\":1000,\"output\":500},\"wallMs\":12345},\"taskBundle\":\""
+        + H4
+        + "\"},\"kind\":\"gen\"},\"stateAfter\":\""
+        + H3
+        + "\",\"stateBefore\":\""
+        + H2
+        + "\",\"target\":\"rust\",\"timestamp\":\"2026-07-25T00:00:00Z\"}\n"
+}
+
+#[test]
+fn ev_gen_omits_the_empty_diagnostics_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen())).unwrap();
+    assert!(!canonical.contains("\"diagnostics\""));
+}
+
+#[test]
+fn ev_gen_omits_the_absent_attempt_id_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen())).unwrap();
+    assert!(!canonical.contains("\"attemptId\""));
+}
+
+#[test]
+fn ok_derivation_omits_the_empty_diagnostics_key() {
+    let event = derivation_event(DerivationOutcome::Ok, None, None);
+    let canonical = String::from_utf8(canonical_of(&event)).unwrap();
+    assert!(!canonical.contains("\"diagnostics\""));
+}
+
+#[test]
+fn ev_gen_int_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&ev_gen_int()),
+        ev_gen_int_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn ev_gen_int_object_name_is_pinned() {
+    assert_eq!(event_object_name(&ev_gen_int()), EV_GEN_INT_NAME);
+}
+
+#[test]
+fn ev_gen_int_envelope_is_pinned() {
+    let canonical = canonical_of(&ev_gen_int());
+    let envelope = store_hash::envelope_bytes(ObjectKind::Event, &canonical);
+    let mut expected = b"napl-store event v1 614\n".to_vec();
+    expected.extend_from_slice(&canonical);
+    assert_eq!(envelope, expected);
+}
+
+#[test]
+fn ev_gen_int_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_int())).unwrap(),
+        ev_gen_int()
+    );
+}
+
+#[test]
+fn deriv_both_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&deriv_both()),
+        deriv_both_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn deriv_both_object_name_is_pinned() {
+    assert_eq!(event_object_name(&deriv_both()), DERIV_BOTH_NAME);
+}
+
+#[test]
+fn deriv_both_round_trips_equal() {
+    let recovered = validate_event(json_of(&deriv_both())).unwrap();
+    assert_eq!(recovered, deriv_both());
+    match recovered.payload {
+        EventPayload::Derivation(fields) => {
+            assert_eq!(fields.diagnostic, Some(H5.to_string()));
+            assert_eq!(fields.diagnostics, vec![H6.to_string(), H7.to_string()]);
+        }
+        other => panic!("expected a derivation payload, got {other:?}"),
+    }
+}
+
+#[test]
+fn ev_gen_oppres_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&ev_gen_oppres()),
+        ev_gen_oppres_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn ev_gen_oppres_object_name_is_pinned() {
+    assert_eq!(event_object_name(&ev_gen_oppres()), EV_GEN_OPPRES_NAME);
+}
+
+#[test]
+fn ev_gen_oppres_is_accepted_with_its_non_hash_diagnostics_entry() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_oppres())).unwrap(),
+        ev_gen_oppres()
+    );
+}
+
+#[test]
+fn ev_gen_omits_the_absent_provenance_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen())).unwrap();
+    assert!(!canonical.contains("\"provenance\""));
+}
+
+#[test]
+fn ev_gen_prov_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&ev_gen_prov()),
+        ev_gen_prov_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn ev_gen_prov_object_name_is_pinned() {
+    assert_eq!(event_object_name(&ev_gen_prov()), EV_GEN_PROV_NAME);
+}
+
+#[test]
+fn ev_gen_prov_envelope_is_pinned() {
+    let canonical = canonical_of(&ev_gen_prov());
+    let envelope = store_hash::envelope_bytes(ObjectKind::Event, &canonical);
+    let mut expected = b"napl-store event v1 642\n".to_vec();
+    expected.extend_from_slice(&canonical);
+    assert_eq!(envelope, expected);
+}
+
+#[test]
+fn ev_gen_prov_round_trips_through_the_verifier() {
+    let canonical = canonical_of(&ev_gen_prov());
+    let name = event_object_name(&ev_gen_prov());
+    let bytes = store_hash::envelope_bytes(ObjectKind::Event, &canonical);
+    let verified: VerifiedObject = store_hash::verify_object(&name, &bytes).unwrap();
+    assert_eq!(verified.kind, ObjectKind::Event);
+}
+
+#[test]
+fn ev_gen_prov_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_prov())).unwrap(),
+        ev_gen_prov()
+    );
+}
+
+#[test]
+fn ev_gen_prov_cache_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&ev_gen_prov_cache()),
+        ev_gen_prov_cache_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn ev_gen_prov_cache_object_name_is_pinned() {
+    assert_eq!(
+        event_object_name(&ev_gen_prov_cache()),
+        EV_GEN_PROV_CACHE_NAME
+    );
+}
+
+#[test]
+fn ev_gen_prov_cache_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_prov_cache())).unwrap(),
+        ev_gen_prov_cache()
+    );
+}
+
+#[test]
+fn ev_gen_prov_unknown_canonical_bytes_are_pinned() {
+    assert_eq!(
+        canonical_of(&ev_gen_prov_unknown()),
+        ev_gen_prov_unknown_canonical().into_bytes()
+    );
+}
+
+#[test]
+fn ev_gen_prov_unknown_object_name_is_pinned() {
+    assert_eq!(
+        event_object_name(&ev_gen_prov_unknown()),
+        EV_GEN_PROV_UNKNOWN_NAME
+    );
+}
+
+#[test]
+fn ev_gen_prov_unknown_omits_the_estimated_cost_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen_prov_unknown())).unwrap();
+    assert!(!canonical.contains("\"estimatedCostUsd\""));
+}
+
+#[test]
+fn ev_gen_prov_unknown_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_prov_unknown())).unwrap(),
+        ev_gen_prov_unknown()
+    );
+}
+
+#[test]
+fn ev_deriv_prov_object_name_is_pinned() {
+    assert_eq!(event_object_name(&ev_deriv_prov()), EV_DERIV_PROV_NAME);
+}
+
+#[test]
+fn ev_deriv_prov_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_deriv_prov())).unwrap(),
+        ev_deriv_prov()
+    );
+}
+
+#[test]
+fn estimate_cost_prices_a_known_model() {
+    let tokens = TokenUsage {
+        input: 1000,
+        output: 500,
+        cache_read: None,
+        cache_write: None,
+    };
+    assert_eq!(
+        estimate_cost("claude-opus-4-8", &tokens),
+        Some("0.0525".to_string())
+    );
+}
+
+#[test]
+fn estimate_cost_of_zero_tokens_renders_a_bare_zero() {
+    let tokens = TokenUsage {
+        input: 0,
+        output: 0,
+        cache_read: None,
+        cache_write: None,
+    };
+    assert_eq!(
+        estimate_cost("claude-opus-4-8", &tokens),
+        Some("0".to_string())
+    );
+}
+
+#[test]
+fn estimate_cost_of_a_whole_dollar_total_renders_a_bare_integer() {
+    let tokens = TokenUsage {
+        input: 1000000,
+        output: 1000000,
+        cache_read: None,
+        cache_write: None,
+    };
+    assert_eq!(
+        estimate_cost("claude-sonnet-4-5", &tokens),
+        Some("18".to_string())
+    );
+}
+
+#[test]
+fn estimate_cost_folds_cache_tokens_into_the_input_rate() {
+    let tokens = TokenUsage {
+        input: 1000,
+        output: 500,
+        cache_read: Some(2000),
+        cache_write: Some(100),
+    };
+    assert_eq!(
+        estimate_cost("claude-opus-4-8", &tokens),
+        Some("0.084".to_string())
+    );
+}
+
+#[test]
+fn estimate_cost_of_an_unknown_model_is_none() {
+    let tokens = TokenUsage {
+        input: 1000,
+        output: 500,
+        cache_read: None,
+        cache_write: None,
+    };
+    assert_eq!(estimate_cost("gpt-4o", &tokens), None);
+}
+
+#[test]
+fn provenance_from_usage_stamps_the_cost_and_the_table_version() {
+    let tokens = TokenUsage {
+        input: 1000,
+        output: 500,
+        cache_read: None,
+        cache_write: None,
+    };
+    let record = provenance_from_usage("claude-opus-4-8".to_string(), tokens, 12345);
+    assert_eq!(
+        record,
+        Provenance {
+            model: "claude-opus-4-8".to_string(),
+            tokens: TokenUsage {
+                input: 1000,
+                output: 500,
+                cache_read: None,
+                cache_write: None,
+            },
+            estimated_cost_usd: Some("0.0525".to_string()),
+            wall_ms: 12345,
+            price_table_version: PRICE_TABLE_VERSION,
+        }
+    );
+}
+
+#[test]
+fn unknown_provenance_field_is_malformed() {
+    let mut value = json_of(&ev_gen_prov());
+    value["payload"]["fields"]["provenance"]["bogus"] = json!(1);
+    assert_malformed(validate_event(value));
+}
+
+#[test]
+fn unknown_token_usage_field_is_malformed() {
+    let mut value = json_of(&ev_gen_prov());
+    value["payload"]["fields"]["provenance"]["tokens"]["bogus"] = json!(1);
+    assert_malformed(validate_event(value));
 }

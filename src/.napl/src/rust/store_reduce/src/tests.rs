@@ -176,7 +176,10 @@ fn gen_event(
             outcome,
             attempts: 1,
             task_bundle,
+            diagnostics: Vec::new(),
+            provenance: None,
         }),
+        attempt_id: None,
     };
     builder.publish_json(
         ObjectKind::Event,
@@ -201,6 +204,7 @@ fn payload_event(
         state_before: Some(StateRef::State(state.to_string())),
         state_after: Some(StateRef::State(state.to_string())),
         payload,
+        attempt_id: None,
     };
     builder.publish_json(
         ObjectKind::Event,
@@ -459,6 +463,7 @@ fn rs_legacy() -> LegacyFixture {
             original_line,
             classification: LegacyClassification::Exact,
         }),
+        attempt_id: None,
     };
     let legacy_name = builder.publish_json(
         ObjectKind::Event,

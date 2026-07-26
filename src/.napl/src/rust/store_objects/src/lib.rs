@@ -3,7 +3,9 @@
 //!
 //! The provenance and state kinds of the NAPL content-addressed store. Pure: no
 //! filesystem, no I/O, no clocks, no randomness. Every reference to another
-//! object is that object's content-addressed name, never its structure inline.
+//! object is that object's content-addressed name, never its structure inline. It
+//! also owns the optional model-provenance record a gen or derivation step
+//! carries and the pinned price table that estimates its cost.
 
 use std::collections::BTreeMap;
 
@@ -134,6 +136,10 @@ pub struct Event {
     /// The kind-specific payload.
     #[serde(rename = "payload")]
     pub payload: EventPayload,
+    /// The attempt marker this event was recorded from: an opaque short token,
+    /// not a content hash, absent on a legacy event naming no attempt.
+    #[serde(rename = "attemptId", skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
 }
 
 /// The kind discriminant and each kind's own fields, adjacently tagged with tag
@@ -219,6 +225,18 @@ pub struct GenFields {
     /// The task bundle blob's hash.
     #[serde(rename = "taskBundle")]
     pub task_bundle: String,
+    /// The diagnostic references carried over from this gen's attempt marker;
+    /// free-form strings, exempt from the object-name check.
+    #[serde(
+        rename = "diagnostics",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub diagnostics: Vec<String>,
+    /// The model-provenance record for the agent run, absent when the
+    /// invocation predates the feature or reported no usage.
+    #[serde(rename = "provenance", skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
 }
 
 /// A reword step.
@@ -270,6 +288,112 @@ pub struct DerivationFields {
     /// The diagnostic blob's hash on failure.
     #[serde(rename = "diagnostic", skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+    /// The diagnostic references carried over from this derivation's attempt
+    /// marker; free-form strings, independent of the singular `diagnostic`.
+    #[serde(
+        rename = "diagnostics",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub diagnostics: Vec<String>,
+    /// The model-provenance record for the derivation's model call.
+    #[serde(rename = "provenance", skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+}
+
+/// What a single model invocation ran and what we believed it cost at write
+/// time; a record, never a billing authority, and never re-priced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provenance {
+    /// The exact model id as reported by the engine invocation, verbatim.
+    #[serde(rename = "model")]
+    pub model: String,
+    /// The token counts the engine reported.
+    #[serde(rename = "tokens")]
+    pub tokens: TokenUsage,
+    /// The decimal cost string in US dollars, `None` when `model` is not in the
+    /// price table; a string, never a float, so canonical bytes stay stable.
+    #[serde(rename = "estimatedCostUsd", skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<String>,
+    /// The wall-clock milliseconds the model invocation took.
+    #[serde(rename = "wallMs")]
+    pub wall_ms: u64,
+    /// The version of the price table that produced, or failed to produce,
+    /// `estimatedCostUsd`.
+    #[serde(rename = "priceTableVersion")]
+    pub price_table_version: u32,
+}
+
+/// The reported token counts of one model invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenUsage {
+    /// Input tokens reported by the engine.
+    #[serde(rename = "input")]
+    pub input: u64,
+    /// Output tokens reported by the engine.
+    #[serde(rename = "output")]
+    pub output: u64,
+    /// Cache-read tokens, present only when the engine reports them; never a
+    /// fabricated zero standing in for an unreported count.
+    #[serde(rename = "cacheRead", skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    /// Cache-write tokens, present only when the engine reports them; never a
+    /// fabricated zero.
+    #[serde(rename = "cacheWrite", skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+}
+
+/// The version of the pinned price table, bumped on any change to its contents
+/// or shape.
+pub const PRICE_TABLE_VERSION: u32 = 1;
+
+const PRICE_TABLE: [(&str, u128, u128); 3] = [
+    ("claude-opus-4-8", 15_000_000, 75_000_000),
+    ("claude-sonnet-4-5", 3_000_000, 15_000_000),
+    ("claude-haiku-4-5", 1_000_000, 5_000_000),
+];
+
+const COST_SCALE: u128 = 1_000_000_000_000;
+
+fn render_cost(units: u128) -> String {
+    let whole = units / COST_SCALE;
+    let frac = units % COST_SCALE;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let digits = format!("{frac:012}");
+        format!("{whole}.{}", digits.trim_end_matches('0'))
+    }
+}
+
+/// The estimated cost in US dollars of one invocation, as a canonical decimal
+/// string, or `None` when the model is not in the pinned price table. Cache-read
+/// and cache-write tokens fold into the input rate.
+pub fn estimate_cost(model: &str, tokens: &TokenUsage) -> Option<String> {
+    let (input_micros, output_micros) = PRICE_TABLE
+        .iter()
+        .find(|(id, _, _)| *id == model)
+        .map(|(_, input, output)| (*input, *output))?;
+    let billable_input = u128::from(tokens.input)
+        + u128::from(tokens.cache_read.unwrap_or(0))
+        + u128::from(tokens.cache_write.unwrap_or(0));
+    let units = billable_input * input_micros + u128::from(tokens.output) * output_micros;
+    Some(render_cost(units))
+}
+
+/// Build a provenance record from a reported usage, stamping the estimated cost
+/// and the price table version; the only place `PRICE_TABLE_VERSION` is stamped.
+pub fn provenance_from_usage(model: String, tokens: TokenUsage, wall_ms: u64) -> Provenance {
+    let estimated_cost_usd = estimate_cost(&model, &tokens);
+    Provenance {
+        model,
+        tokens,
+        estimated_cost_usd,
+        wall_ms,
+        price_table_version: PRICE_TABLE_VERSION,
+    }
 }
 
 /// An expected-no-op assertion.

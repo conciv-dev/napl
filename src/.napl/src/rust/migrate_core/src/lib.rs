@@ -390,6 +390,7 @@ pub fn legacy_event(
             original_line: original_line.to_string(),
             classification,
         }),
+        attempt_id: None,
     }
 }
 
