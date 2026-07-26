@@ -2,73 +2,49 @@ module: statusclass_io
 target: rust
 entries:
   - promptLines:
-      - 59
-      - 77
+      - 60
+      - 61
     kind: ambiguity
-    message: 'Step order contradicts itself: the "record does not exist" case is listed third but must run first.'
-    reasoning: 'The prompt says "in this exact order" and puts the missing-record check at step 3, yet steps 1 and 2 both begin "if the record exists" and cannot run without a record. The only executable reading is: look up the record, return PromptStale/"never generated" immediately if absent, then drift, then attribution, then staleness. The code implements that reordering (lib.rs:33-35 before the drift loop).'
-    suggestion: "Reorder as: 1. If the record does not exist, return PromptStale with detail `never generated`. 2. Check drift. 3. Check attribution. 4. Check prompt-staleness. 5. Clean."
+    message: Prompt pins `tree_at` returning `store_tree::Tree`, but `store_tree` is not a declared dependency, forcing a JSON-Value workaround.
+    reasoning: Line 60-61 types the reducer query as returning `Result<Option<store_tree::Tree>, ReduceError>`, and step 3a requires walking that tree's entries and recorded hashes. But the 'Builds on these modules' list (lines 44-92) names only store_reduce, store_hash, statusclass_render, hash, schemas_map — `store_tree` is absent, so the crate may not depend on it. The agent dropped the `store_tree` path dep and instead serialized the typed tree to `serde_json::Value`, loading subtrees via `provider.object_bytes` + `store_hash::verify_object` and detecting directories by the wire token "dir". That reintroduces wire-format knowledge (entry field names, the `"dir"` kind token) this module was told not to own, and it silently adds `serde_json` as a dependency despite line 42 saying 'Add no external dependencies'.
+    suggestion: Either add `store_tree` to the dependency list with the API this module uses (`Tree`, its entry iteration, `EntryKind`), or state that `tree_at` returns an already-flattened `Vec<(String, String)>` of target-relative path to blob name so no tree walk is needed here.
   - promptLines:
-      - 26
-      - 30
+      - 246
+      - 252
     kind: ambiguity
-    message: '"no // comments … /// on a public item only" leaves `//!` inner doc-comments unspecified; the agent used them.'
-    reasoning: The ban is on `//` and `/* */`; the allowance is `///` on public items. A crate-level `//!` module doc is neither banned nor allowed by the letter of the rule. lib.rs:1-10 is a 10-line `//!` block restating the prompt narrative, and it is not on a public item. If module-level docs were intended to be excluded, the code violates the rule; if intended to be allowed, the prompt should say so.
-    suggestion: State explicitly whether crate/module-level `//!` doc-comments are permitted, e.g. "`///` on public items and a `//!` crate-level doc are allowed; all other comments are omitted."
+    message: Fixture section requires building objects through `store_objects` and `store_tree` builders, which are also undeclared dependencies.
+    reasoning: Lines 248-252 mandate that each fixture serialize its objects 'through the upstream `store_objects`, `store_tree`, and `store_hash` builders'. Neither `store_objects` nor `store_tree` appears in the 'Builds on these modules' list, so the manifest could not legally declare them. The agent removed the `store_objects` dev-dependency and hand-built the fixture objects as JSON using the upstream wire field names, still naming/enveloping through `store_hash::object_name`/`envelope_bytes`/`canonical_json`. This satisfies the 'no intermediate object name is transcribed' rule but violates the literal 'built entirely from the real upstream functions' requirement, and hard-codes wire field names into the test fixtures.
+    suggestion: List `store_objects` and `store_tree` explicitly under 'Builds on these modules' (dev-dependencies allowed for fixtures), or drop the builder requirement and state which construction the fixtures may use.
   - promptLines:
-      - 86
-      - 90
-    kind: note
-    message: Prompt asks for one test; the crate ships ten, including a temp-dir harness the prompt never mentions.
-    reasoning: "\"Write the crate's own #[cfg(test)] test\" names exactly one case (unknown module → never generated). The agent added nine more (clean, missing, edited, unrecorded, unattributed, stale, undeclared target, drift precedence, I/O error) plus a hand-rolled `TmpDir` struct with a Drop impl. The extra coverage is useful and exercises the disk-reading paths, but it is scope the prompt did not authorize, and the `TmpDir` struct plus its `impl` blocks sit against the user's \"always use functions instead of classes\" preference."
-    suggestion: "If broader coverage is wanted, say so: \"Write the crate's own #[cfg(test)] tests covering at minimum: … . Filesystem fixtures may use a temp directory helper.\""
-  - promptLines:
-      - 81
-      - 83
-    kind: ambiguity
-    message: Only one of the two prompt-stale details carries a `{target}:` prefix; the other is bare.
-    reasoning: "`{target}: not generated` is prefixed but `prompt changed since gen` is not, even though both are produced inside the same per-declared-target loop and both identify a specific target. This asymmetry looks accidental. It was implemented literally (lib.rs:84), so the CLI cannot tell which target's hash went stale."
-    suggestion: "Confirm the bare form is intended, or make it `{target}: prompt changed since gen` for symmetry."
-  - promptLines:
-      - 82
-      - 82
+      - 127
+      - 128
     kind: assumption
-    message: '`prompt_hash_at_gen` is an Option in the real type; "not exactly the current hash" was read to include None.'
-    reasoning: The prompt calls prompt_hash_at_gen "the prompt hash recorded at generation" as if it were a plain String, but schemas_map declares it Option<String>. The code compares `as_deref() != Some(prompt_hash)` (lib.rs:80), so a target with no recorded hash is treated as stale. The alternative reading — treat a missing hash as "nothing to compare, not stale" — was rejected as the less safe default.
+    message: '"Map any ReduceError into its Display string" — implemented via `{error:?}` (Debug), not `Display`.'
+    reasoning: Line 127-128 says to map `ReduceError` into its `Display` string. The generated `reduce_message` uses `format!("{error:?}")`, which is the `Debug` formatting. This may be because `ReduceError` does not implement `Display` upstream; the prompt does not say whether it does. If it does, the error text differs from what the prompt pins, and no test covers error text, so nothing catches the divergence.
+    suggestion: State whether `store_reduce::ReduceError` implements `Display`; if not, say which formatting to use for the Err string.
   - promptLines:
-      - 70
-      - 71
+      - 144
+      - 169
     kind: ambiguity
-    message: '"not exactly true" / "exactly true" implies a tri-state flag that the prompt never spells out.'
-    reasoning: The repeated word "exactly" only means something if `unattributed` can be Some(false) or None as well as Some(true). schemas_map confirms it is Option<bool>. The code uses `== Some(true)` (lib.rs:38, 63), so both None and Some(false) participate in the drift check and neither triggers Unattributed. Worth stating outright rather than encoding in the word "exactly".
-    suggestion: '"`unattributed` is an `Option<bool>`; only `Some(true)` counts as unattributed — `None` and `Some(false)` are treated identically."'
+    message: Step 3a leaves undefined what happens when a target classifies `Drifted` but the head-tree walk finds no missing or edited file.
+    reasoning: The precedence scan returns at the first `Drifted` target, and the detail walk is expected to find either a missing file or a hash mismatch. The prompt does not say what to return if neither fires (head tree absent, empty tree, or a drift caused only by extra untracked files on disk). The agent returns a `Drift` entry with an empty detail — an unpinned status/detail combination not named anywhere in the detail-strings section (lines 229-244), where the empty detail belongs only to `Clean`.
+    suggestion: "Add: 'If the head-tree detail walk finds neither a missing nor an edited file, return <specific status and detail>.'"
   - promptLines:
-      - 74
-      - 75
-    kind: note
-    message: The Unattributed detail string wraps mid-sentence in the prompt and contains an em-dash the rest of the prompt was scrubbed of.
-    reasoning: The literal `generated files lack prompt attribution — run napl gen {target} --force` spans two prompt lines with a newline inside the backticks, so the exact intended whitespace is inferred, not stated. It was emitted as a single space-joined line (lib.rs:67). Separately, the agent's final message reports it rewrote em-dashes to commas in the prose but deliberately kept the em-dash here — meaning the punctuation convention differs between narrative and required output strings. That distinction is real but implicit.
-  - promptLines:
-      - 13
-      - 15
+      - 132
+      - 142
     kind: assumption
-    message: '"the String is the bare I/O error message" — read as `std::io::Error::to_string()` with no path context.'
-    reasoning: '"Bare" was taken to forbid wrapping the message with the file path or target name, so the code is `map_err(|err| err.to_string())` (lib.rs:50). The resulting error therefore does not say which file failed to read, which the test at lib.rs:309-326 only asserts is non-empty. If the caller needs the path, this must be stated.'
+    message: Step 1 says to hold the head prompt bytes for step 4, but there is no step 4 and the bytes are unused.
+    reasoning: Line 134 instructs 'Hold the returned head prompt bytes for step 4.' The procedure in this section has steps 1, 2, and 3 (a-d) only — there is no step 4, and nothing in the described algorithm consumes the head prompt bytes (step 2 hashes the *on-disk* prompt bytes read at `root`, and the head comparison happens inside `store_reduce::classify`). This reads like a stale reference to an earlier draft. The agent discarded the bytes, checking only `.is_none()`.
+    suggestion: Delete 'Hold the returned head prompt bytes for step 4', or state the step that actually consumes them.
   - promptLines:
-      - 64
-      - 64
-    kind: assumption
-    message: Missing-file check uses `Path::exists()`, which reports false for unreadable-but-present paths.
-    reasoning: The prompt distinguishes "does not exist on disk" (Drift/missing) from a read failure (propagated I/O error), which requires an existence probe separate from the read. `absolute.exists()` (lib.rs:43) swallows permission errors and returns false, so an existing-but-unstattable file is reported as missing rather than erroring. Using the read's own NotFound kind would be the alternative.
-  - promptLines:
-      - 19
-      - 24
+      - 313
+      - 344
     kind: note
-    message: The workspace root manifest must list the new member, but the prompt forbids touching anything outside `statusclass_io/`.
-    reasoning: Line 20 says the root manifest is toolchain-owned and must be left alone; line 22 says touch nothing outside `statusclass_io/`; line 23 says `cargo test` must pass from the workspace root. Those can only all hold if the root manifest already globs members (or the toolchain adds it). The diff shows only `statusclass_io/src/lib.rs`, and the agent reports 10/10 passing, so the glob assumption held — but the prompt should say it rather than leave the reader to deduce it.
+    message: Frontmatter suite pins 11 store cases plus a file-field probe; the agent reports 21 total tests, but the store-case fixtures were not verified here.
+    reasoning: Lines 313-344 require one dedicated test per frontmatter case (SC_CLEAN, SC_ABSENT_MODULE, SC_ABSENT_TARGET, SC_PROMPT_STALE, SC_DRIFT_EDITED, SC_DRIFT_MISSING, SC_UNATTRIB, SC_CURRENT_ONLY, SC_DRIFT_BEFORE_UNATTRIB, SC_UNATTRIB_BEFORE_STALE, plus the file-field probe) and one preserved journal-era `empty_map` test. The source excerpt supplied for review ends at line 500, inside the journal-era test block, so only the journal-era tests are visible; the agent reports 21 passing tests for the crate, consistent with the suite being realized, but the store-case tests and their fixtures could not be inspected.
   - promptLines:
-      - 1
-      - 91
+      - 37
+      - 42
     kind: note
-    message: This compile changed only a doc-comment's punctuation; the module already existed and matched the spec.
-    reasoning: The agent reports the prompt edit was prose-only (em-dashes → commas in the narrative) and that the single source edit was punctuation in the `//!` block at lib.rs:4-6. No behavior, ordering, signature, or detail string moved. Every entry above therefore describes pre-existing interpretation decisions baked into the crate, not fresh choices made this round.
+    message: Fix round was scoped to the manifest dependency violation; the drift-detail path and precedence order were not re-derived.
+    reasoning: "The agent's final message frames this compile as a fix to a prior gen: the root cause was `statusclass_io/Cargo.toml` declaring `store_tree` and `store_objects` path deps absent from the prompt's `deps:` frontmatter. The changes drop those deps and rework the tree walk and fixtures around their absence, with detail strings and behavior claimed unchanged. Verification cited: `cargo test -p statusclass_io` 21 passed, full-workspace `cargo test` clean, clippy clean, fmt applied."

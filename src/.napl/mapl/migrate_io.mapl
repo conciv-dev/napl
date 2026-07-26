@@ -2,113 +2,81 @@ module: migrate_io
 target: rust
 entries:
   - promptLines:
-      - 30
-      - 36
-    kind: note
-    message: store_io and store_reduce wired as dev-dependencies, not production deps, per the test-only role.
-    reasoning: The prompt says five are production dependencies and the last two are consumed only by the integration test. The agent added store_io + store_reduce to Cargo.toml as dev-dependencies. That matches the prose but the prompt never states the dependency section explicitly.
-    suggestion: 'State it directly: "`store_reduce` and `store_io` are dev-dependencies, used only by tests."'
-  - promptLines:
-      - 33
-      - 36
-    kind: ambiguity
-    message: '"downstream-consumability integration test" is described as an integration test but lives in a unit-test module.'
-    reasoning: Lines 34-36 call it an integration test, and line 591-606 describes MIG_CURRENT_ONLY_DOWNSTREAM. The agent put it in `migrate_io/src/tests.rs` (a `#[cfg(test)] mod tests` inside the lib), not `migrate_io/tests/`. Prompt never says which, and "integration test" in Rust has a specific meaning (a file under `tests/`).
-    suggestion: Say whether these tests live in `src/tests.rs` under `#[cfg(test)]` or in a `tests/` directory.
-  - promptLines:
       - 140
-      - 148
-    kind: assumption
-    message: ModuleView carries a targets map of many targets, but the migrate path only ever seeds one.
-    reasoning: "`ModuleView.targets` is a BTreeMap of every declared target, yet `seed_module_state` takes a single `target: &str` and line 373 says \"the module's one target\". The agent resolved this by taking `module.targets.iter().next()` and silently `continue`-ing a module with zero targets. A module with two or more targets therefore has all but the lexicographically first target silently dropped, with no error and no log."
-    suggestion: 'State the multi-target contract: either "a module with more than one target is out of scope for this migration; seed only the first in ascending target order and note that later targets are dropped", or specify an error.'
-  - promptLines:
-      - 366
-      - 379
+      - 151
     kind: ambiguity
-    message: No stated behavior for a map-declared module with an empty `targets` object.
-    reasoning: "Every module is said to be seeded (line 388), but the seeding step assumes \"the module's one target\" exists. A prompt entry with `targets: {}` has none. The agent chose to skip the module entirely, meaning it is never entered into the seeds map and so gets no root entry — quietly contradicting line 388's \"every module the map declares is seeded\"."
-    suggestion: 'Add: "a `prompts` entry whose `targets` object is empty is skipped and not seeded" (or specify it is an error).'
+    message: ModuleView.prompt_path is retained but never used by any code path, only asserted in one test.
+    reasoning: The prompt-source rule (lines 212-228) says the prompt is read from `.napl/prompts-at-gen/<module>.md`, never from the `prompts` key, and no other consumer of `prompt_path` exists. So the field is pure dead provenance in the module body — carried, doc-commented, and only ever read by the MAP_VIEW test. That is a deliberate-looking but unmotivated field; if it is genuinely only provenance, say so as a non-goal so a reader does not hunt for its consumer.
+    suggestion: "State explicitly: `prompt_path` is provenance-only and has no consumer in this module; no code path reads it."
   - promptLines:
-      - 172
-      - 176
-    kind: ambiguity
-    message: '"does not stay strictly within root" — unclear whether `rel` normalizing to root itself is refused.'
-    reasoning: '"Strictly within" suggests `rel` collapsing to the empty path (e.g. `"."`, or `"a/.."`) is refused, but the prompt only spells out the absolute and `..`-climb cases. The agent added a `depth == 0` refusal, so `"."` and `"a/.."` both error. That is a defensible reading but is not stated.'
-    suggestion: 'Add explicitly: "a `rel` that collapses to the empty path (root itself) is also refused."'
-  - promptLines:
-      - 289
-      - 295
-    kind: assumption
-    message: Prompt bytes assumed valid UTF-8; invalid bytes are lossily replaced rather than rejected.
-    reasoning: Line 290 says `prompt` is "the UTF-8 string of `prompt_bytes`" but `seed_module_state` returns `SeededModule` with no error channel, so non-UTF-8 input has nowhere to go. The agent used `String::from_utf8_lossy`, which substitutes U+FFFD — meaning a non-UTF-8 prompt yields a block index over different text than the prompt blob's bytes.
-    suggestion: 'State the choice: "`prompt_bytes` is assumed valid UTF-8; decode lossily", or give `seed_module_state` a Result return for the non-UTF-8 case.'
-  - promptLines:
-      - 241
-      - 262
-    kind: note
-    message: Atomicity is rename-based only; no fsync, so "durably at its path" is not guaranteed against power loss.
-    reasoning: Lines 251-257 claim objects are "durably at" their paths before HEAD is renamed. The agent implemented write + rename with no `File::sync_all` on the object files or on the fan-out directories. Rename gives atomic visibility to concurrent readers but not durability across a crash. The tests can only observe the visibility property, so the gap is untested and unnoticed.
-    suggestion: Either soften to "visible at its path" or state "fsync each object file and the containing directory before publishing HEAD".
-  - promptLines:
-      - 246
-      - 248
-    kind: assumption
-    message: Temporary sidecar naming left unspecified; agent used `<final path>.tmp`.
-    reasoning: The prompt requires a temporary file "in that same fan-out directory" but pins no name, and forbids randomness and clock reads (lines 10-12), so no unique suffix is derivable. The agent chose the deterministic `<object path>.tmp`. This is single-writer-safe by the prompt's own framing, but two concurrent materializes into the same dest would collide on the sidecar.
-    suggestion: Pin the sidecar name, e.g. "a sidecar named `<final file name>.tmp` in the same directory".
-  - promptLines:
-      - 498
-      - 502
-    kind: ambiguity
-    message: '"does not contain the module-state object itself" needs a module-state object name function the prompt never lists.'
-    reasoning: Asserting absence requires computing the module-state object name, but `store_objects`'s API listing (lines 56-63) names only `ModuleState` and `TargetArtifacts` — no naming function. The agent's test calls `store_objects::module_state_object_name(&seeded.state)`, an API the prompt never declares. It compiles, so the function exists, but the prompt's API inventory is incomplete.
-    suggestion: "Add `store_objects::module_state_object_name(state: &store_objects::ModuleState) -> String` to the `store_objects` API list."
-  - promptLines:
+      - 391
       - 404
-      - 406
     kind: ambiguity
-    message: Constants `C64` and `D64` are declared as fixtures but no case uses them; `D64` is used only inline.
-    reasoning: Line 405 pins `C64` (`c`) and `D64` (`d`), but no fixture in the prompt references `C64` at all, and `D64` appears only inside ROOT_MIXED's journal line 5 text. The agent's tests declare only A64, B64, F64, H2_64, ZERO64 and inline the `d`-repeat. Two pinned names are dead.
-    suggestion: Drop `C64` and `D64` from the fixture list, or name the cases that use them.
+    message: "\"For the module's one target and its file list\" assumes every ModuleView has exactly one target; the prompt never says what to do with zero or two."
+    reasoning: '`ModuleView.targets` is a `BTreeMap<String, Vec<String>>` (many targets possible) and `seed_module_state` takes a single `target: &str` and produces a `TargetArtifacts` map with exactly one entry (line 338-340). The prompt asserts the singular case without stating it as an invariant or specifying the multi-target and empty-target behaviour. The agent took the first entry in BTreeMap order and silently `continue`d on an empty targets map, so a map declaring two targets silently drops one, and a module with no targets is silently not seeded at all - despite line 414 saying "Every module the map declares is seeded".'
+    suggestion: 'Say which: either "a `ModuleView` always carries exactly one target; take that one" plus what to do if the invariant breaks (refuse with `Io`, or seed each target), and explicitly what a targets-empty module does (still seeded with no targets, or skipped).'
   - promptLines:
-      - 436
-      - 447
-    kind: note
-    message: ROOT_MIXED maps `d.rs` to F64 while the journal records D64, which is what makes it inconsistent-after — worth stating.
-    reasoning: The mismatch between `hashAfter` `D64` (line 447) and the map's current hash `F64` (line 436) is the mechanism behind the pinned `inconsistent-after d.rs` line, but the prompt never says so; a reader could take it for a typo. Confirming it is intentional would prevent a well-meaning fix from breaking the pinned report.
-    suggestion: "Add: \"`d.rs`'s map hash `F64` deliberately differs from its journal `hashAfter` `D64`, which is what makes it inconsistent-after.\""
+      - 176
+      - 191
+    kind: ambiguity
+    message: '"does not stay strictly within `root`" does not say whether a `rel` normalizing to empty (e.g. `.` or `a/..`) is refused.'
+    reasoning: The guard's stated job is stopping absolute paths and `..` climbs. A `rel` of `.` or `a/..` climbs to root exactly, not above it, and root itself is arguably not "strictly within" root. The agent chose to refuse (depth == 0 after normalization returns `Io`), which matches "strictly", but the prompt never names this case and no fixture pins it.
+    suggestion: Add "a `rel` that normalizes to the empty path (`.`, `a/..`) resolves to `root` itself and is refused, since a directory is not a readable artifact."
   - promptLines:
-      - 504
-      - 507
+      - 266
+      - 287
     kind: assumption
-    message: MIG_DIRTY's "any sanctioned baseline" resolved to an all-empty AuditResult; AuditResult's literal-construction shape is not pinned.
-    reasoning: Several cases build `migrate_core::AuditResult` values directly (MIG_DIRTY, MIG_ABORT, MIG_PROCEED, MIG_CURRENT_ONLY), which needs all its public fields, but the prompt lists only `current_state_only` (line 41) and mentions `chains` and "no corrupt lines" (lines 512-513). The agent inferred `entries`, `corrupt_lines`, `chains`, `current_state_only` from the crate. Fine here, but the prompt's stated API is short of what its own fixtures require.
-    suggestion: List `AuditResult`'s full public field set in the `migrate_core` API section.
+    message: Atomicity is specified as write-temp-then-rename, with no fsync; durability across a crash is not addressed.
+    reasoning: The prompt says "durably at its path" (line 279) and "an interrupted run never leaves a half-written object", but prescribes only `write` + `rename` with no `sync_all` on the file or the directory. On a power loss (as opposed to a process interrupt) rename ordering is not guaranteed without fsync. Implemented exactly as written - no fsync - which gives crash-consistency against process death only.
+    suggestion: "Say the guarantee's scope: \"atomic against process interruption, not against power loss; no fsync is performed.\""
   - promptLines:
-      - 553
-      - 560
+      - 271
+      - 273
     kind: assumption
-    message: MIG_OPT_UNREADABLE relies on a symlink loop raising a try_exists error — platform-dependent and only true on unix.
-    reasoning: The case requires `Path::try_exists` on a self-referential symlink to return Err(ELOOP). The agent's `read_optional_at` does use `try_exists`, which is correct, but constructing a symlink loop needs `std::os::unix::fs::symlink`, so the test is unix-only. The prompt never says whether the suite must build on Windows.
-    suggestion: 'Note the platform: "the symlink-loop fixture is unix-only; gate the test on `#[cfg(unix)]`."'
+    message: Temporary sidecar name is unspecified; chose `<final path>.tmp`.
+    reasoning: The prompt requires "a temporary file in that same fan-out directory (a sidecar beside the final object path)" but pins no name, and no wall clock or randomness is available (lines 10-12). The agent used the final path with `.tmp` appended, which is deterministic, same-directory, and never collides with another object name (object names are hex, never end in `.tmp`). MAT_NO_PARTIAL then passes because the sidecar is always renamed away.
   - promptLines:
-      - 576
-      - 578
-    kind: note
-    message: "MIG_CURRENT_ONLY's sanctioned baseline must itself carry `current_state_only: [\"greeting\"]` to be \"equal to the current audit\"."
-    reasoning: "The prompt says the baseline equals the current audit and notes the comparison ignores `current_state_only`, so a reader could build an all-empty baseline. The agent's `sanctioned_current_only` sets `current_state_only: vec![\"greeting\"]`, honoring \"equal\" literally. Both pass, since the field is ignored — but the case's wording makes an untested field observable-looking."
-    suggestion: 'Say which reading is meant: "a baseline whose `current_state_only` also lists `greeting` (though the abort gate ignores that field)."'
+      - 314
+      - 320
+    kind: assumption
+    message: Non-UTF-8 prompt bytes are unspecified; used lossy conversion rather than an error.
+    reasoning: "`store_blocks::segment` takes `&str` but `seed_module_state` takes `prompt_bytes: &[u8]` and returns `SeededModule` with no `Result`, so invalid UTF-8 has no error channel. The agent used `String::from_utf8_lossy`, which silently replaces bad bytes - the prompt blob still content-addresses the exact raw bytes, so only the block index is affected. A panic or a `Result` return would be the alternatives."
+    suggestion: 'State it: "`prompt_bytes` is always valid UTF-8; convert lossily (or panic) since the signature carries no error channel."'
   - promptLines:
-      - 608
-      - 616
+      - 524
+      - 528
+    kind: ambiguity
+    message: '"it does not contain the module-state object itself" requires naming that object, but no module-state-naming API is listed among the seven crates.'
+    reasoning: Lines 56-63 enumerate `store_objects`'s public API as `ModuleState` and `TargetArtifacts` only - no naming function. The assertion at test line 376 calls `store_objects::module_state_object_name`, an API the prompt never mentions. Either the API list is incomplete, or the assertion was meant to be phrased differently (e.g. "objects.len() equals the count of components").
+    suggestion: Name the function used to compute the module-state object name in the `store_objects` API list, or restate the assertion in terms the listed API can express.
+  - promptLines:
+      - 530
+      - 533
+    kind: assumption
+    message: MIG_DIRTY's "any `sanctioned` baseline" was realized as an all-empty AuditResult.
+    reasoning: The fixture says "any valid root ... and any `sanctioned` baseline". Since the dirty check (line 386) short-circuits before the comparison, the baseline is never read; an empty `AuditResult` was chosen. Note the ordering also means the audit is computed before the dirty check even though its result is discarded - matching the prompt's step order literally (audit, then refuse), which does a pointless parse on the refused path.
+  - promptLines:
+      - 601
+      - 605
     kind: note
-    message: Dedicated-test count claim (17 tests) rests on a truncated test file in the reported diff; last test body not visible.
-    reasoning: The reported source for `migrate_io/src/tests.rs` cuts off mid-`mat_no_partial_leaves_only_the_objects_and_head` at line 500, so MAT_NO_PARTIAL's leftover-file assertion, MIG_OPT_UNREADABLE, MIG_CURRENT_ONLY, and MIG_CURRENT_ONLY_DOWNSTREAM are not visible in the diff. The agent's message reports 17 tests in `migrate_io` and a green `cargo test`, which satisfies the >= 15-case floor, but the discipline rules of lines 608-649 cannot be verified from the shown source alone.
+    message: MIG_CURRENT_ONLY pins an empty `journal.jsonl` yet says "entries 0 / corrupt-lines 0"; an empty file must parse to zero entries and zero corrupt lines.
+    reasoning: The fixture writes a zero-byte journal. This only yields the pinned report if `migrate_core::parse_journal` treats a zero-byte input as zero lines rather than one empty (corrupt) line. That is `migrate_core`'s behaviour, not this module's, so the pinned report is a cross-crate assumption this prompt inherits silently. Tests pass, so it holds today.
+  - promptLines:
+      - 584
+      - 591
+    kind: note
+    message: MIG_OPT_UNREADABLE relies on a symlink loop producing a `try_exists` error, which is platform-dependent.
+    reasoning: The fixture requires a self-referential symlink to make `try_exists` return `Err(ELOOP)` rather than `Ok(false)`. This holds on Unix but is not guaranteed on all platforms, and creating the loop needs `std::os::unix::fs::symlink` - a platform-gated API the prompt never mentions. The test is therefore implicitly Unix-only.
+    suggestion: Note that this fixture is Unix-only and requires `std::os::unix::fs::symlink`, or specify a platform-neutral way to make the existence probe fail.
   - promptLines:
       - 17
       - 17
     kind: note
-    message: '"Bring in `serde` and `serde_json`" — serde is used for Deserialize derive and to_value only; no Serialize impls are authored here.'
-    reasoning: The instruction is bare. The agent used `serde::Deserialize` on the four private raw map structs and `serde_json::to_value`/`from_str`. No public type in this module derives serde traits, which is consistent with the rest of the prompt but worth confirming since `store_objects` field names carry serde renames (lines 57-62) that this module never applies itself.
-    suggestion: "Add: \"`serde` is needed only for the private map-reading structs' `Deserialize` derive; this module's own public types derive no serde traits.\""
+    message: '"Bring in `serde` and `serde_json`" - `serde` is used only for `Deserialize` on the four private raw map structs.'
+    reasoning: "`serde_json` carries the parsing and the `to_value` calls for block-index and tree framing; `serde` itself is needed only for the derive on `RawMap`/`RawFile`/`RawPrompt`/`RawTarget`. The `derive` feature is required and the prompt does not say so."
+  - promptLines:
+      - 774
+      - 775
+    kind: note
+    message: '"no doc comment on a private item" plus "no line or block comments anywhere" means private helpers carry zero explanation.'
+    reasoning: "`publish_atomically`, `blob_object`, and `module_inventory` are private and therefore undocumented and uncommented; the atomic-rename invariant that makes `materialize_staged_store` correct lives only in the public function's doc. This is the prompt's explicit choice, recorded so the trade-off is visible."

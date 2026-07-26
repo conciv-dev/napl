@@ -2,55 +2,76 @@ module: lsp_state_io
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 222
-    kind: no-op
-    message: No changes — agent reports existing lsp_state_io crate already satisfies whole prompt body.
-    reasoning: "Prompt diff was empty and the coding agent verified the existing `lsp_state_io/src/lib.rs` against the full prompt: all ten public functions (`find_workspace_root`, `read_map`, `load_attribution`, `load_ml`, `load_ir`, `load_attribution_sources`, `load_mechanical`, `resolve_generated_context`, `prompt_location`, `classify_prompt`) present, the YAML-to-JSON bridge and `detect_drift` private, doc-comments only on public items, no `//` or `/* */` comments. `cargo test -p lsp_state_io` passed 35/35. Nothing to emit."
+      - 127
+      - 131
+    kind: ambiguity
+    message: SnapshotFilter "construct exactly as the CLI does" was unbuildable under the declared dep list; filter is now empty-policy.
+    reasoning: "The prompt says construct the filter exactly as the CLI status/gen shells do (from the project's lock and extensions) and calls the construction owned by the CLI-side builder (PIN-AT-GEN), but no declared sibling crate exposes that builder. The agent originally pulled it from the `targets` crate; the gen dependency gate rejected `targets` because it is not in the prompt's `deps:` frontmatter. Result: `observation_filter()` now returns `make_filter(&[], &[], &[], &[])`, an empty policy, which breaks the stated CLI-parity guarantee (including the attribution-exclude lists). Either add the owning crate to `deps:` or name the allowed re-export."
+    suggestion: Name the exact crate and function that build the SnapshotFilter (e.g. `snapshot_filter::make_filter` seeded from `<crate>::attribution_exclude_*`), and list that crate in this module's declared dependencies.
   - promptLines:
-      - 30
-      - 31
+      - 65
+      - 72
+    kind: ambiguity
+    message: '"Add no other external dependency beyond the declared sibling crates" conflicts with the CLI-parity filter requirement.'
+    reasoning: The dependency clause is a hard closed list, yet the filter requirement (lines 127-131) and the blame reconstruction (lines 132-142) reference behavior owned by crates outside it. The prompt never enumerates the sibling crate list explicitly here, so the compile hit a gate failure rather than a clean choice.
+    suggestion: Enumerate the permitted sibling crates by name in this section, so the closed list is checkable against every crate the behavior sections name.
+  - promptLines:
+      - 341
+      - 350
+    kind: assumption
+    message: "`classify_observed` short-circuits to the fail-soft default when `head_snapshot_hash()` is `None`, rather than calling the reducer."
+    reasoning: The prompt says LSP_NO_HEAD makes "the reducer classify with no HEAD" and the case asserts the fail-soft default, but the spec for `classify_observed` says only that it calls `store_reduce::classify` and degrades on `ReduceError`. The implementation added an explicit pre-check on `head_snapshot_hash()`, assuming a no-HEAD provider must degrade even if the reducer would have returned `Ok`. If the reducer returns a real `Classification` for a no-HEAD store, this pre-check overrides it.
+    suggestion: State whether a `None` head hash is folded to the fail-soft default by this module directly, or whether the reducer's `Ok` verdict for a no-HEAD store is returned as-is.
+  - promptLines:
+      - 414
+      - 421
+    kind: assumption
+    message: Drift sampling walks nested tree entries recursively and runs existence check as a full pass before hash comparison.
+    reasoning: "The prompt says \"for each such path, in the tree's own order\" and \"the first path that does not exist on disk, or otherwise the first path whose on-disk hash differs\". Two open points were resolved by assumption: (1) `store_tree::Tree` may carry `Dir` entries, so a recursive flatten with `{prefix}/{name}` path joining was implemented to produce target-relative paths; (2) \"or otherwise\" was read as two sequential passes (all missing-file checks first, then all hash checks) rather than one interleaved pass. A single interleaved pass would pick a different file when an earlier path hash-differs and a later path is missing."
+    suggestion: Say explicitly whether the tree is walked recursively into subdirectories, and whether the missing-file check is a full prior pass or interleaved per path with the hash check.
+  - promptLines:
+      - 372
+      - 379
+    kind: assumption
+    message: Observed `prompt_blob` is `None` decided by `root.join(rel_path).exists()`.
+    reasoning: Step 2 says `prompt_blob` is `Some` of the blob name of `raw`, "or `None` when the prompt file is absent", but `classify_prompt` already receives `raw` as a parameter, so the absence condition is not derivable from the arguments alone. The implementation tests `root.join(rel_path).exists()` on disk. It is unclear when this branch can ever fire, since a caller with no prompt file would have no `raw` to pass.
+    suggestion: State the exact absence condition (e.g. "`None` when `root.join(rel_path)` does not exist on disk") or drop the `None` branch if it is unreachable.
+  - promptLines:
+      - 283
+      - 286
+    kind: ambiguity
+    message: "`prompt_diff` is specified as a value but `render_prompt_diff` returns a `Result`, with no degrade rule given."
+    reasoning: Line 284 says `timestamp` and `module` degrade to the empty string on a missing event, but no such rule is given for `render_prompt_diff`'s `Err`, nor for a blob that fails to resolve. The implementation propagates both as `None` from the whole `load_mechanical`, dropping the entire mechanical view rather than degrading one field. That is inconsistent with the timestamp/module degrade policy in the same list.
+    suggestion: "Specify the failure policy for `render_prompt_diff` and for unresolvable blobs: either degrade the field to the empty string like `timestamp`/`module`, or return `None` from `load_mechanical`."
+  - promptLines:
+      - 263
+      - 265
+    kind: ambiguity
+    message: '"when the history is empty, return `None`" is unreachable as ordered against `file_history` returning entries head-first.'
+    reasoning: The prompt orders the empty-history check right after `file_history`, but the implementation folds the history assembly (blob reads, event lookups, prompt-diff renders) into one helper that returns `Option<Vec<_>>`, then checks emptiness after. Ordering matters because an assembly failure and an empty history now both yield `None` but by different paths; the prompt's phrasing implies an early return before any blob is touched. Behaviorally equivalent here, but the specified sequencing was not followed literally.
+    suggestion: State whether the empty-history early return happens before any blob or event is resolved, or after the full assembly.
+  - promptLines:
+      - 404
+      - 410
+    kind: ambiguity
+    message: Step 3's "else clean" fallback reuses the fail-soft default constant, conflating a real clean verdict with a degrade.
+    reasoning: The prompt says when no target fires "the winning verdict is `Clean`", and separately (lines 601-604) says a verdict case must never be conflated with a fail-soft degrade. The implementation returns `FAIL_SOFT_CLASSIFICATION` for that fallback, which happens to equal `Classification::Clean` but ties an ordinary success path to the degrade constant. If the fail-soft default ever changes value, this fallback silently changes with it.
+    suggestion: Say explicitly whether the no-target-fires fallback is literally `Classification::Clean` or the fail-soft-default constant, given the prompt elsewhere forbids conflating verdicts with degrades.
+  - promptLines:
+      - 226
+      - 231
+    kind: assumption
+    message: The `.yaml` suffix strip uses `strip_suffix` with a fallback, not a fixed five-character truncation.
+    reasoning: The prompt describes "a single-suffix removal that strips the final five characters". The implementation uses `name.strip_suffix(".yaml").unwrap_or(name)`, which is equivalent given the prior extension filter but is not a literal five-character truncation. The `.yaml.yaml` example the prompt gives is satisfied either way.
+  - promptLines:
+      - 495
+      - 497
     kind: note
-    message: Verification ran as `cargo test -p lsp_state_io`, not `cargo test` from workspace root.
-    reasoning: The prompt requires `cargo test` to pass from the workspace root, which covers every member crate. The agent only ran the package-scoped test. For a no-op compile that is likely fine, but a sibling-crate breakage outside `lsp_state_io/` would not have been caught by the check that was run.
+    message: Non-ASCII `\u{...}` escape rule had no occasion to fire; no non-ASCII appears in the generated code.
+    reasoning: The requirement is satisfied vacuously. Worth surfacing so the rule is not mistaken for something exercised by the compile.
   - promptLines:
-      - 120
-      - 124
-    kind: ambiguity
-    message: Sort of `.yaml` file names is unspecified in collation and happens before module derivation.
-    reasoning: '"sort those names in ascending order" does not say ascending by what — raw byte order of the `OsString`/`String` file name is the natural Rust reading, but locale/case-insensitive orderings are conceivable. It also sorts the full file names (with `.yaml`), not the derived module names; for names differing only in the stripped region these give different orders. Assumed byte-wise ascending sort on the file-name string, matching existing code.'
-    suggestion: '"sort those file names byte-wise ascending (Rust `str` `Ord`) before deriving module names".'
-  - promptLines:
-      - 122
-      - 124
-    kind: ambiguity
-    message: '"strips the final five characters" is an odd restatement that can disagree with suffix removal.'
-    reasoning: The parenthetical defines the operation twice — once as "removing exactly one trailing `.yaml` suffix" and once as "strips the final five characters". These agree only because the extension filter already guarantees a `.yaml` ending, and the second phrasing is character-count based, which is wrong for any multi-byte scenario. The `.yaml.yaml` example is the only clarifying part; the character-count clause reads as an accidental implementation leak into the contract.
-    suggestion: '"derive the module by removing exactly one trailing `.yaml` suffix (never repeatedly: `a.yaml.yaml` yields module `a.yaml`)".'
-  - promptLines:
-      - 140
-      - 142
-    kind: ambiguity
-    message: "Generated file read path: relative path is joined onto root, but the phrasing is indirect."
-    reasoning: 'The workspace-relative path `.napl/src/{target}/{target_rel_path}` is built first, then "read the file at that workspace-relative path under `root`". Whether the same joined path is reused for both the journal history lookup (which keys on the *relative* string) and the disk read (which needs the *absolute* path) is left implicit. Assumed: history keyed by the relative string, disk read at `root.join(relative)`.'
-    suggestion: '"look up history keyed by the workspace-relative path string, and read the file at `root` joined with that same relative path".'
-  - promptLines:
-      - 176
-      - 178
-    kind: ambiguity
-    message: '"if the file ... does not exist" vs. later "read failure treated as empty" — two different failure policies for the same file.'
-    reasoning: Step one returns drift immediately on non-existence, but step two treats an unreadable-yet-existing file as empty content (which then hashes to the empty hash and almost certainly reports drift anyway). The split is deliberate-looking but the two branches overlap on races (file deleted between check and read), and "does not exist" vs "cannot be read" are distinct predicates in Rust. Assumed a literal `Path::exists()` check followed by `read_to_string().unwrap_or_default()`.
-    suggestion: '"if `root.join(path)` does not exist (`Path::exists` is false), return drift; otherwise read it, treating any read error as empty content".'
-  - promptLines:
-      - 171
-      - 172
+      - 305
+      - 310
     kind: note
-    message: "`detect_drift` is private but its full signature is pinned in the contract."
-    reasoning: "Specifying an exact signature for a private item constrains an internal detail that callers cannot observe; only `classify_prompt`'s behavior is externally visible. This is intentional-looking (step 2 of the classification refers to `detect_drift` by name) but worth flagging: it makes the private helper effectively part of the contract and blocks refactoring it."
-  - promptLines:
-      - 215
-      - 216
-    kind: ambiguity
-    message: '"where the workspace convention earns a note" gives no test for when a doc-comment is warranted.'
-    reasoning: The sentence says documentation appears only as `///` on public items, then adds a subjective condition ("earns a note") with no criterion. It is unclear whether every public item must carry a doc-comment, or only some. Assumed the existing distribution of `///` comments on the ten public functions is acceptable, since no change was made.
-    suggestion: '"Every public item carries a `///` doc-comment; no other documentation is written."'
+    message: "Both PIN-AT-GEN gating clauses were satisfied: `blame_render` store variant and `lsp_classify`'s `prepare_at_head`/`status_for` existed at gen time."
+    reasoning: The prompt gates this module behind two sibling variants existing. The code binds `prepare_at_head`, `status_for`, and `blame_render::render_prompt_diff` directly and `cargo test` passes workspace-wide, so both gates cleared.

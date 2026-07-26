@@ -1,34 +1,27 @@
-//! The `napl reconcile <target>` command.
+//! The `napl reconcile <target>` command over the content-addressed store.
 //!
-//! The I/O shell for `napl reconcile`: it folds drifted hand edits back into
-//! the prompt, the durable source of truth. For each drifted module it runs the
-//! configured coding agent with a reconcile task that amends the prompt so a
-//! future regeneration reproduces the edited behavior, then accepts the edited
-//! source as the new baseline, journals a reconcile entry, and leaves the
-//! module stale for the next gen. Every path reads or writes the real
-//! filesystem or spawns the agent, so this module declares no given/expect
-//! corpus; its behavior is pinned by the conformance suite's reconcile
-//! scenarios.
+//! The store-backed I/O shell for `napl reconcile`: it folds drifted hand edits
+//! back into the prompt, the durable source of truth. For each drifted module it
+//! runs the configured coding agent with a reconcile task that amends the prompt
+//! so a future regeneration reproduces the edited behavior, then accepts the
+//! edited source as the new baseline, commits a store `reconcile` event, and
+//! leaves the module stale for the next gen. Every path reads or writes the real
+//! filesystem or the store or spawns the agent, so this module declares no
+//! given/expect corpus; its behavior is pinned by the conformance suite's
+//! reconcile scenarios and by its dedicated tests.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use discovery_core::{find_duplicate_module, module_paths_from};
+use discovery_core::find_duplicate_module;
 use drift::ModuleDrift;
-use driftdetect_io::detect_gen_drift;
-use hash::content_hash;
 use incremental::diff_body_lines;
 use paths_core::{rel_to, resolve_paths};
 use paths_walk::find_prompt_files;
-use process_run::acquire_gen_lock;
 use prompts::build_reconcile_task;
 use reconcile_derive::{build_reconcile_files, editable_drifted};
 use schemas_frontmatter::{parse_frontmatter, FrontmatterError};
-use schemas_journal::{next_gen_number, JournalEntry, JournalFile, JournalMode};
-use schemas_map::NaplMap;
-use state_io::{append_journal_entry, load_prompt_aliases, read_journal, read_map, write_map};
-use text_diff::unified_diff;
+use store_hash::{object_name, ObjectKind};
 
 /// The message for a prompt file with no frontmatter block at all.
 const MISSING_FRONTMATTER: &str =
@@ -36,6 +29,48 @@ const MISSING_FRONTMATTER: &str =
 
 /// The message for a prompt whose `module` field is present but empty.
 const EMPTY_MODULE: &str = "module must not be empty";
+
+/// The read-only mode the accepted baseline files are re-locked to.
+const READONLY_MODE: u32 = 0o444;
+
+const PROMPT_ALIASES_KEY: &str = "\"promptAliases\"";
+
+const CURATED_PROMPT_ALIASES: [&str; 6] = [
+    ".\u{1F9D1}",
+    ".\u{1F9D3}",
+    ".\u{1F464}",
+    ".\u{1F468}",
+    ".\u{1F469}",
+    ".\u{1F9D2}",
+];
+
+/// Everything the reconcile-commit transaction needs to record one module's
+/// reconcile as a store `reconcile` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileCommit {
+    /// The module whose prompt was amended.
+    pub module: String,
+    /// The target whose generated files were accepted.
+    pub target: String,
+    /// The module's prompt file, relative to the project root.
+    pub prompt_file: String,
+    /// The accepted files: each relative path in posix form paired with the
+    /// current on-disk bytes that become the new baseline.
+    pub accepted_files: Vec<(String, String)>,
+    /// The drift summary recorded on the event's `driftSummary` field.
+    pub drift_summary: String,
+    /// The amended prompt text recorded in the event's `amendmentBundle`.
+    pub amended_prompt: String,
+    /// The unified diff of the prompt body across the amendment, empty when the
+    /// body is unchanged.
+    pub prompt_diff: String,
+    /// The event timestamp, taken from the injected clock.
+    pub timestamp: String,
+}
+
+/// The store-backed drift-detection seam: a target and an optional module scope
+/// mapped to the drifted attributed files over the store's exact head baseline.
+pub type DetectDrift<'a> = dyn Fn(&str, Option<&str>) -> Result<Vec<ModuleDrift>, String> + 'a;
 
 /// Render a frontmatter failure as the exact message the CLI surfaces.
 ///
@@ -50,28 +85,85 @@ fn frontmatter_message(err: &FrontmatterError) -> String {
     }
 }
 
-/// Read a prompt file and return its body, converting both failures into the
-/// bare message strings the CLI surfaces unchanged.
+/// Read a prompt file and return its raw text and body, converting both
+/// failures into the bare message strings the CLI surfaces unchanged.
 fn read_prompt(path: &Path) -> Result<(String, String), String> {
     let raw = fs::read_to_string(path).map_err(|err| err.to_string())?;
     let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;
     Ok((raw, parsed.body))
 }
 
-/// Fold one module's drifted files back into its prompt, journalling the
-/// reconcile entry and accepting each edited file as the new baseline.
+fn default_prompt_aliases() -> Vec<String> {
+    CURATED_PROMPT_ALIASES
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect()
+}
+
+fn declared_prompt_aliases(raw: &str) -> Option<Vec<String>> {
+    let after_key = raw.split_once(PROMPT_ALIASES_KEY)?.1;
+    let open = after_key.find('[')?;
+    let close = after_key.find(']')?;
+    if close < open {
+        return None;
+    }
+    let mut aliases = Vec::new();
+    let mut rest = &after_key[open + 1..close];
+    while let Some((_, tail)) = rest.split_once('"') {
+        let (alias, tail) = tail.split_once('"')?;
+        aliases.push(alias.to_string());
+        rest = tail;
+    }
+    Some(aliases)
+}
+
+fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {
+    match fs::read_to_string(lock_path) {
+        Ok(raw) => declared_prompt_aliases(&raw).unwrap_or_else(default_prompt_aliases),
+        Err(_) => default_prompt_aliases(),
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_readonly(mode & 0o222 == 0);
+        fs::set_permissions(path, perms)
+    }
+}
+
+fn drift_summary(accepted: &[(String, String)]) -> String {
+    accepted
+        .iter()
+        .map(|(path, content)| {
+            format!(
+                "{path} {}",
+                object_name(ObjectKind::Blob, content.as_bytes())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Fold one module's drifted files back into its prompt, committing the
+/// reconcile event and accepting each edited file as the new baseline.
 ///
 /// Returns the number of files reconciled, or zero when nothing was editable.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_module(
     root: &Path,
     target: &str,
+    store_root: &Path,
     drift: &ModuleDrift,
-    map: &mut NaplMap,
-    journal_path: &Path,
-    gen: i64,
     run_agent: &dyn Fn(&str) -> Result<(), String>,
     now: &dyn Fn() -> String,
+    commit_reconcile: &dyn Fn(&ReconcileCommit) -> Result<u64, String>,
     out: &mut dyn FnMut(&str),
 ) -> Result<usize, String> {
     let editable = editable_drifted(&drift.files);
@@ -105,57 +197,43 @@ fn reconcile_module(
     ));
     run_agent(&task)?;
 
-    let (raw_after, after_body) = read_prompt(&prompt_path)?;
-    let prompt_hash = content_hash(&raw_after);
+    let (amended_prompt, after_body) = read_prompt(&prompt_path)?;
     let prompt_diff = if before_body == after_body {
         String::new()
     } else {
         diff_body_lines(&before_body, &after_body).unified
     };
 
-    let mut journal_files = Vec::new();
+    let mut accepted_files = Vec::new();
     for file in &editable {
         let abs = root.join(&file.file);
         let current = fs::read_to_string(&abs).map_err(|err| err.to_string())?;
-        let current_hash = content_hash(&current);
-        let patch = unified_diff(file.baseline.as_deref().unwrap_or(""), &current);
 
-        if let Some(record) = map.files.get(&file.file) {
-            let mut updated = record.clone();
-            updated.hash = current_hash.clone();
-            map.files.insert(file.file.clone(), updated);
-        }
-
-        fsutil_io::set_mode(&abs, fsutil_io::READONLY_MODE).map_err(|err| err.to_string())?;
+        set_mode(&abs, READONLY_MODE).map_err(|err| err.to_string())?;
         out(&format!(
             "  accepted {} as the new baseline (re-locked 0444)",
             file.file
         ));
 
-        journal_files.push(JournalFile {
-            path: file.file.replace(std::path::MAIN_SEPARATOR, "/"),
-            patch,
-            hash_before: file.expected_hash.clone(),
-            hash_after: current_hash,
-        });
+        accepted_files.push((file.file.replace(std::path::MAIN_SEPARATOR, "/"), current));
     }
 
-    let count = journal_files.len();
-    let entry = JournalEntry {
-        gen,
-        timestamp: now(),
+    let count = accepted_files.len();
+    let commit = ReconcileCommit {
         module: drift.module.clone(),
         target: target.to_string(),
-        prompt_hash,
+        prompt_file: drift.prompt_file.clone(),
+        drift_summary: drift_summary(&accepted_files),
+        accepted_files,
+        amended_prompt,
         prompt_diff,
-        mode: JournalMode::Reconcile,
-        files: journal_files,
+        timestamp: now(),
     };
-    append_journal_entry(journal_path, &entry)?;
+    let gen = commit_reconcile(&commit)?;
 
     out(&format!(
-        "  journal: reconcile #{gen} recorded ({count} file patch(es)) -> {journal}",
-        journal = rel_to(root, journal_path),
+        "  journal: reconcile #{gen} recorded ({count} file patch(es)) -> {store}",
+        store = rel_to(root, store_root),
     ));
     out(&format!(
         "  module {module} left stale — run 'napl gen {target}' to regenerate from the amended prompt",
@@ -165,23 +243,20 @@ fn reconcile_module(
     Ok(count)
 }
 
-/// Reconcile every detected drift in order, persisting the mutated map.
+/// Reconcile every detected drift in order.
 ///
 /// Returns the reconciled module and file totals.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_all(
     root: &Path,
     target: &str,
+    store_root: &Path,
     drifts: &[ModuleDrift],
-    map: &mut NaplMap,
-    map_path: &Path,
-    journal_path: &Path,
-    journal: &[JournalEntry],
     run_agent: &dyn Fn(&str) -> Result<(), String>,
     now: &dyn Fn() -> String,
+    commit_reconcile: &dyn Fn(&ReconcileCommit) -> Result<u64, String>,
     out: &mut dyn FnMut(&str),
 ) -> Result<(usize, usize), String> {
-    let mut gen = next_gen_number(journal);
     let mut modules = 0;
     let mut files = 0;
 
@@ -189,41 +264,36 @@ fn reconcile_all(
         let reconciled = reconcile_module(
             root,
             target,
+            store_root,
             drift,
-            map,
-            journal_path,
-            gen,
             run_agent,
             now,
+            commit_reconcile,
             out,
         )?;
         if reconciled == 0 {
             continue;
         }
         files += reconciled;
-        gen += 1;
         modules += 1;
     }
 
-    write_map(map_path, map)?;
     Ok((modules, files))
 }
 
 /// Run the reconcile command, emitting each line through `out`.
+#[allow(clippy::too_many_arguments)]
 fn reconcile(
     root: &Path,
     target: &str,
     module: Option<&str>,
     run_agent: &dyn Fn(&str) -> Result<(), String>,
     now: &dyn Fn() -> String,
+    detect_drift: &DetectDrift<'_>,
+    commit_reconcile: &dyn Fn(&ReconcileCommit) -> Result<u64, String>,
     out: &mut dyn FnMut(&str),
 ) -> Result<i32, String> {
     let paths = resolve_paths(root);
-    let mut map = read_map(&paths.map_path)?;
-    let (journal, warnings) = read_journal(&paths.journal_path)?;
-    for warning in &warnings {
-        out(warning);
-    }
 
     let aliases = load_prompt_aliases(&paths.lock_path);
     let prompt_files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;
@@ -238,9 +308,8 @@ fn reconcile(
     if let Some(message) = find_duplicate_module(&pairs) {
         return Err(message);
     }
-    let prompt_paths: BTreeMap<String, String> = module_paths_from(&pairs);
 
-    let drifts = detect_gen_drift(root, target, &map, &journal, module, &prompt_paths)?;
+    let drifts = detect_drift(target, module)?;
     if drifts.is_empty() {
         out(&format!(
             "nothing to reconcile — no drifted files for target '{target}'."
@@ -248,22 +317,16 @@ fn reconcile(
         return Ok(0);
     }
 
-    let lock = acquire_gen_lock(&paths.gen_lock_path)?;
-    let result = reconcile_all(
+    let (modules, files) = reconcile_all(
         root,
         target,
+        &paths.store_root,
         &drifts,
-        &mut map,
-        &paths.map_path,
-        &paths.journal_path,
-        &journal,
         run_agent,
         now,
+        commit_reconcile,
         out,
-    );
-    lock.release();
-
-    let (modules, files) = result?;
+    )?;
     out(&format!("reconciled {modules} module(s), {files} file(s)"));
     Ok(0)
 }
@@ -272,25 +335,37 @@ fn reconcile(
 /// output and returning the process exit code.
 ///
 /// `module` narrows the run to one module. `run_agent` drives the configured
-/// coding agent over the reconcile task text; `now` is the timestamp source.
-/// This module resolves neither the engine nor the wall clock itself.
+/// coding agent over the reconcile task text; `now` is the timestamp source;
+/// `detect_drift` maps a target and an optional module scope to the drifted
+/// files over the store's exact head baseline; `commit_reconcile` commits one
+/// module's reconcile as a store transaction and returns the allocated ordinal.
+/// This module resolves neither the engine, the wall clock, nor the store
+/// transaction protocol itself.
 pub fn run(
     root: &Path,
     target: &str,
     module: Option<&str>,
     run_agent: &dyn Fn(&str) -> Result<(), String>,
     now: &dyn Fn() -> String,
+    detect_drift: &DetectDrift<'_>,
+    commit_reconcile: &dyn Fn(&ReconcileCommit) -> Result<u64, String>,
 ) -> Result<i32, String> {
-    reconcile(root, target, module, run_agent, now, &mut |line| {
-        println!("{line}")
-    })
+    reconcile(
+        root,
+        target,
+        module,
+        run_agent,
+        now,
+        detect_drift,
+        commit_reconcile,
+        &mut |line| println!("{line}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use schemas_map::{map_to_json, FileRecord, PromptRecord, PromptTargetRecord};
-    use schemas_ordered_map::OrderedMap;
+    use drift::{DriftReason, DriftedFile};
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -319,8 +394,12 @@ mod tests {
 
         fn write(&self, rel: &str, content: &str) {
             let abs = self.path.join(rel);
-            fsutil_io::write(&abs, content).expect("write");
-            fsutil_io::set_mode(&abs, fsutil_io::WRITABLE_MODE).expect("chmod");
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent).expect("parent");
+            }
+            let _ = set_mode(&abs, 0o644);
+            fs::write(&abs, content).expect("write");
+            set_mode(&abs, 0o644).expect("chmod");
         }
 
         fn read(&self, rel: &str) -> String {
@@ -346,6 +425,7 @@ mod tests {
     const SRC: &str = ".napl/src/rust/m/src/lib.rs";
     const BASELINE: &str = "pub fn f() -> u32 {\n    1\n}\n";
     const EDITED: &str = "pub fn f() -> u32 {\n    2\n}\n";
+    const ORDINAL: u64 = 7;
 
     fn prompt_text(body: &str) -> String {
         format!("---\nmodule: m\ntargets: [rust]\n---\n\n{body}")
@@ -355,60 +435,37 @@ mod tests {
         "2024-01-01T00:00:00Z".to_string()
     }
 
-    /// A map tracking one attributed rust file at its baseline hash.
-    fn map_with(file: &str, hash: &str) -> NaplMap {
-        let mut targets = OrderedMap::new();
-        targets.insert(
-            "rust".to_string(),
-            PromptTargetRecord {
-                prompt_hash_at_gen: None,
-                files: vec![file.to_string()],
-                unattributed: None,
-            },
-        );
-        let mut prompts = OrderedMap::new();
-        prompts.insert(
-            PROMPT_FILE.to_string(),
-            PromptRecord {
-                module: "m".to_string(),
-                prompt_hash: "ph".to_string(),
-                declared_targets: vec!["rust".to_string()],
-                targets,
-            },
-        );
-        let mut files = OrderedMap::new();
-        files.insert(
-            file.to_string(),
-            FileRecord {
-                target: "rust".to_string(),
-                hash: hash.to_string(),
-                prompts: vec![PROMPT_FILE.to_string()],
-            },
-        );
-        NaplMap {
-            version: 2,
-            prompts,
-            files,
+    fn edited_file(file: &str, current: &str) -> DriftedFile {
+        DriftedFile {
+            file: file.to_string(),
+            reason: DriftReason::Edited,
+            expected_hash: Some("blob-before".to_string()),
+            actual_hash: Some("blob-after".to_string()),
+            baseline: Some(BASELINE.to_string()),
+            current: Some(current.to_string()),
+            diff: None,
         }
     }
 
-    /// A journal recording the baseline generation of `SRC`.
-    fn baseline_journal() -> Vec<JournalEntry> {
-        vec![JournalEntry {
-            gen: 1,
-            timestamp: "t".to_string(),
-            module: "m".to_string(),
+    fn missing_file(file: &str) -> DriftedFile {
+        DriftedFile {
+            file: file.to_string(),
+            reason: DriftReason::Missing,
+            expected_hash: Some("blob-before".to_string()),
+            actual_hash: None,
+            baseline: Some(BASELINE.to_string()),
+            current: None,
+            diff: None,
+        }
+    }
+
+    fn module_drift(module: &str, prompt_file: &str, files: Vec<DriftedFile>) -> ModuleDrift {
+        ModuleDrift {
+            module: module.to_string(),
+            prompt_file: prompt_file.to_string(),
             target: "rust".to_string(),
-            prompt_hash: "ph".to_string(),
-            prompt_diff: String::new(),
-            mode: JournalMode::Full,
-            files: vec![JournalFile {
-                path: SRC.to_string(),
-                patch: schemas_journal::file_patch(None, BASELINE),
-                hash_before: None,
-                hash_after: content_hash(BASELINE),
-            }],
-        }]
+            files,
+        }
     }
 
     /// A project whose single module has one hand-edited generated file.
@@ -416,76 +473,97 @@ mod tests {
         let tmp = TmpRoot::new(tag);
         tmp.write(PROMPT_FILE, &prompt_text("Return one.\n"));
         tmp.write(SRC, EDITED);
-        tmp.write(
-            ".napl/map.json",
-            &map_to_json(&map_with(SRC, &content_hash(BASELINE))),
-        );
-        for entry in baseline_journal() {
-            append_journal_entry(&tmp.path.join(".napl/journal.jsonl"), &entry).expect("journal");
-        }
         tmp
     }
 
-    /// Run reconcile, collecting the printed lines alongside the result.
+    /// The recorded seam interactions of one `run`.
+    struct Recorder {
+        tasks: RefCell<Vec<String>>,
+        scopes: RefCell<Vec<Option<String>>>,
+        commits: RefCell<Vec<ReconcileCommit>>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Recorder {
+                tasks: RefCell::new(Vec::new()),
+                scopes: RefCell::new(Vec::new()),
+                commits: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    /// Run reconcile over recording seams, collecting the printed lines.
     fn run_capture(
         root: &Path,
         module: Option<&str>,
+        rec: &Recorder,
+        drifts: Result<Vec<ModuleDrift>, String>,
         run_agent: &dyn Fn(&str) -> Result<(), String>,
     ) -> (Result<i32, String>, Vec<String>) {
         let mut lines = Vec::new();
-        let result = reconcile(root, "rust", module, run_agent, &now, &mut |line| {
-            lines.push(line.to_string())
-        });
+        let detect = |_target: &str, scope: Option<&str>| {
+            rec.scopes.borrow_mut().push(scope.map(str::to_string));
+            drifts.clone()
+        };
+        let agent = |task: &str| {
+            rec.tasks.borrow_mut().push(task.to_string());
+            run_agent(task)
+        };
+        let commit = |commit: &ReconcileCommit| {
+            rec.commits.borrow_mut().push(commit.clone());
+            Ok(ORDINAL)
+        };
+        let result = reconcile(
+            root,
+            "rust",
+            module,
+            &agent,
+            &now,
+            &detect,
+            &commit,
+            &mut |line| lines.push(line.to_string()),
+        );
         (result, lines)
     }
 
-    fn journal_entries(root: &Path) -> Vec<JournalEntry> {
-        let (entries, warnings) =
-            read_journal(&root.join(".napl/journal.jsonl")).expect("read journal");
-        assert!(warnings.is_empty(), "journal warnings: {warnings:?}");
-        entries
-    }
-
-    /// An agent that rewrites the prompt body, recording the task it was given.
-    fn amending_agent<'a>(
-        tmp: &'a TmpRoot,
-        tasks: &'a RefCell<Vec<String>>,
-    ) -> impl Fn(&str) -> Result<(), String> + 'a {
-        move |task: &str| {
-            tasks.borrow_mut().push(task.to_string());
+    /// An agent that rewrites the prompt body in place.
+    fn amend(tmp: &TmpRoot) -> impl Fn(&str) -> Result<(), String> + '_ {
+        move |_task: &str| {
             tmp.write(PROMPT_FILE, &prompt_text("Return two.\n"));
             Ok(())
         }
     }
 
     #[test]
-    fn a_clean_project_reports_nothing_to_reconcile() {
-        let tmp = TmpRoot::new("clean");
-        tmp.write(PROMPT_FILE, &prompt_text("Return one.\n"));
-        tmp.write(SRC, BASELINE);
-        tmp.write(
-            ".napl/map.json",
-            &map_to_json(&map_with(SRC, &content_hash(BASELINE))),
-        );
+    fn rc_none_reports_nothing_to_reconcile() {
+        let tmp = drifted_project("none");
+        let rec = Recorder::new();
 
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Ok(()));
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(vec![]), &|_| {
+            panic!("the agent must not run with no drift")
+        });
 
         assert_eq!(result, Ok(0));
         assert_eq!(
             lines,
             vec!["nothing to reconcile — no drifted files for target 'rust'."]
         );
-        // No drift means no lock and no journal were ever touched.
-        assert!(!fsutil_io::exists(&tmp.path.join(".napl/gen.lock")));
-        assert!(!fsutil_io::exists(&tmp.path.join(".napl/journal.jsonl")));
+        assert!(rec.tasks.borrow().is_empty());
+        assert!(rec.commits.borrow().is_empty());
     }
 
     #[test]
-    fn an_edited_file_is_amended_accepted_journalled_and_relocked() {
-        let tmp = drifted_project("edited");
-        let tasks = RefCell::new(Vec::new());
+    fn rc_single_amends_accepts_and_commits_one_module() {
+        let tmp = drifted_project("single");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
 
-        let (result, lines) = run_capture(&tmp.path, None, &amending_agent(&tmp, &tasks));
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &amend(&tmp));
 
         assert_eq!(result, Ok(0));
         assert_eq!(
@@ -494,83 +572,84 @@ mod tests {
                 "reconcile m (rust) — 1 drifted file(s) from m.napl".to_string(),
                 "  amending prompt m.napl via the coding agent".to_string(),
                 format!("  accepted {SRC} as the new baseline (re-locked 0444)"),
-                "  journal: reconcile #2 recorded (1 file patch(es)) -> .napl/journal.jsonl"
-                    .to_string(),
+                format!(
+                    "  journal: reconcile #{ORDINAL} recorded (1 file patch(es)) -> .napl/store"
+                ),
                 "  module m left stale — run 'napl gen rust' to regenerate from the amended prompt"
                     .to_string(),
                 "reconciled 1 module(s), 1 file(s)".to_string(),
             ]
         );
 
-        // The agent saw the reconcile task naming the module and the file.
-        let tasks = tasks.into_inner();
+        let tasks = rec.tasks.borrow();
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].contains("\"m\""));
         assert!(tasks[0].contains(SRC));
 
-        // The edited file is the new baseline in the map, and locked again.
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        assert_eq!(map.files.get(SRC).unwrap().hash, content_hash(EDITED));
-        assert_eq!(map.files.get(SRC).unwrap().prompts, vec!["m.napl"]);
-        assert_eq!(tmp.mode(SRC), fsutil_io::READONLY_MODE);
-
-        // The reconcile entry continues the gen sequence and carries the patch.
-        let entries = journal_entries(&tmp.path);
-        assert_eq!(entries.len(), 2);
-        let entry = &entries[1];
-        assert_eq!(entry.gen, 2);
-        assert_eq!(entry.timestamp, now());
-        assert_eq!(entry.module, "m");
-        assert_eq!(entry.target, "rust");
-        assert_eq!(entry.mode, JournalMode::Reconcile);
-        assert_eq!(entry.prompt_hash, content_hash(&tmp.read(PROMPT_FILE)));
-        assert!(entry.prompt_diff.contains("-Return one."));
-        assert!(entry.prompt_diff.contains("+Return two."));
-        assert_eq!(entry.files.len(), 1);
-        assert_eq!(entry.files[0].path, SRC);
-        assert_eq!(entry.files[0].hash_before, Some(content_hash(BASELINE)));
-        assert_eq!(entry.files[0].hash_after, content_hash(EDITED));
-        assert_eq!(entry.files[0].patch, unified_diff(BASELINE, EDITED));
-
-        // The lock is released whatever the outcome.
-        assert!(!fsutil_io::exists(&tmp.path.join(".napl/gen.lock")));
+        let commits = rec.commits.borrow();
+        assert_eq!(commits.len(), 1);
+        let commit = &commits[0];
+        assert_eq!(commit.module, "m");
+        assert_eq!(commit.target, "rust");
+        assert_eq!(commit.prompt_file, PROMPT_FILE);
+        assert_eq!(
+            commit.accepted_files,
+            vec![(SRC.to_string(), EDITED.to_string())]
+        );
+        assert_eq!(
+            commit.drift_summary,
+            format!("{SRC} {}", object_name(ObjectKind::Blob, EDITED.as_bytes()))
+        );
+        assert_eq!(commit.amended_prompt, tmp.read(PROMPT_FILE));
+        assert!(commit.prompt_diff.contains("-Return one."));
+        assert!(commit.prompt_diff.contains("+Return two."));
+        assert_eq!(commit.timestamp, now());
     }
 
     #[test]
-    fn an_unchanged_prompt_body_journals_an_empty_diff() {
-        let tmp = drifted_project("nodiff");
+    fn rc_relock_leaves_the_accepted_file_read_only() {
+        let tmp = drifted_project("relock");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
 
-        let (result, _) = run_capture(&tmp.path, None, &|_| Ok(()));
+        let (result, _) = run_capture(&tmp.path, None, &rec, Ok(drifts), &amend(&tmp));
 
         assert_eq!(result, Ok(0));
-        assert_eq!(journal_entries(&tmp.path)[1].prompt_diff, "");
+        assert_eq!(tmp.mode(SRC), 0o444);
     }
 
     #[test]
-    fn a_deleted_file_is_noted_and_skipped() {
-        let tmp = drifted_project("deleted");
-        // A second tracked file that no longer exists on disk.
-        let gone = ".napl/src/rust/m/src/gone.rs";
-        let mut map = map_with(SRC, &content_hash(BASELINE));
-        map.prompts
-            .get_mut(PROMPT_FILE)
-            .unwrap()
-            .targets
-            .get_mut("rust")
-            .unwrap()
-            .files
-            .push(gone.to_string());
-        map.files.insert(
-            gone.to_string(),
-            FileRecord {
-                target: "rust".to_string(),
-                hash: content_hash(BASELINE),
-                prompts: vec![PROMPT_FILE.to_string()],
-            },
-        );
-        tmp.write(".napl/map.json", &map_to_json(&map));
+    fn rc_unchanged_prompt_body_commits_an_empty_diff() {
+        let tmp = drifted_project("nodiff");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
 
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Ok(()));
+        let (result, _) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| Ok(()));
+
+        assert_eq!(result, Ok(0));
+        assert_eq!(rec.commits.borrow()[0].prompt_diff, "");
+    }
+
+    #[test]
+    fn rc_deleted_note_precedes_the_reconciled_remainder() {
+        let tmp = drifted_project("deleted");
+        let rec = Recorder::new();
+        let gone = ".napl/src/rust/m/src/gone.rs";
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED), missing_file(gone)],
+        )];
+
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &amend(&tmp));
 
         assert_eq!(result, Ok(0));
         assert_eq!(
@@ -583,25 +662,21 @@ mod tests {
         );
         assert_eq!(lines.last().unwrap(), "reconciled 1 module(s), 1 file(s)");
 
-        // Only the edited file was journalled.
-        let entry = &journal_entries(&tmp.path)[1];
-        assert_eq!(entry.files.len(), 1);
-        assert_eq!(entry.files[0].path, SRC);
+        let commits = rec.commits.borrow();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].accepted_files,
+            vec![(SRC.to_string(), EDITED.to_string())]
+        );
     }
 
     #[test]
-    fn a_module_with_only_deleted_files_is_skipped_entirely() {
-        let tmp = TmpRoot::new("alldeleted");
-        tmp.write(PROMPT_FILE, &prompt_text("Return one.\n"));
-        tmp.write(
-            ".napl/map.json",
-            &map_to_json(&map_with(SRC, &content_hash(BASELINE))),
-        );
-        for entry in baseline_journal() {
-            append_journal_entry(&tmp.path.join(".napl/journal.jsonl"), &entry).expect("journal");
-        }
+    fn rc_all_deleted_skips_the_module_entirely() {
+        let tmp = drifted_project("alldeleted");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift("m", PROMPT_FILE, vec![missing_file(SRC)])];
 
-        let (result, lines) = run_capture(&tmp.path, None, &|_| {
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| {
             panic!("the agent must not run for a module with nothing editable")
         });
 
@@ -613,15 +688,44 @@ mod tests {
                 "reconciled 0 module(s), 0 file(s)".to_string(),
             ]
         );
-        // Nothing was journalled beyond the baseline generation.
-        assert_eq!(journal_entries(&tmp.path).len(), 1);
+        assert!(rec.commits.borrow().is_empty());
     }
 
     #[test]
-    fn a_module_scope_that_matches_nothing_reconciles_nothing() {
-        let tmp = drifted_project("scope");
+    fn rc_multi_reconciles_both_modules_in_order() {
+        let tmp = drifted_project("multi");
+        let other_prompt = "n.napl";
+        let other_src = ".napl/src/rust/n/src/lib.rs";
+        tmp.write(
+            other_prompt,
+            "---\nmodule: n\ntargets: [rust]\n---\n\nReturn one.\n",
+        );
+        tmp.write(other_src, EDITED);
+        let rec = Recorder::new();
+        let drifts = vec![
+            module_drift("m", PROMPT_FILE, vec![edited_file(SRC, EDITED)]),
+            module_drift("n", other_prompt, vec![edited_file(other_src, EDITED)]),
+        ];
 
-        let (result, lines) = run_capture(&tmp.path, Some("other"), &|_| {
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| Ok(()));
+
+        assert_eq!(result, Ok(0));
+        assert_eq!(lines.last().unwrap(), "reconciled 2 module(s), 2 file(s)");
+
+        let commits = rec.commits.borrow();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].module, "m");
+        assert_eq!(commits[1].module, "n");
+        assert_eq!(tmp.mode(SRC), 0o444);
+        assert_eq!(tmp.mode(other_src), 0o444);
+    }
+
+    #[test]
+    fn rc_module_scope_is_threaded_to_the_seam_unchanged() {
+        let tmp = drifted_project("scope");
+        let rec = Recorder::new();
+
+        let (result, lines) = run_capture(&tmp.path, Some("other"), &rec, Ok(vec![]), &|_| {
             panic!("the agent must not run outside the scope")
         });
 
@@ -630,41 +734,71 @@ mod tests {
             lines,
             vec!["nothing to reconcile — no drifted files for target 'rust'."]
         );
+        assert_eq!(*rec.scopes.borrow(), vec![Some("other".to_string())]);
     }
 
     #[test]
-    fn an_agent_failure_returns_its_message_and_releases_the_lock() {
-        let tmp = drifted_project("agentfail");
+    fn rc_drift_err_returns_the_seam_message_unchanged() {
+        let tmp = drifted_project("drifterr");
+        let rec = Recorder::new();
 
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Err("engine exploded".to_string()));
+        let (result, lines) = run_capture(
+            &tmp.path,
+            None,
+            &rec,
+            Err("store baseline verification failed".to_string()),
+            &|_| panic!("the agent must not run when detection fails"),
+        );
+
+        assert_eq!(
+            result,
+            Err("store baseline verification failed".to_string())
+        );
+        assert!(lines.is_empty());
+        assert!(rec.commits.borrow().is_empty());
+    }
+
+    #[test]
+    fn rc_agent_err_returns_its_message_and_commits_nothing() {
+        let tmp = drifted_project("agenterr");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
+
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| {
+            Err("engine exploded".to_string())
+        });
 
         assert_eq!(result, Err("engine exploded".to_string()));
-        // The failure lands after the amend line and before any acceptance.
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], "  amending prompt m.napl via the coding agent");
-        assert!(!fsutil_io::exists(&tmp.path.join(".napl/gen.lock")));
-        // Neither the map nor the journal were touched.
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        assert_eq!(map.files.get(SRC).unwrap().hash, content_hash(BASELINE));
-        assert_eq!(journal_entries(&tmp.path).len(), 1);
+        assert!(rec.commits.borrow().is_empty());
     }
 
     #[test]
-    fn an_agent_that_breaks_the_prompt_returns_the_pinned_frontmatter_message() {
+    fn rc_frontmatter_err_returns_the_pinned_message() {
         let tmp = drifted_project("frontmatter");
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
 
-        let (result, _) = run_capture(&tmp.path, None, &|_| {
+        let (result, _) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| {
             tmp.write(PROMPT_FILE, "no frontmatter here\n");
             Ok(())
         });
 
         assert_eq!(result, Err(MISSING_FRONTMATTER.to_string()));
-        // The break is caught before anything is accepted or journalled.
-        assert_eq!(journal_entries(&tmp.path).len(), 1);
+        assert!(rec.commits.borrow().is_empty());
     }
 
     #[test]
-    fn an_empty_module_declaration_returns_the_pinned_message() {
+    fn the_pinned_frontmatter_messages_bypass_the_error_display() {
         assert_eq!(
             frontmatter_message(&FrontmatterError::EmptyModule),
             "module must not be empty"
@@ -681,131 +815,24 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_module_declaration_is_rejected_before_any_work() {
+    fn rc_duplicate_is_rejected_before_any_drift_detection() {
         let tmp = drifted_project("duplicate");
         tmp.write("dup.napl", &prompt_text("Return one.\n"));
+        let rec = Recorder::new();
+        let drifts = vec![module_drift(
+            "m",
+            PROMPT_FILE,
+            vec![edited_file(SRC, EDITED)],
+        )];
 
-        let (result, lines) = run_capture(&tmp.path, None, &|_| {
+        let (result, lines) = run_capture(&tmp.path, None, &rec, Ok(drifts), &|_| {
             panic!("the agent must not run on a duplicate module")
         });
 
         let message = result.expect_err("expected a duplicate-module error");
         assert!(message.contains("m"), "unexpected message: {message}");
         assert!(lines.is_empty());
-    }
-
-    #[test]
-    fn an_unreadable_map_returns_its_error_unchanged() {
-        let tmp = TmpRoot::new("badmap");
-        tmp.write(".napl/map.json", "{not json");
-
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Ok(()));
-
-        assert_eq!(
-            result,
-            read_map(&tmp.path.join(".napl/map.json")).map(|_| 0)
-        );
-        assert!(result.is_err());
-        assert!(lines.is_empty());
-    }
-
-    #[test]
-    fn journal_skip_warnings_are_printed_first() {
-        let tmp = drifted_project("warnings");
-        let journal_path = tmp.path.join(".napl/journal.jsonl");
-        let mut raw = fs::read_to_string(&journal_path).expect("journal");
-        raw.push_str("{ not a journal entry }\n");
-        fsutil_io::write(&journal_path, &raw).expect("write journal");
-
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Ok(()));
-
-        assert_eq!(result, Ok(0));
-        assert!(
-            lines[0].contains("skip"),
-            "expected a skip warning first, got: {}",
-            lines[0]
-        );
-    }
-
-    #[test]
-    fn two_drifted_modules_are_reconciled_with_consecutive_gens() {
-        let tmp = drifted_project("two");
-        let other_src = ".napl/src/rust/n/src/lib.rs";
-        tmp.write(
-            "n.napl",
-            "---\nmodule: n\ntargets: [rust]\n---\n\nReturn one.\n",
-        );
-        tmp.write(other_src, EDITED);
-
-        let mut map = map_with(SRC, &content_hash(BASELINE));
-        let mut targets = OrderedMap::new();
-        targets.insert(
-            "rust".to_string(),
-            PromptTargetRecord {
-                prompt_hash_at_gen: None,
-                files: vec![other_src.to_string()],
-                unattributed: None,
-            },
-        );
-        map.prompts.insert(
-            "n.napl".to_string(),
-            PromptRecord {
-                module: "n".to_string(),
-                prompt_hash: "ph".to_string(),
-                declared_targets: vec!["rust".to_string()],
-                targets,
-            },
-        );
-        map.files.insert(
-            other_src.to_string(),
-            FileRecord {
-                target: "rust".to_string(),
-                hash: content_hash(BASELINE),
-                prompts: vec!["n.napl".to_string()],
-            },
-        );
-        tmp.write(".napl/map.json", &map_to_json(&map));
-        append_journal_entry(
-            &tmp.path.join(".napl/journal.jsonl"),
-            &JournalEntry {
-                gen: 2,
-                timestamp: "t".to_string(),
-                module: "n".to_string(),
-                target: "rust".to_string(),
-                prompt_hash: "ph".to_string(),
-                prompt_diff: String::new(),
-                mode: JournalMode::Full,
-                files: vec![JournalFile {
-                    path: other_src.to_string(),
-                    patch: schemas_journal::file_patch(None, BASELINE),
-                    hash_before: None,
-                    hash_after: content_hash(BASELINE),
-                }],
-            },
-        )
-        .expect("journal");
-
-        let (result, lines) = run_capture(&tmp.path, None, &|_| Ok(()));
-
-        assert_eq!(result, Ok(0));
-        assert_eq!(lines.last().unwrap(), "reconciled 2 module(s), 2 file(s)");
-
-        let entries = journal_entries(&tmp.path);
-        let reconciles: Vec<&JournalEntry> = entries
-            .iter()
-            .filter(|e| e.mode == JournalMode::Reconcile)
-            .collect();
-        assert_eq!(reconciles.len(), 2);
-        assert_eq!(reconciles[0].gen, 3);
-        assert_eq!(reconciles[1].gen, 4);
-        assert_eq!(reconciles[0].module, "m");
-        assert_eq!(reconciles[1].module, "n");
-
-        // Both files are relocked and rebaselined.
-        assert_eq!(tmp.mode(SRC), fsutil_io::READONLY_MODE);
-        assert_eq!(tmp.mode(other_src), fsutil_io::READONLY_MODE);
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        assert_eq!(map.files.get(SRC).unwrap().hash, content_hash(EDITED));
-        assert_eq!(map.files.get(other_src).unwrap().hash, content_hash(EDITED));
+        assert!(rec.scopes.borrow().is_empty());
+        assert!(rec.commits.borrow().is_empty());
     }
 }

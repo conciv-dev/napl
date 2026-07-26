@@ -2,56 +2,107 @@ module: blame_render
 deps:
   - blame
   - schemas_journal
+  - store_reduce
+  - store_objects
+  - store_tree
+  - gen_prompt_diff
+  - store_hash
+  - serde_json
 types:
   - name: BlameGenRender
-    description: 'Result of rendering a single-generation blame summary. Public fields: "text" (string, the exact text to print, no trailing newline) and "exit_code" (32-bit integer, 0 on success, 1 when no matching journal entry).'
-  - name: BlameLine
-    description: 'Reused from the "blame" dependency, not redefined here. Fields: "line" (unsigned integer), "gen" (64-bit integer), "timestamp" (string), "module" (string), "text" (string).'
-  - name: JournalEntry
-    description: 'Reused from the "schemas_journal" dependency, not redefined here. Fields used: "gen" (64-bit integer), "timestamp" (string), "module" (string), "target" (string), "prompt_diff" (string), "mode" (JournalMode), "files" (list of JournalFile, each with a "path" string).'
-  - name: JournalMode
-    description: Reused from the "schemas_journal" dependency, not redefined here. Enumeration with variants "Full", "Incremental", "Reconcile", "Move".
+    description: Result of rendering a single-generation blame summary. Has a text field holding the rendered summary body with no trailing newline, and an exit_code integer field (0 for a rendered summary, 1 for the not-found summary). Comparable and cloneable.
 functions:
   - name: mode_str
     signature: "(mode: JournalMode) -> static string"
-    behavior: 'Maps a journal mode to its lowercase label: Full -> "full", Incremental -> "incremental", Reconcile -> "reconcile", Move -> "move". Total over every variant; Move (a location-heal recording a generated file moved to track a renamed prompt) is handled explicitly. Pure, no side effects.'
+    behavior: 'Total mapping from a journal mode to its lowercase label: Full -> "full", Incremental -> "incremental", Reconcile -> "reconcile", Move -> "move". Carried byte-identical from the committed renderer; never panics.'
   - name: format_blame_row
     signature: "(entry: reference to BlameLine) -> string"
-    behavior: "Returns exactly \"gen #{gen}  {timestamp}  {module}  {text}\" using the entry's fields, with two spaces between each segment and no trailing newline. The \"line\" field is not rendered. Pure."
+    behavior: "Renders one blame row as \"gen #{gen}  {timestamp}  {module}  {text}\" using the entry's gen, timestamp, module, and text, with exactly two spaces between each of the four segments. No trailing newline. Carried byte-identical."
   - name: why_line
     signature: "(prompt_diff: string) -> string"
-    behavior: Delegates to the dependency's first_prompt_diff_line(prompt_diff). If that result is the empty string, returns "initial generation"; otherwise returns the result unchanged. Does not reimplement diff parsing. Pure.
+    behavior: Returns the first prompt-diff line as derived by the blame dependency's first_prompt_diff_line; when that line is empty, returns the fallback "initial generation". Carried byte-identical.
   - name: render_blame_gen
-    signature: "(entries: list of JournalEntry, gen: 64-bit integer) -> BlameGenRender"
-    behavior: 'Selects the first entry in "entries" whose "gen" equals the requested gen. If none matches, returns text exactly "napl blame: no journal entry for gen #{gen}" with the requested number and exit_code 1. If one matches, returns exit_code 0 and text formed by joining these lines with single newlines and no trailing newline: (1) "gen #{gen}  {timestamp}  {module} ({target})  mode: {mode_str(mode)}" with two spaces between segments and the target parenthesized; (2) an empty line; (3) "prompt edit:"; (4) the prompt-diff block, which is the single line "  initial generation" when prompt_diff is empty after trimming surrounding whitespace, otherwise prompt_diff split on newline with each piece prefixed by two spaces (a trailing newline therefore yields a final two-space line); (5) an empty line; (6) "files touched:"; (7) the files block, which is the single line "  (none)" when files is empty, otherwise one "  {path}" line per file. Pure, no filesystem or process access; the shell prints the text with one trailing newline and exits with exit_code.'
+    signature: "(entries: list of JournalEntry, gen: integer) -> BlameGenRender"
+    behavior: 'Journal-era single-gen summary renderer over an in-memory slice; never reads the store and is not a delegation to the store path. Finds the first entry whose gen equals the requested gen. If none matches, returns text "napl blame: no journal entry for gen #{gen}" with exit_code 1, the same bytes not_found_gen_render produces. Otherwise returns exit_code 0 and text built as newline-joined lines with no trailing newline: header "gen #{gen}  {timestamp}  {module} ({target})  mode: {mode_str(mode)}"; an empty line; "prompt edit:"; the prompt-diff block (a single "  initial generation" line when prompt_diff trims to empty, else one two-space-prefixed line per newline-split piece); an empty line; "files touched:"; the files block (a single "  (none)" line when files is empty, else one "  {path}" line per file). Scheduled for deletion by the post-C4 retirement slice.'
+  - name: not_found_gen_render
+    signature: "(ordinal: unsigned integer) -> BlameGenRender"
+    behavior: 'Single home of the not-found bytes: returns text "napl blame: no journal entry for gen #{ordinal}" and exit_code 1, byte-identical to the committed pre-store missing-gen render. The command shell renders this when render_gen reports absence.'
+  - name: store_mode_label
+    signature: "private (payload: reference to EventPayload) -> static string"
+    behavior: "Total, panic-free, exhaustive mapping from a store event payload kind to the summary header's mode label: Gen with Full -> \"full\", Gen with Incremental -> \"incremental\", Gen with Force -> \"full\" (a forced gen collapses to full, matching journal-era precedent), Reconcile -> \"reconcile\", Move -> \"move\", Reword -> \"reword\", Derivation -> \"derivation\", Audit -> \"audit\", Revert -> \"revert\", Legacy -> \"legacy\"."
+  - name: render_prompt_diff
+    signature: "(provider: ObjectProvider, ordinal: unsigned integer) -> Result<string, error string>"
+    behavior: "Renders one gen's prompt-diff string in the journal's prompt-diff format, reconstructed from the store. Loads the event at the ordinal; a reducer error is returned as its display string; no event yields the empty string. If the payload is Legacy, recovers the recorded diff verbatim from the stored journal line: fetches the blob named by the payload's original_line through the provider, verifies the envelope bytes against the name, requires the verified kind to be Blob, parses the payload bytes as one JSON value, and returns its promptDiff field verbatim when present as a string, else the empty string; a missing object, verification failure, non-blob kind, or JSON parse failure is an error return, never a panic. A legacy event never reaches state resolution. Otherwise resolves before and after state views for the event's target (empty string when targetless); if either view reports legacy_partial, returns the empty string. The prior body is absent when the event has no state_before, else the before view's prompt; returns compute_prompt_diff(prior, after prompt), the identical pure function the retired journal writer used, so the output is byte-identical to the journal-era promptDiff. Never calls a unified-diff routine for this string."
+  - name: render_gen
+    signature: "(provider: ObjectProvider, ordinal: unsigned integer) -> Result<Option<BlameGenRender>, error string>"
+    behavior: "Store-era single-gen summary renderer. Loads the event at the ordinal; a reducer error is returned as its display string; no event at that ordinal yields absent (None) rather than a fabricated summary, leaving the shell to render not_found_gen_render. For a present event resolves before and after state views for the event's target, merges their tree_objects maps (after overriding before on key collision), and derives touched paths via diff_trees over the two views' generated_tree roots, preserving diff_trees' own emission order across Added, Removed, and Modified changes; a tree error is returned as its display string. Obtains the prompt-diff string from render_prompt_diff for the same ordinal. Returns exit_code 0 and text built as newline-joined lines with no trailing newline: header \"gen #{ordinal}  {timestamp}  {module} ({target})  mode: {store_mode_label(payload)}\"; an empty line; \"prompt edit:\"; the prompt-diff block (a single \"  initial generation\" line when the diff trims to empty, else one two-space-prefixed line per newline-split piece); an empty line; \"files touched:\"; the files block (a single \"  (none)\" line when no paths changed, else one \"  {path}\" line per path). Legacy or unknown states degrade to empty trees rather than failing."
 tests:
-  - name: mode_str_maps_all_variants
-    given: "Each JournalMode variant: Full, Incremental, Reconcile, Move."
-    expect: Labels "full", "incremental", "reconcile", "move" respectively.
-  - name: format_blame_row_renders_expected_line
-    given: A BlameLine with line 1, gen 7, timestamp "2026-07-24T00:00:00.000Z", module "greeting", text "export function greet() {".
-    expect: '"gen #7  2026-07-24T00:00:00.000Z  greeting  export function greet() {".'
-  - name: why_line_empty_diff_returns_initial_generation
-    given: An empty prompt diff string.
-    expect: '"initial generation".'
-  - name: why_line_non_empty_diff_returns_first_prompt_diff_line
-    given: A unified diff "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-old line\n+the new behavior line\n".
-    expect: '"the new behavior line".'
-  - name: render_blame_gen_no_matching_entry
-    given: Entries containing only gen 1; a request for gen 5.
-    expect: 'exit_code 1 and text "napl blame: no journal entry for gen #5".'
-  - name: render_blame_gen_empty_diff_no_files
-    given: A single entry with gen 1, timestamp "2026-07-24T00:00:00.000Z", module "greeting", target "typescript", mode Full, empty prompt_diff, no files; request for gen 1.
+  - name: mode_str maps every journal mode to its lowercase label
+    given: Each JournalMode variant Full, Incremental, Reconcile, Move.
+    expect: The labels "full", "incremental", "reconcile", "move" respectively.
+  - name: a blame row is two-space separated
+    given: A BlameLine with a gen, timestamp, module, and text.
+    expect: 'The row "gen #{gen}  {timestamp}  {module}  {text}" with exactly two spaces between segments.'
+  - name: why_line is initial generation for an empty diff
+    given: An empty prompt-diff string.
+    expect: The literal "initial generation".
+  - name: why_line reports the first added prompt line
+    given: A prompt diff containing an added line.
+    expect: That first added prompt-diff line, as derived by first_prompt_diff_line.
+  - name: rendering a missing gen exits one with a not-found message
+    given: An in-memory slice of journal entries with no entry whose gen is 9, and render_blame_gen called with gen 9.
+    expect: 'text exactly "napl blame: no journal entry for gen #9" and exit_code 1.'
+  - name: rendering an initial full gen with no files
+    given: An in-memory slice holding one JournalEntry with gen 1, timestamp "2026-07-24T00:00:00.000Z", module "greeting", target "typescript", mode Full, an empty prompt_diff, and no files; render_blame_gen called with gen 1.
     expect: 'exit_code 0 and text exactly "gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\n\nprompt edit:\n  initial generation\n\nfiles touched:\n  (none)".'
-  - name: render_blame_gen_whitespace_only_diff_treated_as_empty
-    given: An entry with gen 1 whose prompt_diff is whitespace only ("   \n  "); request for gen 1.
-    expect: The text contains "prompt edit:\n  initial generation".
-  - name: render_blame_gen_multiline_diff_and_files
-    given: An entry with gen 2, mode Incremental, prompt_diff "line one\nline two", and files "src/a.ts" and "src/b.ts"; request for gen 2.
-    expect: 'exit_code 0 and text exactly "gen #2  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: incremental\n\nprompt edit:\n  line one\n  line two\n\nfiles touched:\n  src/a.ts\n  src/b.ts".'
-  - name: render_blame_gen_diff_with_trailing_newline_yields_final_blank_prefixed_line
-    given: An entry with gen 3, mode Reconcile, prompt_diff "line one\n", no files; request for gen 3.
-    expect: The text contains "prompt edit:\n  line one\n  \n\nfiles touched:".
-  - name: render_blame_gen_picks_first_matching_gen
-    given: Entries for gen 1 and gen 2, both mode Full with empty diffs; request for gen 2.
-    expect: 'exit_code 0 and text starting with "gen #2".'
+  - name: store_mode_label maps a Gen Full to full
+    given: A Gen payload whose mode is Full.
+    expect: The exact label "full".
+  - name: store_mode_label maps a Gen Incremental to incremental
+    given: A Gen payload whose mode is Incremental.
+    expect: The exact label "incremental".
+  - name: store_mode_label maps a Gen Force to full
+    given: A Gen payload whose mode is Force.
+    expect: The exact label "full", pinning that a forced gen collapses to full; this case never discharges nor is discharged by the Gen Full case.
+  - name: store_mode_label maps Reconcile to reconcile
+    given: A Reconcile payload.
+    expect: The exact label "reconcile".
+  - name: store_mode_label maps Move to move
+    given: A Move payload.
+    expect: The exact label "move".
+  - name: store_mode_label maps Reword to reword
+    given: A Reword payload.
+    expect: The exact label "reword".
+  - name: store_mode_label maps Derivation to derivation
+    given: A Derivation payload.
+    expect: The exact label "derivation".
+  - name: store_mode_label maps Audit to audit
+    given: An Audit payload.
+    expect: The exact label "audit".
+  - name: store_mode_label maps Revert to revert
+    given: A Revert payload.
+    expect: The exact label "revert".
+  - name: store_mode_label maps Legacy to legacy
+    given: A Legacy payload.
+    expect: The exact label "legacy".
+  - name: render_gen returns none for an uncommitted ordinal
+    given: An in-memory provider fixture and an ordinal at which no event is committed.
+    expect: An absent result (Ok of None), with no fabricated summary text.
+  - name: not_found_gen_render carries the committed not-found bytes
+    given: An ordinal handed to not_found_gen_render.
+    expect: 'text exactly "napl blame: no journal entry for gen #{ordinal}" and exit_code 1.'
+  - name: render_gen lists the touched paths
+    given: A two-snapshot in-memory fixture whose before and after generated trees differ (a modified file and an added file).
+    expect: The files-touched block names exactly the fixture's own tree entry paths, in diff_trees' emission order, each on its own two-space-prefixed line; no hashes are transcribed.
+  - name: render_gen renders none when no tree changed
+    given: A fixture whose before and after generated trees are identical.
+    expect: The files-touched block is the single line "  (none)".
+  - name: render_prompt_diff reconstructs a changed prompt body diff
+    given: A fixture whose before and after prompt bodies differ.
+    expect: Exactly the string compute_prompt_diff(Some(before body), after body) computed in the test over the fixture's own bodies; no transcribed diff string and no transcribed hash.
+  - name: render_prompt_diff is empty for an added-from-nothing gen
+    given: A fixture whose event has no state_before.
+    expect: The empty string.
+  - name: render_prompt_diff_extracts_legacy_prompt_diff
+    given: An in-memory provider holding one Legacy event whose original_line names a blob written by the fixture builder from a verbatim journal-line JSON string whose promptDiff field carries a unified-diff hunk (an @@ header line with its + and - body lines); the blob is referenced only through the builder so no object name is transcribed.
+    expect: Exactly that promptDiff string byte-for-byte, recovered verbatim rather than recomputed.

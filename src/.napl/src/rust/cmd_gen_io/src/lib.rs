@@ -1,11 +1,12 @@
-//! The `napl gen <target>` command.
+//! The `napl gen <target>` command over the content-addressed store.
 //!
 //! The I/O skeleton of the generator: it runs the coding agent that writes
 //! target code from prompts, gates each module on its test command, locks the
-//! accepted files, and derives the IR, the span attribution, and the machine
-//! layer. Every path reads or writes the real filesystem, spawns a subprocess,
-//! or drives the coding agent, so this module declares no given/expect corpus;
-//! its behavior is pinned by the conformance suite's gen scenarios.
+//! accepted files, derives the IR, the span attribution, and the machine layer,
+//! and records every accepted gen as a real commit into the NAPL
+//! content-addressed store. Every path reads or writes the real filesystem,
+//! spawns a subprocess, drives the coding agent, or commits store objects, so
+//! this module declares no given/expect corpus.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,16 +14,13 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 use body_lines::{number_lines, prompt_body_lines};
 use discovery_core::{declared_crate, find_duplicate_module, module_paths_from};
-use drift::format_gen_drift_report;
-use driftdetect_io::detect_gen_drift;
+use drift::{format_gen_drift_report, DriftReason, DriftedFile, ModuleDrift};
 use extensions::machine_extension_for_prompt;
 use gen_attribution_check::assert_attribution_sane;
 use gen_classify::{first_meaningful_line, is_source_file, split_body_lines};
 use gen_mode::{can_incremental, full_mode_message, incremental_mode_message, FullModeReason};
-use gen_prompt_diff::compute_prompt_diff;
 use guard::{GUARD_DOC, GUARD_FILE_NAMES};
 use hash::content_hash;
-use healing_io::heal_moved_files;
 use incremental::{diff_body_lines, incremental_unlock_list, select_intersecting_entries};
 use parse_output::extract_yaml;
 use paths_core::{rel_to, resolve_paths, NaplPaths};
@@ -37,15 +35,26 @@ use prompts::{
 use schemas_attribution::{parse_attribution_entries, validate_attribution, Attribution};
 use schemas_frontmatter::{parse_frontmatter, Frontmatter, FrontmatterError};
 use schemas_ir::validate_ir;
-use schemas_journal::{file_patch, next_gen_number, JournalEntry, JournalFile, JournalMode};
 use schemas_map::{
-    is_prompt_gen_stale, record_attribution, record_unattributed, AttributionInput, FileInput,
-    NaplMap, UnattributedInput,
+    record_attribution, record_unattributed, AttributionInput, FileInput, NaplMap,
+    UnattributedInput,
 };
 use schemas_ml::{parse_ml_entries, validate_ml, Ml, MlEntry, MlKind};
 use snapshot_filter::{make_filter, SnapshotFilter};
-use snapshot_io::{snapshot_contents, snapshot_hashes};
-use state_io::{append_journal_entry, load_prompt_aliases, read_journal, read_map, write_map};
+use snapshot_io::snapshot_hashes;
+use state_io::{load_prompt_aliases, read_map};
+use store_hash::ObjectKind;
+use store_objects::{
+    validate_event, validate_module_state, validate_snapshot, AuditFields, DerivationFields,
+    DerivationOutcome, Event, EventPayload, GenFields, GenMode, GenOutcome, ModuleState, MoveFields,
+    ReconcileFields, RootEntry, Snapshot, StateRef, TargetArtifacts,
+};
+use store_reduce::{BundleMode, Classification, ObjectProvider, Observed, ReduceError};
+use store_tree::{BuiltTree, EntryKind, Tree, TreeChange, TreeFile, FILE_MODE};
+use store_txn_core::{
+    attempt_disposition, plan_install_steps, AttemptMarker, AttemptOutcome, AttemptState,
+    CommitMarker,
+};
 use targets::{get_adapter, workspace_manifest_toml, TargetAdapter};
 use yaml::{attribution_to_yaml, ir_to_yaml, ml_to_yaml};
 
@@ -58,6 +67,19 @@ const MAX_ATTRIBUTION_FILES: usize = 24;
 
 /// The maximum number of lines taken from any one source file when numbering it.
 const MAX_FILE_LINES: usize = 500;
+
+/// The no-captured-bundle sentinel: a well-formed object name no consumer
+/// dereferences.
+const NO_BUNDLE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The genesis event-head sentinel and the genesis snapshot parent.
+const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The operation an in-flight agent-run attempt marker records.
+const AGENT_RUN: &str = "agent-run";
+
+/// The prefix an operation carries when it records a derivation attempt.
+const DERIVATION_PREFIX: &str = "derivation:";
 
 /// The message for a prompt file with no frontmatter block at all.
 const MISSING_FRONTMATTER: &str =
@@ -79,17 +101,41 @@ fn frontmatter_message(err: &FrontmatterError) -> String {
     }
 }
 
+fn store_message(error: store_io::StoreIoError) -> String {
+    match error {
+        store_io::StoreIoError::Io(context)
+        | store_io::StoreIoError::Integrity(context)
+        | store_io::StoreIoError::Corrupt(context) => context,
+        store_io::StoreIoError::HeadConflict { expected, found } => format!(
+            "head conflict: expected {expected}, found {found}",
+            expected = expected.unwrap_or_default(),
+            found = found.unwrap_or_default(),
+        ),
+    }
+}
+
+fn reduce_message(error: ReduceError) -> String {
+    match error {
+        ReduceError::CorruptObject(name) | ReduceError::MissingObject(name) => name,
+        ReduceError::UnsupportedForLegacy => "unsupported for a legacy state".to_string(),
+    }
+}
+
 /// The injected coding-agent run: the task text, the working directory the
 /// agent runs in, and the agent's allowed-tools list.
 type RunAgent<'a> = &'a dyn Fn(&str, &Path, &[String]) -> Result<String, String>;
 
-/// The three behaviors this command cannot reach from its own crate, plus the
+/// The behaviors this command cannot reach from its own crate, plus the
 /// test-command runner the CLI wires to a real subprocess.
 struct Seams<'a> {
     run_agent: RunAgent<'a>,
     complete: &'a dyn Fn(&str, &str) -> Result<String, String>,
     now: &'a dyn Fn() -> String,
     run_tests: &'a dyn Fn(&str, &[String], &Path) -> RunOutput,
+    is_alive: &'a dyn Fn(u64) -> bool,
+    batch_id: &'a str,
+    engine: &'a str,
+    this_host: &'a str,
 }
 
 /// Everything the per-prompt loop needs that does not change between prompts.
@@ -115,6 +161,840 @@ fn posix_rel(base: &Path, path: &Path) -> String {
 fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
     let value: serde_yaml::Value = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
     serde_json::to_value(value).map_err(|err| err.to_string())
+}
+
+/// The state artifacts an advancing gen commit publishes.
+#[derive(Debug, Clone)]
+pub struct GenArtifacts {
+    /// The raw prompt bytes that become the module's prompt blob.
+    pub prompt: Vec<u8>,
+    /// The block index segmented from the prompt.
+    pub block_index: store_blocks::BlockIndex,
+    /// The generated tree, keyed by target-directory-relative paths.
+    pub generated_tree: BuiltTree,
+    /// The payload of every generated file the tree names.
+    pub file_blobs: Vec<Vec<u8>>,
+    /// The attribution document, absent when the target is unattributed.
+    pub attribution: Option<store_diff::Attribution>,
+    /// The machine-layer document's bytes.
+    pub mapl: Option<Vec<u8>>,
+    /// The contract-level IR document's bytes.
+    pub ir: Option<Vec<u8>>,
+    /// The task-bundle blob's bytes.
+    pub task_bundle: Vec<u8>,
+}
+
+/// A code-generation event's commit inputs.
+#[derive(Debug, Clone)]
+pub struct GenCommit {
+    pub module: String,
+    pub target: String,
+    /// The state artifacts an advancing gen publishes; absent on a
+    /// non-advancing failed or interrupted gen.
+    pub artifacts: Option<GenArtifacts>,
+    pub mode: GenMode,
+    pub outcome: GenOutcome,
+    pub attempts: u32,
+    pub diagnostics: Vec<String>,
+    pub attempt_id: String,
+}
+
+/// An IR, machine-layer, or attribution derivation event's commit inputs.
+#[derive(Debug, Clone)]
+pub struct DerivationCommit {
+    pub module: String,
+    pub target: Option<String>,
+    pub derivation: String,
+    pub outcome: DerivationOutcome,
+    pub attempts: u32,
+    pub error: String,
+    pub diagnostics: Vec<String>,
+    pub attempt_id: String,
+}
+
+/// An `audit` no-op event's commit inputs.
+#[derive(Debug, Clone)]
+pub struct AuditCommit {
+    pub module: String,
+    pub target: String,
+    pub noop: bool,
+    pub attempt_id: String,
+}
+
+/// What one commit records.
+#[derive(Debug, Clone)]
+pub enum EventCommit {
+    /// A code-generation event, advancing `Ok` or non-advancing.
+    Gen(GenCommit),
+    /// A derivation event.
+    Derivation(DerivationCommit),
+    /// An `audit` no-op event.
+    Audit(AuditCommit),
+    /// A relocation heal, carrying exactly the `healing_io::MoveCommit` fields.
+    Move {
+        module: String,
+        target: String,
+        healed_tree: BuiltTree,
+        context: String,
+    },
+    /// A drift reconcile, mirroring the reconcile shell's commit fields.
+    Reconcile {
+        module: String,
+        target: String,
+        prompt_file: String,
+        accepted_files: Vec<(String, String)>,
+        drift_summary: String,
+        amended_prompt: String,
+    },
+}
+
+impl EventCommit {
+    fn module(&self) -> &str {
+        match self {
+            EventCommit::Gen(commit) => &commit.module,
+            EventCommit::Derivation(commit) => &commit.module,
+            EventCommit::Audit(commit) => &commit.module,
+            EventCommit::Move { module, .. } | EventCommit::Reconcile { module, .. } => module,
+        }
+    }
+
+    fn target(&self) -> Option<&str> {
+        match self {
+            EventCommit::Gen(commit) => Some(&commit.target),
+            EventCommit::Derivation(commit) => commit.target.as_deref(),
+            EventCommit::Audit(commit) => Some(&commit.target),
+            EventCommit::Move { target, .. } | EventCommit::Reconcile { target, .. } => Some(target),
+        }
+    }
+
+    fn attempt_id(&self) -> Option<&str> {
+        match self {
+            EventCommit::Gen(commit) => Some(&commit.attempt_id),
+            EventCommit::Derivation(commit) => Some(&commit.attempt_id),
+            EventCommit::Audit(commit) => Some(&commit.attempt_id),
+            EventCommit::Move { .. } | EventCommit::Reconcile { .. } => None,
+        }
+    }
+
+    fn publishes_state(&self) -> bool {
+        match self {
+            EventCommit::Gen(commit) => commit.artifacts.is_some(),
+            EventCommit::Derivation(_) | EventCommit::Audit(_) => false,
+            EventCommit::Move { .. } | EventCommit::Reconcile { .. } => true,
+        }
+    }
+}
+
+/// The module's committed state at HEAD, read straight from the HEAD snapshot.
+struct HeadState {
+    head: Option<String>,
+    seq: u64,
+    root: BTreeMap<String, RootEntry>,
+    entry: Option<RootEntry>,
+}
+
+fn read_head_state<P: ObjectProvider>(provider: &P, module: &str) -> Result<HeadState, String> {
+    let Some(head) = provider.head_snapshot_hash() else {
+        return Ok(HeadState {
+            head: None,
+            seq: 0,
+            root: BTreeMap::new(),
+            entry: None,
+        });
+    };
+    let bytes = provider
+        .object_bytes(&head)
+        .ok_or_else(|| format!("missing head snapshot {head}"))?;
+    let verified = store_hash::verify_object(&head, &bytes)
+        .map_err(|_| format!("corrupt head snapshot {head}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&verified.payload)
+        .map_err(|_| format!("corrupt head snapshot {head}"))?;
+    let snapshot =
+        validate_snapshot(value).map_err(|_| format!("invalid head snapshot {head}"))?;
+    let entry = snapshot.root.get(module).cloned();
+    Ok(HeadState {
+        head: Some(head),
+        seq: snapshot.seq,
+        root: snapshot.root,
+        entry,
+    })
+}
+
+fn head_module_state<P: ObjectProvider>(
+    provider: &P,
+    head: &HeadState,
+) -> Result<Option<ModuleState>, String> {
+    let Some(entry) = &head.entry else {
+        return Ok(None);
+    };
+    let name = &entry.module_state;
+    let bytes = provider
+        .object_bytes(name)
+        .ok_or_else(|| format!("missing module state {name}"))?;
+    let verified =
+        store_hash::verify_object(name, &bytes).map_err(|_| format!("corrupt module state {name}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&verified.payload)
+        .map_err(|_| format!("corrupt module state {name}"))?;
+    validate_module_state(value)
+        .map(Some)
+        .map_err(|_| format!("invalid module state {name}"))
+}
+
+fn publish(
+    store_root: &Path,
+    kind: ObjectKind,
+    payload: &[u8],
+    owner: &str,
+) -> Result<String, String> {
+    store_io::publish_object(store_root, kind, payload, owner).map_err(store_message)
+}
+
+fn publish_json(
+    store_root: &Path,
+    kind: ObjectKind,
+    value: &serde_json::Value,
+    owner: &str,
+) -> Result<String, String> {
+    publish(store_root, kind, &store_hash::canonical_json(value), owner)
+}
+
+fn publish_tree(store_root: &Path, tree: &BuiltTree, owner: &str) -> Result<(), String> {
+    for object in tree.objects.values() {
+        let value = serde_json::to_value(object).map_err(|err| err.to_string())?;
+        store_tree::validate_tree(value.clone()).map_err(|err| format!("{err:?}"))?;
+        publish_json(store_root, ObjectKind::Tree, &value, owner)?;
+    }
+    Ok(())
+}
+
+fn load_blob_text<P: ObjectProvider>(provider: &P, name: &str) -> Result<Option<String>, String> {
+    let Some(bytes) = provider.object_bytes(name) else {
+        return Ok(None);
+    };
+    let verified =
+        store_hash::verify_object(name, &bytes).map_err(|_| format!("corrupt blob {name}"))?;
+    if verified.kind != ObjectKind::Blob {
+        return Err(format!("corrupt blob {name}"));
+    }
+    Ok(String::from_utf8(verified.payload).ok())
+}
+
+/// One directory level of a stored tree, resolved through the provider.
+fn load_tree<P: ObjectProvider>(provider: &P, name: &str) -> Result<Tree, String> {
+    let bytes = provider
+        .object_bytes(name)
+        .ok_or_else(|| format!("missing tree {name}"))?;
+    let verified =
+        store_hash::verify_object(name, &bytes).map_err(|_| format!("corrupt tree {name}"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&verified.payload).map_err(|_| format!("corrupt tree {name}"))?;
+    store_tree::validate_tree(value).map_err(|_| format!("invalid tree {name}"))
+}
+
+fn collect_tree_objects<P: ObjectProvider>(
+    provider: &P,
+    name: &str,
+    objects: &mut BTreeMap<String, Tree>,
+) -> Result<(), String> {
+    if objects.contains_key(name) {
+        return Ok(());
+    }
+    let tree = load_tree(provider, name)?;
+    objects.insert(name.to_string(), tree.clone());
+    for entry in &tree.entries {
+        if entry.kind == EntryKind::Dir {
+            collect_tree_objects(provider, &entry.hash, objects)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every leaf of a stored tree, as its slash-joined path paired with its blob
+/// name, in ascending path order.
+fn tree_leaves<P: ObjectProvider>(
+    provider: &P,
+    name: &str,
+    prefix: &str,
+    leaves: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let tree = load_tree(provider, name)?;
+    for entry in &tree.entries {
+        let path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{name}", name = entry.name)
+        };
+        match entry.kind {
+            EntryKind::File => leaves.push((path, entry.hash.clone())),
+            EntryKind::Dir => tree_leaves(provider, &entry.hash, &path, leaves)?,
+        }
+    }
+    Ok(())
+}
+
+fn head_leaves<P: ObjectProvider>(
+    provider: &P,
+    head: &HeadState,
+    target: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(state) = head_module_state(provider, head)? else {
+        return Ok(Vec::new());
+    };
+    let Some(artifacts) = state.targets.get(target) else {
+        return Ok(Vec::new());
+    };
+    let mut leaves = Vec::new();
+    tree_leaves(provider, &artifacts.generated_tree, "", &mut leaves)?;
+    Ok(leaves)
+}
+
+/// The blob object name of a generated file's current bytes on disk.
+fn observed_blob(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| store_hash::object_name(ObjectKind::Blob, &bytes))
+}
+
+/// The module's working generated tree root over the paths HEAD names, or
+/// `None` when HEAD names no tree or a named file is gone.
+fn observed_tree<P: ObjectProvider>(
+    provider: &P,
+    head: &HeadState,
+    target_dir: &Path,
+    target: &str,
+) -> Result<Option<String>, String> {
+    let leaves = head_leaves(provider, head, target)?;
+    if leaves.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::with_capacity(leaves.len());
+    for (path, _) in &leaves {
+        let Some(hash) = observed_blob(&target_dir.join(path)) else {
+            return Ok(None);
+        };
+        files.push(TreeFile {
+            path: path.clone(),
+            hash,
+            mode: FILE_MODE,
+        });
+    }
+    let built = store_tree::build_tree(&files).map_err(|err| format!("{err:?}"))?;
+    Ok(Some(built.root))
+}
+
+/// The published state a commit's content objects add up to.
+struct PublishedState {
+    state_name: String,
+    tree_diff: Vec<TreeChange>,
+    task_bundle: Option<String>,
+}
+
+fn merged_state(
+    prior: Option<&ModuleState>,
+    prompt_blob: String,
+    block_index: String,
+    mapl: Option<String>,
+    ir: Option<String>,
+    target: &str,
+    artifacts: TargetArtifacts,
+) -> ModuleState {
+    let mut targets = prior.map(|state| state.targets.clone()).unwrap_or_default();
+    targets.insert(target.to_string(), artifacts);
+    ModuleState {
+        prompt_blob,
+        block_index,
+        mapl,
+        ir,
+        targets,
+    }
+}
+
+fn publish_state(
+    store_root: &Path,
+    state: &ModuleState,
+    owner: &str,
+) -> Result<String, String> {
+    let value = serde_json::to_value(state).map_err(|err| err.to_string())?;
+    validate_module_state(value.clone()).map_err(|err| format!("{err:?}"))?;
+    publish_json(store_root, ObjectKind::ModuleState, &value, owner)
+}
+
+fn tree_diff_of<P: ObjectProvider>(
+    provider: &P,
+    prior_root: Option<&str>,
+    built: &BuiltTree,
+) -> Result<Vec<TreeChange>, String> {
+    let mut objects = built.objects.clone();
+    if let Some(prior) = prior_root {
+        collect_tree_objects(provider, prior, &mut objects)?;
+    }
+    store_tree::diff_trees(prior_root, Some(&built.root), &objects)
+        .map_err(|err| format!("{err:?}"))
+}
+
+/// The store's ownership document for a derived attribution.
+fn ownership_document(attribution: &Attribution) -> store_diff::Attribution {
+    store_diff::Attribution {
+        module: attribution.module.clone(),
+        target: attribution.target.clone(),
+        entries: attribution
+            .entries
+            .iter()
+            .map(|entry| store_diff::OwnershipEntry {
+                prompt_lines: [entry.prompt_lines.start, entry.prompt_lines.end],
+                file: entry.file.clone(),
+                lines: [entry.lines.start, entry.lines.end],
+                note: entry.note.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn block_index_of(prompt: &[u8]) -> store_blocks::BlockIndex {
+    let text = String::from_utf8_lossy(prompt);
+    store_blocks::segment(&text, store_blocks::SEG_VERSION)
+}
+
+fn publish_block_index(
+    store_root: &Path,
+    index: &store_blocks::BlockIndex,
+    owner: &str,
+) -> Result<String, String> {
+    let value = serde_json::to_value(index).map_err(|err| err.to_string())?;
+    store_blocks::validate_block_index(value.clone()).map_err(|err| format!("{err:?}"))?;
+    publish_json(store_root, ObjectKind::BlockIndex, &value, owner)
+}
+
+fn publish_commit_state<P: ObjectProvider>(
+    store_root: &Path,
+    provider: &P,
+    owner: &str,
+    head: &HeadState,
+    commit: &EventCommit,
+) -> Result<Option<PublishedState>, String> {
+    if !commit.publishes_state() {
+        return Ok(None);
+    }
+    let prior = head_module_state(provider, head)?;
+    let prior_tree = |target: &str| -> Option<String> {
+        prior
+            .as_ref()
+            .and_then(|state| state.targets.get(target))
+            .map(|artifacts| artifacts.generated_tree.clone())
+    };
+
+    match commit {
+        EventCommit::Gen(gen) => {
+            let Some(artifacts) = &gen.artifacts else {
+                return Ok(None);
+            };
+            for blob in &artifacts.file_blobs {
+                publish(store_root, ObjectKind::Blob, blob, owner)?;
+            }
+            let prompt_blob = publish(store_root, ObjectKind::Blob, &artifacts.prompt, owner)?;
+            let block_index = publish_block_index(store_root, &artifacts.block_index, owner)?;
+            publish_tree(store_root, &artifacts.generated_tree, owner)?;
+            let attribution = match &artifacts.attribution {
+                Some(document) => {
+                    let value = serde_json::to_value(document).map_err(|err| err.to_string())?;
+                    store_diff::validate_attribution(value.clone())
+                        .map_err(|err| format!("{err:?}"))?;
+                    Some(publish_json(store_root, ObjectKind::Blob, &value, owner)?)
+                }
+                None => None,
+            };
+            let mapl = match &artifacts.mapl {
+                Some(bytes) => Some(publish(store_root, ObjectKind::Blob, bytes, owner)?),
+                None => None,
+            };
+            let ir = match &artifacts.ir {
+                Some(bytes) => Some(publish(store_root, ObjectKind::Blob, bytes, owner)?),
+                None => None,
+            };
+            let task_bundle =
+                publish(store_root, ObjectKind::Blob, &artifacts.task_bundle, owner)?;
+            let state = merged_state(
+                prior.as_ref(),
+                prompt_blob,
+                block_index,
+                mapl,
+                ir,
+                &gen.target,
+                TargetArtifacts {
+                    generated_tree: artifacts.generated_tree.root.clone(),
+                    attribution,
+                },
+            );
+            let tree_diff = tree_diff_of(
+                provider,
+                prior_tree(&gen.target).as_deref(),
+                &artifacts.generated_tree,
+            )?;
+            Ok(Some(PublishedState {
+                state_name: publish_state(store_root, &state, owner)?,
+                tree_diff,
+                task_bundle: Some(task_bundle),
+            }))
+        }
+        EventCommit::Derivation(_) | EventCommit::Audit(_) => Ok(None),
+        EventCommit::Move {
+            target,
+            healed_tree,
+            ..
+        } => {
+            let Some(prior_state) = prior.as_ref() else {
+                return Ok(None);
+            };
+            publish_tree(store_root, healed_tree, owner)?;
+            let attribution = prior_state
+                .targets
+                .get(target)
+                .and_then(|artifacts| artifacts.attribution.clone());
+            let state = merged_state(
+                prior.as_ref(),
+                prior_state.prompt_blob.clone(),
+                prior_state.block_index.clone(),
+                prior_state.mapl.clone(),
+                prior_state.ir.clone(),
+                target,
+                TargetArtifacts {
+                    generated_tree: healed_tree.root.clone(),
+                    attribution,
+                },
+            );
+            let tree_diff = tree_diff_of(provider, prior_tree(target).as_deref(), healed_tree)?;
+            Ok(Some(PublishedState {
+                state_name: publish_state(store_root, &state, owner)?,
+                tree_diff,
+                task_bundle: None,
+            }))
+        }
+        EventCommit::Reconcile {
+            target,
+            accepted_files,
+            amended_prompt,
+            ..
+        } => {
+            let prefix = format!(".napl/src/{target}/");
+            let mut files = Vec::with_capacity(accepted_files.len());
+            for (path, content) in accepted_files {
+                let bytes = content.as_bytes().to_vec();
+                let hash = publish(store_root, ObjectKind::Blob, &bytes, owner)?;
+                let tree_path = path.strip_prefix(&prefix).unwrap_or(path).to_string();
+                files.push(TreeFile {
+                    path: tree_path,
+                    hash,
+                    mode: FILE_MODE,
+                });
+            }
+            let built = store_tree::build_tree(&files).map_err(|err| format!("{err:?}"))?;
+            publish_tree(store_root, &built, owner)?;
+            let prompt_bytes = amended_prompt.as_bytes().to_vec();
+            let prompt_blob = publish(store_root, ObjectKind::Blob, &prompt_bytes, owner)?;
+            let index = block_index_of(&prompt_bytes);
+            let block_index = publish_block_index(store_root, &index, owner)?;
+            let state = merged_state(
+                prior.as_ref(),
+                prompt_blob,
+                block_index,
+                prior.as_ref().and_then(|state| state.mapl.clone()),
+                prior.as_ref().and_then(|state| state.ir.clone()),
+                target,
+                TargetArtifacts {
+                    generated_tree: built.root.clone(),
+                    attribution: None,
+                },
+            );
+            let tree_diff = tree_diff_of(provider, prior_tree(target).as_deref(), &built)?;
+            Ok(Some(PublishedState {
+                state_name: publish_state(store_root, &state, owner)?,
+                tree_diff,
+                task_bundle: None,
+            }))
+        }
+    }
+}
+
+fn commit_payload(
+    store_root: &Path,
+    owner: &str,
+    commit: &EventCommit,
+    published: Option<&PublishedState>,
+) -> Result<EventPayload, String> {
+    match commit {
+        EventCommit::Gen(gen) => Ok(EventPayload::Gen(GenFields {
+            mode: gen.mode,
+            outcome: gen.outcome,
+            attempts: gen.attempts,
+            task_bundle: published
+                .and_then(|state| state.task_bundle.clone())
+                .unwrap_or_else(|| NO_BUNDLE.to_string()),
+            diagnostics: gen.diagnostics.clone(),
+            provenance: None,
+        })),
+        EventCommit::Derivation(derivation) => Ok(EventPayload::Derivation(DerivationFields {
+            derivation: derivation.derivation.clone(),
+            outcome: derivation.outcome,
+            attempts: derivation.attempts,
+            error: derivation.error.clone(),
+            diagnostic: None,
+            diagnostics: derivation.diagnostics.clone(),
+            provenance: None,
+        })),
+        EventCommit::Audit(audit) => Ok(EventPayload::Audit(AuditFields { noop: audit.noop })),
+        EventCommit::Move { context, .. } => Ok(EventPayload::Move(MoveFields {
+            context: context.clone(),
+        })),
+        EventCommit::Reconcile {
+            drift_summary,
+            amended_prompt,
+            ..
+        } => {
+            let amendment_bundle = publish(
+                store_root,
+                ObjectKind::Blob,
+                amended_prompt.as_bytes(),
+                owner,
+            )?;
+            Ok(EventPayload::Reconcile(ReconcileFields {
+                drift_summary: drift_summary.clone(),
+                amendment_bundle,
+            }))
+        }
+    }
+}
+
+/// Run the commit critical section and report the ordinal it allocated together
+/// with the number of file changes its tree diff carries.
+fn commit_event_core<P: ObjectProvider>(
+    store_root: &Path,
+    live_tree: &Path,
+    provider: &P,
+    batch_id: &str,
+    engine: &str,
+    now: &dyn Fn() -> String,
+    commit: &EventCommit,
+) -> Result<(u64, usize), String> {
+    let module = commit.module().to_string();
+    let head = read_head_state(provider, &module)?;
+    let published = publish_commit_state(store_root, provider, batch_id, &head, commit)?;
+
+    let state_before = head
+        .entry
+        .as_ref()
+        .map(|entry| StateRef::State(entry.module_state.clone()));
+    let state_after = match &published {
+        Some(state) => Some(StateRef::State(state.state_name.clone())),
+        None => state_before.clone(),
+    };
+    let ordinal = head.seq + 1;
+    let parents = match &head.entry {
+        Some(entry) if entry.event_head != GENESIS => vec![entry.event_head.clone()],
+        _ => Vec::new(),
+    };
+
+    let event = Event {
+        parents,
+        module: module.clone(),
+        target: commit.target().map(str::to_string),
+        ordinal,
+        timestamp: now(),
+        engine: engine.to_string(),
+        state_before,
+        state_after,
+        payload: commit_payload(store_root, batch_id, commit, published.as_ref())?,
+        attempt_id: commit.attempt_id().map(str::to_string),
+    };
+    let event_value = serde_json::to_value(&event).map_err(|err| err.to_string())?;
+    validate_event(event_value.clone()).map_err(|err| format!("{err:?}"))?;
+    let event_name = publish_json(store_root, ObjectKind::Event, &event_value, batch_id)?;
+
+    let mut root = head.root.clone();
+    let state_name = published
+        .as_ref()
+        .map(|state| state.state_name.clone())
+        .or_else(|| head.entry.as_ref().map(|entry| entry.module_state.clone()));
+    if let Some(module_state) = state_name {
+        root.insert(
+            module.clone(),
+            RootEntry {
+                module_state,
+                event_head: event_name,
+            },
+        );
+    }
+    let snapshot = Snapshot {
+        parents: vec![head
+            .head
+            .clone()
+            .unwrap_or_else(|| GENESIS.to_string())],
+        seq: ordinal,
+        root,
+    };
+    let snapshot_value = serde_json::to_value(&snapshot).map_err(|err| err.to_string())?;
+    validate_snapshot(snapshot_value.clone()).map_err(|err| format!("{err:?}"))?;
+    let snapshot_name =
+        publish_json(store_root, ObjectKind::Snapshot, &snapshot_value, batch_id)?;
+
+    let advances = published.is_some();
+    let tree_diff = published
+        .map(|state| state.tree_diff)
+        .unwrap_or_default();
+    store_io::write_commit_marker(
+        store_root,
+        &CommitMarker {
+            domain: module,
+            owner: batch_id.to_string(),
+            snapshot: snapshot_name.clone(),
+            steps: plan_install_steps(&tree_diff),
+        },
+    )
+    .map_err(store_message)?;
+    store_io::compare_and_set_head(store_root, head.head.as_deref(), &snapshot_name)
+        .map_err(store_message)?;
+    if advances {
+        store_io::install_to_head(store_root, live_tree).map_err(store_message)?;
+    }
+    store_io::delete_commit_marker(store_root, &snapshot_name).map_err(store_message)?;
+
+    Ok((ordinal, tree_diff.len()))
+}
+
+/// Commit one event into the store and return the ordinal it allocated.
+///
+/// Publishes the content objects the new state names, records the event,
+/// advances a snapshot, moves HEAD behind a commit marker, and installs the
+/// result behind the store's durable stamp. The owner token throughout is
+/// `batch_id`.
+pub fn commit_event<P: ObjectProvider>(
+    store_root: &Path,
+    live_tree: &Path,
+    provider: &P,
+    batch_id: &str,
+    engine: &str,
+    now: &dyn Fn() -> String,
+    commit: &EventCommit,
+) -> Result<u64, String> {
+    commit_event_core(store_root, live_tree, provider, batch_id, engine, now, commit)
+        .map(|(ordinal, _)| ordinal)
+}
+
+/// The interrupted-event kind an attempt marker's operation selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InterruptedKind {
+    Gen { operation: Option<String> },
+    Derivation { derivation: String },
+}
+
+fn interrupted_kind(operation: &str) -> InterruptedKind {
+    if operation == AGENT_RUN {
+        return InterruptedKind::Gen { operation: None };
+    }
+    match operation.strip_prefix(DERIVATION_PREFIX) {
+        Some(derivation) => InterruptedKind::Derivation {
+            derivation: derivation.to_string(),
+        },
+        None => InterruptedKind::Gen {
+            operation: Some(operation.to_string()),
+        },
+    }
+}
+
+fn interrupted_commit(marker: &AttemptMarker) -> EventCommit {
+    match interrupted_kind(&marker.operation) {
+        InterruptedKind::Derivation { derivation } => EventCommit::Derivation(DerivationCommit {
+            module: marker.module.clone(),
+            target: marker.target.clone(),
+            derivation,
+            outcome: DerivationOutcome::Interrupted,
+            attempts: 1,
+            error: String::new(),
+            diagnostics: marker.diagnostics.clone(),
+            attempt_id: marker.attempt_id.clone(),
+        }),
+        InterruptedKind::Gen { operation } => {
+            let mut diagnostics = marker.diagnostics.clone();
+            if let Some(operation) = operation {
+                diagnostics.push(operation);
+            }
+            EventCommit::Gen(GenCommit {
+                module: marker.module.clone(),
+                target: marker.target.clone().unwrap_or_default(),
+                artifacts: None,
+                mode: GenMode::Full,
+                outcome: GenOutcome::Interrupted,
+                attempts: 1,
+                diagnostics,
+                attempt_id: marker.attempt_id.clone(),
+            })
+        }
+    }
+}
+
+/// Whether the module's committed event chain already records `attempt_id`.
+fn attempt_recorded<P: ObjectProvider>(
+    provider: &P,
+    head: &HeadState,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    let Some(entry) = &head.entry else {
+        return Ok(false);
+    };
+    let mut current = entry.event_head.clone();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while current != GENESIS && seen.insert(current.clone()) {
+        let Some(bytes) = provider.object_bytes(&current) else {
+            break;
+        };
+        let verified = store_hash::verify_object(&current, &bytes)
+            .map_err(|_| format!("corrupt event {current}"))?;
+        let value: serde_json::Value = serde_json::from_slice(&verified.payload)
+            .map_err(|_| format!("corrupt event {current}"))?;
+        let event = validate_event(value).map_err(|_| format!("invalid event {current}"))?;
+        if event.attempt_id.as_deref() == Some(attempt_id) {
+            return Ok(true);
+        }
+        match event.parents.first() {
+            Some(parent) => current = parent.clone(),
+            None => break,
+        }
+    }
+    Ok(false)
+}
+
+/// Convert every dead-owner attempt marker into a queryable event, exactly once.
+fn convert_attempt_markers(
+    store_root: &Path,
+    live_tree: &Path,
+    seams: &Seams,
+) -> Result<(), String> {
+    let surfaced = store_io::surface_attempt_markers(store_root, seams.this_host, seams.is_alive)
+        .map_err(store_message)?;
+
+    for record in surfaced {
+        if record.owner_live {
+            continue;
+        }
+        let provider = store_io::DiskProvider::open(store_root);
+        let head = read_head_state(&provider, &record.marker.module)?;
+        let exists = attempt_recorded(&provider, &head, &record.marker.attempt_id)?;
+        match attempt_disposition(record.marker.state.clone(), exists) {
+            AttemptOutcome::NoEventCompleted | AttemptOutcome::SkipDuplicate => {}
+            AttemptOutcome::EmitInterrupted => {
+                commit_event(
+                    store_root,
+                    live_tree,
+                    &provider,
+                    seams.batch_id,
+                    seams.engine,
+                    seams.now,
+                    &interrupted_commit(&record.marker),
+                )?;
+            }
+        }
+        store_io::delete_attempt_marker(store_root, &record.owner_token).map_err(store_message)?;
+    }
+    Ok(())
 }
 
 /// Rewrite the toolchain-owned workspace root manifest of a Cargo-workspace
@@ -258,17 +1138,37 @@ enum TaskPlan {
     Incremental(IncrementalTaskInput),
 }
 
-/// The decisions mode selection yields: the journal mode, the task plan, and
-/// the files to unlock before the agent runs.
+/// The decisions mode selection yields: the gen mode, the task plan, and the
+/// files to unlock before the agent runs.
 struct ModeChoice {
-    mode: JournalMode,
+    mode: GenMode,
     plan: TaskPlan,
     unlock: Vec<String>,
 }
 
-/// Load the prompt body captured at the module's last generation.
-fn load_prior_body(paths: &NaplPaths, module: &str) -> Option<String> {
-    fs::read_to_string(paths.prompts_at_gen_dir.join(format!("{module}.md"))).ok()
+/// The module's prompt bytes at HEAD, as text.
+fn prior_prompt_at_head<P: ObjectProvider>(
+    provider: &P,
+    module: &str,
+) -> Result<Option<String>, String> {
+    store_reduce::prompt_bytes_at_head(provider, module)
+        .map_err(reduce_message)
+        .map(|bytes| bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The prompt body of the module's committed prompt: the body the next gen
+/// diffs against.
+fn prior_body_at_head<P: ObjectProvider>(
+    provider: &P,
+    module: &str,
+) -> Result<Option<String>, String> {
+    let Some(prompt) = prior_prompt_at_head(provider, module)? else {
+        return Ok(None);
+    };
+    Ok(Some(match parse_frontmatter(&prompt) {
+        Ok(parsed) => parsed.body,
+        Err(_) => prompt,
+    }))
 }
 
 /// Load the attribution written at the module's last generation, but only when
@@ -282,31 +1182,52 @@ fn load_prior_attribution(paths: &NaplPaths, module: &str, target: &str) -> Opti
 
 /// Choose between an incremental and a full generation, printing the `mode:`
 /// line the choice implies.
-fn select_mode(
+fn select_mode<P: ObjectProvider>(
     run: &GenRun,
+    provider: &P,
+    head: &HeadState,
     module: &str,
     body: &str,
     deps: Vec<DepSummary>,
-    map: &NaplMap,
     out: &mut dyn FnMut(&str),
-) -> ModeChoice {
-    let record = map
-        .prompts
-        .get(module)
-        .and_then(|prompt| prompt.targets.get(run.target));
-    let owned_files: Vec<String> = record.map(|it| it.files.clone()).unwrap_or_default();
+) -> Result<ModeChoice, String> {
+    let state = head_module_state(provider, head)?;
+    let artifacts = state
+        .as_ref()
+        .and_then(|state| state.targets.get(run.target));
+    let owned_files: Vec<String> = head_leaves(provider, head, run.target)?
+        .into_iter()
+        .map(|(path, _)| posix_rel(run.root, &run.target_dir.join(path)))
+        .collect();
 
+    let prior_prompt = prior_prompt_at_head(provider, module)?;
     let incremental_possible = can_incremental(
         run.full,
-        record.is_some(),
-        record.and_then(|it| it.unattributed) == Some(true),
-        record.and_then(|it| it.prompt_hash_at_gen.as_ref()).is_some(),
+        artifacts.is_some(),
+        artifacts.map(|it| it.attribution.is_none()) == Some(true),
+        prior_prompt.is_some(),
     );
 
     if incremental_possible {
-        let prior_body = load_prior_body(&run.paths, module);
+        let baseline = head
+            .entry
+            .as_ref()
+            .map(|entry| StateRef::State(entry.module_state.clone()));
+        let diffable = match store_reduce::bundle_since(
+            provider,
+            module,
+            run.target,
+            baseline.as_ref(),
+        ) {
+            Ok(query) => query.mode == BundleMode::Diff,
+            Err(ReduceError::UnsupportedForLegacy) => false,
+            Err(error) => return Err(reduce_message(error)),
+        };
+        let prior_body = prior_body_at_head(provider, module)?;
         let prior_attribution = load_prior_attribution(&run.paths, module, run.target);
-        if let (Some(prior_body), Some(prior_attribution)) = (prior_body, prior_attribution) {
+        if let (true, Some(prior_body), Some(prior_attribution)) =
+            (diffable, prior_body, prior_attribution)
+        {
             let diff = diff_body_lines(&prior_body, body);
             let intersecting =
                 select_intersecting_entries(&prior_attribution.entries, &diff.changed_old_lines);
@@ -324,8 +1245,8 @@ fn select_mode(
                 .map(|file| posix_rel(&run.target_dir, &run.root.join(file)))
                 .collect();
 
-            return ModeChoice {
-                mode: JournalMode::Incremental,
+            return Ok(ModeChoice {
+                mode: GenMode::Incremental,
                 plan: TaskPlan::Incremental(IncrementalTaskInput {
                     module: module.to_string(),
                     diff: diff.unified,
@@ -333,7 +1254,7 @@ fn select_mode(
                     owned_files: owned_relative,
                 }),
                 unlock,
-            };
+            });
         }
         out(&full_mode_message(FullModeReason::NoPriorOnDisk));
     } else if run.full {
@@ -342,11 +1263,11 @@ fn select_mode(
         out(&full_mode_message(FullModeReason::NoPriorGen));
     }
 
-    ModeChoice {
-        mode: JournalMode::Full,
+    Ok(ModeChoice {
+        mode: GenMode::Full,
         plan: TaskPlan::Full(deps),
         unlock: owned_files,
-    }
+    })
 }
 
 /// Render the coding-agent task for a plan and an optional prior failure.
@@ -373,8 +1294,8 @@ struct DepsGate {
     target: String,
 }
 
-/// The path-dependency crate names declared in a Cargo manifest's runtime
-/// `[dependencies]` table, sorted and deduped.
+/// The path-dependency crate names declared in a Cargo manifest's
+/// `[dependencies]` or `[dev-dependencies]` table, sorted and deduped.
 fn path_dependency_names(manifest: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut in_dependencies = false;
@@ -382,7 +1303,7 @@ fn path_dependency_names(manifest: &str) -> Vec<String> {
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_dependencies = trimmed == "[dependencies]";
+            in_dependencies = trimmed == "[dependencies]" || trimmed == "[dev-dependencies]";
             continue;
         }
         if !in_dependencies || trimmed.is_empty() || trimmed.starts_with('#') {
@@ -419,15 +1340,30 @@ fn deps_gate_error(gate: &DepsGate) -> Option<String> {
 }
 
 /// What the attempt loop produced: whether the gated tests passed, the last
-/// agent output, and the last dependency-gate failure.
-struct AttemptOutcome {
+/// agent output, the last dependency-gate failure, and the diagnostics it
+/// accumulated.
+struct AttemptOutcomeRecord {
     succeeded: bool,
     output: String,
     gate_error: Option<String>,
+    attempts: u32,
+    diagnostics: Vec<String>,
+}
+
+fn in_flight_marker(module: &str, target: &str, attempt_id: &str, diagnostics: &[String]) -> AttemptMarker {
+    AttemptMarker {
+        attempt_id: attempt_id.to_string(),
+        diagnostics: diagnostics.to_vec(),
+        module: module.to_string(),
+        operation: AGENT_RUN.to_string(),
+        state: AttemptState::InFlight,
+        target: Some(target.to_string()),
+    }
 }
 
 /// Run the coding agent up to `MAX_ATTEMPTS` times, gating each run on the
 /// target's test command and on the dependency gate.
+#[allow(clippy::too_many_arguments)]
 fn run_attempts(
     run: &GenRun,
     frontmatter: &Frontmatter,
@@ -435,13 +1371,25 @@ fn run_attempts(
     plan: &TaskPlan,
     crate_note: &str,
     gate: Option<&DepsGate>,
+    module: &str,
+    attempt_id: &str,
     out: &mut dyn FnMut(&str),
-) -> Result<AttemptOutcome, String> {
+) -> Result<AttemptOutcomeRecord, String> {
     let mut failure: Option<String> = None;
     let mut last_output = String::new();
     let mut gate_error: Option<String> = None;
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut used = 0u32;
+
+    store_io::write_attempt_marker(
+        &run.paths.store_root,
+        attempt_id,
+        &in_flight_marker(module, run.target, attempt_id, &diagnostics),
+    )
+    .map_err(store_message)?;
 
     for attempt in 1..=MAX_ATTEMPTS {
+        used = u32::try_from(attempt).unwrap_or(u32::MAX);
         out(&format!(
             "  attempt {attempt}/{MAX_ATTEMPTS}: running coding agent"
         ));
@@ -464,24 +1412,35 @@ fn run_attempts(
                 }
                 None => {
                     out(&format!("  attempt {attempt}/{MAX_ATTEMPTS}: tests passed"));
-                    return Ok(AttemptOutcome {
+                    return Ok(AttemptOutcomeRecord {
                         succeeded: true,
                         output: last_output,
                         gate_error: None,
+                        attempts: used,
+                        diagnostics,
                     });
                 }
             }
         } else {
             gate_error = None;
-            failure = Some(result.output);
+            failure = Some(result.output.clone());
+            diagnostics.push(content_hash(&result.output));
+            store_io::write_attempt_marker(
+                &run.paths.store_root,
+                attempt_id,
+                &in_flight_marker(module, run.target, attempt_id, &diagnostics),
+            )
+            .map_err(store_message)?;
             out(&format!("  attempt {attempt}/{MAX_ATTEMPTS}: tests failed"));
         }
     }
 
-    Ok(AttemptOutcome {
+    Ok(AttemptOutcomeRecord {
         succeeded: false,
         output: last_output,
         gate_error,
+        attempts: used,
+        diagnostics,
     })
 }
 
@@ -739,14 +1698,12 @@ fn write_ml(
 
 /// Accept a no-op only when the machine layer explains it; otherwise leave the
 /// module stale and fail.
-#[allow(clippy::too_many_arguments)]
 fn enforce_no_op(
     run: &GenRun,
     module: &str,
     machine_ext: &str,
     entries: &[MlEntry],
     ml_error: Option<&str>,
-    map: &NaplMap,
     out: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let genuine = ml_error.is_none() && entries.iter().any(|entry| entry.kind == MlKind::NoOp);
@@ -758,7 +1715,6 @@ fn enforce_no_op(
     if !entries.is_empty() {
         write_ml(run, module, machine_ext, entries)?;
     }
-    write_map(&run.paths.map_path, map)?;
 
     let reason = match ml_error {
         Some(error) => format!("the machine-layer derivation failed ({error})"),
@@ -790,78 +1746,85 @@ fn changed_paths(
     changed
 }
 
-/// Build one journal file record per changed path.
-fn build_journal_files(
+/// Detect drift against the committed store, module by module.
+fn detect_store_drift<P: ObjectProvider>(
+    provider: &P,
     root: &Path,
-    changed: &[String],
-    before: &BTreeMap<String, String>,
-    after: &BTreeMap<String, String>,
-    prior_contents: &BTreeMap<String, String>,
-    journaled: &BTreeSet<String>,
-) -> Vec<JournalFile> {
-    let mut files = Vec::new();
+    target_dir: &Path,
+    target: &str,
+    scope: Option<&str>,
+    prompt_paths: &BTreeMap<String, String>,
+) -> Result<Vec<ModuleDrift>, String> {
+    let mut drifts = Vec::new();
 
-    for absolute in changed {
-        let Ok(content) = fs::read_to_string(absolute) else {
+    for (module, prompt_file) in prompt_paths {
+        if let Some(scope) = scope {
+            if module != scope {
+                continue;
+            }
+        }
+        let baseline = match store_reduce::drift_baseline(provider, module, target) {
+            Ok(baseline) => baseline,
+            Err(ReduceError::MissingObject(_)) => continue,
+            Err(error) => return Err(reduce_message(error)),
+        };
+
+        let mut leaves = Vec::new();
+        for entry in &baseline.tree.entries {
+            match entry.kind {
+                EntryKind::File => leaves.push((entry.name.clone(), entry.hash.clone())),
+                EntryKind::Dir => tree_leaves(provider, &entry.hash, &entry.name, &mut leaves)?,
+            }
+        }
+
+        let mut files = Vec::new();
+        for (tree_path, recorded) in &leaves {
+            let absolute = target_dir.join(tree_path);
+            let file = posix_rel(root, &absolute);
+            let baseline_content = load_blob_text(provider, recorded)?;
+            if !absolute.exists() {
+                files.push(DriftedFile {
+                    file,
+                    reason: DriftReason::Missing,
+                    expected_hash: Some(recorded.clone()),
+                    actual_hash: None,
+                    baseline: baseline_content,
+                    current: None,
+                    diff: None,
+                });
+                continue;
+            }
+            let current = fs::read_to_string(&absolute).map_err(|err| err.to_string())?;
+            let actual = store_hash::object_name(ObjectKind::Blob, current.as_bytes());
+            if &actual == recorded {
+                continue;
+            }
+            let diff = baseline_content
+                .as_ref()
+                .map(|base| diff_body_lines(base, &current).unified);
+            files.push(DriftedFile {
+                file,
+                reason: DriftReason::Edited,
+                expected_hash: Some(recorded.clone()),
+                actual_hash: Some(actual),
+                baseline: baseline_content,
+                current: Some(current),
+                diff,
+            });
+        }
+
+        if files.is_empty() {
             continue;
-        };
-        let rel = posix_rel(root, Path::new(absolute));
-        let prior = if journaled.contains(&rel) {
-            prior_contents.get(absolute).map(String::as_str)
-        } else {
-            None
-        };
-        files.push(JournalFile {
-            path: rel,
-            patch: file_patch(prior, &content),
-            hash_before: before.get(absolute).cloned(),
-            hash_after: after
-                .get(absolute)
-                .cloned()
-                .unwrap_or_else(|| content_hash(&content)),
+        }
+        drifts.push(ModuleDrift {
+            module: module.clone(),
+            prompt_file: prompt_file.clone(),
+            target: target.to_string(),
+            files,
         });
     }
 
-    files
-}
-
-/// Append one generation entry to the journal and record its files as seen.
-#[allow(clippy::too_many_arguments)]
-fn record_journal(
-    run: &GenRun,
-    module: &str,
-    prompt_hash: &str,
-    prompt_diff: String,
-    mode: JournalMode,
-    files: Vec<JournalFile>,
-    journaled: &mut BTreeSet<String>,
-    next_gen: &mut i64,
-    out: &mut dyn FnMut(&str),
-) -> Result<(), String> {
-    let count = files.len();
-    let entry = JournalEntry {
-        gen: *next_gen,
-        timestamp: (run.seams.now)(),
-        module: module.to_string(),
-        target: run.target.to_string(),
-        prompt_hash: prompt_hash.to_string(),
-        prompt_diff,
-        mode,
-        files,
-    };
-    append_journal_entry(&run.paths.journal_path, &entry)?;
-
-    for file in &entry.files {
-        journaled.insert(file.path.clone());
-    }
-
-    out(&format!(
-        "  journal: gen #{gen} recorded ({count} file patch(es)) -> {path}",
-        gen = *next_gen,
-        path = rel_to(run.root, &run.paths.journal_path),
-    ));
-    *next_gen += 1;
-    Ok(())
+    Ok(drifts)
 }
 
 /// What one prompt file contributed to the run's two lists.
@@ -871,16 +1834,69 @@ enum PromptOutcome {
     Generated(String),
 }
 
+/// The per-module inputs the commit needs from the working tree.
+struct GenState {
+    attributed: Vec<AttributedFile>,
+    file_inputs: Vec<FileInput>,
+    tree_files: Vec<TreeFile>,
+    file_blobs: Vec<Vec<u8>>,
+}
+
+fn collect_gen_state(
+    run: &GenRun,
+    rels: &[String],
+    after: &BTreeMap<String, String>,
+) -> GenState {
+    let mut attributed: Vec<AttributedFile> = Vec::new();
+    let mut file_inputs: Vec<FileInput> = Vec::new();
+    let mut tree_files: Vec<TreeFile> = Vec::new();
+    let mut file_blobs: Vec<Vec<u8>> = Vec::new();
+
+    for rel in rels {
+        let absolute = run.root.join(rel);
+        if !absolute.exists() {
+            continue;
+        }
+        let absolute_string = absolute.to_string_lossy().into_owned();
+        let content = fs::read_to_string(&absolute).unwrap_or_default();
+        let hash = match after.get(&absolute_string) {
+            Some(hash) => hash.clone(),
+            None => content_hash(&content),
+        };
+        let target_rel = posix_rel(&run.target_dir, &absolute);
+        tree_files.push(TreeFile {
+            path: target_rel.clone(),
+            hash: store_hash::object_name(ObjectKind::Blob, content.as_bytes()),
+            mode: FILE_MODE,
+        });
+        file_blobs.push(content.into_bytes());
+        attributed.push(AttributedFile {
+            target_rel,
+            absolute: absolute_string,
+        });
+        file_inputs.push(FileInput {
+            file_path: rel.clone(),
+            hash,
+        });
+    }
+
+    GenState {
+        attributed,
+        file_inputs,
+        tree_files,
+        file_blobs,
+    }
+}
+
 /// Generate one prompt's module for the run's target.
 #[allow(clippy::too_many_arguments)]
-fn generate_prompt(
+fn generate_prompt<P: ObjectProvider>(
     run: &GenRun,
+    provider: &P,
     prompt_path: &Path,
     summaries: &BTreeMap<String, DepSummary>,
     crate_deps: &BTreeMap<String, BTreeSet<String>>,
     map: &mut NaplMap,
-    journaled: &mut BTreeSet<String>,
-    next_gen: &mut i64,
     out: &mut dyn FnMut(&str),
 ) -> Result<PromptOutcome, String> {
     let raw = fs::read_to_string(prompt_path).map_err(|err| err.to_string())?;
@@ -901,7 +1917,15 @@ fn generate_prompt(
 
     let machine_ext = machine_extension_for_prompt(&prompt_rel);
     let prompt_hash = content_hash(&raw);
-    if !is_prompt_gen_stale(map.prompts.get(&module), run.target, &prompt_hash, run.force) {
+    let head = read_head_state(provider, &module)?;
+
+    let observed = Observed {
+        prompt_blob: Some(store_hash::object_name(ObjectKind::Blob, raw.as_bytes())),
+        generated_tree: observed_tree(provider, &head, &run.target_dir, run.target)?,
+    };
+    let classification = store_reduce::classify(provider, &module, run.target, &observed)
+        .map_err(reduce_message)?;
+    if !run.force && classification == Classification::Clean {
         out(&format!(
             "skip    {module} ({target}) up to date",
             target = run.target
@@ -936,7 +1960,7 @@ fn generate_prompt(
 
     refresh_workspace_manifest(&run.adapter, &run.target_dir, Some(&member_dir))?;
 
-    let choice = select_mode(run, &module, &body, deps, map, out);
+    let choice = select_mode(run, provider, &head, &module, &body, deps, out)?;
     for file in &choice.unlock {
         let absolute = run.root.join(file);
         if absolute.exists() {
@@ -944,13 +1968,10 @@ fn generate_prompt(
         }
     }
 
-    let prior_prompt_hash = map
-        .prompts
-        .get(&module)
-        .and_then(|prompt| prompt.targets.get(run.target))
-        .and_then(|record| record.prompt_hash_at_gen.clone());
-    let prompt_changed = prior_prompt_hash
-        .map(|prior| prior != prompt_hash)
+    let committed_prompt_hash =
+        head_module_state(provider, &head)?.map(|state| state.prompt_blob);
+    let prompt_changed = committed_prompt_hash
+        .map(|prior| prior != store_hash::object_name(ObjectKind::Blob, raw.as_bytes()))
         .unwrap_or(false);
 
     let gate = (run.adapter.workspace_layout && crate_name.is_none()).then(|| DepsGate {
@@ -964,8 +1985,12 @@ fn generate_prompt(
     });
 
     let before = snapshot_hashes(&run.target_dir, &run.filter)?;
-    let prior_contents = snapshot_contents(&run.target_dir, &run.filter)?;
 
+    let attempt_id = format!(
+        "{batch}-{module}-{target}",
+        batch = run.seams.batch_id,
+        target = run.target
+    );
     let attempt = run_attempts(
         run,
         &frontmatter,
@@ -973,6 +1998,8 @@ fn generate_prompt(
         &choice.plan,
         &crate_note,
         gate.as_ref(),
+        &module,
+        &attempt_id,
         out,
     )?;
     if !attempt.succeeded {
@@ -1009,21 +2036,16 @@ fn generate_prompt(
 
     let is_no_op = prompt_changed && changed.is_empty();
 
-    let journal_files = build_journal_files(
-        run.root,
-        &changed,
-        &before,
-        &after,
-        &prior_contents,
-        journaled,
-    );
-    let prior_body = load_prior_body(&run.paths, &module);
-    let prompt_diff = compute_prompt_diff(prior_body.as_deref(), &body);
-
     let mut rels: Vec<String> = changed
         .iter()
         .map(|absolute| rel_to(run.root, Path::new(absolute)))
         .collect();
+    for (tree_path, _) in head_leaves(provider, &head, run.target)? {
+        let rel = posix_rel(run.root, &run.target_dir.join(tree_path));
+        if run.root.join(&rel).exists() && !rels.contains(&rel) {
+            rels.push(rel);
+        }
+    }
     if let Some(record) = map
         .prompts
         .get(&module)
@@ -1038,29 +2060,9 @@ fn generate_prompt(
     rels.sort();
     rels.dedup();
 
-    let mut attributed: Vec<AttributedFile> = Vec::new();
-    let mut file_inputs: Vec<FileInput> = Vec::new();
-    for rel in &rels {
-        let absolute = run.root.join(rel);
-        if !absolute.exists() {
-            continue;
-        }
-        let absolute_string = absolute.to_string_lossy().into_owned();
-        let hash = match after.get(&absolute_string) {
-            Some(hash) => hash.clone(),
-            None => content_hash(&fs::read_to_string(&absolute).unwrap_or_default()),
-        };
-        attributed.push(AttributedFile {
-            target_rel: posix_rel(&run.target_dir, &absolute),
-            absolute: absolute_string,
-        });
-        file_inputs.push(FileInput {
-            file_path: rel.clone(),
-            hash,
-        });
-    }
+    let state = collect_gen_state(run, &rels, &after);
 
-    let (files_text, labels) = numbered_files(&attributed);
+    let (files_text, labels) = numbered_files(&state.attributed);
     let numbered_body = number_lines(&prompt_body_lines(&raw).lines);
     derive_ir(run, &module, &body, &files_text, out)?;
 
@@ -1076,7 +2078,7 @@ fn generate_prompt(
         prompt_hash: prompt_hash.clone(),
         target: run.target.to_string(),
         declared_targets: frontmatter.targets.clone(),
-        files: file_inputs.clone(),
+        files: state.file_inputs.clone(),
     };
 
     if files_text.trim().is_empty() {
@@ -1095,23 +2097,28 @@ fn generate_prompt(
                 machine_ext,
                 &entries,
                 ml_error.as_deref(),
-                map,
                 out,
             )?;
         }
 
-        for file in &attributed {
+        for file in &state.attributed {
             fsutil_io::set_mode(Path::new(&file.absolute), fsutil_io::READONLY_MODE)
                 .map_err(|err| err.to_string())?;
         }
 
         record_attribution(map, &attribution_input);
-        write_prior_body(run, &module, &body)?;
         write_ml(run, &module, machine_ext, &entries)?;
+        let audit = EventCommit::Audit(AuditCommit {
+            module: module.clone(),
+            target: run.target.to_string(),
+            noop: true,
+            attempt_id: attempt_id.clone(),
+        });
+        let (ordinal, patches) = commit_gen(run, provider, &audit)?;
 
         out(&format!(
             "  attributed {count} file(s) to {module}",
-            count = file_inputs.len()
+            count = state.file_inputs.len()
         ));
         out("  attribution: no source files to map; span attribution skipped");
         out(&format!(
@@ -1122,18 +2129,9 @@ fn generate_prompt(
                 &run.paths.ml_dir.join(format!("{module}{machine_ext}"))
             ),
         ));
-
-        record_journal(
-            run,
-            &module,
-            &prompt_hash,
-            prompt_diff,
-            choice.mode,
-            journal_files,
-            journaled,
-            next_gen,
-            out,
-        )?;
+        report_commit(run, ordinal, patches, out);
+        store_io::delete_attempt_marker(&run.paths.store_root, &attempt_id)
+            .map_err(store_message)?;
         return Ok(PromptOutcome::Generated(module));
     }
 
@@ -1155,10 +2153,24 @@ fn generate_prompt(
                     prompt_hash: prompt_hash.clone(),
                     target: run.target.to_string(),
                     declared_targets: frontmatter.targets.clone(),
-                    files: file_inputs.iter().map(|it| it.file_path.clone()).collect(),
+                    files: state
+                        .file_inputs
+                        .iter()
+                        .map(|it| it.file_path.clone())
+                        .collect(),
                 },
             );
-            write_map(&run.paths.map_path, map)?;
+            let failed = EventCommit::Gen(GenCommit {
+                module: module.clone(),
+                target: run.target.to_string(),
+                artifacts: None,
+                mode: choice.mode,
+                outcome: GenOutcome::Failed,
+                attempts: attempt.attempts,
+                diagnostics: attempt.diagnostics.clone(),
+                attempt_id: attempt_id.clone(),
+            });
+            commit_gen(run, provider, &failed)?;
             out(&format!(
                 "  FAILED attribution for '{module}' ({target}); files left unlocked, target marked unattributed",
                 target = run.target,
@@ -1185,18 +2197,16 @@ fn generate_prompt(
             machine_ext,
             &entries,
             ml_error.as_deref(),
-            map,
             out,
         )?;
     }
 
-    for file in &attributed {
+    for file in &state.attributed {
         fsutil_io::set_mode(Path::new(&file.absolute), fsutil_io::READONLY_MODE)
             .map_err(|err| err.to_string())?;
     }
 
     record_attribution(map, &attribution_input);
-    write_prior_body(run, &module, &body)?;
 
     fs::create_dir_all(&run.paths.attribution_dir).map_err(|err| err.to_string())?;
     let attribution_path = run.paths.attribution_dir.join(format!("{module}.yaml"));
@@ -1204,9 +2214,33 @@ fn generate_prompt(
         .map_err(|err| err.to_string())?;
     write_ml(run, &module, machine_ext, &entries)?;
 
+    let ml_path = run.paths.ml_dir.join(format!("{module}{machine_ext}"));
+    let built = store_tree::build_tree(&state.tree_files).map_err(|err| format!("{err:?}"))?;
+    let task_bundle = build_task(&run.adapter, &frontmatter, &body, &choice.plan, None);
+    let accepted = EventCommit::Gen(GenCommit {
+        module: module.clone(),
+        target: run.target.to_string(),
+        artifacts: Some(GenArtifacts {
+            prompt: raw.as_bytes().to_vec(),
+            block_index: block_index_of(raw.as_bytes()),
+            generated_tree: built,
+            file_blobs: state.file_blobs.clone(),
+            attribution: Some(ownership_document(&attribution)),
+            mapl: fs::read(&ml_path).ok(),
+            ir: fs::read(run.paths.ir_dir.join(format!("{module}.yaml"))).ok(),
+            task_bundle: task_bundle.into_bytes(),
+        }),
+        mode: choice.mode,
+        outcome: GenOutcome::Ok,
+        attempts: attempt.attempts,
+        diagnostics: attempt.diagnostics.clone(),
+        attempt_id: attempt_id.clone(),
+    });
+    let (ordinal, patches) = commit_gen(run, provider, &accepted)?;
+
     out(&format!(
         "  attributed {count} file(s) to {module}",
-        count = file_inputs.len()
+        count = state.file_inputs.len()
     ));
     out(&format!(
         "  attribution: {mappings} mapping(s) -> {path}",
@@ -1220,31 +2254,36 @@ fn generate_prompt(
         None => out(&format!(
             "  machine layer: {count} entr(ies) -> {path}",
             count = entries.len(),
-            path = rel_to(
-                run.root,
-                &run.paths.ml_dir.join(format!("{module}{machine_ext}"))
-            ),
+            path = rel_to(run.root, &ml_path),
         )),
     }
+    report_commit(run, ordinal, patches, out);
+    store_io::delete_attempt_marker(&run.paths.store_root, &attempt_id).map_err(store_message)?;
 
-    record_journal(
-        run,
-        &module,
-        &prompt_hash,
-        prompt_diff,
-        choice.mode,
-        journal_files,
-        journaled,
-        next_gen,
-        out,
-    )?;
     Ok(PromptOutcome::Generated(module))
 }
 
-/// Capture the prompt body this generation was produced from.
-fn write_prior_body(run: &GenRun, module: &str, body: &str) -> Result<(), String> {
-    let path = run.paths.prompts_at_gen_dir.join(format!("{module}.md"));
-    fsutil_io::write(&path, body).map_err(|err| err.to_string())
+fn commit_gen<P: ObjectProvider>(
+    run: &GenRun,
+    provider: &P,
+    event: &EventCommit,
+) -> Result<(u64, usize), String> {
+    commit_event_core(
+        &run.paths.store_root,
+        run.root,
+        provider,
+        run.seams.batch_id,
+        run.seams.engine,
+        run.seams.now,
+        event,
+    )
+}
+
+fn report_commit(run: &GenRun, ordinal: u64, count: usize, out: &mut dyn FnMut(&str)) {
+    out(&format!(
+        "  journal: gen #{ordinal} recorded ({count} file patch(es)) -> {path}",
+        path = rel_to(run.root, &run.paths.store_root),
+    ));
 }
 
 /// Generate every stale prompt of the target, returning the generated and the
@@ -1276,6 +2315,7 @@ fn locked_body(
         &adapter.attribution_exclude_suffixes,
     );
 
+    let provider = store_io::DiskProvider::open(&paths.store_root);
     let mut map = read_map(&paths.map_path)?;
 
     let aliases = load_prompt_aliases(&paths.lock_path);
@@ -1310,27 +2350,36 @@ fn locked_body(
     }
 
     let crate_deps = crate_assignment(&prompt_files, target);
+    let prompt_paths = module_paths_from(&pairs);
 
-    let (mut journal, warnings) = read_journal(&paths.journal_path)?;
-    for warning in &warnings {
-        out(warning);
+    let planned =
+        healing_io::detect_moved_files(&provider, root, &paths, target, &prompt_paths)?;
+    for plan in &planned {
+        commit_event(
+            &paths.store_root,
+            root,
+            &provider,
+            seams.batch_id,
+            seams.engine,
+            seams.now,
+            &EventCommit::Move {
+                module: plan.commit.module.clone(),
+                target: plan.commit.target.clone(),
+                healed_tree: plan.commit.healed_tree.clone(),
+                context: plan.commit.context.clone(),
+            },
+        )?;
     }
-
-    let heals = heal_moved_files(root, &paths, &mut map, &journal, seams.now)?;
-    if !heals.is_empty() {
-        write_map(&paths.map_path, &map)?;
-        journal = read_journal(&paths.journal_path)?.0;
-    }
-
-    let mut next_gen = next_gen_number(&journal);
-    let mut journaled: BTreeSet<String> = journal
-        .iter()
-        .flat_map(|entry| entry.files.iter().map(|file| file.path.clone()))
-        .collect();
 
     if !force {
-        let prompt_paths = module_paths_from(&pairs);
-        let drifts = detect_gen_drift(root, target, &map, &journal, scope, &prompt_paths)?;
+        let drifts = detect_store_drift(
+            &provider,
+            root,
+            &target_dir,
+            target,
+            scope,
+            &prompt_paths,
+        )?;
         if !drifts.is_empty() {
             out(&format_gen_drift_report(&drifts, target));
             let count: usize = drifts.iter().map(|drift| drift.files.len()).sum();
@@ -1359,12 +2408,11 @@ fn locked_body(
     for prompt_path in &prompt_files {
         let outcome = generate_prompt(
             &run,
+            &provider,
             prompt_path,
             &summaries,
             &crate_deps,
             &mut map,
-            &mut journaled,
-            &mut next_gen,
             out,
         )?;
         match outcome {
@@ -1374,8 +2422,15 @@ fn locked_body(
         }
     }
 
-    write_map(&run.paths.map_path, &map)?;
     Ok((generated, skipped))
+}
+
+/// Repair a prior crash before this gen: roll a landed commit forward, then
+/// convert every dead-owner attempt marker into a queryable event.
+fn startup_recovery(paths: &NaplPaths, root: &Path, seams: &Seams) -> Result<(), String> {
+    store_io::recover(&paths.store_root, root, seams.this_host, seams.is_alive)
+        .map_err(store_message)?;
+    convert_attempt_markers(&paths.store_root, root, seams)
 }
 
 /// Run the generator under the gen lock, emitting each line through `out`.
@@ -1391,7 +2446,10 @@ fn gen(
 ) -> Result<i32, String> {
     let paths = resolve_paths(root);
     let lock = acquire_gen_lock(&paths.gen_lock_path)?;
-    let result = locked_body(root, target, force, full, module, paths, seams, out);
+    let result = match startup_recovery(&paths, root, &seams) {
+        Err(error) => Err(error),
+        Ok(()) => locked_body(root, target, force, full, module, paths, seams, out),
+    };
     lock.release();
 
     let (generated, skipped) = result?;
@@ -1407,10 +2465,13 @@ fn gen(
 /// output and returning the process exit code.
 ///
 /// `force` regenerates every module and discards drift; `full` forbids
-/// incremental mode; `module` narrows the run to one module. `run_agent` drives
-/// the configured coding agent, `complete` drives the derivation model, and
-/// `now` is the timestamp source: this module resolves neither the engine, the
-/// model, nor the wall clock itself.
+/// incremental mode; `module` narrows the run to one module. `batch_id` is the
+/// transaction owner identity of every commit this run makes, minted by the
+/// caller and never here. `engine` stamps each event, `this_host` and
+/// `is_alive` judge a lock owner's liveness, `run_agent` drives the configured
+/// coding agent, `complete` drives the derivation model, and `now` is the
+/// timestamp source: this module resolves neither the engine, the model, the
+/// wall clock, nor process liveness itself.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     root: &Path,
@@ -1418,15 +2479,23 @@ pub fn run(
     force: bool,
     full: bool,
     module: Option<&str>,
+    batch_id: &str,
+    engine: &str,
+    this_host: &str,
     run_agent: RunAgent,
     complete: &dyn Fn(&str, &str) -> Result<String, String>,
     now: &dyn Fn() -> String,
+    is_alive: &dyn Fn(u64) -> bool,
 ) -> Result<i32, String> {
     let seams = Seams {
         run_agent,
         complete,
         now,
         run_tests: &run_command,
+        is_alive,
+        batch_id,
+        engine,
+        this_host,
     };
     gen(root, target, force, full, module, seams, &mut |line| {
         println!("{line}")
@@ -1443,6 +2512,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    const MS_SEED: &str = "e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272";
+    const EV_HEAD: &str = "dc807c63cc0b542fde0132415814a66183931ce2b7334662dc8fb3810948ae9f";
+    const DIAG: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const FX_GEN_NAME: &str = "312cbc9d3dc92b2c95a5da425f2e24ec52c899e0b84b99bafe728d3db720c5ac";
+    const FX_DERIV_NAME: &str = "2598591d08063a8ea399a9afddb9e70708b669fbc695c8015040545826af91e3";
+    const FX_UNBORN_NAME: &str = "40e99bde4fcd4162aaaa3988a050cfb857d85e39fec1576ceecebef5d9c68dee";
+    const FX_FALLBACK_NAME: &str = "c3c53a9cfd3602d850a4c1362c90e654b91168ab7e7b1da56db3af57fedd38e2";
+    const BATCH: &str = "batch-0001";
+    const ENGINE: &str = "opus";
+    const HOST: &str = "fixture-host";
+    const DEAD_PID: u64 = 424242;
 
     /// A unique temporary project root, removed on drop.
     struct TmpRoot {
@@ -1512,7 +2593,11 @@ mod tests {
     }
 
     fn now() -> String {
-        "2024-01-01T00:00:00Z".to_string()
+        "2026-07-25T00:00:00Z".to_string()
+    }
+
+    fn never_alive(_: u64) -> bool {
+        false
     }
 
     fn passing_tests(_: &str, _: &[String], _: &Path) -> RunOutput {
@@ -1576,10 +2661,24 @@ mod tests {
         complete: &dyn Fn(&str, &str) -> Result<String, String>,
         run_tests: &dyn Fn(&str, &[String], &Path) -> RunOutput,
     ) -> (Result<i32, String>, Vec<String>) {
+        run_target(root, "rust", force, full, scope, run_agent, complete, run_tests)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_target(
+        root: &Path,
+        target: &str,
+        force: bool,
+        full: bool,
+        scope: Option<&str>,
+        run_agent: RunAgent,
+        complete: &dyn Fn(&str, &str) -> Result<String, String>,
+        run_tests: &dyn Fn(&str, &[String], &Path) -> RunOutput,
+    ) -> (Result<i32, String>, Vec<String>) {
         let lines = RefCell::new(Vec::new());
         let result = gen(
             root,
-            "rust",
+            target,
             force,
             full,
             scope,
@@ -1588,6 +2687,10 @@ mod tests {
                 complete,
                 now: &now,
                 run_tests,
+                is_alive: &never_alive,
+                batch_id: BATCH,
+                engine: ENGINE,
+                this_host: HOST,
             },
             &mut |line| lines.borrow_mut().push(line.to_string()),
         );
@@ -1614,6 +2717,248 @@ mod tests {
         lines
     }
 
+    fn head_prompt(tmp: &TmpRoot, module: &str) -> Option<String> {
+        let paths = resolve_paths(&tmp.path);
+        let provider = store_io::DiskProvider::open(&paths.store_root);
+        prior_prompt_at_head(&provider, module).expect("head prompt")
+    }
+
+    fn head_snapshot_name(store: &Path) -> Option<String> {
+        store_io::read_head(store).expect("head")
+    }
+
+    fn object_bytes_at(store: &Path, name: &str) -> Vec<u8> {
+        fs::read(store.join("objects").join(&name[..2]).join(&name[2..])).expect("object")
+    }
+
+    fn event_envelope(event: &Event) -> Vec<u8> {
+        let value = serde_json::to_value(event).expect("event serializes");
+        store_hash::envelope_bytes(ObjectKind::Event, &store_hash::canonical_json(&value))
+    }
+
+    /// Republish the committed gen event `EV_HEAD` names.
+    fn corpus_head_event(store: &Path) -> String {
+        let event = Event {
+            parents: vec!["1".repeat(64)],
+            module: "greeting".to_string(),
+            target: Some("rust".to_string()),
+            ordinal: 5,
+            timestamp: "2026-07-25T00:00:00Z".to_string(),
+            engine: "opus".to_string(),
+            state_before: Some(StateRef::State("2".repeat(64))),
+            state_after: Some(StateRef::State("3".repeat(64))),
+            payload: EventPayload::Gen(GenFields {
+                mode: GenMode::Full,
+                outcome: GenOutcome::Ok,
+                attempts: 1,
+                task_bundle: "4".repeat(64),
+                diagnostics: Vec::new(),
+                provenance: None,
+            }),
+            attempt_id: None,
+        };
+        let value = serde_json::to_value(&event).expect("event serializes");
+        publish_json(store, ObjectKind::Event, &value, BATCH).expect("corpus event")
+    }
+
+    fn publish_snapshot(
+        store: &Path,
+        parents: Vec<String>,
+        seq: u64,
+        root: BTreeMap<String, RootEntry>,
+    ) -> String {
+        let snapshot = Snapshot {
+            parents,
+            seq,
+            root,
+        };
+        let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        publish_json(store, ObjectKind::Snapshot, &value, BATCH).expect("snapshot")
+    }
+
+    fn set_installed(store: &Path, snapshot: &str) {
+        fs::write(store.join("INSTALLED"), format!("{snapshot}\n")).expect("installed stamp");
+    }
+
+    fn write_owner_lock(store: &Path, token: &str) {
+        let record = store_txn_core::LockFile {
+            host: HOST.to_string(),
+            pid: DEAD_PID,
+            purpose: token.to_string(),
+            start_time: 0,
+            token: token.to_string(),
+        };
+        let dir = store.join("locks");
+        fs::create_dir_all(&dir).expect("locks dir");
+        fs::write(
+            dir.join(format!("{token}.lock")),
+            store_txn_core::canonical_lock(&record),
+        )
+        .expect("owner lock");
+    }
+
+    /// A store whose HEAD is the `seq` 5 snapshot naming `greeting` at
+    /// `MS_SEED` and `EV_HEAD`, installed.
+    struct Committed {
+        tmp: TmpRoot,
+        store: PathBuf,
+        base: String,
+    }
+
+    fn committed_store(tag: &str) -> Committed {
+        let tmp = TmpRoot::new(tag);
+        let store = tmp.path.join("store");
+        fs::create_dir_all(&store).expect("store root");
+
+        let event = corpus_head_event(&store);
+        assert_eq!(event, EV_HEAD, "the corpus event name is pinned");
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "greeting".to_string(),
+            RootEntry {
+                module_state: MS_SEED.to_string(),
+                event_head: event,
+            },
+        );
+        let base = publish_snapshot(&store, vec![GENESIS.to_string()], 5, root);
+        store_io::write_head(&store, &base).expect("head");
+        set_installed(&store, &base);
+        Committed { tmp, store, base }
+    }
+
+    fn marker(attempt: &str, module: &str, operation: &str, target: Option<&str>, diagnostics: Vec<String>, state: AttemptState) -> AttemptMarker {
+        AttemptMarker {
+            attempt_id: attempt.to_string(),
+            diagnostics,
+            module: module.to_string(),
+            operation: operation.to_string(),
+            state,
+            target: target.map(str::to_string),
+        }
+    }
+
+    fn place_marker(store: &Path, marker: &AttemptMarker, owner_live: bool) {
+        store_io::write_attempt_marker(store, &marker.attempt_id, marker).expect("marker");
+        if owner_live {
+            let record = store_txn_core::LockFile {
+                host: HOST.to_string(),
+                pid: u64::from(std::process::id()),
+                purpose: marker.attempt_id.clone(),
+                start_time: 0,
+                token: marker.attempt_id.clone(),
+            };
+            let dir = store.join("locks");
+            fs::create_dir_all(&dir).expect("locks dir");
+            fs::write(
+                dir.join(format!("{}.lock", marker.attempt_id)),
+                store_txn_core::canonical_lock(&record),
+            )
+            .expect("owner lock");
+        } else {
+            write_owner_lock(store, &marker.attempt_id);
+        }
+    }
+
+    fn convert(committed: &Committed, alive: bool) -> Result<(), String> {
+        let agent = |_: &str, _: &Path, _: &[String]| Ok(String::new());
+        let complete = |_: &str, _: &str| Ok(String::new());
+        let probe = move |_: u64| alive;
+        let seams = Seams {
+            run_agent: &agent,
+            complete: &complete,
+            now: &now,
+            run_tests: &passing_tests,
+            is_alive: &probe,
+            batch_id: BATCH,
+            engine: ENGINE,
+            this_host: HOST,
+        };
+        convert_attempt_markers(&committed.store, &committed.tmp.path, &seams)
+    }
+
+    fn fx_gen_event() -> Event {
+        Event {
+            parents: vec![EV_HEAD.to_string()],
+            module: "greeting".to_string(),
+            target: Some("rust".to_string()),
+            ordinal: 6,
+            timestamp: now(),
+            engine: ENGINE.to_string(),
+            state_before: Some(StateRef::State(MS_SEED.to_string())),
+            state_after: Some(StateRef::State(MS_SEED.to_string())),
+            payload: EventPayload::Gen(GenFields {
+                mode: GenMode::Full,
+                outcome: GenOutcome::Interrupted,
+                attempts: 1,
+                task_bundle: NO_BUNDLE.to_string(),
+                diagnostics: vec![DIAG.to_string()],
+                provenance: None,
+            }),
+            attempt_id: Some("att-0001".to_string()),
+        }
+    }
+
+    fn fx_deriv_event() -> Event {
+        Event {
+            parents: vec![EV_HEAD.to_string()],
+            module: "greeting".to_string(),
+            target: None,
+            ordinal: 6,
+            timestamp: now(),
+            engine: ENGINE.to_string(),
+            state_before: Some(StateRef::State(MS_SEED.to_string())),
+            state_after: Some(StateRef::State(MS_SEED.to_string())),
+            payload: EventPayload::Derivation(DerivationFields {
+                derivation: "mapl".to_string(),
+                outcome: DerivationOutcome::Interrupted,
+                attempts: 1,
+                error: String::new(),
+                diagnostic: None,
+                diagnostics: vec![DIAG.to_string()],
+                provenance: None,
+            }),
+            attempt_id: Some("att-0002".to_string()),
+        }
+    }
+
+    fn fx_unborn_event() -> Event {
+        Event {
+            parents: Vec::new(),
+            module: "newmod".to_string(),
+            target: Some("rust".to_string()),
+            ordinal: 6,
+            timestamp: now(),
+            engine: ENGINE.to_string(),
+            state_before: None,
+            state_after: None,
+            payload: EventPayload::Gen(GenFields {
+                mode: GenMode::Full,
+                outcome: GenOutcome::Interrupted,
+                attempts: 1,
+                task_bundle: NO_BUNDLE.to_string(),
+                diagnostics: Vec::new(),
+                provenance: None,
+            }),
+            attempt_id: Some("att-0009".to_string()),
+        }
+    }
+
+    fn fx_fallback_event() -> Event {
+        Event {
+            payload: EventPayload::Gen(GenFields {
+                mode: GenMode::Full,
+                outcome: GenOutcome::Interrupted,
+                attempts: 1,
+                task_bundle: NO_BUNDLE.to_string(),
+                diagnostics: vec![DIAG.to_string(), "vendor-sync".to_string()],
+                provenance: None,
+            }),
+            attempt_id: Some("att-0007".to_string()),
+            ..fx_gen_event()
+        }
+    }
+
     #[test]
     fn frontmatter_messages_are_the_pinned_contract() {
         assert_eq!(
@@ -1634,7 +2979,7 @@ mod tests {
     }
 
     #[test]
-    fn path_dependency_names_reads_the_runtime_dependency_table() {
+    fn path_dependency_names_reads_both_policed_dependency_tables() {
         let manifest = concat!(
             "[package]\nname = \"m\"\nfoo = { path = \"../foo\" }\n\n",
             "[dependencies]\n# comment\nzed = { path = \"../zed\" }\n",
@@ -1643,7 +2988,7 @@ mod tests {
         );
         assert_eq!(
             path_dependency_names(manifest),
-            vec!["alpha".to_string(), "zed".to_string()]
+            vec!["alpha".to_string(), "bar".to_string(), "zed".to_string()]
         );
     }
 
@@ -1682,7 +3027,7 @@ mod tests {
     }
 
     #[test]
-    fn deps_gate_exempts_a_dev_dependency_sibling() {
+    fn deps_gate_polices_a_dev_dependency_sibling() {
         let tmp = TmpRoot::new("gate-dev");
         tmp.write(
             "Cargo.toml",
@@ -1699,7 +3044,10 @@ mod tests {
             module: "m".to_string(),
             target: "rust".to_string(),
         };
-        assert_eq!(deps_gate_error(&gate), None);
+        assert_eq!(
+            deps_gate_error(&gate),
+            Some("gen failed for module 'm' (rust): the generated Cargo.toml declares a path dependency on the sibling crate 'hash', which is not declared in the prompt's `deps:` frontmatter \u{2014} declare it in `deps:` or remove the dependency.".to_string())
+        );
     }
 
     #[test]
@@ -1865,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn full_gen_writes_every_artifact_and_locks_the_files() {
+    fn full_gen_writes_every_artifact_and_commits_it_to_the_store() {
         let tmp = project("full", "Return one.\n");
         let lines = generate_once(&tmp);
 
@@ -1881,7 +3229,7 @@ mod tests {
                 "  attributed 2 file(s) to m".to_string(),
                 "  attribution: 1 mapping(s) -> .napl/attribution/m.yaml".to_string(),
                 "  machine layer: 0 entr(ies) -> .napl/mapl/m.mapl".to_string(),
-                "  journal: gen #1 recorded (2 file patch(es)) -> .napl/journal.jsonl".to_string(),
+                "  journal: gen #1 recorded (2 file patch(es)) -> .napl/store".to_string(),
                 "generated 1, skipped 0".to_string(),
             ]
         );
@@ -1889,7 +3237,6 @@ mod tests {
         assert_eq!(tmp.read(LIB_RS), CODE);
         assert_eq!(tmp.mode(LIB_RS), fsutil_io::READONLY_MODE);
         assert_eq!(tmp.mode(CARGO), fsutil_io::READONLY_MODE);
-        assert_eq!(tmp.read(".napl/prompts-at-gen/m.md"), "Return one.\n");
         assert!(tmp.exists(".napl/ir/m.yaml"));
         assert!(tmp.exists(".napl/mapl/m.mapl"));
         assert!(tmp.read(".napl/attribution/m.yaml").contains("m/src/lib.rs"));
@@ -1899,21 +3246,7 @@ mod tests {
             workspace_manifest_toml(&["m".to_string()])
         );
 
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        let record = map
-            .prompts
-            .get("m")
-            .and_then(|prompt| prompt.targets.get("rust"))
-            .expect("target record");
-        assert_eq!(record.files, vec![CARGO.to_string(), LIB_RS.to_string()]);
-        assert!(record.prompt_hash_at_gen.is_some());
-
-        let (journal, _) = read_journal(&tmp.path.join(".napl/journal.jsonl")).expect("journal");
-        assert_eq!(journal.len(), 1);
-        assert_eq!(journal[0].gen, 1);
-        assert_eq!(journal[0].timestamp, now());
-        assert_eq!(journal[0].mode, JournalMode::Full);
-        assert_eq!(journal[0].files.len(), 2);
+        assert_eq!(head_prompt(&tmp, "m").as_deref(), Some(prompt_text("Return one.\n").as_str()));
     }
 
     #[test]
@@ -1974,9 +3307,12 @@ mod tests {
             lines.iter().any(|line| line.starts_with("  mode: INCREMENTAL")),
             "lines: {lines:#?}"
         );
-        assert!(lines.contains(
-            &"  journal: gen #2 recorded (1 file patch(es)) -> .napl/journal.jsonl".to_string()
-        ));
+        assert!(
+            lines.contains(
+                &"  journal: gen #2 recorded (1 file patch(es)) -> .napl/store".to_string()
+            ),
+            "lines: {lines:#?}"
+        );
         assert_eq!(tmp.read(LIB_RS), EDITED_CODE);
         assert_eq!(tmp.mode(LIB_RS), fsutil_io::READONLY_MODE);
     }
@@ -2206,7 +3542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_attribution_marks_the_target_unattributed() {
+    fn a_failed_attribution_leaves_the_files_unlocked_and_authority_unmoved() {
         let tmp = project("attribution-fail", "Return one.\n");
         let agent = agent_writing(vec![("m/src/lib.rs", CODE.to_string())]);
         let complete = |system: &str, _: &str| {
@@ -2234,15 +3570,7 @@ mod tests {
         );
         assert!(lines.contains(&"  FAILED attribution for 'm' (rust); files left unlocked, target marked unattributed".to_string()));
         assert_eq!(tmp.mode(LIB_RS), fsutil_io::WRITABLE_MODE);
-
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        let record = map
-            .prompts
-            .get("m")
-            .and_then(|prompt| prompt.targets.get("rust"))
-            .expect("target record");
-        assert_eq!(record.unattributed, Some(true));
-        assert_eq!(record.prompt_hash_at_gen, None);
+        assert_eq!(head_prompt(&tmp, "m"), None);
     }
 
     #[test]
@@ -2268,22 +3596,19 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line.starts_with("  no-op: prompt changed but the agent produced no edits")));
-        assert!(lines.contains(
-            &"  journal: gen #2 recorded (0 file patch(es)) -> .napl/journal.jsonl".to_string()
-        ));
+        assert!(
+            lines.contains(
+                &"  journal: gen #2 recorded (0 file patch(es)) -> .napl/store".to_string()
+            ),
+            "lines: {lines:#?}"
+        );
     }
 
     #[test]
     fn a_no_op_without_a_no_op_note_leaves_the_module_stale() {
         let tmp = project("no-op-fail", "Return one.\n");
         generate_once(&tmp);
-        let prior_hash = read_map(&tmp.path.join(".napl/map.json"))
-            .expect("map")
-            .prompts
-            .get("m")
-            .and_then(|prompt| prompt.targets.get("rust"))
-            .and_then(|record| record.prompt_hash_at_gen.clone())
-            .expect("prior hash");
+        let prior = head_prompt(&tmp, "m").expect("prior prompt");
         tmp.write(PROMPT, &prompt_text("Return one, clearly.\n"));
 
         let idle = |_: &str, _: &Path, _: &[String]| Ok("nothing to do".to_string());
@@ -2303,14 +3628,7 @@ mod tests {
             Err("gen failed for module 'm' (rust): the prompt changed but the coding agent made no source edits, and the machine layer produced no \"no-op\" entry explaining why nothing changed. The requested change was NOT applied and the module is left stale; refine the prompt and re-run 'napl gen rust --module m --force'.".to_string())
         );
         assert!(lines.contains(&"  FAILED no-op check for 'm' (rust); module left stale, promptHashAtGen not updated".to_string()));
-
-        let map = read_map(&tmp.path.join(".napl/map.json")).expect("map");
-        let record = map
-            .prompts
-            .get("m")
-            .and_then(|prompt| prompt.targets.get("rust"))
-            .expect("target record");
-        assert_eq!(record.prompt_hash_at_gen, Some(prior_hash));
+        assert_eq!(head_prompt(&tmp, "m"), Some(prior));
     }
 
     #[test]
@@ -2443,20 +3761,15 @@ mod tests {
         let tmp = project("unknown", "Return one.\n");
         let agent = agent_writing(vec![]);
         let complete = completer(EMPTY_ML_YAML);
-        let lines = RefCell::new(Vec::new());
-        let result = gen(
+        let (result, _) = run_target(
             &tmp.path,
             "cobol",
             false,
             false,
             None,
-            Seams {
-                run_agent: &agent,
-                complete: &complete,
-                now: &now,
-                run_tests: &passing_tests,
-            },
-            &mut |line| lines.borrow_mut().push(line.to_string()),
+            &agent,
+            &complete,
+            &passing_tests,
         );
 
         assert!(result.unwrap_err().starts_with("unknown target 'cobol'"));
@@ -2493,10 +3806,411 @@ mod tests {
             false,
             false,
             None,
+            BATCH,
+            ENGINE,
+            HOST,
             &|_, _, _| Err("no engine configured".to_string()),
             &|_, _| Ok(String::new()),
             &now,
+            &never_alive,
         );
         assert_eq!(result, Err("no engine configured".to_string()));
+    }
+
+    #[test]
+    fn the_agent_run_operation_selects_a_gen_event() {
+        assert_eq!(
+            interrupted_kind("agent-run"),
+            InterruptedKind::Gen { operation: None }
+        );
+    }
+
+    #[test]
+    fn the_mapl_derivation_operation_selects_a_derivation_event_named_mapl() {
+        assert_eq!(
+            interrupted_kind("derivation:mapl"),
+            InterruptedKind::Derivation {
+                derivation: "mapl".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn the_ir_derivation_operation_selects_a_derivation_event_named_ir() {
+        assert_eq!(
+            interrupted_kind("derivation:ir"),
+            InterruptedKind::Derivation {
+                derivation: "ir".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_operation_selects_a_gen_event_preserving_the_operation() {
+        assert_eq!(
+            interrupted_kind("vendor-sync"),
+            InterruptedKind::Gen {
+                operation: Some("vendor-sync".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn fx_gen_publishes_the_pinned_interrupted_event_envelope_bytes() {
+        let committed = committed_store("fx-gen-envelope");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0001",
+                "greeting",
+                AGENT_RUN,
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            object_bytes_at(&committed.store, FX_GEN_NAME),
+            event_envelope(&fx_gen_event())
+        );
+        assert!(
+            String::from_utf8_lossy(&object_bytes_at(&committed.store, FX_GEN_NAME))
+                .starts_with("napl-store event v1 614\n")
+        );
+    }
+
+    #[test]
+    fn fx_gen_publishes_the_pinned_interrupted_event_object_name() {
+        let committed = committed_store("fx-gen-name");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0001",
+                "greeting",
+                AGENT_RUN,
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            store_objects::event_object_name(&fx_gen_event()),
+            FX_GEN_NAME
+        );
+        assert!(committed
+            .store
+            .join("objects")
+            .join(&FX_GEN_NAME[..2])
+            .join(&FX_GEN_NAME[2..])
+            .exists());
+    }
+
+    #[test]
+    fn fx_gen_deletes_its_attempt_marker() {
+        let committed = committed_store("fx-gen-marker");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0001",
+                "greeting",
+                AGENT_RUN,
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            store_io::read_attempt_marker(&committed.store, "att-0001").expect("marker read"),
+            None
+        );
+    }
+
+    #[test]
+    fn fx_deriv_publishes_the_pinned_interrupted_event_envelope_bytes() {
+        let committed = committed_store("fx-deriv-envelope");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0002",
+                "greeting",
+                "derivation:mapl",
+                None,
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            object_bytes_at(&committed.store, FX_DERIV_NAME),
+            event_envelope(&fx_deriv_event())
+        );
+        assert!(
+            String::from_utf8_lossy(&object_bytes_at(&committed.store, FX_DERIV_NAME))
+                .starts_with("napl-store event v1 542\n")
+        );
+    }
+
+    #[test]
+    fn fx_deriv_publishes_the_pinned_interrupted_event_object_name() {
+        let committed = committed_store("fx-deriv-name");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0002",
+                "greeting",
+                "derivation:mapl",
+                None,
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            store_objects::event_object_name(&fx_deriv_event()),
+            FX_DERIV_NAME
+        );
+        assert!(committed
+            .store
+            .join("objects")
+            .join(&FX_DERIV_NAME[..2])
+            .join(&FX_DERIV_NAME[2..])
+            .exists());
+    }
+
+    #[test]
+    fn fx_completed_publishes_no_event_and_cleans_up() {
+        let committed = committed_store("fx-completed");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0001",
+                "greeting",
+                AGENT_RUN,
+                Some("rust"),
+                Vec::new(),
+                AttemptState::Completed,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            head_snapshot_name(&committed.store).as_deref(),
+            Some(committed.base.as_str())
+        );
+        assert_eq!(
+            store_io::read_attempt_marker(&committed.store, "att-0001").expect("marker read"),
+            None
+        );
+    }
+
+    #[test]
+    fn fx_idempotent_publishes_no_second_event_and_cleans_up() {
+        let committed = committed_store("fx-idempotent");
+        let landed = publish_json(
+            &committed.store,
+            ObjectKind::Event,
+            &serde_json::to_value(fx_gen_event()).expect("event serializes"),
+            BATCH,
+        )
+        .expect("landed event");
+        assert_eq!(landed, FX_GEN_NAME);
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "greeting".to_string(),
+            RootEntry {
+                module_state: MS_SEED.to_string(),
+                event_head: landed,
+            },
+        );
+        let committed_six =
+            publish_snapshot(&committed.store, vec![committed.base.clone()], 6, root);
+        store_io::write_head(&committed.store, &committed_six).expect("head");
+        set_installed(&committed.store, &committed_six);
+
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0001",
+                "greeting",
+                AGENT_RUN,
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            head_snapshot_name(&committed.store).as_deref(),
+            Some(committed_six.as_str())
+        );
+        assert_eq!(
+            store_io::read_attempt_marker(&committed.store, "att-0001").expect("marker read"),
+            None
+        );
+    }
+
+    #[test]
+    fn fx_live_leaves_a_live_owners_marker_intact() {
+        let committed = committed_store("fx-live");
+        let live = marker(
+            "att-0001",
+            "greeting",
+            AGENT_RUN,
+            Some("rust"),
+            vec![DIAG.to_string()],
+            AttemptState::InFlight,
+        );
+        place_marker(&committed.store, &live, true);
+
+        convert(&committed, true).expect("conversion");
+
+        assert_eq!(
+            head_snapshot_name(&committed.store).as_deref(),
+            Some(committed.base.as_str())
+        );
+        assert_eq!(
+            store_io::read_attempt_marker(&committed.store, "att-0001").expect("marker read"),
+            Some(live)
+        );
+    }
+
+    #[test]
+    fn fx_unborn_publishes_the_pinned_interrupted_event_envelope_bytes() {
+        let committed = committed_store("fx-unborn-envelope");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0009",
+                "newmod",
+                AGENT_RUN,
+                Some("rust"),
+                Vec::new(),
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            object_bytes_at(&committed.store, FX_UNBORN_NAME),
+            event_envelope(&fx_unborn_event())
+        );
+        assert!(
+            String::from_utf8_lossy(&object_bytes_at(&committed.store, FX_UNBORN_NAME))
+                .starts_with("napl-store event v1 302\n")
+        );
+    }
+
+    #[test]
+    fn fx_unborn_publishes_the_pinned_interrupted_event_object_name() {
+        let committed = committed_store("fx-unborn-name");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0009",
+                "newmod",
+                AGENT_RUN,
+                Some("rust"),
+                Vec::new(),
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            store_objects::event_object_name(&fx_unborn_event()),
+            FX_UNBORN_NAME
+        );
+        assert!(committed
+            .store
+            .join("objects")
+            .join(&FX_UNBORN_NAME[..2])
+            .join(&FX_UNBORN_NAME[2..])
+            .exists());
+    }
+
+    #[test]
+    fn fx_fallback_publishes_the_pinned_interrupted_event_envelope_bytes() {
+        let committed = committed_store("fx-fallback-envelope");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0007",
+                "greeting",
+                "vendor-sync",
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            object_bytes_at(&committed.store, FX_FALLBACK_NAME),
+            event_envelope(&fx_fallback_event())
+        );
+        assert!(
+            String::from_utf8_lossy(&object_bytes_at(&committed.store, FX_FALLBACK_NAME))
+                .starts_with("napl-store event v1 628\n")
+        );
+    }
+
+    #[test]
+    fn fx_fallback_publishes_the_pinned_interrupted_event_object_name() {
+        let committed = committed_store("fx-fallback-name");
+        place_marker(
+            &committed.store,
+            &marker(
+                "att-0007",
+                "greeting",
+                "vendor-sync",
+                Some("rust"),
+                vec![DIAG.to_string()],
+                AttemptState::InFlight,
+            ),
+            false,
+        );
+
+        convert(&committed, false).expect("conversion");
+
+        assert_eq!(
+            store_objects::event_object_name(&fx_fallback_event()),
+            FX_FALLBACK_NAME
+        );
+        assert!(committed
+            .store
+            .join("objects")
+            .join(&FX_FALLBACK_NAME[..2])
+            .join(&FX_FALLBACK_NAME[2..])
+            .exists());
     }
 }

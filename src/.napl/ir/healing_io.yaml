@@ -1,52 +1,84 @@
 module: healing_io
 deps:
   - healing_core
-  - hash
-  - schemas_journal
-  - schemas_map
+  - driftdetect_replay
+  - store_reduce
+  - store_tree
+  - store_hash
+  - store_objects
   - targets
   - snapshot_filter
   - snapshot_io
-  - driftdetect_replay
-  - fsutil_io
   - paths_core
+  - fsutil_io
+  - hash
+  - schemas_journal
+  - schemas_map
   - state_io
   - schemas_ordered_map
+  - serde_json
 types:
   - name: HealedMove
-    description: "Record of one tracked file healed from a lost path to a found path. Public fields: old_path (string, the path the map tracked), new_path (string, the path the content was found at), target (string, the target the file belongs to), drifted (boolean, true when the content also changed and the match was by line similarity rather than exact hash)."
+    description: "Observable record of one healed relocation. Fields: old_path (string, workspace-relative path the file was tracked at), new_path (string, workspace-relative path it healed to), target (string), drifted (boolean, true when content also changed and was matched by line similarity rather than exact hash). Shared by both eras; there is no separate store-era record type.\n"
+  - name: MoveCommit
+    description: "Commit inputs for one relocation. Fields: module (string), target (string), healed_tree (store_tree::BuiltTree, the post-heal generated tree for the target with the moved file's RECORDED blob hash and mode relocated to its new tree-relative path, never an on-disk rehash), and context (string, the location-heal text \"moved {old_path} -> {new_path}\").\n"
+  - name: PlannedMove
+    description: "One detected relocation pairing its observable record with its commit inputs. Fields: healed (HealedMove), commit (MoveCommit). Lets a caller with its own transaction critical section consume detection alone.\n"
 functions:
+  - name: detect_moved_files
+    signature: "detect_moved_files(provider: ObjectProvider, root: Path, paths: NaplPaths, target: string, modules: OrderedMap<string moduleName, string promptPath>) -> Result<List<PlannedMove>, string>\n"
+    behavior: "Pure-detection entry; commits nothing and writes no map or journal bytes. Resolves the target generated root once (generated-source root joined with target name) and its workspace prefix via rel_to(root, dir). (1) For each module in sorted key order, flattens that module's head generated tree for the target: root loaded via store_reduce::tree_at (Ok(None) => module skipped, contributes no tracked files; Err => surfaced as the ReduceError Display string); subtrees loaded through a private verified read gate (object_bytes None => MissingObject(name); verify_object failure => CorruptObject(name); verified kind not Tree => CorruptObject(name); JSON parse failure or validate_tree error => CorruptObject(name)); no bad object is ever silently skipped. Each File entry yields a leaf carrying its tree-relative path (slash-join of ancestor components and entry name), the entry hash verbatim, and the entry mode verbatim, in the tree's own entry order. Each leaf is recorded in the tracked set under its workspace-relative form (prefix + \"/\" + tree path) mapping to owning module, tree-relative path, recorded hash, recorded mode; the module's flat leaf list is retained for rebuilding. (2) A tracked file is missing when its workspace-relative path resolved against root does not exist; missing files are collected in sorted workspace-relative order. None missing => empty list returned immediately. (3) Candidate pool: get_adapter failure => empty list; target dir absent => empty list; otherwise make_filter over the adapter's four attribution_exclude_* lists, then snapshot_contents over the target dir walked in sorted absolute-path order. Each path is converted with rel_to(root, path); paths in the tracked set are skipped; the rest become MoveCandidate { path = workspace-relative path, hash = store_hash::object_name(Blob, content bytes), content }, kept in sorted absolute-path order. (4) For each missing file in order, its baseline is driftdetect_replay::baseline_file_content(provider, module, target, old tree-relative path), errors mapped to the ReduceError Display string, None unwrapped to the empty string; move_verdict is called over the shared pool with the accumulating claimed set, all inputs in the workspace-relative path space. Ambiguous(message) => Err(message) immediately, nothing planned. Clean(new) => claim new, record with drifted=false. Drifted(new) => claim new, record with drifted=true. NoMatch => nothing for this file. (5) For each recorded relocation in order, in the owning module's mutable leaf list (so successive relocations in one module compose), the leaf at the old tree-relative path is removed and re-added at the workspace-to-tree translation of new_path with the SAME recorded hash and mode; store_tree::build_tree over the updated list yields healed_tree, a StoreTreeError mapped to its Display string. Emits PlannedMove { healed, commit } with the pinned context string. Returns relocations in the order the missing files were decided; all collections deterministic and ordered.\n"
+  - name: heal_moved_files_at_head
+    signature: "heal_moved_files_at_head(provider: ObjectProvider, root: Path, paths: NaplPaths, target: string, modules: OrderedMap<string, string>, commit_move: Fn(MoveCommit) -> Result<u64, string>) -> Result<List<HealedMove>, string>\n"
+    behavior: "Store-era healer, bound by the CLI under this transitional name. Writes zero map bytes and zero journal bytes of its own; the installer reinstalls the demoted map.json cache view over the new HEAD. Detection is atomic: calls detect_moved_files and propagates its Err (ambiguity refusal, store error, or build error) unchanged with nothing committed, so an unplannable heal mutates no store state. Then, for each PlannedMove in order, calls commit_move(planned.commit) and on success collects planned.healed. The commit phase is not atomic across relocations: each is its own independent HEAD-advancing store transaction (target-scoped move event, state_before -> state_after), and a later commit_move Err is returned unchanged at once, leaving already-committed relocations landed and un-rolled-back. Nothing planned => no commit driven, empty list. Returns the heals applied.\n"
   - name: heal_moved_files
-    signature: "heal_moved_files(root: path, paths: NaplPaths, map: mutable NaplMap, journal: list of JournalEntry, now: function() -> string) -> Result<list of HealedMove, string>"
-    behavior: "Heals every tracked file the map lost to a move, mutating the map in place and appending one `move` journal entry per heal; returns the heals applied, empty when nothing moved. The caller persists the mutated map. `now` is the timestamp source, invoked exactly once per journaled entry. Errors are bare message strings.\nStage 1 — missing set: the tracked set is every key of map.files in sorted order; a tracked file is missing when its path resolved against root does not exist. Missing files are kept in sorted order. If none are missing, returns an empty list immediately with no map mutation and no journal write.\nStage 2 — candidate pool per target: the target set is the target of every tracked file record, in sorted order. Per target, in order: resolve the adapter, skipping the target when resolution fails; join paths.src_dir with the target name and skip the target when that directory does not exist; build a snapshot filter from the adapter's four attribution_exclude_* lists; take snapshot hashes and snapshot contents of the directory. Walking the hash map in sorted-absolute-path order, each absolute path is rendered relative to root; a relative path already in the tracked set is skipped, otherwise it becomes an untracked candidate with that relative path, that hash, and the matching content entry (empty string when absent). Candidate order per target is sorted-absolute-path order.\nStage 3 — verdicts: a claimed set of already-taken new paths starts empty. For each missing path in order: look up its file record, skipping when absent; its target and old hash come from the record; its baseline is the journal-replayed reconstruction of that path, or the empty string when there is no history; its pool is that target's candidates, empty when the target had none. The pure move verdict is consulted with (old path, target, old hash, baseline, pool, claimed). An ambiguous verdict returns its message as an error at once, with no map mutation and no journal write. A clean verdict claims the new path and records a heal with drifted false; a drifted verdict claims the new path and records a heal with drifted true; no-match records nothing. If no heals were recorded, returns an empty list.\nStage 4 — apply: the gen counter starts at the journal's next gen number. Per recorded heal in order, before mutating the map: the entry module is the old record's first prompt when it has one, else the heal's new_path; hash-before is the old record's hash as present, or absent when the record is gone. The new file's current content is read from root joined with new_path — any I/O error propagates as its display string — and hashed for hash-after. The map is rewritten: the file record stored under old_path is removed and, when it existed, reinserted under new_path; then in every prompt's every target record, any files entry equal to old_path is replaced with new_path. A non-drifted heal relocks the new file by setting the read-only mode, any I/O error propagating as its display string. A journal entry is built with the current gen, timestamp from now(), the module and target above, empty prompt hash and prompt diff, move mode, and a single file whose path is new_path, whose patch is exactly \"moved {old_path} -> {new_path}\", with the hash-before and hash-after above. The entry is appended to paths.journal_path, propagating any error, and the gen counter increments. Returns the recorded heals.\nWalk order, journal entry bytes, and error text must match the hand-written reference implementation exactly."
+    signature: "heal_moved_files(root: Path, paths: NaplPaths, map: mutable NaplMap, journal: List<JournalEntry>, now: Fn() -> string) -> Result<List<HealedMove>, string>\n"
+    behavior: "Preserved journal-era healer, retained verbatim from the pre-store shell and deleted at the retirement slice. Mutates map in place and appends one JournalMode::Move entry per heal; the caller persists the map; now is invoked once per journaled entry. (1) Tracked set is every key of map.files in sorted order; a tracked file is missing when its path against root does not exist. None missing => empty list, no map mutation, no journal write. (2) Candidate pool per target: target set is the target of every tracked record in sorted order; per target, get_adapter failure skips it, absent target dir (paths.src_dir joined with target name) skips it, otherwise make_filter over the four exclude lists then snapshot_hashes and snapshot_contents; the hash map is walked in order, each absolute path rendered with rel_to(root, path), tracked paths skipped, the rest becoming MoveCandidate { path = relative path, hash = the walked hash, content = matching contents entry or the empty string }, kept in sorted absolute-path order. (3) Each missing file in order: its record is looked up (absent => skipped), target and old hash come from the record, baseline is reconstruct_file_content(journal, old) or the empty string when None, pool is that target's candidates (empty when none). Ambiguous(message) => Err(message) at once with neither map nor journal mutated; Clean/Drifted => claim the new path and record a HealedMove with drifted false/true; NoMatch => nothing. No heals recorded => empty list. (4) Gen counter starts at next_gen_number(journal). Per heal, in order: before mutating, the old record's first prompt is the module (falling back to new_path when there is none) and its hash is hash_before as Some (None when the record is gone); the new file's current content is read from root joined with new_path (I/O error propagated as its display string) and hashed with hash::content_hash for hash_after; the map is rewritten by removing the record at old_path and reinserting it under new_path when it existed, then replacing every prompt target record's files entry equal to old_path with new_path; a non-drifted heal relocks the new path to READONLY_MODE via set_mode (I/O error propagated as its display string); a JournalEntry is built with the current gen, now() timestamp, the module and target above, empty prompt_hash and prompt_diff, mode Move, and one JournalFile { path = new_path, patch = \"moved {old_path} -> {new_path}\", hash_before, hash_after }, appended to paths.journal_path via append_journal_entry (error propagated), then the gen counter increments. Returns the recorded heals. Behavior must match the pre-store hand-written healing.rs byte for byte: same walk order, same journal bytes, same error text.\n"
 tests:
-  - name: nothing_missing_heals_nothing
-    given: A project where the single tracked rust file exists on disk at its recorded path, with a map tracking that path and an empty journal.
-    expect: No heals are returned and no journal file is created.
-  - name: clean_move_rewrites_map_relocks_and_journals
-    given: A tracked rust file recorded at one path is absent, and an untracked file with byte-identical content exists at a second path under the same target; a prompt record names the old path; the journal is empty.
-    expect: One heal from the old path to the new path under target "rust" with drifted false. The map no longer tracks the old path, tracks the new path with the unchanged content hash, and the prompt's target record now lists only the new path. The new file's mode is the read-only mode. The journal holds exactly one entry with gen 1, the fixed timestamp, module equal to the record's first prompt, target "rust", empty prompt hash and prompt diff, move mode, and one file whose path is the new path, whose patch is "moved {old} -> {new}", whose hash-before and hash-after are both the content hash.
-  - name: drifted_move_heals_the_path_and_leaves_the_file_writable
-    given: A tracked file's recorded path is absent; an untracked file at a second path under the same target holds a line-similar but changed version of the content; the journal contains one prior full-mode entry (gen 7) that generated the old path, so the baseline reconstructs.
-    expect: One heal with drifted true to the new path, and the map tracks the new path. The new file remains writable (not relocked). The journal gains one entry whose gen is 8 (continuing the handed journal), whose hash-after is the changed content's hash and whose hash-before is the original content's hash.
-  - name: no_matching_candidate_heals_nothing
-    given: A tracked file's recorded path is absent and the only untracked file under the target holds wholly unrelated content.
-    expect: No heals; the map still tracks the original path; no journal file exists.
-  - name: ambiguous_move_errors_without_touching_map_or_journal
-    given: A tracked file's recorded path is absent and two untracked files under the target both hold content identical to it.
-    expect: An error whose text is the ambiguity message naming the lost path, its target, the count of identical untracked files and their paths in order, and the instruction to rename or remove the duplicate. The map still tracks the original path and no journal file exists.
-  - name: two_moves_claim_distinct_candidates_and_number_gens_in_order
-    given: Two tracked files under the same target are both absent from their recorded paths, each with a distinct prompt; two untracked files under the target hold their respective contents; the journal is empty.
-    expect: Two heals in sorted missing-path order, each mapped to the candidate carrying its own content. The journal holds two entries with gens 1 and 2 in that order, whose modules are the respective records' first prompts in the same order.
-  - name: a_tracked_candidate_is_never_a_move_target
-    given: A tracked file's recorded path is absent, and the only on-disk file with that content is itself a tracked file of the map at another path.
-    expect: No heals, because tracked paths are excluded from the candidate pool.
-  - name: a_record_without_prompts_journals_the_new_path_as_its_module
-    given: A tracked file whose record lists no prompts is absent, and an untracked file with identical content exists under the same target.
-    expect: The journal entry's module is the heal's new path.
-  - name: an_unknown_target_is_skipped
-    given: A tracked file whose record names a target with no resolvable adapter is absent, with a content-identical file on disk under that target's directory.
-    expect: No heals, because the target is skipped when its adapter cannot be resolved.
-  - name: an_excluded_file_is_not_a_candidate
-    given: A tracked file is absent, and the only content-identical file on disk sits at a path excluded by the target adapter's snapshot exclusion rules (a root-level manifest file).
-    expect: No heals, because excluded files never enter the candidate pool.
+  - name: HM_CLEAN
+    given: "Head tree names flat file greet.ts at a recorded blob; that path is missing on disk and an untracked greetings/greet.ts holds byte-identical content whose store blob name equals the recorded hash. move_verdict returns Clean.\n"
+    expect: 'heal_moved_files_at_head returns one HealedMove { old_path ".napl/src/rust/greet.ts", new_path ".napl/src/rust/greetings/greet.ts", target "rust", drifted false } and drives commit_move exactly once. The captured MoveCommit has module "greeting", target "rust", and context the verbatim "moved .napl/src/rust/greet.ts -> .napl/src/rust/greetings/greet.ts"; its healed_tree names a File leaf at tree-relative greetings/greet.ts whose hash equals the head-recorded blob hash (computed through store_hash over the same bytes, never transcribed) and no longer names greet.ts.
+'
+  - name: HM_DRIFTED
+    given: "Head tree names greet.ts at a recorded blob; that path is missing on disk and an untracked moved/greet.ts holds content at least fifty percent line-similar to the recorded baseline but whose store blob name differs from the recorded hash. move_verdict returns Drifted.\n"
+    expect: "The returned HealedMove carries new_path \".napl/src/rust/moved/greet.ts\" and drifted true; the captured MoveCommit context is the verbatim \"moved .napl/src/rust/greet.ts -> .napl/src/rust/moved/greet.ts\". The healed tree's File leaf at tree-relative moved/greet.ts carries the recorded pre-heal blob hash: asserted equal to the head-recorded hash and asserted NOT equal to the on-disk file's store blob name. Drift is never laundered.\n"
+  - name: HM_AMBIGUOUS
+    given: "Head tree names greet.ts; that path is missing on disk and two untracked files one/greet.ts and two/greet.ts hold byte-identical content whose store blob name equals the recorded hash. move_verdict returns Ambiguous.\n"
+    expect: "heal_moved_files_at_head returns Err with that exact refusal message as healing_core pins it over the workspace-relative paths, and the recording commit_move closure captures nothing: no relocation committed.\n"
+  - name: HM_NOTHING_MISSING
+    given: Every tracked head-tree leaf exists on disk.
+    expect: heal_moved_files_at_head returns an empty list and commit_move is never called.
+  - name: HM_NO_MATCH
+    given: "Head tree names greet.ts; that path is missing on disk and the one untracked file neither hash-matches nor is line-similar to the recorded baseline. move_verdict returns NoMatch.\n"
+    expect: heal_moved_files_at_head returns an empty list and commit_move is never called.
+  - name: HM_NESTED
+    given: "Head tree names the nested file src/lib.rs; that path is missing on disk and an untracked moved/lib.rs holds byte-identical content.\n"
+    expect: 'HealedMove carries old_path ".napl/src/rust/src/lib.rs" and new_path ".napl/src/rust/moved/lib.rs"; context is the verbatim "moved .napl/src/rust/src/lib.rs -> .napl/src/rust/moved/lib.rs"; the healed tree names a File leaf at tree-relative moved/lib.rs at the recorded blob hash and no longer names src/lib.rs. Pins both path-space translations.
+'
+  - name: HM_MODULE_ABSENT
+    given: "A module in modules whose head root has no generated tree for the target (tree_at is Ok(None)), and it is the only module.\n"
+    expect: It contributes no tracked files; no heal is returned and commit_move is never called.
+  - name: HM_CURRENT_ONLY
+    given: "A current-state-only module whose root entry's event head is the genesis sentinel and whose head module-state is seeded from surviving working files exactly as migration writes it, with one moved file under the target.\n"
+    expect: "The heal proceeds exactly as for a historied module: the recorded baseline and recorded blob hash are read from the head tree independent of the event head, so a clean move commits with a healed tree carrying the recorded hash, proving the heal is head-anchored and never event-anchored.\n"
+  - name: HM_TWO_MODULES
+    given: modules carries two modules, each with a clean move of one file under the target.
+    expect: "heal_moved_files_at_head drives commit_move twice and returns the two HealedMoves in the module-key order the tracked set walked; each captured MoveCommit names its own module and carries its own healed tree and context.\n"
+  - name: journal_era_nothing_missing
+    given: An in-memory NaplMap whose every tracked file exists on disk.
+    expect: heal_moved_files returns an empty list and no journal file is written.
+  - name: journal_era_clean_move
+    given: "The map tracks a file missing on disk whose byte-identical content sits at an untracked path.\n"
+    expect: "heal_moved_files returns one HealedMove with drifted false, rewrites the map to the new path and repoints the owning prompt's file list, relocks the moved file to READONLY_MODE, and appends one JournalMode::Move entry whose single JournalFile.patch is the exact \"moved {old_path} -> {new_path}\" over the workspace-relative paths.\n"
+  - name: journal_era_drifted_move
+    given: "The untracked file is line-similar but not byte-identical to the reconstructed baseline.\n"
+    expect: "heal_moved_files returns one HealedMove with drifted true, leaves the moved file writable, and journals a hash_after differing from hash_before.\n"
+  - name: journal_era_ambiguous_move
+    given: Two untracked files carry identical content.
+    expect: "heal_moved_files returns Err with the exact refusal text healing_core pins over the workspace-relative paths, and mutates neither the map nor the journal.\n"
+  - name: journal_era_no_match
+    given: No untracked file matches the missing tracked file.
+    expect: heal_moved_files returns an empty list and writes no journal.
+  - name: journal_era_two_moves
+    given: Two missing tracked files heal to two distinct untracked candidates.
+    expect: heal_moved_files returns two HealedMoves in sorted old-path order and numbers the two journal entries' gen in order from next_gen_number.

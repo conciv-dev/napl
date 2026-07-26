@@ -38,6 +38,71 @@ fn frontmatter_message(err: FrontmatterError) -> String {
     }
 }
 
+/// Store-era preparation state: the prompt's declared module and targets.
+#[derive(Debug, Clone)]
+pub struct PreparedAtHead {
+    module: String,
+    targets: Vec<String>,
+}
+
+impl PreparedAtHead {
+    /// The prompt's declared module name.
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    /// The prompt's declared targets, in declaration order.
+    pub fn targets(&self) -> &[String] {
+        &self.targets
+    }
+}
+
+/// Parse a prompt into the module-and-target identity the store read path resolves over.
+pub fn prepare_at_head(
+    _rel_path: &str,
+    raw: &str,
+    _map: &NaplMap,
+) -> Result<PreparedAtHead, String> {
+    let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;
+
+    Ok(PreparedAtHead {
+        module: parsed.frontmatter.module,
+        targets: parsed.frontmatter.targets,
+    })
+}
+
+/// Map one store reducer verdict for one target onto the observable prompt status.
+pub fn status_for(
+    classification: store_reduce::Classification,
+    module_present: bool,
+    target: &str,
+    drift_file: Option<&str>,
+) -> PromptStatus {
+    match classification {
+        store_reduce::Classification::NeverGenerated => {
+            let detail = if module_present {
+                format!("{target}: not generated")
+            } else {
+                "never generated".to_string()
+            };
+            PromptStatus::PromptStale { detail }
+        }
+        store_reduce::Classification::PromptStale => PromptStatus::PromptStale {
+            detail: "prompt changed since gen".to_string(),
+        },
+        store_reduce::Classification::Drifted => PromptStatus::Drift {
+            target: target.to_string(),
+            file: drift_file.unwrap_or_default().to_string(),
+        },
+        store_reduce::Classification::Unattributed => PromptStatus::Unattributed,
+        store_reduce::Classification::Clean
+        | store_reduce::Classification::CurrentStateOnly
+        | store_reduce::Classification::Moved
+        | store_reduce::Classification::Reworded
+        | store_reduce::Classification::Interrupted => PromptStatus::Clean,
+    }
+}
+
 /// Parse and validate a prompt, capturing the state stage two needs.
 pub fn prepare(rel_path: &str, raw: &str, map: &NaplMap) -> Result<Prepared, String> {
     let parsed = parse_frontmatter(raw).map_err(frontmatter_message)?;
@@ -94,6 +159,138 @@ pub fn finish(
 mod tests {
     use super::*;
     use schemas_map::{empty_map, PromptRecord, PromptTargetRecord};
+    use store_reduce::Classification;
+
+    const DRIFT_FILE: &str = "greeting/src/lib.rs";
+
+    #[test]
+    fn never_generated_without_module_state_is_never_generated() {
+        assert_eq!(
+            status_for(Classification::NeverGenerated, false, "rust", None),
+            PromptStatus::PromptStale {
+                detail: "never generated".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn never_generated_with_module_state_names_the_target() {
+        assert_eq!(
+            status_for(Classification::NeverGenerated, true, "rust", None),
+            PromptStatus::PromptStale {
+                detail: "rust: not generated".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn prompt_stale_is_prompt_changed_since_gen() {
+        assert_eq!(
+            status_for(Classification::PromptStale, true, "rust", None),
+            PromptStatus::PromptStale {
+                detail: "prompt changed since gen".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn drifted_carries_the_sampled_head_tree_file() {
+        assert_eq!(
+            status_for(Classification::Drifted, true, "rust", Some(DRIFT_FILE)),
+            PromptStatus::Drift {
+                target: "rust".to_string(),
+                file: "greeting/src/lib.rs".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn unattributed_maps_to_unattributed() {
+        assert_eq!(
+            status_for(Classification::Unattributed, true, "rust", None),
+            PromptStatus::Unattributed
+        );
+    }
+
+    #[test]
+    fn clean_maps_to_clean() {
+        assert_eq!(
+            status_for(Classification::Clean, true, "rust", None),
+            PromptStatus::Clean
+        );
+    }
+
+    #[test]
+    fn current_state_only_folds_to_clean() {
+        assert_eq!(
+            status_for(Classification::CurrentStateOnly, true, "rust", None),
+            PromptStatus::Clean
+        );
+    }
+
+    #[test]
+    fn moved_folds_to_clean() {
+        assert_eq!(
+            status_for(Classification::Moved, true, "rust", None),
+            PromptStatus::Clean
+        );
+    }
+
+    #[test]
+    fn reworded_folds_to_clean() {
+        assert_eq!(
+            status_for(Classification::Reworded, true, "rust", None),
+            PromptStatus::Clean
+        );
+    }
+
+    #[test]
+    fn interrupted_folds_to_clean() {
+        assert_eq!(
+            status_for(Classification::Interrupted, true, "rust", None),
+            PromptStatus::Clean
+        );
+    }
+
+    #[test]
+    fn prepare_at_head_exposes_the_declared_module_and_targets() {
+        let raw = "---\nmodule: greeting\ntargets: [rust, ts]\n---\nSay hello.\n";
+        let prepared = prepare_at_head(REL, raw, &empty_map()).unwrap();
+        assert_eq!(prepared.module(), "greeting");
+        assert_eq!(
+            prepared.targets(),
+            &["rust".to_string(), "ts".to_string()][..]
+        );
+    }
+
+    #[test]
+    fn prepare_at_head_rejects_missing_frontmatter() {
+        let err = prepare_at_head(REL, "no frontmatter here", &empty_map()).unwrap_err();
+        assert_eq!(
+            err,
+            "missing YAML frontmatter: a prompt file must start with a --- delimited block"
+        );
+    }
+
+    #[test]
+    fn prepare_at_head_rejects_empty_module() {
+        let err = prepare_at_head(REL, "---\nmodule: \"\"\n---\nbody\n", &empty_map()).unwrap_err();
+        assert_eq!(err, "module must not be empty");
+    }
+
+    #[test]
+    fn prepare_at_head_rejects_invalid_yaml_with_the_inner_message() {
+        let err = prepare_at_head(REL, "---\ndeps: []\n---\nbody\n", &empty_map()).unwrap_err();
+        assert!(err.starts_with("invalid YAML frontmatter: "));
+        assert!(err.len() > "invalid YAML frontmatter: ".len());
+    }
+
+    #[test]
+    fn prepare_at_head_rejects_a_non_mapping_test_field() {
+        let raw = "---\nmodule: m\ntests:\n  - name: t\n    given: [1, 2]\n---\nbody\n";
+        let err = prepare_at_head(REL, raw, &empty_map()).unwrap_err();
+        assert_eq!(err, "given must be a mapping");
+    }
 
     const REL: &str = "prompts/greeting.napl";
     const RAW: &str = "---\nmodule: greeting\ntargets: [ts]\n---\nSay hello.\n";

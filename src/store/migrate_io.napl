@@ -213,8 +213,11 @@ Expose a public enum `MigrateIoError` (deriving `Debug`, `Clone`, `PartialEq`,
   a JSON object carrying the shape this module reads.
 
 Expose a public struct `ModuleView` (deriving `Debug`, `Clone`, `PartialEq`,
-`Eq`) with public fields `module: String`, `prompt_path: String` (the prompt
-source path, a key of the map's `prompts` object), and `targets:
+`Eq`) with public fields `module: String`, `prompt_path: String` (the map's
+`prompts` entry key, retained verbatim as the module's prompt identifier for
+provenance; in the live ledger this key is the bare module name, not a filesystem
+path, so this module treats it as a label and never resolves a prompt through it,
+see the prompt-source rule below), and `targets:
 std::collections::BTreeMap<String, Vec<String>>` (each declared target mapped to its
 list of generated file paths, both taken verbatim from the map). Expose a public
 struct `MapView` (same derives) with public fields `current_hashes:
@@ -236,7 +239,11 @@ object: one `ModuleView` per prompt entry, its `prompt_path` the entry's key, it
 `module` the entry's `module`, and its `targets` the map of each target name to that
 target's `files` list, all verbatim. Fields such as `version`, `promptHash`,
 `declaredTargets`, `promptHashAtGen`, and a `files` entry's `target` and `prompts`
-are present in the real map and are ignored, never a parse failure.
+are present in the real map and are ignored, never a parse failure. The `prompts`
+key is retained in `prompt_path` exactly as written and is never interpreted as a
+path: the live ledger keys each `prompts` entry by the bare module name (so the key
+equals the entry's `module`), and this module accepts that verbatim, resolving the
+prompt source by module name rather than by this key.
 
 Every relative path this module reads is map-controlled or map-derived: the map's
 `prompts` keys, its `files` paths, and the `.napl` artifact paths built from module
@@ -276,6 +283,24 @@ a symlink loop, or any other metadata error) is returned as `MigrateIoError::Io`
 swallowed into `Ok(None)`. It never uses a bare existence check that maps a metadata
 error to false, because doing so would silently treat an unreadable optional artifact
 as absent and drop it from the seed. An io error is an error, not an absence.
+
+## The prompt-source rule
+
+A module's prompt source for seeding is addressed by module name, not by the map's
+`prompts` key. The prior prompt body is snapshotted on disk at `.napl/prompts-at-gen/
+<module>.md`, one file per module named by the module, and that snapshot is the exact
+frontmatter-stripped body the migrated store's prompt blob is content-addressed over,
+the same body-only shape a prompt document has. The migration therefore reads a
+module's prompt bytes from `root` joined with `.napl/prompts-at-gen/<module>.md`
+through the contained reader, never from the map's `prompts` key. The live ledger
+keys each `prompts` entry by the bare module name and keeps the authored prompt source
+outside `.napl`, so the key is not a readable path and the authored source is not
+addressable from the map alone; the module-named body snapshot is, and it is contained
+under `root`, resolvable with no directory walk and no discovery dependency. This rule
+is uniform: every seeded module, including a current-state-only module, reads its
+prompt body from its own `.napl/prompts-at-gen/<module>.md`, and a module whose body
+snapshot is absent or unreadable surfaces the same `MigrateIoError::Io` any required
+read does, never a silent skip.
 
 ## The audit command
 
@@ -439,8 +464,9 @@ reaches the materialize step:
   `MigrateDecision::Abort(keys)`, return `Ok(MigrateOutcome::Aborted(keys))` without
   writing any file: a live ledger worse than the sanctioned report aborts.
 - Otherwise seed each module. For every `ModuleView` in the map, read its prompt bytes
-  from `root` joined with the module's `prompt_path` through `read_bytes_at`; read its
-  mapl bytes from `root` joined with `.napl/mapl/<module>.mapl` through
+  from `root` joined with `.napl/prompts-at-gen/<module>.md` through `read_bytes_at`,
+  where `<module>` is the `ModuleView`'s `module` name (the prompt-source rule above);
+  read its mapl bytes from `root` joined with `.napl/mapl/<module>.mapl` through
   `read_optional_at` (an absent file is `None`, an unreadable file is an `Io` error);
   read its ir bytes from `root` joined with `.napl/ir/<module>.yaml` through
   `read_optional_at`; read its attribution bytes from `root` joined with
@@ -590,12 +616,17 @@ and no corrupt lines, so the current inconsistent-after is worse and the outcome
 a clean root for one module `greeting` target `rust`: a `journal.jsonl` of the one
 line
 `{"gen":1,"module":"greeting","target":"rust","files":[{"path":".napl/src/rust/greeting.rs","hashBefore":null,"hashAfter":"A64"}]}`,
-a `map.json` whose `prompts` object keys `prompts/greeting.md` to module `greeting`
-with target `rust` listing the one file `.napl/src/rust/greeting.rs` and whose `files`
-object gives that path the current hash `A64`, a prompt file at `prompts/greeting.md`
-whose bytes are the same thirty-five-byte prompt as `SEED_GREETING`, the generated
-file at `.napl/src/rust/greeting.rs`, a mapl at `.napl/mapl/greeting.mapl`, and an
-attribution at `.napl/attribution/greeting.yaml` (no ir file). Run with `dirty`
+a `map.json` in the live shape whose `prompts` object keys the bare module name
+`greeting` (the key equal to the entry's `module`) to module `greeting` with target
+`rust` carrying a `promptHashAtGen` string and listing the one file
+`.napl/src/rust/greeting.rs`, and whose `files` object gives that path the current
+hash `A64` alongside its own `target` and `prompts` fields, a prompt body file at
+`.napl/prompts-at-gen/greeting.md` whose bytes are the same thirty-five-byte prompt
+as `SEED_GREETING`, the generated file at `.napl/src/rust/greeting.rs`, a mapl at
+`.napl/mapl/greeting.mapl`, and an attribution at `.napl/attribution/greeting.yaml`
+(no ir file). The `promptHashAtGen` and per-file `prompts` fields are ignored by
+`parse_map`, and the prompt body is read by module name from
+`.napl/prompts-at-gen/greeting.md`, never from the `prompts` key. Run with `dirty`
 `false` and a `sanctioned` baseline equal to the current audit (so the comparison
 proceeds), the outcome is `MigrateOutcome::Migrated`, the written `HEAD` file holds
 the outcome's `head` followed by one newline, and the store contains the seeded prompt
@@ -636,13 +667,13 @@ variant, not the message bytes.
 
 `MIG_CURRENT_ONLY` is a clean root whose one module `greeting` is current-state-only:
 its `journal.jsonl` is empty (the module's legacy events are gone, the emptied-mapl
-scar), yet its current working files survive. Its `map.json` `prompts` object keys
-`prompts/greeting.md` to module `greeting` with target `rust` listing the one file
-`.napl/src/rust/greeting.rs`, and its `files` object gives that path the current hash
-`A64`; the working tree carries the same thirty-five-byte prompt as `SEED_GREETING` at
-`prompts/greeting.md`, the generated file at `.napl/src/rust/greeting.rs`, a mapl at
-`.napl/mapl/greeting.mapl`, and an attribution at `.napl/attribution/greeting.yaml`
-(no ir file). The journal names no path chain and no corrupt line, but `greeting` is
+scar), yet its current working files survive. Its `map.json` is in the live shape: its
+`prompts` object keys the bare module name `greeting` to module `greeting` with target
+`rust` listing the one file `.napl/src/rust/greeting.rs`, and its `files` object gives
+that path the current hash `A64`; the working tree carries the same thirty-five-byte
+prompt as `SEED_GREETING` at `.napl/prompts-at-gen/greeting.md`, the generated file at
+`.napl/src/rust/greeting.rs`, a mapl at `.napl/mapl/greeting.mapl`, and an attribution
+at `.napl/attribution/greeting.yaml` (no ir file). The journal names no path chain and no corrupt line, but `greeting` is
 declared in the map inventory and named by no journal entry, so the audit is NOT clean:
 it surfaces `greeting` as a distinct current-state-only scar. `run_audit` over this root
 returns exactly

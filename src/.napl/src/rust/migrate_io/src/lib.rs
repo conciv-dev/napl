@@ -33,7 +33,11 @@ pub enum MigrateIoError {
 pub struct ModuleView {
     /// The module name the map records.
     pub module: String,
-    /// The prompt source path, a key of the map's `prompts` object.
+    /// The map's `prompts` entry key, retained verbatim as the module's prompt
+    /// identifier for provenance. In the live ledger this key is the bare
+    /// module name, not a filesystem path, so it is a label this module never
+    /// resolves a prompt through: the prompt source is addressed by module
+    /// name at `.napl/prompts-at-gen/<module>.md`.
     pub prompt_path: String,
     /// Each declared target mapped to its list of generated file paths.
     pub targets: BTreeMap<String, Vec<String>>,
@@ -380,7 +384,10 @@ pub fn run_migrate(
         let Some((target, files)) = module.targets.iter().next() else {
             continue;
         };
-        let prompt_bytes = read_bytes_at(root, &module.prompt_path)?;
+        let prompt_bytes = read_bytes_at(
+            root,
+            &format!(".napl/prompts-at-gen/{}.md", module.module),
+        )?;
         let mapl_bytes = read_optional_at(root, &format!(".napl/mapl/{}.mapl", module.module))?;
         let ir_bytes = read_optional_at(root, &format!(".napl/ir/{}.yaml", module.module))?;
         let attribution_bytes =

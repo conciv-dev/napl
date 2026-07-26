@@ -11,6 +11,8 @@ pub struct NaplPaths {
     pub examples_dir: PathBuf,
     pub attribution_dir: PathBuf,
     pub ml_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub live_tree: PathBuf,
 }
 
 pub fn resolve_paths(root: &Path) -> NaplPaths {
@@ -26,6 +28,8 @@ pub fn resolve_paths(root: &Path) -> NaplPaths {
         examples_dir: root.join("examples"),
         attribution_dir: napl_dir.join("attribution"),
         ml_dir: napl_dir.join("mapl"),
+        store_root: napl_dir.join("store"),
+        live_tree: root.to_path_buf(),
     }
 }
 
@@ -73,6 +77,26 @@ mod tests {
     fn ml_dir_is_named_mapl() {
         let paths = resolve_paths(Path::new("/p"));
         assert_eq!(paths.ml_dir, PathBuf::from("/p/.napl/mapl"));
+    }
+
+    #[test]
+    fn store_root_sits_under_napl_dir() {
+        let paths = resolve_paths(Path::new("/p"));
+        assert_eq!(paths.store_root, PathBuf::from("/p/.napl/store"));
+    }
+
+    #[test]
+    fn live_tree_is_the_root_itself() {
+        let paths = resolve_paths(Path::new("/p"));
+        assert_eq!(paths.live_tree, PathBuf::from("/p"));
+    }
+
+    #[test]
+    fn store_paths_render_relative_to_root() {
+        let root = Path::new("/p");
+        let paths = resolve_paths(root);
+        assert_eq!(rel_to(root, &paths.store_root), ".napl/store");
+        assert_eq!(rel_to(root, &paths.live_tree), "");
     }
 
     #[test]

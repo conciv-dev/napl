@@ -1,33 +1,39 @@
-//! The `napl status` command.
+//! The `napl status` command over the content-addressed store.
 //!
-//! The I/O shell for `napl status`: it heals moved generated files, discovers
+//! The store-backed I/O shell for `napl status`: it runs the startup recovery
+//! pass, heals moved generated files by recording `move` events, discovers
 //! every prompt in the project, rejects duplicate module declarations, and
-//! prints one status line per prompt. The exit code is `1` when any prompt is
-//! in a drift or unattributed state and `0` otherwise. Every path reads or
-//! writes the real filesystem, so this module declares no given/expect corpus;
-//! its behavior is pinned by the conformance suite's status scenarios.
+//! prints one status line per prompt classified at HEAD. The exit code is `1`
+//! when any prompt is in a drift or unattributed state and `0` otherwise. Every
+//! path reads or writes the real filesystem or the store, so this module
+//! declares no given/expect corpus; its behavior is pinned by the conformance
+//! suite's status scenarios.
 
 use std::path::Path;
 
 use discovery_core::find_duplicate_module;
-use healing_io::heal_moved_files;
 use paths_core::{rel_to, resolve_paths};
 use paths_walk::find_prompt_files;
 use schemas_frontmatter::{parse_frontmatter, FrontmatterError};
-use state_io::{load_prompt_aliases, read_journal, read_map, write_map};
-use statusclass_io::classify;
+use statusclass_io::classify_at_head;
+use store_io::DiskProvider;
 
-/// The message for a prompt file with no frontmatter block at all.
 const MISSING_FRONTMATTER: &str =
     "missing YAML frontmatter: a prompt file must start with a --- delimited block";
 
-/// The message for a prompt whose `module` field is present but empty.
 const EMPTY_MODULE: &str = "module must not be empty";
 
-/// Render a frontmatter failure as the exact message the CLI surfaces.
-///
-/// `FrontmatterError`'s own `Display` rewords these, so it is deliberately not
-/// used here: these strings are the pinned observable contract.
+const PROMPT_ALIASES_KEY: &str = "\"promptAliases\"";
+
+const CURATED_PROMPT_ALIASES: [&str; 6] = [
+    ".\u{1F9D1}",
+    ".\u{1F9D3}",
+    ".\u{1F464}",
+    ".\u{1F468}",
+    ".\u{1F469}",
+    ".\u{1F9D2}",
+];
+
 fn frontmatter_message(err: &FrontmatterError) -> String {
     match err {
         FrontmatterError::MissingFrontmatter => MISSING_FRONTMATTER.to_string(),
@@ -37,16 +43,56 @@ fn frontmatter_message(err: &FrontmatterError) -> String {
     }
 }
 
-/// Run status classification across all prompts, emitting each line through `out`.
-fn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> Result<i32, String> {
-    let paths = resolve_paths(root);
-    let mut map = read_map(&paths.map_path)?;
-    let (journal, _warnings) = read_journal(&paths.journal_path)?;
+fn default_prompt_aliases() -> Vec<String> {
+    CURATED_PROMPT_ALIASES
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect()
+}
 
-    let heals = heal_moved_files(root, &paths, &mut map, &journal, now)?;
-    if !heals.is_empty() {
-        write_map(&paths.map_path, &map)?;
+fn declared_prompt_aliases(raw: &str) -> Option<Vec<String>> {
+    let after_key = raw.split_once(PROMPT_ALIASES_KEY)?.1;
+    let open = after_key.find('[')?;
+    let close = after_key.find(']')?;
+    if close < open {
+        return None;
     }
+    let mut aliases = Vec::new();
+    let mut rest = &after_key[open + 1..close];
+    while let Some((_, tail)) = rest.split_once('"') {
+        let (alias, tail) = tail.split_once('"')?;
+        aliases.push(alias.to_string());
+        rest = tail;
+    }
+    Some(aliases)
+}
+
+fn load_prompt_aliases(lock_path: &Path) -> Vec<String> {
+    match std::fs::read_to_string(lock_path) {
+        Ok(raw) => declared_prompt_aliases(&raw).unwrap_or_else(default_prompt_aliases),
+        Err(_) => default_prompt_aliases(),
+    }
+}
+
+fn module_observer<'a>(
+    observe: &'a dyn Fn(&str, &str) -> Result<Option<String>, String>,
+    module: &'a str,
+) -> impl Fn(&str) -> Result<Option<String>, String> + 'a {
+    move |target| observe(module, target)
+}
+
+fn status(
+    root: &Path,
+    observe: &dyn Fn(&str, &str) -> Result<Option<String>, String>,
+    heal: &dyn Fn() -> Result<u64, String>,
+    recover: &dyn Fn() -> Result<(), String>,
+    out: &mut dyn FnMut(&str),
+) -> Result<i32, String> {
+    let paths = resolve_paths(root);
+    let provider = DiskProvider::open(&paths.store_root);
+
+    recover()?;
+    heal()?;
 
     let aliases = load_prompt_aliases(&paths.lock_path);
     let files = find_prompt_files(root, &aliases).map_err(|err| err.to_string())?;
@@ -67,13 +113,14 @@ fn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> R
         let rel = rel_to(root, path);
         let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
         let parsed = parse_frontmatter(&raw).map_err(|err| frontmatter_message(&err))?;
-        let entry = classify(
+        let module = parsed.frontmatter.module;
+        let entry = classify_at_head(
+            &provider,
             root,
             &rel,
-            &raw,
-            &parsed.frontmatter.module,
+            &module,
             &parsed.frontmatter.targets,
-            &map,
+            &module_observer(observe, &module),
         )?;
         if entry.is_error() {
             has_error = true;
@@ -86,19 +133,29 @@ fn status(root: &Path, now: &dyn Fn() -> String, out: &mut dyn FnMut(&str)) -> R
 
 /// Run `napl status` against `root`, printing each status line to standard output.
 ///
-/// `now` is the timestamp source forwarded into the heal step; this module
-/// never reads the wall clock itself.
-pub fn run(root: &Path, now: &dyn Fn() -> String) -> Result<i32, String> {
-    status(root, now, &mut |line| println!("{line}"))
+/// `recover` runs the store's startup recovery pass, `heal` records a `move`
+/// event per relocated generated tree and returns the count of modules healed,
+/// and `observe` answers, for one module and one of its targets, the store tree
+/// name of that target's current on-disk generated tree. Every capability that
+/// a read handle cannot reach is injected: this module never reads a clock,
+/// probes a process, or writes the store itself. The exit code is `1` when any
+/// prompt is in a drift or unattributed state and `0` otherwise.
+pub fn run(
+    root: &Path,
+    observe: &dyn Fn(&str, &str) -> Result<Option<String>, String>,
+    heal: &dyn Fn() -> Result<u64, String>,
+    recover: &dyn Fn() -> Result<(), String>,
+) -> Result<i32, String> {
+    status(root, observe, heal, recover, &mut |line| println!("{line}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use schemas_map::{map_to_json, parse_map, NaplMap};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -125,50 +182,12 @@ mod tests {
         format!("---\nmodule: {module}\ntargets: [rust]\n---\n\nsay hello\n")
     }
 
-    fn now() -> String {
-        "2024-01-01T00:00:00.000Z".to_string()
-    }
-
     fn capture(root: &Path) -> (Result<i32, String>, Vec<String>) {
         let mut lines = Vec::new();
-        let code = status(root, &now, &mut |line| lines.push(line.to_string()));
+        let code = status(root, &|_, _| Ok(None), &|| Ok(0), &|| Ok(()), &mut |line| {
+            lines.push(line.to_string())
+        });
         (code, lines)
-    }
-
-    /// A map recording one rust module generated into one file with `hash`.
-    fn map_with(module: &str, prompt_hash: &str, file: &str, hash: &str) -> NaplMap {
-        let raw = format!(
-            r#"{{
-              "version": 2,
-              "prompts": {{
-                "{module}": {{
-                  "module": "{module}",
-                  "promptHash": "{prompt_hash}",
-                  "declaredTargets": ["rust"],
-                  "targets": {{
-                    "rust": {{
-                      "promptHashAtGen": "{prompt_hash}",
-                      "files": ["{file}"]
-                    }}
-                  }}
-                }}
-              }},
-              "files": {{
-                "{file}": {{
-                  "target": "rust",
-                  "hash": "{hash}",
-                  "prompts": ["{module}"]
-                }}
-              }}
-            }}"#
-        );
-        parse_map(&raw).expect("map fixture parses")
-    }
-
-    fn write_map_file(root: &Path, map: &NaplMap) {
-        let path = resolve_paths(root).map_path;
-        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        fs::write(&path, map_to_json(map)).expect("write map");
     }
 
     #[test]
@@ -186,61 +205,6 @@ mod tests {
         let (code, lines) = capture(&root);
         assert_eq!(code, Ok(0));
         assert_eq!(lines, vec!["prompt-stale demo.napl (never generated)"]);
-    }
-
-    #[test]
-    fn a_missing_generated_file_is_drift_and_exits_one() {
-        let root = temp_root("drift");
-        let raw = prompt("demo");
-        write_file(&root, "demo.napl", &raw);
-        let rel = ".napl/src/rust/demo/src/lib.rs";
-        write_map_file(
-            &root,
-            &map_with("demo", &hash::content_hash(&raw), rel, "deadbeef"),
-        );
-        let (code, lines) = capture(&root);
-        assert_eq!(code, Ok(1));
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("DRIFT        demo.napl"));
-        assert!(lines[0].contains("is missing"));
-    }
-
-    #[test]
-    fn an_edited_generated_file_is_drift() {
-        let root = temp_root("edited");
-        let raw = prompt("demo");
-        write_file(&root, "demo.napl", &raw);
-        let rel = ".napl/src/rust/demo/src/lib.rs";
-        write_file(&root, rel, "fn main() {}\n");
-        write_map_file(
-            &root,
-            &map_with("demo", &hash::content_hash(&raw), rel, "not-the-hash"),
-        );
-        let (code, lines) = capture(&root);
-        assert_eq!(code, Ok(1));
-        assert!(lines[0].contains("was edited"));
-    }
-
-    #[test]
-    fn a_generated_prompt_whose_files_match_is_clean() {
-        let root = temp_root("clean");
-        let raw = prompt("demo");
-        write_file(&root, "demo.napl", &raw);
-        let rel = ".napl/src/rust/demo/src/lib.rs";
-        let body = "fn main() {}\n";
-        write_file(&root, rel, body);
-        write_map_file(
-            &root,
-            &map_with(
-                "demo",
-                &hash::content_hash(&raw),
-                rel,
-                &hash::content_hash(body),
-            ),
-        );
-        let (code, lines) = capture(&root);
-        assert_eq!(code, Ok(0));
-        assert_eq!(lines, vec!["clean        demo.napl"]);
     }
 
     #[test]
@@ -305,43 +269,119 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_generated_file_heals_and_rewrites_the_map() {
-        let root = temp_root("heal");
-        let raw = prompt("demo");
-        write_file(&root, "demo.napl", &raw);
-        let old_rel = ".napl/src/rust/demo/src/lib.rs";
-        let new_rel = ".napl/src/rust/moved/src/lib.rs";
-        let body = "fn main() {}\n";
-        write_file(&root, new_rel, body);
-        write_map_file(
+    fn recovery_runs_before_healing_and_classification() {
+        let root = temp_root("order-of-steps");
+        write_file(&root, "demo.napl", &prompt("demo"));
+        let log: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let code = status(
             &root,
-            &map_with(
-                "demo",
-                &hash::content_hash(&raw),
-                old_rel,
-                &hash::content_hash(body),
-            ),
+            &|_, _| Ok(None),
+            &|| {
+                log.lock().expect("log").push("heal".to_string());
+                Ok(0)
+            },
+            &|| {
+                log.lock().expect("log").push("recover".to_string());
+                Ok(())
+            },
+            &mut |_| log.lock().expect("log").push("classify".to_string()),
         );
-
-        let (code, lines) = capture(&root);
         assert_eq!(code, Ok(0));
-        assert_eq!(lines, vec!["clean        demo.napl"]);
-
-        let healed = read_map(&resolve_paths(&root).map_path).expect("map");
-        assert!(healed.files.get(new_rel).is_some());
-        assert!(healed.files.get(old_rel).is_none());
+        assert_eq!(
+            log.into_inner().expect("log"),
+            vec![
+                "recover".to_string(),
+                "heal".to_string(),
+                "classify".to_string()
+            ]
+        );
     }
 
     #[test]
-    fn no_heals_leaves_the_map_unwritten() {
-        let root = temp_root("nowrite");
+    fn a_recovery_failure_short_circuits() {
+        let root = temp_root("recover-fails");
         write_file(&root, "demo.napl", &prompt("demo"));
-        let map_path = resolve_paths(&root).map_path;
-        assert!(!map_path.exists());
-        assert_eq!(capture(&root).0, Ok(0));
-        assert!(
-            !map_path.exists(),
-            "status must not write the map when nothing healed"
+        let healed = Mutex::new(false);
+        let classified = Mutex::new(false);
+        let code = status(
+            &root,
+            &|_, _| Ok(None),
+            &|| {
+                *healed.lock().expect("healed") = true;
+                Ok(0)
+            },
+            &|| Err("recovery refused".to_string()),
+            &mut |_| *classified.lock().expect("classified") = true,
         );
+        assert_eq!(code, Err("recovery refused".to_string()));
+        assert!(!*healed.lock().expect("healed"));
+        assert!(!*classified.lock().expect("classified"));
+    }
+
+    #[test]
+    fn a_healing_failure_short_circuits() {
+        let root = temp_root("heal-fails");
+        write_file(&root, "demo.napl", &prompt("demo"));
+        let classified = Mutex::new(false);
+        let code = status(
+            &root,
+            &|_, _| Ok(None),
+            &|| Err("ambiguous move".to_string()),
+            &|| Ok(()),
+            &mut |_| *classified.lock().expect("classified") = true,
+        );
+        assert_eq!(code, Err("ambiguous move".to_string()));
+        assert!(!*classified.lock().expect("classified"));
+    }
+
+    #[test]
+    fn the_module_observer_forwards_its_module_with_each_target() {
+        let seen: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let observe = |module: &str, target: &str| {
+            seen.lock()
+                .expect("seen")
+                .push((module.to_string(), target.to_string()));
+            Ok(Some("tree".to_string()))
+        };
+        {
+            let for_module = module_observer(&observe, "demo");
+            assert_eq!(for_module("rust"), Ok(Some("tree".to_string())));
+            assert_eq!(for_module("typescript"), Ok(Some("tree".to_string())));
+        }
+        assert_eq!(
+            seen.lock().expect("seen").clone(),
+            vec![
+                ("demo".to_string(), "rust".to_string()),
+                ("demo".to_string(), "typescript".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn declared_prompt_aliases_override_the_curated_defaults() {
+        let root = temp_root("aliases");
+        write_file(
+            &root,
+            ".napl/lock.json",
+            "{\n  \"model\": \"m\",\n  \"promptAliases\": [\".\u{1F9D1}\", \".\u{1F464}\"]\n}\n",
+        );
+        let aliases = load_prompt_aliases(&resolve_paths(&root).lock_path);
+        assert_eq!(aliases, vec![".\u{1F9D1}".to_string(), ".\u{1F464}".to_string()]);
+    }
+
+    #[test]
+    fn an_absent_lock_falls_back_to_the_curated_aliases() {
+        let root = temp_root("no-lock");
+        let aliases = load_prompt_aliases(&resolve_paths(&root).lock_path);
+        assert_eq!(aliases, default_prompt_aliases());
+    }
+
+    #[test]
+    fn an_emoji_alias_prompt_is_discovered_and_classified() {
+        let root = temp_root("emoji");
+        write_file(&root, "demo.\u{1F9D1}", &prompt("demo"));
+        let (code, lines) = capture(&root);
+        assert_eq!(code, Ok(0));
+        assert_eq!(lines, vec!["prompt-stale demo.\u{1F9D1} (never generated)"]);
     }
 }

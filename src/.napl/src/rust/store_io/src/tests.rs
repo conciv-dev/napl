@@ -913,3 +913,175 @@ fn the_janitor_leaves_a_foreign_host_owners_non_ancestor_marker() {
         .join(format!("{MARKERS_DIR}/{SNAP1_NAME}.json"))
         .exists());
 }
+
+fn alive(_pid: u64) -> bool {
+    true
+}
+
+fn put_attempt(root: &Path, owner_token: &str, bytes: &[u8]) {
+    let dir = root.join(ATTEMPTS_DIR);
+    fs::create_dir_all(&dir).expect("the attempts directory");
+    fs::write(dir.join(format!("{owner_token}.json")), bytes).expect("the attempt marker file");
+}
+
+fn put_malformed_lock(root: &Path, name: &str) {
+    let dir = root.join(LOCKS_DIR);
+    fs::create_dir_all(&dir).expect("the locks directory");
+    fs::write(dir.join(format!("{name}.lock")), b"not a lock").expect("the lock file");
+}
+
+#[test]
+fn surfacing_a_dead_local_owners_attempt_marker_carries_the_record_and_a_dead_verdict() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_lock(store.path(), OWNER_TOKEN, THIS_HOST);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 1);
+    assert_eq!(surfaced[0].owner_token, OWNER_TOKEN);
+    assert_eq!(surfaced[0].marker, attempt_marker());
+    assert_eq!(surfaced[0].marker.attempt_id, "att-0001");
+    assert!(!surfaced[0].owner_live);
+}
+
+#[test]
+fn surfacing_a_live_local_owners_attempt_marker_is_a_live_verdict() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_lock(store.path(), OWNER_TOKEN, THIS_HOST);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &alive).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 1);
+    assert!(surfaced[0].owner_live);
+}
+
+#[test]
+fn surfacing_a_foreign_host_owners_attempt_marker_is_a_live_verdict() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_lock(store.path(), OWNER_TOKEN, OTHER_HOST);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 1);
+    assert!(surfaced[0].owner_live);
+}
+
+#[test]
+fn surfacing_an_attempt_marker_with_no_owner_lock_is_a_dead_verdict() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 1);
+    assert!(!surfaced[0].owner_live);
+}
+
+#[test]
+fn surfacing_an_attempt_marker_with_a_malformed_owner_lock_is_a_live_verdict() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_malformed_lock(store.path(), OWNER_TOKEN);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 1);
+    assert!(surfaced[0].owner_live);
+}
+
+#[test]
+fn surfacing_a_store_with_no_attempts_directory_returns_an_empty_list() {
+    let store = temp_store();
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert!(surfaced.is_empty());
+}
+
+#[test]
+fn surfacing_two_attempt_markers_orders_them_by_ascending_owner_token() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_attempt(store.path(), OTHER_OWNER_TOKEN, ATTEMPT_M_BYTES);
+    put_lock(store.path(), OWNER_TOKEN, THIS_HOST);
+    put_lock(store.path(), OTHER_OWNER_TOKEN, THIS_HOST);
+
+    let surfaced =
+        surface_attempt_markers(store.path(), THIS_HOST, &dead).expect("the surfacing succeeds");
+
+    assert_eq!(surfaced.len(), 2);
+    assert_eq!(surfaced[0].owner_token, OWNER_TOKEN);
+    assert_eq!(surfaced[1].owner_token, OTHER_OWNER_TOKEN);
+}
+
+#[test]
+fn surfacing_an_unparseable_attempt_marker_is_a_corrupt_failure_naming_its_owner_token() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, b"not a marker");
+
+    let outcome = surface_attempt_markers(store.path(), THIS_HOST, &dead);
+
+    match outcome {
+        Err(StoreIoError::Corrupt(token)) => assert_eq!(token, OWNER_TOKEN),
+        other => panic!("expected a corrupt failure, found {other:?}"),
+    }
+}
+
+#[test]
+fn deleting_a_present_attempt_marker_removes_its_file() {
+    let store = temp_store();
+    put_attempt(store.path(), OWNER_TOKEN, ATTEMPT_M_BYTES);
+
+    delete_attempt_marker(store.path(), OWNER_TOKEN).expect("the delete succeeds");
+
+    assert!(!store
+        .path()
+        .join(format!("{ATTEMPTS_DIR}/{OWNER_TOKEN}.json"))
+        .exists());
+}
+
+#[test]
+fn deleting_an_absent_attempt_marker_is_an_idempotent_success() {
+    let store = temp_store();
+
+    delete_attempt_marker(store.path(), OWNER_TOKEN).expect("the delete succeeds");
+
+    assert!(!store
+        .path()
+        .join(format!("{ATTEMPTS_DIR}/{OWNER_TOKEN}.json"))
+        .exists());
+}
+
+#[test]
+fn deleting_a_present_commit_marker_removes_its_file() {
+    let store = temp_store();
+    write_commit_marker(store.path(), &commit_marker()).expect("the marker write succeeds");
+
+    delete_commit_marker(store.path(), ONES_NAME).expect("the delete succeeds");
+
+    assert!(!store
+        .path()
+        .join(format!("{MARKERS_DIR}/{ONES_NAME}.json"))
+        .exists());
+}
+
+#[test]
+fn deleting_an_absent_commit_marker_is_an_idempotent_success() {
+    let store = temp_store();
+
+    delete_commit_marker(store.path(), ONES_NAME).expect("the delete succeeds");
+
+    assert!(!store
+        .path()
+        .join(format!("{MARKERS_DIR}/{ONES_NAME}.json"))
+        .exists());
+}

@@ -2,35 +2,84 @@ module: cmd_gen_io
 target: rust
 entries:
   - promptLines:
-      - 455
-      - 460
+      - 44
+      - 47
     kind: ambiguity
-    message: Section-detection rule contradicts itself on which tables count as dependency tables.
-    reasoning: "Line 455-457 says a line starting with `[` sets the section, but it counts only when it trims exactly to `[dependencies]`. That wording mixes two rules (set-section vs. is-dependency-table) and the parenthetical about dev-dependencies reads as a late-added carve-out. Implemented as: any `[`-prefixed line resets state, `in_dependencies = trimmed == \"[dependencies]\"`. So `[dependencies.foo]` and `[target.'cfg(x)'.dependencies]` are NOT policed — never stated."
-    suggestion: A line whose trim starts with `[` ends the current table. Only a line that trims exactly to `[dependencies]` starts a policed table; every other table (including `[dev-dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`, and `[dependencies.<name>]`) is unpoliced.
+    message: '"depend on no hand-written crate" contradicts the whole "Builds on other modules of this workspace" section and every named sibling crate.'
+    reasoning: "Lines 44-47 forbid any dependency beyond serde_yaml/serde_json and explicitly ban hand-written crates, yet the module is required to use store_hash, store_objects, store_reduce, store_txn_core, store_io, store_tree, store_blocks, store_diff, healing_io, targets, prompts, schemas_*, etc. — all hand-written sibling crates. The agent resolved this by treating the ban as \"no crate not implied by the prompt's declared deps\", and its fix round consisted of dropping two sibling crates (driftdetect_replay, text_diff) that were used but not declared, replacing them with a private load_blob_text helper and incremental::diff_body_lines. The rule as written is unsatisfiable literally.\n"
+    suggestion: "\"Depend only on the sibling crates named in this prompt's `deps:` frontmatter, plus serde_yaml and serde_json from crates.io. Add no other dependency.\"\n"
   - promptLines:
-      - 656
-      - 665
+      - 1226
+      - 1228
     kind: ambiguity
-    message: '"Deps gate test to include" pins behavior that appears to have been changed mid-compile.'
-    reasoning: Agent's final message reports it flipped an existing test from a pinned error to `None` and dropped dev-dep `bar` from an expectation. That means the prompt's dev-dep exemption is a behavior change against previously compiled code, not a fresh requirement. Prompt does not say it is a change; a reader would assume the gate always exempted dev-deps.
-    suggestion: Note explicitly that dev-dependency policing is being REMOVED from the gate here and that existing tests asserting the old (policed) behavior must be updated.
+    message: Prompt says "the two U+2014 characters" but pins three em-dash-bearing strings.
+    reasoning: 'Lines 53-56 and 1226-1228 both assert exactly two em dashes exist in the generated code, both in "pinned stdout lines". But three strings carry \u{2014}: the crate note (line 412), the change-required retry stdout line (line 443), and the deps-gate error message (line 666) — and the gate error is a returned Err string, not stdout. Assumed the count is descriptive, not normative, and kept all three escapes as pinned.
+'
+    suggestion: '"Use no em dashes anywhere in the generated code except the three U+2014 characters pinned above (the crate note, the change-required retry line, and the deps-gate error), each expressed as \u{2014}."
+'
   - promptLines:
-      - 458
-      - 459
+      - 110
+      - 116
     kind: assumption
-    message: Split-on-first-`=` uses raw line, not trimmed line, for the name.
-    reasoning: Prompt says "for each non-empty line that does not start with `#`, split on the first `=`" then "take the trimmed name". Non-empty/`#` checks were applied to the trimmed line but the split to the raw line; the name is trimmed afterwards, so results match either way. Recorded as an assumption since the prompt never says which form is split.
+    message: A fourth seam (the test-command runner) was injected despite "three injected seams".
+    reasoning: "The prompt declares exactly three injected seams and tells the attempt loop to call `run_command(...)` directly (line 628). The generated `Seams` struct carries a fourth field, `run_tests: &dyn Fn(&str, &[String], &Path) -> RunOutput`, presumably so the disk-backed fixtures can drive the loop without spawning subprocesses. This changes the effective run signature relative to line 196 unless the CLI shell wires it to `run_command`.\n"
+    suggestion: "State whether the test-command runner may be injected for testability, or require `run_command` to be called directly and the fixtures to avoid the attempt loop.\n"
   - promptLines:
-      - 463
-      - 463
-    kind: note
-    message: Gate error message text kept byte-identical including the `\u{2014}` escape requirement.
-    reasoning: Message emitted via `format!` with named args and the literal escape `\u{2014}` in source, per lines 465-466. No literal em-dash byte in the source.
+      - 173
+      - 180
+    kind: ambiguity
+    message: NO_BUNDLE and GENESIS are two names for the identical all-zeros value.
+    reasoning: "Both constants are defined as sixty-four `0` characters, so the generated code carries two byte-identical private constants. Kept both names because each has a distinct documented role (sentinel taskBundle vs genesis event-head/snapshot parent), but nothing distinguishes them at runtime and a reader will reasonably ask whether the duplication is intentional.\n"
+    suggestion: 'Say explicitly: "NO_BUNDLE and GENESIS share the same all-zeros value but are kept as separate named constants because their roles are unrelated."
+'
   - promptLines:
-      - 37
-      - 41
+      - 367
+      - 379
+    kind: ambiguity
+    message: "`store_reduce::classify` and its `observed` argument are never listed in the store_reduce API enumeration."
+    reasoning: "Lines 79-83 enumerate the reducer's surface (prompt_bytes_at_head, bundle_since, drift_baseline, tree_at) and say this module reads the store only through those. Step 2 of the per-prompt loop then calls `store_reduce::classify(&provider, module, target, &observed)` with an `observed` carrying \"the working prompt hash and the working generated-tree hash\" — neither the function nor the `Observed` shape is described. Assumed the sibling crate's real signature governs, and built the working generated-tree hash by rebuilding a tree over the paths HEAD names (`observed_tree`), returning `None` when any named file is gone.\n"
+    suggestion: Add `classify` with `Classification` and `Observed` to the store_reduce bullet, and pin how the working generated-tree hash is computed when a HEAD-named file is missing.
+  - promptLines:
+      - 321
+      - 338
+    kind: ambiguity
+    message: Healing is delegated to `healing_io`, a hand-written sibling crate the dependency rule forbids.
+    reasoning: "`healing_io::detect_moved_files`, `PlannedMove`, and `MoveCommit` are required by name, while line 834 separately forbids importing the reconcile shell crate for the mirrored `Reconcile` variant. The asymmetry (import healing_io, do not import cmd_reconcile_io) is unexplained; assumed it is deliberate because the reconcile side is bridged by a CLI-built closure and the healing side is not.\n"
+    suggestion: State the rule once — which shell crates may be imported directly and which are reached only through CLI-built closures — rather than deciding per section.
+  - promptLines:
+      - 414
+      - 418
+    kind: ambiguity
+    message: '"the two leading characters are a real blank line then a blank line (two newlines)" is self-contradictory.'
+    reasoning: 'Two characters cannot be "a blank line then a blank line"; the intent is clearly the two leading `\n` characters of the crate note. Assumed the crate note begins with exactly two newline characters (one blank line separating it from the preceding task text).
+'
+    suggestion: '"the crate note begins with exactly two newline characters (`\n\n`)"'
+  - promptLines:
+      - 1079
+      - 1103
     kind: note
-    message: Doc-comments on private items exist, contrary to "`///` on a public item only".
-    reasoning: Line 39-40 restricts `///` to public items, but nearly every helper in the file is private and carries a `///` doc-comment (`frontmatter_message`, `posix_rel`, `path_dependency_names`, etc.). The compile treated the rule as "doc-comments not `//` comments" rather than a visibility restriction. Flagging because the literal reading is violated throughout.
-    suggestion: State whether `///` doc-comments on private items are allowed; if the intent is only "no `//` or `/* */` comments", drop the "public item only" clause.
+    message: Fixture hashes and envelope byte-lengths are unverifiable literals sourced from an external script.
+    reasoning: 'Every pinned object name and `napl-store event v1 <len>\n` envelope prefix is declared to be "the exact value the reference computation `phase-c-amendment-ref.py` pins", but that script is not in the workspace and cannot be consulted. The tests assert these literals verbatim as instructed; if any literal is stale, the failure will surface as an opaque hash mismatch rather than a logic bug.
+'
+    suggestion: Note where `phase-c-amendment-ref.py` lives, or state that a literal mismatch means the pin is stale and should be reported rather than silently recomputed.
+  - promptLines:
+      - 1160
+      - 1167
+    kind: ambiguity
+    message: '"The frontmatter test suite" names the fixture list under "Fixtures the tests pin", not YAML frontmatter.'
+    reasoning: '"Frontmatter" is used elsewhere in this prompt for prompt-file YAML frontmatter (parse_frontmatter, FrontmatterError, the deps:/targets: fields). Lines 1160-1220 reuse the word for the enumerated kind-mapping and FX_* cases, which have nothing to do with YAML frontmatter. Read it as "the case suite enumerated above" and wrote one dedicated test per enumerated case.
+'
+    suggestion: Rename to "the pinned case suite" or "the fixture suite" throughout lines 1160-1220.
+  - promptLines:
+      - 949
+      - 965
+    kind: note
+    message: The commit line still prints the literal `journal:` prefix after the journal is retired.
+    reasoning: 'Section "Recording the commit" preserves `journal: gen #{gen} recorded ...` verbatim while the whole revision removes the journal. This is explicitly pinned as intentional (byte-identical stdout except the `.napl/store` suffix), so it was implemented as written, but it is a permanent misnomer in user-visible output and worth an eventual golden update.
+'
+  - promptLines:
+      - 1
+      - 1229
+    kind: note
+    message: The reported diff is truncated at lib.rs:500 and omits Cargo.toml; the final message describes a fix round, not the full compile.
+    reasoning: Only the first ~500 lines of `cmd_gen_io/src/lib.rs` were supplied, and the agent's summary references changes at lib.rs:1804 and to `cmd_gen_io/Cargo.toml` that are outside the shown range. Coverage claims (53 tests passing, all FX_* conversion cases, both gate tests) therefore rest on the agent's reported `cargo test` run rather than on the visible diff.

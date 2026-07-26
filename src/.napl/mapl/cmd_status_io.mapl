@@ -2,48 +2,57 @@ module: cmd_status_io
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 141
-    kind: no-op
-    message: No changes — agent audited existing `cmd_status_io` against full prompt and found it already conformant.
-    reasoning: Changes were "NO CHANGES". Agent reports the crate already existed with all 9 `run` steps in prompt order, heal-then-write-only-if-heals, duplicate check before printing, pinned frontmatter message strings, and `Ok(has_error as i32)`; `Cargo.toml` deps match listed modules with no externals. Verification was `cargo test -p cmd_status_io` (12 pass), not `cargo test` from the workspace root as line 27 requires, so the workspace-root gate is asserted only indirectly.
-  - promptLines:
-      - 9
-      - 11
+      - 99
+      - 101
     kind: ambiguity
-    message: '"must match the hand-written `cmd_status.rs` byte for byte" is unverifiable from this module alone.'
-    reasoning: The prompt forbids depending on any hand-written crate (line 40) and confines edits to `cmd_status_io/` (line 26), yet pins behavior to a hand-written file that is never located. "Byte for byte" also literally reads as source-identity, while the following clause narrows it to order, printed lines, and exit code — behavioral equivalence. Treated as behavioral only; the reference file was not diffed.
-    suggestion: "Its behavior is pinned by the conformance suite (the status scenarios): the same heal-then-classify order, the same printed lines, and the same exit code as the CLI surfaces today."
+    message: "`paths_core::load_prompt_aliases(lock_path)` does not exist; agent hand-rolled a private lock.json parser instead."
+    reasoning: "The prompt states aliases are resolved through `paths_core`'s lock reader `load_prompt_aliases(lock_path)`, \"which survives the store migration unchanged and never fails\". No such function exists in `paths_core` (only `state_io` has it), and `state_io` is not in the crate's declared `deps:`. The agent implemented a private std-only `load_prompt_aliases` in this crate (lib.rs:26-75) that reads `.napl/lock.json`, string-scrapes a `\"promptAliases\"` array, and falls back to six hard-coded emoji aliases. This duplicates constants and parsing logic the prompt explicitly says not to reimplement (lines 65-66), and the fallback alias set is invented by the agent, not pinned by the prompt.\n"
+    suggestion: 'Name the crate that actually owns the lock reader and add it to `deps:`, e.g. "The prompt-file aliases are resolved through `state_io::load_prompt_aliases(lock_path)` (add `state_io` to the dependency list)"; or, if `paths_core` is meant to own it, state that `load_prompt_aliases` must be added to the `paths_core` store variant first.
+'
   - promptLines:
-      - 122
-      - 127
+      - 185
+      - 194
     kind: ambiguity
-    message: Step 7 re-reads every prompt file that step 8 reads again, with opposite failure policy (skip vs. error).
-    reasoning: A read failure in step 7 is silently skipped, but the same file's read failure in step 8 aborts with the I/O display string. So a transiently unreadable file can escape duplicate detection and then hard-error one step later. Whether this asymmetry is intentional (matching the hand-written original) or accidental is not stated. Implemented as written — two reads, divergent policies, no caching.
-    suggestion: State explicitly whether the double read and the skip-vs-error asymmetry are intentional fidelity to `cmd_status.rs`, or whether contents should be read once and reused.
+    message: Store-seeded tests are unbuildable under the 'add no external dependencies' / declared-deps constraint.
+    reasoning: "Lines 170-173 require an in-memory `ObjectProvider` or a `DiskProvider` over a seeded store root \"built from the real upstream builders\", but `store_reduce` verifies every object via `store_hash::verify_object`, so seeding needs `store_hash`/`store_objects`/`store_tree` — none of which are listed in the module's builds-on section (lines 68-97) and all of which line 30 forbids adding. The agent shipped substitutes: the observer test pins the `(module, target)` -> target-only adaptation against the extracted `module_observer` helper directly rather than through `classify_at_head`, and the exit-status test (lines 191-194) was NOT written at all. There is no coverage of `Ok(1)` for a drifted or unattributed prompt.\n"
+    suggestion: 'List the store-seeding crates (`store_hash`, `store_objects`, `store_tree`) as dev-dependencies in the builds-on section, or drop the "seeded store" tests and state explicitly that the `Ok(1)` path is pinned only by the conformance suite.
+'
   - promptLines:
-      - 13
-      - 19
-    kind: ambiguity
-    message: Error-string contract says "operations return `Result<i32, String>`" (plural) but only `run` is specified.
-    reasoning: Line 13 implies more than one error-carrying entry point, yet §"`run(root, now)`" (line 98) is the only function the prompt defines. No other public surface is described, so `run` was taken as the sole public function and the paragraph read as describing its error mapping.
-    suggestion: "`run` returns `Result<i32, String>` where the `String` is the bare error message."
+      - 191
+      - 194
+    kind: note
+    message: Required exit-status test is missing entirely; no test asserts `Ok(1)`.
+    reasoning: "The prompt demands a dedicated test asserting `Ok(1)` over a seeded store with a drifted or unattributed prompt. No such test exists in the delivered crate. The delivered tests all assert `Ok(0)` (empty project, prompt-stale, discovery order, emoji alias) or `Err(...)`. The `has_error = true` branch at lib.rs:126 is unexercised by unit tests.\n"
   - promptLines:
-      - 95
-      - 96
+      - 123
+      - 131
     kind: assumption
-    message: "`InvalidTestField`'s `test_name` is discarded; only `field` appears in the message."
-    reasoning: The variant carries both `test_name` and `field`, but the pinned message `{field} must be a mapping` uses only `field` — `test_name` is dropped, so two failures in different tests produce identical messages. Taken as intentional (matches the `{ field, .. }` destructuring shown) and implemented verbatim.
-    suggestion: "`InvalidTestField { field, .. }` becomes `{field} must be a mapping` — `test_name` is deliberately not included in the message."
+    message: Public `run` was split into a private `status(..., out)` taking an output sink so tests could capture printed lines.
+    reasoning: "The prompt specifies `run` prints each entry's `line` on its own line (line 159) but also requires unit tests that observe classification ordering and short-circuiting (lines 175-184). To make printing observable, the agent added a private `status` function with a `out: &mut dyn FnMut(&str)` parameter; `run` delegates with `println!`. The public signature is exactly as specified; the extra seam is private. Note the ordering tests use the output sink as a proxy for \"a prompt was classified\", which is a slightly weaker pin than observing the classifier itself.\n"
   - promptLines:
-      - 5
-      - 7
+      - 130
+      - 131
+    kind: assumption
+    message: Store root and lock path accessors assumed to be `paths.store_root` and `paths.lock_path`.
+    reasoning: 'Line 72 marks the accessor names PIN-AT-GEN ("verified at gen time against the authored `paths_core` store variant") without naming them. The agent used `paths.store_root` and `paths.lock_path` as public struct fields. If the authored store variant exposes methods or differently-named fields, this call site breaks.
+'
+  - promptLines:
+      - 175
+      - 178
+    kind: ambiguity
+    message: Test asserts heal precedes 'the first classification', but the log records printed lines, not classify calls.
+    reasoning: "The prompt says to assert `heal` ran before the first classification. `classify_at_head` is a real upstream call, not an injected seam, so it cannot record into the shared log. The agent logged the output sink invocation instead, which happens after classification rather than at it. The assertion holds for the delivered ordering but would not distinguish heal-after-classify-before-print. Also note the prompt lists `observe` among the closures that record into the log (line 176), yet in the delivered test `observe` returns `Ok(None)` and records nothing.\n"
+    suggestion: 'State what stands in for a classification event, e.g. "assert `heal` ran before the first `observe` call (the earliest observable point inside classification)".
+'
+  - promptLines:
+      - 11
+      - 15
     kind: note
-    message: Heal step can rewrite the module map on disk before any classification or duplicate check runs.
-    reasoning: Steps 2–4 mutate and persist `map_path` before the duplicate-module check (step 7) can abort with `Err`. A run that fails on duplicates still leaves a healed map written. This is what the mandated order (line 101, "exactly this order") requires, so it was implemented as specified, but the partial-write-then-fail behavior is worth confirming as intended.
+    message: Byte-compatibility with the pre-store command is asserted but not pinned by any test in this crate.
+    reasoning: "Lines 13-15 require the printed lines and exit code to remain byte-compatible with the pre-store command. Nothing in the delivered crate compares against pre-store output; the prompt defers this to the conformance suite. The three literal-line assertions in the delivered tests (\"prompt-stale demo.napl (never generated)\", etc.) encode `statusclass_render`'s format as a side effect, which will make this crate's tests fail on any upstream render change.\n"
   - promptLines:
-      - 27
       - 28
+      - 30
     kind: note
-    message: Root-level `cargo test` gate not directly evidenced; agent ran `cargo test -p cmd_status_io` only.
-    reasoning: Line 27 requires `cargo test` to pass from the workspace root. The reported verification was package-scoped (12 passed). Since no files changed, other members' tests were unaffected in practice, but the stated gate was not run as written.
+    message: Dependency list was corrected mid-compile to match the `.napl` source's `deps:` field, dropping dev-deps.
+    reasoning: The agent reports a prior gen failure and reconciled `Cargo.toml` to exactly the `deps:` list in `src/cli/cmd_status_io.napl` (dropping `state_io`, `serde_json`, `store_hash`, `store_objects`, `store_tree`), noting dev-only path deps must also appear in `deps:`. That `deps:` field is the real constraint driving both ambiguities above, but the prompt body never mentions it; the builds-on section (lines 68-97) is the only dependency statement here and it does not match what the crate actually needed.

@@ -123,11 +123,11 @@ fn root_proceed(root: &std::path::Path) {
         root,
         "map.json",
         format!(
-            "{{\"version\":2,\"prompts\":{{\"prompts/greeting.md\":{{\"module\":\"greeting\",\"targets\":{{\"rust\":{{\"files\":[\".napl/src/rust/greeting.rs\"]}}}}}}}},\"files\":{{\".napl/src/rust/greeting.rs\":{{\"hash\":\"{A64}\"}}}}}}"
+            "{{\"version\":2,\"prompts\":{{\"greeting\":{{\"module\":\"greeting\",\"targets\":{{\"rust\":{{\"promptHashAtGen\":\"{A64}\",\"files\":[\".napl/src/rust/greeting.rs\"]}}}}}}}},\"files\":{{\".napl/src/rust/greeting.rs\":{{\"target\":\"rust\",\"hash\":\"{A64}\",\"prompts\":[\"greeting\"]}}}}}}"
         )
         .as_bytes(),
     );
-    write_at(root, "prompts/greeting.md", PROMPT_GREETING);
+    write_at(root, ".napl/prompts-at-gen/greeting.md", PROMPT_GREETING);
     write_at(root, ".napl/src/rust/greeting.rs", GENERATED_GREETING);
     write_at(root, ".napl/mapl/greeting.mapl", MAPL_GREETING);
     write_at(
@@ -143,11 +143,11 @@ fn root_current_only(root: &std::path::Path) {
         root,
         "map.json",
         format!(
-            "{{\"version\":2,\"prompts\":{{\"prompts/greeting.md\":{{\"module\":\"greeting\",\"targets\":{{\"rust\":{{\"files\":[\".napl/src/rust/greeting.rs\"]}}}}}}}},\"files\":{{\".napl/src/rust/greeting.rs\":{{\"hash\":\"{A64}\"}}}}}}"
+            "{{\"version\":2,\"prompts\":{{\"greeting\":{{\"module\":\"greeting\",\"targets\":{{\"rust\":{{\"files\":[\".napl/src/rust/greeting.rs\"]}}}}}}}},\"files\":{{\".napl/src/rust/greeting.rs\":{{\"hash\":\"{A64}\"}}}}}}"
         )
         .as_bytes(),
     );
-    write_at(root, "prompts/greeting.md", PROMPT_GREETING);
+    write_at(root, ".napl/prompts-at-gen/greeting.md", PROMPT_GREETING);
     write_at(root, ".napl/src/rust/greeting.rs", GENERATED_GREETING);
     write_at(root, ".napl/mapl/greeting.mapl", MAPL_GREETING);
     write_at(

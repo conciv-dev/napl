@@ -29,6 +29,8 @@ Expose a public struct `NaplPaths` with these public fields, each a
 - `examples_dir`
 - `attribution_dir`
 - `ml_dir`
+- `store_root`
+- `live_tree`
 
 ## `resolve_paths(root)`
 
@@ -45,6 +47,8 @@ the layout. Let `napl_dir` be `root` joined with `.napl`. Then:
 - `examples_dir` = **`root`** joined with `examples` (beside `.napl`, not inside it)
 - `attribution_dir` = `napl_dir` joined with `attribution`
 - `ml_dir` = `napl_dir` joined with `mapl` (the directory is named `mapl`)
+- `store_root` = `napl_dir` joined with `store` (the content-addressed object store root)
+- `live_tree` = **`root`** itself (the workspace tree HEAD installs into, unchanged from the input root)
 
 For example, under root `/p`: `map_path` is `/p/.napl/map.json`, `examples_dir` is
 `/p/examples`, and `ml_dir` is `/p/.napl/mapl`.
@@ -57,4 +61,16 @@ from `path`; if `path` is not under `root`, use `path` unchanged. Then render th
 result as a string with the platform path separator replaced by `/` so the output
 is always POSIX-style. For example, with root `/project`, the path
 `/project/.napl/map.json` renders as `.napl/map.json`.
+
+## Store-variant additions
+
+This store variant of the layout adds two resolved paths the store-era command shells
+consume, and changes nothing else. `store_root` is the content-addressed object store
+directory, `napl_dir` joined with `store`, the root under which the store shell lays out and
+owns every object. `live_tree` is the workspace `root` itself, the tree a materialized HEAD
+installs into. Both are plain `std::path::PathBuf` public fields of `NaplPaths`, resolved by
+`resolve_paths` alongside the existing layout paths and rendered relative to a root by
+`rel_to` exactly like any other path. Under root `/p`, `store_root` is `/p/.napl/store` and
+`live_tree` is `/p`. The retiring pre-store paths (`journal_path`, `prompts_at_gen_dir`,
+`map_path`, `lock_path`) stay resolved as before; this variant retires none of them.
 </content>

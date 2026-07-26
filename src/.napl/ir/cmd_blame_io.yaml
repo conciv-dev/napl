@@ -1,51 +1,49 @@
 module: cmd_blame_io
 deps:
   - paths_core
-  - state_io
-  - schemas_journal
+  - store_io
+  - store_reduce
+  - store_objects
+  - store_hash
+  - text_diff
   - blame
   - blame_render
 types:
   - name: BlameArgs
-    description: 'Arguments of the blame command. Fields: "file" (optional borrowed string, the generated file path, relative or absolute), "line" (optional 1-based line number restricting output to a single line), "gen" (optional integer gen number; when present a single gen summary is printed instead of blaming a file), "verbose" (boolean; when set, also show the prompt edit that caused each line). Carries a lifetime for the borrowed file path.'
+    description: "The arguments of `napl blame`, borrowing the file path. Fields: `file` (optional generated file path, relative or absolute), `line` (optional 1-based line restricting output to a single line), `gen` (optional gen ordinal that prints one gen's summary instead of blaming a file), and `verbose` (flag that also shows the prompt edit that caused each line)."
+  - name: BlameGenRender
+    description: Re-exported contract from `blame_render`; the rendered summary of one gen, carrying the text to print and the exit code to return. Produced by the injected gen-summary seam, never constructed here.
+  - name: BlameSourceEntry
+    description: Contract from `blame`; one recorded generation touching a file, with a gen number, a timestamp, a module, the unified-diff patch that generation applied, and the prompt diff at that generation. This module assembles a list of these from store history and never reshapes the five-field form.
 functions:
   - name: run
-    signature: "run(root: Path, args: BlameArgs) -> Result<int, String>"
-    behavior: "Runs `napl blame` against the project rooted at \"root\", printing every output line to standard output and returning an exit code. Order is fixed: (1) resolve paths from \"root\", read the journal at journal_path; on failure return Err with the journal reader's error string unchanged; print each skip-warning on its own line in order. (2) If there are no journal entries, print \"napl blame: no gen journal found — run `napl gen` to start recording line history.\" and return Ok(1). (3) If args.gen is present, render that gen's summary, print its text on its own line, and return Ok of its exit_code. (4) If args.file is absent, print \"napl blame: provide a generated file path, or --gen <n>.\" and return Ok(1). (5) Normalize the file argument: build a path from the string, use it as is when absolute, otherwise join it onto \"root\", then render it relative to \"root\" in posix form; compute the file history for that relative path; if empty, print \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\" and return Ok(1). (6) Join \"root\" with the relative path; if that path does not exist, print \"napl blame: file not found on disk: {rel_path}\" and return Ok(1). (7) Read the file contents; on I/O failure return Err with the error's display string, no prefix or wrapping. Blame the content against the history. (8) Select rows: when args.line is present keep only blamed lines whose line equals it, otherwise keep all; if args.line is present and the selection is empty, print \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\" with the total blamed line count and return Ok(1). (9) Print each selected row's formatted blame row on its own line, in order; when args.verbose is set and the row's gen has not been explained yet, mark it explained and print \"    why (gen #{gen}): {why_line}\" (four leading spaces) where why_line is rendered from the prompt_diff of the history record with that gen, or from the empty string when no such record exists. (10) Return Ok(0). All user-facing \"napl blame:\" diagnostics are printed, never returned as errors; only journal-read and file-read failures return Err."
+    signature: "run(root: Path, args: BlameArgs, resolve_owner: fn(path: string) -> Result<Option<(module: string, target: string)>, string>, render_gen: fn(ordinal: u64) -> Result<Option<BlameGenRender>, string>, render_prompt_diff: fn(ordinal: u64) -> Result<string, string>) -> Result<i32, string>"
+    behavior: "I/O shell. Resolves project paths from `root` via `paths_core`, opens a read-only disk provider at the store root, and prints every user-facing line to standard output; each `napl blame:` diagnostic is printed and paired with an exit code rather than returned as an error. Only a store query failure or a file-read failure returns `Err`, carrying the bare message: a store error's display, or the I/O error's `to_string`, with no prefix or wrapping. Steps proceed in a fixed order. (1) History guard: query the committed event at ordinal 1. `Ok(None)` means no recorded history (no HEAD, or a current-state-only store whose only module carries the genesis sentinel event head): print \"napl blame: no gen journal found — run `napl gen` to start recording line history.\" and return Ok(1). (2) If `gen` is given, render it through the injected gen seam; when the seam yields a render, print its text on its own line and return its exit code; when it yields none, print the not-found gen summary and return its exit code. (3) If `file` is absent, print \"napl blame: provide a generated file path, or --gen <n>.\" and return Ok(1). (4) Normalize the file argument: build a path from the string, use it as is when absolute else join it onto `root`, then render it relative to `root` in posix form. Resolve the owning (module, target) through the injected owner seam. When no owner exists, or when the assembled store history is empty, print \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\" and return Ok(1). (5) Join `root` with the relative path; if that path does not exist on disk, print \"napl blame: file not found on disk: {rel_path}\" and return Ok(1). (6) Read the file's contents (I/O failure returns the error's display) and attribute its lines with `blame::blame_file` over the assembled history. (7) Select rows: with `line` set, keep only blamed lines whose line number equals it, else keep all. With `line` set and no rows selected, print \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\" and return Ok(1). (8) Print each selected row via `blame_render::format_blame_row` on its own line. When `verbose` is set and the row's gen has not been explained yet, mark it explained, obtain its prompt diff through the injected prompt-diff seam (empty string when none), and print \"    why (gen #{gen}): {why_line}\" with four leading spaces, where the reason comes from `blame_render::why_line`. (9) Return Ok(0)."
+  - name: relative_file
+    signature: "relative_file(root: Path, file: string) -> string"
+    behavior: Internal normalization contract. Interprets an absolute file string as is and a relative one as joined onto `root`, then renders the result relative to `root` in posix form. The result is the workspace-relative path used for the on-disk read and substituted into every pinned diagnostic.
+  - name: tree_path_of
+    signature: "tree_path_of(rel_path: string, target: string) -> string"
+    behavior: "Internal path-namespace contract. Derives the target-relative tree path by stripping the leading `.napl/src/{target}/` prefix from the workspace-relative path; a path without that prefix is returned unchanged. The strip is load-bearing: the target's generated tree keys entries by target-relative paths, so the un-stripped form yields an empty history."
+  - name: assemble_history
+    signature: "assemble_history(provider: ObjectProvider, module: string, target: string, tree_path: string, render_prompt_diff: fn(ordinal: u64) -> Result<string, string>) -> Result<list<BlameSourceEntry>, string>"
+    behavior: "Internal, filesystem-free helper factored out for testability. Queries the reducer's tree-diff `file_history` for one module, target, and target-relative tree path, which returns change entries head-first, and emits one `BlameSourceEntry` per change entry ordered oldest-first (ascending gen), the reverse of the query order. For each entry: `gen` is the entry's global ordinal `seq` narrowed to a signed integer; `patch` is `text_diff::unified_diff` over the before and after blob contents, where an absent before hash (added step) or absent after hash (removed step) reads as the empty string; `timestamp` and `module` are taken verbatim from the event committed at that ordinal, or the empty string each when no event was committed there, so a historyless step degrades rather than fails; and `prompt_diff` is the injected seam's string for that ordinal, empty when none. Blob content is resolved by fetching envelope bytes from the provider, verifying them against the name, confirming the verified kind is Blob, and decoding the payload as UTF-8; a missing name, bytes that fail verification, a non-blob kind, or invalid UTF-8 is a store read failure returned as its message. Any query error is returned as its display string. Because the journal's patch delegated to the same diff over the same contents, the reconstructed patch is byte-identical to the journal patch."
 tests:
-  - name: an_empty_journal_reports_no_history_and_exits_one
-    given: A root with no journal file, blaming the generated file path.
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: no gen journal found — run `napl gen` to start recording line history."'
-  - name: skip_warnings_print_before_the_empty_journal_notice
-    given: A root whose journal file contains a single non-JSON line, blaming the generated file path.
-    expect: 'Exit code 1 and two printed lines: first "journal: skipping corrupt line 1 (invalid JSON)", then a line starting with "napl blame: no gen journal found".'
-  - name: a_gen_summary_is_rendered_and_carries_its_exit_code
-    given: A root with two gens of the generated file, args with file absent and gen = 2.
-    expect: 'Exit code 0 and exactly one printed line starting with "gen #2  2024-01-02T00:00:00Z  demo (rust)  mode: incremental".'
-  - name: an_unknown_gen_reports_and_exits_one
-    given: A root with two gens, args with gen = 9.
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: no journal entry for gen #9".'
-  - name: a_missing_file_argument_reports_the_usage_line
-    given: A root with two gens, args with file absent and gen absent.
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: provide a generated file path, or --gen <n>."'
-  - name: a_file_without_history_reports_and_exits_one
-    given: A root with two gens of ".napl/src/rust/demo/src/lib.rs", blaming "src/other.rs".
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: no journal history for src/other.rs — is it a generated file under .napl/src/?"'
-  - name: an_absolute_file_argument_normalizes_to_the_relative_path
-    given: A root with two gens and the second version on disk, blaming the absolute path formed by joining root with the relative generated path.
-    expect: Exit code 0 and three printed lines (one per blamed line of the three-line file).
-  - name: a_journaled_file_missing_from_disk_reports_and_exits_one
-    given: A root whose journal records one gen of the generated file, but the file is not written to disk.
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: file not found on disk: .napl/src/rust/demo/src/lib.rs".'
-  - name: every_line_is_blamed_to_the_gen_that_last_wrote_it
-    given: A root where gen 1 wrote "alpha\nbeta\n" and gen 2 wrote "alpha\ngamma\ndelta\n", with the gen-2 content on disk; blaming the file with no line filter and verbose off.
-    expect: 'Exit code 0 and printed lines: "gen #1  2024-01-01T00:00:00Z  demo  alpha", "gen #2  2024-01-02T00:00:00Z  demo  gamma", "gen #2  2024-01-02T00:00:00Z  demo  delta".'
-  - name: a_line_filter_keeps_only_that_row
-    given: The same two-gen root, blaming the file with line = 2.
-    expect: 'Exit code 0 and exactly one printed line: "gen #2  2024-01-02T00:00:00Z  demo  gamma".'
-  - name: an_out_of_range_line_reports_the_total_count_and_exits_one
-    given: The same two-gen root (3 blamed lines), blaming the file with line = 99.
-    expect: 'Exit code 1 and exactly one printed line: "napl blame: line 99 is out of range for .napl/src/rust/demo/src/lib.rs (3 line(s))."'
-  - name: verbose_explains_each_gen_once_in_first_appearance_order
-    given: The same two-gen root, blaming the file with verbose set and no line filter; gen 1 has an empty prompt diff and gen 2's prompt diff is "@@ -1,1 +1,2 @@\n+say gamma\n+say delta".
-    expect: 'Exit code 0 and printed lines: "gen #1  2024-01-01T00:00:00Z  demo  alpha", "    why (gen #1): initial generation", "gen #2  2024-01-02T00:00:00Z  demo  gamma", "    why (gen #2): say gamma", "gen #2  2024-01-02T00:00:00Z  demo  delta" — each gen explained only on its first appearance.'
+  - name: a_store_without_head_reports_no_history_and_exits_one
+    given: An in-memory provider with no HEAD snapshot, and args naming a generated file path.
+    expect: 'Returns Ok(1) and prints exactly the single line "napl blame: no gen journal found — run `napl gen` to start recording line history."'
+  - name: a_current_state_only_store_reports_no_history_and_exits_one
+    given: An in-memory provider whose HEAD snapshot's only module carries the genesis sentinel event head, so the committed event at ordinal 1 is absent; args naming a generated file path.
+    expect: Returns Ok(1) and prints exactly the same no-gen-journal guard line, a distinct case from the no-HEAD one.
+  - name: a_store_with_a_committed_first_event_passes_the_guard
+    given: A two-snapshot provider with a committed event at ordinal 1, and args with no file and no gen.
+    expect: 'The guard does not fire; execution proceeds to the next step, printing the missing-file-argument diagnostic "napl blame: provide a generated file path, or --gen <n>." and returning Ok(1).'
+  - name: assembly_reconstructs_the_five_field_history_oldest_first
+    given: A two-snapshot in-memory provider built entirely from the real upstream object, tree, and hash builders, in which one generated path is added at gen 1 with content V1 and rewritten at gen 2 to content V2, each gen committing an event with its own timestamp and module; the assembly helper is driven with the module, the target, and the target-relative tree path.
+    expect: One entry per change entry; each entry's patch equals the unified diff computed from the same before and after blob contents the fixture published, never a transcribed patch string; each entry's timestamp and module equal the values the event at that ordinal records; each entry's gen equals its ordinal; and the vector is ordered oldest-first by ascending gen, the reverse of the head-first order the history query returns.
+  - name: the_target_relative_tree_path_is_what_drives_file_history
+    given: The same two-snapshot fixture and a workspace-relative file path of the form ".napl/src/{target}/{tree_path}", with the target-relative tree path derived by stripping the ".napl/src/{target}/" prefix.
+    expect: History assembled with the target-relative tree path is non-empty for a generated file the fixture records, while the same query over the un-stripped workspace-relative path returns an empty history, proving the two path forms are distinct and only the target-relative form drives the history query.
+  - name: conformance_blame_scenarios_and_sanctioned_goldens
+    given: The end-to-end blame scenarios of the conformance suite over a real store and working tree, exercising the gen summary path, the missing-owner path, the file-not-on-disk path, the out-of-range line path, and the plain and verbose blame paths.
+    expect: 'Printed lines, their ordering, and exit codes are byte-compatible with what the pre-store journal-reading command produced, matching the sanctioned blame goldens, including both em-dash diagnostics verbatim and the four-space-indented "why (gen #{gen}): {why_line}" verbose lines emitted at most once per gen.'

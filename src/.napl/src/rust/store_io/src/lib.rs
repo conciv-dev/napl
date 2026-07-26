@@ -63,6 +63,19 @@ pub struct LockGuard {
     token: String,
 }
 
+/// One attempt marker the store holds, paired with the facts the commit layer
+/// above this shell decides its disposition on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfacedAttempt {
+    /// The token the marker is keyed by, the stem of `attempts/<owner token>.json`.
+    pub owner_token: String,
+    /// The parsed marker record, read back through the core's canonical type.
+    pub marker: store_txn_core::AttemptMarker,
+    /// The owner-liveness verdict, `false` only for a `Dead` verdict or an absent
+    /// owner lock.
+    pub owner_live: bool,
+}
+
 /// A disk-backed implementation of the reducer's read trait over one store root.
 pub struct DiskProvider {
     root: PathBuf,
@@ -316,6 +329,42 @@ pub fn read_attempt_marker(
     store_txn_core::parse_attempt_marker(&bytes)
         .map(Some)
         .map_err(|_| StoreIoError::Corrupt(owner_token.to_string()))
+}
+
+/// Enumerate the attempt markers under `attempts/` in ascending owner-token
+/// order, pairing each parsed marker with its owner's liveness verdict. The pass
+/// reads only: it deletes no marker, writes no marker, and moves no HEAD.
+pub fn surface_attempt_markers(
+    root: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<Vec<SurfacedAttempt>, StoreIoError> {
+    let mut surfaced = Vec::new();
+    for owner_token in entry_keys(&root.join(ATTEMPTS_DIR), ".json")? {
+        let Some(marker) = read_attempt_marker(root, &owner_token)? else {
+            continue;
+        };
+        let owner_live = owner_live(root, &owner_token, this_host, is_alive)?;
+        surfaced.push(SurfacedAttempt {
+            owner_token,
+            marker,
+            owner_live,
+        });
+    }
+    Ok(surfaced)
+}
+
+/// Remove the attempt marker at `attempts/<owner token>.json`. The delete is
+/// atomic and idempotent: an already absent marker is a success.
+pub fn delete_attempt_marker(root: &Path, owner_token: &str) -> Result<(), StoreIoError> {
+    remove_file(&root.join(ATTEMPTS_DIR).join(format!("{owner_token}.json")))
+}
+
+/// Remove the commit marker at `markers/<snapshot>.json`. The delete is atomic
+/// and idempotent: an already absent marker is a success. It never moves HEAD,
+/// never touches the `INSTALLED` stamp, and never collects an object.
+pub fn delete_commit_marker(root: &Path, snapshot: &str) -> Result<(), StoreIoError> {
+    remove_file(&root.join(MARKERS_DIR).join(format!("{snapshot}.json")))
 }
 
 /// Materialize HEAD into the live tree behind a durable stamp, looping when HEAD

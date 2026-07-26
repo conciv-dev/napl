@@ -373,6 +373,69 @@ normal commit by the layer above, and the janitor collects the dead-owner attemp
 marker only after that event exists. In this module's tested surface the janitor
 unconditionally clears `tmp/` staging scratch.
 
+## Dead-attempt surfacing and marker cleanup
+
+This section is additive over the committed shell and gives the commit layer above this
+shell the two things it needs to discharge the interrupted-event obligation without ever
+writing a store file by hand: a read-only enumeration of the attempt markers the store
+holds together with each owner's liveness verdict, and two idempotent cleanup primitives
+for the markers a landed transaction or a completed conversion must remove. Recovery and
+the janitor keep their committed commit-marker scope untouched; this is the separate
+read-and-cleanup surface the commit layer drives.
+
+Expose a public struct `SurfacedAttempt` (deriving `Debug`, `Clone`, `PartialEq`, `Eq`),
+one attempt marker the store holds paired with the facts the commit layer decides on.
+Public fields:
+
+- `owner_token: String`, the token the marker is keyed by under `attempts/`, exactly the
+  filename stem of `attempts/<owner token>.json`. It is the token the commit layer passes
+  back to `delete_attempt_marker` after it converts or cleans up the marker.
+- `marker: store_txn_core::AttemptMarker`, the parsed marker record, its bytes read back
+  through the core's canonical type exactly as `read_attempt_marker` parses it, so the
+  commit layer reads the marker's `attempt_id`, `operation`, `module`, `target`, `state`,
+  and `diagnostics` from the core's type and never re-parses the bytes itself.
+- `owner_live: bool`, the owner-liveness verdict for this marker, judged exactly as
+  recovery and the janitor judge a marker owner: the owner's lock is the file
+  `locks/<owner token>.lock`; an absent lock is a dead owner (`false`), a lock that fails
+  to parse is a stale-eligible owner that is never judged dead here (`true`), and a parsed
+  lock is judged with `store_txn_core::liveness_decision` over the lock's host, `this_host`,
+  and the injected `is_alive` probe of the lock's pid, `true` for a `Live` or `ForeignHost`
+  verdict and `false` only for a `Dead` verdict. This is the same owner-liveness decision
+  the committed recovery and janitor apply to a marker owner, computed here without
+  deleting or mutating anything.
+
+Expose `surface_attempt_markers(root: &std::path::Path, this_host: &str, is_alive: &dyn
+Fn(u64) -> bool) -> Result<Vec<SurfacedAttempt>, StoreIoError>`, a read-only pass that
+enumerates the attempt markers under `attempts/` and returns one `SurfacedAttempt` per
+marker. It enumerates the `attempts/` directory keys, and a store with no `attempts/`
+directory or no markers yields an empty list. For each key in ascending key order it reads
+and parses the marker through the core's canonical type exactly as `read_attempt_marker`
+does, surfacing a parse failure as a loud `StoreIoError::Corrupt` naming the owner token,
+and judges the owner's liveness as the `owner_live` field above describes. The returned
+vector is ordered by owner token ascending, deterministically, so the commit layer sees a
+stable order. This pass reads only: it deletes no marker, writes no marker, and moves no
+HEAD; it never converts a marker into an event and never fabricates a sentinel, exactly as
+this shell's recovery contract already forbids. The commit layer that sits above this
+shell reads the surfaced markers, decides each one's disposition through
+`store_txn_core::attempt_disposition`, records any interrupted event through a normal
+commit, and then removes the handled marker through `delete_attempt_marker` below.
+
+Expose `delete_attempt_marker(root: &std::path::Path, owner_token: &str) -> Result<(),
+StoreIoError>`, which removes the attempt marker keyed by `owner_token` at
+`attempts/<owner token>.json`. The delete is atomic and idempotent: removing a marker that
+is already absent is a success that returns `Ok(())`, so a crash between an interrupted
+event's commit and this delete is repaired by rerunning the delete, and a converted or
+completed marker is cleaned up exactly once observationally. It removes only the one keyed
+attempt marker file and touches no other store state.
+
+Expose `delete_commit_marker(root: &std::path::Path, snapshot: &str) -> Result<(),
+StoreIoError>`, which removes the commit marker keyed by `snapshot` at
+`markers/<snapshot>.json`. Like the attempt-marker delete it is atomic and idempotent:
+removing a commit marker that is already absent returns `Ok(())`, so the deliberate
+post-install marker delete a landed commit performs is safe to rerun after a crash. It
+removes only the one keyed commit marker file and touches no other store state, and it
+never moves HEAD, never touches the `INSTALLED` stamp, and never collects an object.
+
 ## Hermetic staging
 
 Expose `stage_object_payload(root: &std::path::Path, staging: &std::path::Path,
@@ -637,6 +700,53 @@ files and no `INSTALLED` stamp.
   the `INSTALLED` stamp is absent, the live tree holds no files, and `greeting/a.rs`
   was never written.
 
+The dead-attempt surfacing and marker-cleanup fixtures reuse ATTEMPT_M and COMMIT_M
+verbatim and add one owner-lock shape per liveness verdict. Every owner lock is a
+`store_txn_core::LockFile` written at `locks/<owner token>.lock` as the core's canonical
+lock bytes, its pid judged only by the fixed `is_alive` predicate the case supplies, never
+by a real process query; `this_host` is a fixed host identifier the case supplies:
+
+- **SURFACE_DEAD**: a store holding ATTEMPT_M at `attempts/tok-aaaa.json` and an owner lock
+  at `locks/tok-aaaa.lock` naming `this_host` and a pid the `is_alive` probe reports dead.
+  `surface_attempt_markers(root, this_host, is_alive)` returns exactly one `SurfacedAttempt`
+  whose `owner_token` is `tok-aaaa`, whose `marker` is ATTEMPT_M (its `attempt_id`
+  `att-0001`), and whose `owner_live` is `false`.
+- **SURFACE_LIVE**: the same store but the owner lock's pid the `is_alive` probe reports
+  alive on `this_host`. The one returned `SurfacedAttempt`'s `owner_live` is `true`.
+- **SURFACE_FOREIGN**: the same store but the owner lock names a host different from
+  `this_host`. The one returned `SurfacedAttempt`'s `owner_live` is `true`, because a
+  foreign-host owner is never judged dead.
+- **SURFACE_NO_LOCK**: a store holding ATTEMPT_M at `attempts/tok-aaaa.json` with no
+  `locks/tok-aaaa.lock` file at all. The one returned `SurfacedAttempt`'s `owner_live` is
+  `false`, an absent owner lock being a dead owner.
+- **SURFACE_MALFORMED**: a store holding ATTEMPT_M at `attempts/tok-aaaa.json` and a
+  `locks/tok-aaaa.lock` whose bytes are not a parseable `store_txn_core::LockFile`. The one
+  returned `SurfacedAttempt`'s `owner_live` is `true`, a malformed lock being stale-eligible
+  yet never judged dead by this read.
+- **SURFACE_EMPTY**: a store with no `attempts/` directory. `surface_attempt_markers`
+  returns an empty vector.
+- **SURFACE_TWO**: a store holding ATTEMPT_M at `attempts/tok-aaaa.json` and a second
+  in-flight attempt marker (ATTEMPT_M's bytes) at `attempts/tok-bbbb.json`, each with a
+  dead-local owner lock at its own `locks/<token>.lock`. `surface_attempt_markers` returns
+  two `SurfacedAttempt`s whose `owner_token`s are `tok-aaaa` then `tok-bbbb`, in that
+  ascending order.
+- **SURFACE_CORRUPT**: a store whose `attempts/tok-aaaa.json` holds bytes that do not parse
+  into a `store_txn_core::AttemptMarker`. `surface_attempt_markers` returns
+  `StoreIoError::Corrupt` naming the owner token `tok-aaaa`, dropping no marker silently.
+- **DELETE_ATTEMPT_PRESENT**: a store holding ATTEMPT_M at `attempts/tok-aaaa.json`.
+  `delete_attempt_marker(root, "tok-aaaa")` succeeds and the file at `attempts/tok-aaaa.json`
+  is afterward absent.
+- **DELETE_ATTEMPT_ABSENT**: a store with no `attempts/tok-aaaa.json`.
+  `delete_attempt_marker(root, "tok-aaaa")` succeeds idempotently and the file at
+  `attempts/tok-aaaa.json` is afterward absent.
+- **DELETE_COMMIT_PRESENT**: a store holding COMMIT_M at
+  `markers/1111111111111111111111111111111111111111111111111111111111111111.json`.
+  `delete_commit_marker(root, "1111111111111111111111111111111111111111111111111111111111111111")`
+  succeeds and that marker file is afterward absent.
+- **DELETE_COMMIT_ABSENT**: a store holding no commit marker at the all-ones snapshot.
+  `delete_commit_marker(root, "1111111111111111111111111111111111111111111111111111111111111111")`
+  succeeds idempotently and that marker file is afterward absent.
+
 ## Test and code discipline
 
 The frontmatter test suite is a contract, not a sketch. Each case in it is realized
@@ -768,6 +878,30 @@ Supplemental tests beyond the suite are named for what they add and are never co
 as, nor substituted for, any suite case's dedicated test. The number of dedicated
 tests is therefore at least the number of frontmatter cases, and each case above is
 discharged by its own verbatim test.
+
+The dead-attempt surfacing and marker-cleanup cases, each owed its own dedicated verbatim
+test. The surfacing liveness cases SURFACE_DEAD, SURFACE_LIVE, SURFACE_FOREIGN,
+SURFACE_NO_LOCK, and SURFACE_MALFORMED each build their one attempt marker and owner-lock
+shape, run `surface_attempt_markers`, and assert the one returned `SurfacedAttempt`'s
+`owner_live` verdict exactly, and SURFACE_DEAD additionally asserts the returned
+`owner_token` is `tok-aaaa` and the returned `marker`'s `attempt_id` is `att-0001`, proving
+the parsed record is carried back whole rather than a bool alone; none of these five
+discharges another, each pins a distinct liveness verdict, and no verdict is weakened into
+an `is_ok` or a length-only check. SURFACE_EMPTY asserts the returned vector is empty over a
+store with no `attempts/` directory. SURFACE_TWO asserts the two returned `owner_token`s are
+`tok-aaaa` then `tok-bbbb` in that order, proving the ascending owner-token order, and never
+a set-membership check that would pass on either order. SURFACE_CORRUPT asserts
+`StoreIoError::Corrupt` naming `tok-aaaa` and never weakens it into an `is_err` and never
+lets the corrupt marker be silently dropped from the list. The delete cases
+DELETE_ATTEMPT_PRESENT and DELETE_ATTEMPT_ABSENT each assert the attempt file at
+`attempts/tok-aaaa.json` is absent after the delete, the present case proving the file is
+removed and the absent case proving the idempotent success returns `Ok(())` over an already
+absent file; DELETE_COMMIT_PRESENT and DELETE_COMMIT_ABSENT each assert the commit marker
+file at the all-ones snapshot path is absent after the delete, the present case proving
+removal and the absent case proving idempotent success. Each of these twelve is a distinct
+dedicated test, and none discharges another; `surface_attempt_markers` writes and deletes
+nothing, so a surfacing case that finds a marker removed or a lock rewritten does not
+discharge its case and fails.
 
 Write no explanatory line or block comments in the generated code, and no doc comment
 on any private item. The crate keeps its module-level `//!` summary. Every public
