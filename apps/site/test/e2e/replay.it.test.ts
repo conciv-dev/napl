@@ -72,9 +72,9 @@ describe('replay harness', () => {
     await runGen(page).click()
     await expect(page.getByText('gen: clean reply')).toBeVisible({timeout: SETTLE})
     await expect(completeBanner(page)).toHaveCount(0)
-    await expect(
-      page.getByRole('listitem').filter({hasText: 'Reach the clean generated state'}),
-    ).toBeVisible({timeout: SETTLE})
+    await expect(page.getByRole('listitem').filter({hasText: 'Reach the clean generated state'})).toBeVisible({
+      timeout: SETTLE,
+    })
     await page.close()
   })
 
@@ -98,9 +98,7 @@ describe('replay harness', () => {
     await setPrompt(page, 'totally different prompt text\n')
     await runGen(page).click()
     await expect(page.getByText('No recorded run for this state')).toBeVisible({timeout: SETTLE})
-    await expect(
-      page.getByRole('listitem').filter({hasText: 'greeting.napl'}).first(),
-    ).toBeVisible({timeout: SETTLE})
+    await expect(page.getByRole('listitem').filter({hasText: 'greeting.napl'}).first()).toBeVisible({timeout: SETTLE})
     await expect(completeBanner(page)).toHaveCount(0)
     await page.close()
   })

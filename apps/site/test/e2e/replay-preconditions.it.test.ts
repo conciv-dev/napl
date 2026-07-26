@@ -78,9 +78,9 @@ describe('replay harness selection surface', () => {
     await openTraceCard(page)
     await clickTraceJump(page)
 
-    await expect(
-      page.getByText('This generated range traces to the prompt sentence you selected.'),
-    ).toBeVisible({timeout: SETTLE})
+    await expect(page.getByText('This generated range traces to the prompt sentence you selected.')).toBeVisible({
+      timeout: SETTLE,
+    })
     await page.close()
   })
 

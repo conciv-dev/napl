@@ -25,7 +25,9 @@ const resetWorkspace = (page: Page): Locator => page.getByRole('button', {name: 
 
 const openHarness = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/replay-harness`, {waitUntil: 'domcontentloaded', timeout: GOTO})
-  await page.getByRole('heading', {name: 'A recorded state graph you can drive'}).waitFor({state: 'visible', timeout: MOUNT})
+  await page
+    .getByRole('heading', {name: 'A recorded state graph you can drive'})
+    .waitFor({state: 'visible', timeout: MOUNT})
   await expect(runGen(page)).toBeEnabled({timeout: MOUNT})
 }
 

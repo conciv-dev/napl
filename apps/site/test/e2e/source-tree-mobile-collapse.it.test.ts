@@ -14,8 +14,7 @@ afterAll(async () => {
   await browser?.close()
 })
 
-const treeFile = (page: Page, promptFile: string): Locator =>
-  page.getByRole('button', {name: promptFile, exact: true})
+const treeFile = (page: Page, promptFile: string): Locator => page.getByRole('button', {name: promptFile, exact: true})
 
 const openSource = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/source`, {waitUntil: 'domcontentloaded', timeout: 60_000})
