@@ -1,4 +1,4 @@
-# NAPL — NAPL Ain't a Programming Language
+# NAPL — Not a Programming Language
 
 **What if the prompt *was* the source code?**
 

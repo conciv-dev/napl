@@ -8,7 +8,7 @@ import {ThemeProvider} from '@/components/theme/theme-context'
 import {ThemePreloadScript} from '@/components/theme/theme-preload-script'
 
 const SITE = 'https://napl.dev'
-const TITLE = "NAPL: NAPL Ain't a Programming Language"
+const TITLE = 'NAPL: Not a Programming Language'
 const DESCRIPTION =
   'NAPL makes the prompt the source of truth. A coding agent generates and locks per-target code from your English, attributed line by line, gated by tests.'
 

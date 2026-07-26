@@ -1,4 +1,4 @@
-# NAPL — NAPL Ain't a Programming Language
+# NAPL — Not a Programming Language
 
 ## Problem Statement
 
@@ -210,7 +210,7 @@ Free-form inverse compilation (guessing a prompt from arbitrary code with no bas
 - Prompt format: markdown + YAML frontmatter
 - IR: contract-level YAML, not AST
 - First target: TypeScript; Swift as agnosticism proof later
-- Identity: renamed to **NAPL** ("NAPL Ain't a Programming Language"). Canonical extensions are now `.napl` (human) and `.mapl` (machine); hidden state lives in `.napl/` with machine notes under `.napl/mapl/`; the CLI binary and npm scope are `napl` / `@napl-lang/*`.
+- Identity: renamed to **NAPL** ("Not a Programming Language"). Canonical extensions are now `.napl` (human) and `.mapl` (machine); hidden state lives in `.napl/` with machine notes under `.napl/mapl/`; the CLI binary and npm scope are `napl` / `@napl-lang/*`.
 
 ## Conformance (the port gate)
 
