@@ -1,3 +1,69 @@
 module: cmd_blame_io
 target: rust
-entries: []
+entries:
+  - promptLines:
+      - 252
+      - 257
+    kind: ambiguity
+    message: Step 2's "not-found gen summary" names no callable API; agent guessed `blame_render::not_found_gen_render`.
+    reasoning: "The prompt says the `blame_render` store variant \"owns that exact text\" but the `blame_render` API list (lines 117-120) exposes only `format_blame_row`, `why_line`, and `BlameGenRender` — no not-found renderer. The agent called `blame_render::not_found_gen_render(ordinal)`, an unlisted symbol. If that function does not exist or is named differently, this is a compile-time break; if it exists, the prompt's API list is incomplete.\n"
+    suggestion: 'Name the symbol explicitly in the `blame_render` bullet, e.g. "`not_found_gen_render(ordinal: u64) -> BlameGenRender` renders the summary for a gen with no committed event (PIN-AT-GEN)."
+'
+  - promptLines:
+      - 172
+      - 177
+    kind: assumption
+    message: Blob-read failure messages for missing object and non-blob kind are unspecified; agent invented wording.
+    reasoning: 'The prompt says a name the provider does not hold or a non-blob kind "is a store read failure returned as its message", but neither case carries an upstream error with a Display impl. Agent authored `missing object {name}` and `object {name} is not a blob`. Also unspecified: a non-UTF-8 blob payload — agent maps `FromUtf8Error::to_string()`. These three strings are unpinned and could drift from any golden.
+'
+    suggestion: "Transcribe the exact strings for the three non-Display failures (missing object, non-blob kind, invalid UTF-8 payload), or state they are unpinned and free-form.\n"
+  - promptLines:
+      - 150
+      - 156
+    kind: assumption
+    message: Behavior when `rel_path` lacks the `.napl/src/{target}/` prefix is unspecified; agent passes the path through unchanged.
+    reasoning: 'The prompt mandates stripping the prefix but does not say what happens when it is absent (e.g. a file outside `.napl/src/`, or an owner resolver returning a target that does not match the path). Agent used `strip_prefix(..).unwrap_or(rel_path)`, so the un-stripped path is queried and `file_history` returns empty, which then falls into the step-4 "no journal history" diagnostic. Reasonable but not stated.
+'
+    suggestion: Add "when `rel_path` does not carry the prefix, pass it through unchanged; the resulting empty history falls to the step 4 diagnostic."
+  - promptLines:
+      - 221
+      - 227
+    kind: assumption
+    message: "`run` signature is pinned with no output seam, so the agent split an inner `blame(..., out)` helper to make printing testable."
+    reasoning: 'All `napl blame:` diagnostics are printed to stdout, and the prompt demands unit tests pinning the three guard outcomes (lines 246-250) plus goldens. To test printed lines without capturing process stdout, the agent factored a private `blame(root, provider, args, ..., out: &mut dyn FnMut(&str))` and made `run` a thin wrapper passing `&mut |line| println!("{line}")`. Extra private surface not described by the prompt.
+'
+    suggestion: State explicitly that the printing may be factored behind a private sink seam for testability, or that `run` prints directly and tests capture stdout.
+  - promptLines:
+      - 27
+      - 28
+    kind: ambiguity
+    message: '"Add no external dependencies" conflicts with the test fixture, which needs `serde_json`.'
+    reasoning: "The in-memory provider fixture required by lines 201-219 must publish canonical-JSON tree/state/event/snapshot objects; the agent's tests call `serde_json::to_value` and `store_hash::canonical_json`. `serde_json` is an external crate, so either it is already a workspace dependency the prompt considers internal, or the no-dependency rule was violated to satisfy the test requirement. The prompt does not resolve this.\n"
+    suggestion: 'Clarify: "Add no external dependencies beyond those the sibling store crates already pull in (e.g. `serde_json`, needed only for the test fixture)."
+'
+  - promptLines:
+      - 69
+      - 72
+    kind: assumption
+    message: Store-root accessor name resolved as the field `paths.store_root`.
+    reasoning: "The prompt marks the accessor PIN-AT-GEN without naming it. Agent used `resolve_paths(root).store_root` as a public struct field, not a method. If `paths_core` exposes it as `store_root()` this is wrong; the workspace `cargo test` passing is the only evidence it resolved correctly.\n"
+  - promptLines:
+      - 316
+      - 320
+    kind: note
+    message: Doc-comment and em-dash rules apply to test code too; agent stripped `///` from private test helpers and kept an em dash in a test constant.
+    reasoning: '"no doc comment on any private item" was read as covering `#[cfg(test)]` helpers — the agent removed three such comments. The em-dash ban ("except inside the two pinned diagnostic strings") is stretched by the test constant `NO_HISTORY`, which reproduces a pinned diagnostic verbatim for assertion. Both readings are sensible but the prompt never says whether the notes govern test code.
+'
+    suggestion: Add "these rules apply to test code as well; a test constant may carry a pinned diagnostic's em dash verbatim."
+  - promptLines:
+      - 188
+      - 191
+    kind: note
+    message: Display-over-Debug rule caught a real pre-existing defect.
+    reasoning: "The crate was already scaffolded; the agent's substantive fixes were replacing `{error:?}` with `.to_string()` for `store_hash::VerifyError` and the `ReduceError` from `event_by_ordinal` (lib.rs:51, :83). The explicit \"never its `Debug` formatting\" wording is what made this detectable — worth keeping.\n"
+  - promptLines:
+      - 1
+      - 13
+    kind: note
+    message: Crate pre-existed; this compile was a fix-up pass, not a from-scratch generation.
+    reasoning: The agent reports the crate was "already scaffolded and near-complete" and its only changes were the two Display fixes, three doc-comment removals, and a `cargo fmt` pass. Most of the prompt's contract was therefore verified against existing code rather than authored, so prompt clauses that were already satisfied got no fresh scrutiny. Two `clippy::type_complexity` warnings on the pinned `resolve_owner` signature remain and were deliberately left.

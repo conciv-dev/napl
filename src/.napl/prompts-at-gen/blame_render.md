@@ -152,7 +152,9 @@ single-gen summary the pre-store `render_blame_gen` produced, from the store rat
 - Load the event with `event_by_ordinal(provider, ordinal)`. `Ok(None)` (no event at that
   ordinal) makes `render_gen` return `Ok(None)`, the exact seam shape `cmd_blame_io` declares:
   `render_gen` does not fabricate the missing-gen summary, it reports the absence and lets the
-  shell render the text. A `store_reduce::ReduceError` is returned as its `Display` string.
+  shell render the text. Every `store_reduce::ReduceError` this function surfaces, from this load
+  or from the two `state_view` resolutions below, is returned as its `Display` string, rendered
+  via the error's `Display` implementation and never its `Debug` formatting.
 - **The not-found summary (`not_found_gen_render`).** Expose a public
   `not_found_gen_render(ordinal: u64) -> BlameGenRender` returning
   `BlameGenRender { text: format!("napl blame: no journal entry for gen #{ordinal}"),
@@ -178,7 +180,9 @@ single-gen summary the pre-store `render_blame_gen` produced, from the store rat
   (two leading spaces); otherwise one line per path, each `  {path}` (two leading spaces), the
   same shape the pre-store files block used. A legacy or unknown state yields a `StateView` with
   `generated_tree` `None` and empty `tree_objects`, so `diff_trees(None, ...)` still runs and the
-  block degrades to the added-from-nothing or empty view rather than failing.
+  block degrades to the added-from-nothing or empty view rather than failing. A
+  `store_tree::StoreTreeError` from `diff_trees` is returned as its `Display` string, rendered
+  via the error's `Display` implementation and never its `Debug` formatting.
 - **Prompt-edit block (step 4).** Feed this block the string `render_prompt_diff(provider,
   ordinal)` produces for the same ordinal, then render it exactly as the pre-store block did: if
   the string is empty after trimming surrounding whitespace, emit the single line
@@ -208,7 +212,9 @@ recorded prompt-diff.
 Steps, in order:
 
 - Load the event with `event_by_ordinal(provider, ordinal)`, mapping a
-  `store_reduce::ReduceError` to its `Display` string as the `Err`. `Ok(None)` (no event at that
+  `store_reduce::ReduceError` to its `Display` string as the `Err`, rendered via the error's
+  `Display` implementation and never its `Debug` formatting; the `state_view` resolutions below
+  map their `store_reduce::ReduceError` the same way. `Ok(None)` (no event at that
   ordinal) yields `Ok(String::new())`, the empty string the pre-store command returned when no
   prompt diff exists.
 - If the event's `payload` is `EventPayload::Legacy(fields)`, recover the recorded prompt-diff
@@ -237,8 +243,9 @@ Read the blob named by `fields.original_line` through the provider: fetch its en
 `provider.object_bytes(&fields.original_line)`, verify them with
 `store_hash::verify_object(&fields.original_line, &bytes)`, and confirm the verified `kind` is
 `store_hash::ObjectKind::Blob`. A name the provider does not hold, bytes that fail verification, or
-a non-blob kind is a store read failure returned as its message on the function's `Err` path,
-never a panic. Parse the verified `payload` bytes as one `serde_json::Value`; a parse failure (the
+a non-blob kind is a store read failure returned on the function's `Err` path, never a panic; a
+`store_hash::VerifyError` from that verification is rendered as its `Display` string, via the
+error's `Display` implementation and never its `Debug` formatting. Parse the verified `payload` bytes as one `serde_json::Value`; a parse failure (the
 stored line is not syntactically valid JSON) takes the same `Err` path, its message the parse
 error's `to_string()`, never a panic. From a parsed JSON object, take the `promptDiff` field: when
 it is present as a string, return `Ok` of that string verbatim, byte-for-byte as recorded, the

@@ -84,6 +84,35 @@ pub enum StoreTreeError {
     MissingObject,
 }
 
+impl std::fmt::Display for StoreTreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreTreeError::Malformed(message) => write!(f, "malformed tree object: {message}"),
+            StoreTreeError::MalformedHash => {
+                write!(f, "tree entry hash is not sixty-four lowercase hex")
+            }
+            StoreTreeError::EmptyName => write!(f, "tree entry name is empty"),
+            StoreTreeError::InvalidName => {
+                write!(f, "tree entry name contains a slash or is a dot component")
+            }
+            StoreTreeError::UnsortedEntries => {
+                write!(f, "tree entries are not in ascending name order")
+            }
+            StoreTreeError::DuplicateName => {
+                write!(f, "tree has two entries with the same name")
+            }
+            StoreTreeError::InvalidMode => write!(f, "tree entry mode does not match its kind"),
+            StoreTreeError::InvalidPath => {
+                write!(f, "build input path is empty or has a dot component")
+            }
+            StoreTreeError::PathConflict => write!(f, "build input paths conflict"),
+            StoreTreeError::MissingObject => {
+                write!(f, "referenced tree object is missing from the object map")
+            }
+        }
+    }
+}
+
 /// One build input: a generated file at a slash-separated relative path,
 /// already published as a blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,6 +687,86 @@ mod tests {
     #[test]
     fn dir_mode_is_16384() {
         assert_eq!(DIR_MODE, 16384);
+    }
+
+    #[test]
+    fn malformed_display_message() {
+        assert_eq!(
+            StoreTreeError::Malformed("bad".to_string()).to_string(),
+            "malformed tree object: bad"
+        );
+    }
+
+    #[test]
+    fn malformed_hash_display_message() {
+        assert_eq!(
+            StoreTreeError::MalformedHash.to_string(),
+            "tree entry hash is not sixty-four lowercase hex"
+        );
+    }
+
+    #[test]
+    fn empty_name_display_message() {
+        assert_eq!(
+            StoreTreeError::EmptyName.to_string(),
+            "tree entry name is empty"
+        );
+    }
+
+    #[test]
+    fn invalid_name_display_message() {
+        assert_eq!(
+            StoreTreeError::InvalidName.to_string(),
+            "tree entry name contains a slash or is a dot component"
+        );
+    }
+
+    #[test]
+    fn unsorted_entries_display_message() {
+        assert_eq!(
+            StoreTreeError::UnsortedEntries.to_string(),
+            "tree entries are not in ascending name order"
+        );
+    }
+
+    #[test]
+    fn duplicate_name_display_message() {
+        assert_eq!(
+            StoreTreeError::DuplicateName.to_string(),
+            "tree has two entries with the same name"
+        );
+    }
+
+    #[test]
+    fn invalid_mode_display_message() {
+        assert_eq!(
+            StoreTreeError::InvalidMode.to_string(),
+            "tree entry mode does not match its kind"
+        );
+    }
+
+    #[test]
+    fn invalid_path_display_message() {
+        assert_eq!(
+            StoreTreeError::InvalidPath.to_string(),
+            "build input path is empty or has a dot component"
+        );
+    }
+
+    #[test]
+    fn path_conflict_display_message() {
+        assert_eq!(
+            StoreTreeError::PathConflict.to_string(),
+            "build input paths conflict"
+        );
+    }
+
+    #[test]
+    fn missing_object_display_message() {
+        assert_eq!(
+            StoreTreeError::MissingObject.to_string(),
+            "referenced tree object is missing from the object map"
+        );
     }
 
     #[test]

@@ -101,6 +101,22 @@ pub enum VerifyError {
     NonCanonicalJson,
 }
 
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VerifyError::MalformedEnvelope => write!(f, "malformed object envelope"),
+            VerifyError::UnknownKind => write!(f, "unknown object kind"),
+            VerifyError::UnsupportedVersion => write!(f, "unsupported store format version"),
+            VerifyError::LengthMismatch { declared, actual } => write!(
+                f,
+                "object length mismatch: declared {declared} bytes, actual {actual} bytes"
+            ),
+            VerifyError::HashMismatch => write!(f, "object hash does not match its name"),
+            VerifyError::NonCanonicalJson => write!(f, "object payload is not canonical JSON"),
+        }
+    }
+}
+
 /// Validate an object's bytes against its claimed name before any consumer
 /// trusts them. Checks run in a fixed order and the first failure is returned.
 pub fn verify_object(name: &str, bytes: &[u8]) -> Result<VerifiedObject, VerifyError> {
@@ -639,5 +655,54 @@ mod tests {
         );
         let bytes = b"napl-store event v1 13\n{\"b\":1,\"a\":2}";
         assert_eq!(verify_object(ZEROS, bytes), Err(VerifyError::HashMismatch));
+    }
+
+    #[test]
+    fn display_malformed_envelope() {
+        assert_eq!(
+            VerifyError::MalformedEnvelope.to_string(),
+            "malformed object envelope"
+        );
+    }
+
+    #[test]
+    fn display_unknown_kind() {
+        assert_eq!(VerifyError::UnknownKind.to_string(), "unknown object kind");
+    }
+
+    #[test]
+    fn display_unsupported_version() {
+        assert_eq!(
+            VerifyError::UnsupportedVersion.to_string(),
+            "unsupported store format version"
+        );
+    }
+
+    #[test]
+    fn display_length_mismatch() {
+        assert_eq!(
+            VerifyError::LengthMismatch {
+                declared: 5,
+                actual: 9
+            }
+            .to_string(),
+            "object length mismatch: declared 5 bytes, actual 9 bytes"
+        );
+    }
+
+    #[test]
+    fn display_hash_mismatch() {
+        assert_eq!(
+            VerifyError::HashMismatch.to_string(),
+            "object hash does not match its name"
+        );
+    }
+
+    #[test]
+    fn display_non_canonical_json() {
+        assert_eq!(
+            VerifyError::NonCanonicalJson.to_string(),
+            "object payload is not canonical JSON"
+        );
     }
 }

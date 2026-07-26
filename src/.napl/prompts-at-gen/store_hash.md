@@ -169,6 +169,22 @@ variant per failure mode above: `MalformedEnvelope`, `UnknownKind`,
 counts (both `u64`), `HashMismatch`, and `NonCanonicalJson`. It derives `Debug`,
 `Clone`, `PartialEq`, and `Eq`.
 
+## Rendering a verification failure
+
+Implement `std::fmt::Display` for `VerifyError` so a consumer can render a
+verification failure as a bare, human-readable message that carries no `Debug`
+artifacts: no variant name, no quotes, and no braces. Each variant renders exactly
+one deterministic line. `MalformedEnvelope` renders `malformed object envelope`.
+`UnknownKind` renders `unknown object kind`. `UnsupportedVersion` renders
+`unsupported store format version`. `LengthMismatch` renders `object length
+mismatch: declared {declared} bytes, actual {actual} bytes`, interpolating its two
+byte counts as plain decimals in that order. `HashMismatch` renders `object hash
+does not match its name`. `NonCanonicalJson` renders `object payload is not
+canonical JSON`. This addition is purely additive: the `Debug` derive is retained
+for the test assertions that pin variant equality, and `ObjectKind` keeps its
+standing prohibition on a `Display` impl. The `Display` impl and its `fmt` method
+carry no doc comment, matching the crate's existing trait-impl style.
+
 ## Test and code discipline
 
 The frontmatter test suite is a contract, not a sketch. Each case in it is
@@ -226,6 +242,17 @@ nested objects, arrays, null, or escaped strings, lives in its own separately
 named supplemental test rather than riding along inside a suite case's test.
 Additional tests beyond this suite are welcome once every case has its dedicated
 test, but they never replace or subsume a suite case.
+
+Beyond the suite, one dedicated supplemental test per `VerifyError` variant
+asserts that variant's exact `Display` line verbatim through `to_string()`:
+`MalformedEnvelope` renders `malformed object envelope`, `UnknownKind` renders
+`unknown object kind`, `UnsupportedVersion` renders `unsupported store format
+version`, `HashMismatch` renders `object hash does not match its name`,
+`NonCanonicalJson` renders `object payload is not canonical JSON`, and a
+`LengthMismatch` constructed with declared `5` and actual `9` renders
+`object length mismatch: declared 5 bytes, actual 9 bytes`. Each of these six is
+its own dedicated test asserting only its own line, and none replaces or subsumes
+a suite case.
 
 Write no explanatory line or block comments in the generated code. Doc comments
 restating this prompt's contract on public items are the only commentary the

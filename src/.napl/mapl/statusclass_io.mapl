@@ -2,49 +2,23 @@ module: statusclass_io
 target: rust
 entries:
   - promptLines:
-      - 60
-      - 61
+      - 51
+      - 65
     kind: ambiguity
-    message: Prompt pins `tree_at` returning `store_tree::Tree`, but `store_tree` is not a declared dependency, forcing a JSON-Value workaround.
-    reasoning: Line 60-61 types the reducer query as returning `Result<Option<store_tree::Tree>, ReduceError>`, and step 3a requires walking that tree's entries and recorded hashes. But the 'Builds on these modules' list (lines 44-92) names only store_reduce, store_hash, statusclass_render, hash, schemas_map — `store_tree` is absent, so the crate may not depend on it. The agent dropped the `store_tree` path dep and instead serialized the typed tree to `serde_json::Value`, loading subtrees via `provider.object_bytes` + `store_hash::verify_object` and detecting directories by the wire token "dir". That reintroduces wire-format knowledge (entry field names, the `"dir"` kind token) this module was told not to own, and it silently adds `serde_json` as a dependency despite line 42 saying 'Add no external dependencies'.
-    suggestion: Either add `store_tree` to the dependency list with the API this module uses (`Tree`, its entry iteration, `EntryKind`), or state that `tree_at` returns an already-flattened `Vec<(String, String)>` of target-relative path to blob name so no tree walk is needed here.
+    message: Tree structure of store_reduce::tree_at's return type (store_tree::Tree) is never specified
+    reasoning: "The prompt grants this module a typed API surface for store_reduce, store_hash, statusclass_render, hash, and schemas_map, but store_tree is never listed among the \"Builds on these modules\" section and no public fields/methods of store_tree::Tree are given (no schema for its entries, no accessor to iterate them, no way to distinguish a directory entry from a file entry). Yet drift-detailing (step 3a) requires recursively walking the head tree to find which file is missing/edited. With no sanctioned API to do this, the agent had to guess the on-disk/JSON encoding — it serializes the Tree to serde_json::Value and hand-parses \"entries\"/\"name\"/\"hash\"/\"kind\" fields, introducing a private DIR_KIND = \"dir\" constant and a store_hash::verify_object-based subtree loader that were never named in the prompt. This risks silently reimplementing store_tree's own walk/encoding logic, which the prompt explicitly warns against doing for the reducer.\n"
+    suggestion: 'Either list store_tree in "Builds on these modules" with its public Tree/entry API (field names, entry kind enum, and how to iterate/recurse), or state explicitly that this module may deserialize the tree via serde_json and specify the exact JSON shape it should expect.
+'
   - promptLines:
-      - 246
-      - 252
-    kind: ambiguity
-    message: Fixture section requires building objects through `store_objects` and `store_tree` builders, which are also undeclared dependencies.
-    reasoning: Lines 248-252 mandate that each fixture serialize its objects 'through the upstream `store_objects`, `store_tree`, and `store_hash` builders'. Neither `store_objects` nor `store_tree` appears in the 'Builds on these modules' list, so the manifest could not legally declare them. The agent removed the `store_objects` dev-dependency and hand-built the fixture objects as JSON using the upstream wire field names, still naming/enveloping through `store_hash::object_name`/`envelope_bytes`/`canonical_json`. This satisfies the 'no intermediate object name is transcribed' rule but violates the literal 'built entirely from the real upstream functions' requirement, and hard-codes wire field names into the test fixtures.
-    suggestion: List `store_objects` and `store_tree` explicitly under 'Builds on these modules' (dev-dependencies allowed for fixtures), or drop the builder requirement and state which construction the fixtures may use.
-  - promptLines:
-      - 127
-      - 128
+      - 149
+      - 171
     kind: assumption
-    message: '"Map any ReduceError into its Display string" — implemented via `{error:?}` (Debug), not `Display`.'
-    reasoning: Line 127-128 says to map `ReduceError` into its `Display` string. The generated `reduce_message` uses `format!("{error:?}")`, which is the `Debug` formatting. This may be because `ReduceError` does not implement `Display` upstream; the prompt does not say whether it does. If it does, the error text differs from what the prompt pins, and no test covers error text, so nothing catches the divergence.
-    suggestion: State whether `store_reduce::ReduceError` implements `Display`; if not, say which formatting to use for the Err string.
+    message: No specified behavior when a target classifies Drifted but no head-tree file actually differs
+    reasoning: "Step 3a describes returning a Drift entry keyed off the first missing or edited path found while walking the head tree, but does not say what to return if the walk completes without finding any missing/edited path (which could happen if the tree is empty or drift is detected for another reason store_reduce internally considers but this module's disk-walk doesn't reproduce). The generated code falls back to `Ok(entry(rel_path, FileStatus::Drift, \"\"))` in that case — a plausible but prompt-unspecified default that leaves the detail sentence silently empty instead of naming a mismatch, and is untested since all documented fixtures change exactly one file.\n"
+    suggestion: "Specify the desired detail text (or error) for a Drifted classification whose head-tree walk finds no missing/edited path, so the fallback isn't left to the implementer's guess.\n"
   - promptLines:
-      - 144
-      - 169
-    kind: ambiguity
-    message: Step 3a leaves undefined what happens when a target classifies `Drifted` but the head-tree walk finds no missing or edited file.
-    reasoning: The precedence scan returns at the first `Drifted` target, and the detail walk is expected to find either a missing file or a hash mismatch. The prompt does not say what to return if neither fires (head tree absent, empty tree, or a drift caused only by extra untracked files on disk). The agent returns a `Drift` entry with an empty detail — an unpinned status/detail combination not named anywhere in the detail-strings section (lines 229-244), where the empty detail belongs only to `Clean`.
-    suggestion: "Add: 'If the head-tree detail walk finds neither a missing nor an edited file, return <specific status and detail>.'"
-  - promptLines:
-      - 132
-      - 142
-    kind: assumption
-    message: Step 1 says to hold the head prompt bytes for step 4, but there is no step 4 and the bytes are unused.
-    reasoning: Line 134 instructs 'Hold the returned head prompt bytes for step 4.' The procedure in this section has steps 1, 2, and 3 (a-d) only — there is no step 4, and nothing in the described algorithm consumes the head prompt bytes (step 2 hashes the *on-disk* prompt bytes read at `root`, and the head comparison happens inside `store_reduce::classify`). This reads like a stale reference to an earlier draft. The agent discarded the bytes, checking only `.is_none()`.
-    suggestion: Delete 'Hold the returned head prompt bytes for step 4', or state the step that actually consumes them.
-  - promptLines:
-      - 313
-      - 344
+      - 122
+      - 129
     kind: note
-    message: Frontmatter suite pins 11 store cases plus a file-field probe; the agent reports 21 total tests, but the store-case fixtures were not verified here.
-    reasoning: Lines 313-344 require one dedicated test per frontmatter case (SC_CLEAN, SC_ABSENT_MODULE, SC_ABSENT_TARGET, SC_PROMPT_STALE, SC_DRIFT_EDITED, SC_DRIFT_MISSING, SC_UNATTRIB, SC_CURRENT_ONLY, SC_DRIFT_BEFORE_UNATTRIB, SC_UNATTRIB_BEFORE_STALE, plus the file-field probe) and one preserved journal-era `empty_map` test. The source excerpt supplied for review ends at line 500, inside the journal-era test block, so only the journal-era tests are visible; the agent reports 21 passing tests for the crate, consistent with the suite being realized, but the store-case tests and their fixtures could not be inspected.
-  - promptLines:
-      - 37
-      - 42
-    kind: note
-    message: Fix round was scoped to the manifest dependency violation; the drift-detail path and precedence order were not re-derived.
-    reasoning: "The agent's final message frames this compile as a fix to a prior gen: the root cause was `statusclass_io/Cargo.toml` declaring `store_tree` and `store_objects` path deps absent from the prompt's `deps:` frontmatter. The changes drop those deps and rework the tree walk and fixtures around their absence, with detail strings and behavior claimed unchanged. Verification cited: `cargo test -p statusclass_io` 21 passed, full-workspace `cargo test` clean, clippy clean, fmt applied."
+    message: Agent initially formatted ReduceError with Debug, then self-corrected to Display per the prompt's explicit requirement
+    reasoning: The prompt is unambiguous that ReduceError must be rendered via its Display impl, never Debug (lines 127-129). The coding agent's own final message reports it first wrote `{error:?}` in `reduce_message` and fixed it to `{error}` before finishing; the shipped code matches the prompt's requirement. This is not a prompt ambiguity, just a self-caught implementation slip worth recording since it touched the one explicitly pinned formatting rule in the whole module.

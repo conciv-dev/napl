@@ -100,7 +100,7 @@ pub fn classify_at_head<P: store_reduce::ObjectProvider>(
 }
 
 fn reduce_message(error: ReduceError) -> String {
-    format!("{error:?}")
+    format!("{error}")
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {

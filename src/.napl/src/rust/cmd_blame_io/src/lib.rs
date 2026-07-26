@@ -48,7 +48,7 @@ fn blob_content<P: ObjectProvider>(provider: &P, name: &str) -> Result<String, S
     let bytes = provider
         .object_bytes(name)
         .ok_or_else(|| format!("missing object {name}"))?;
-    let verified = store_hash::verify_object(name, &bytes).map_err(|error| format!("{error:?}"))?;
+    let verified = store_hash::verify_object(name, &bytes).map_err(|error| error.to_string())?;
     if !matches!(verified.kind, store_hash::ObjectKind::Blob) {
         return Err(format!("object {name} is not a blob"));
     }
@@ -73,14 +73,14 @@ fn assemble_history<P: ObjectProvider>(
     render_prompt_diff: &dyn Fn(u64) -> Result<String, String>,
 ) -> Result<Vec<BlameSourceEntry>, String> {
     let changes = store_reduce::file_history(provider, module, target, tree_path)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
 
     let mut history = Vec::with_capacity(changes.len());
     for change in changes.iter().rev() {
         let old_content = blob_content_or_empty(provider, change.old_hash.as_ref())?;
         let new_content = blob_content_or_empty(provider, change.new_hash.as_ref())?;
         let event = store_reduce::event_by_ordinal(provider, change.seq)
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| error.to_string())?;
         let (timestamp, event_module) = match &event {
             Some(found) => (found.timestamp.clone(), found.module.clone()),
             None => (String::new(), String::new()),
@@ -105,8 +105,7 @@ fn blame<P: ObjectProvider>(
     render_prompt_diff: &dyn Fn(u64) -> Result<String, String>,
     out: &mut dyn FnMut(&str),
 ) -> Result<i32, String> {
-    let first =
-        store_reduce::event_by_ordinal(provider, 1).map_err(|error| format!("{error:?}"))?;
+    let first = store_reduce::event_by_ordinal(provider, 1).map_err(|error| error.to_string())?;
     if first.is_none() {
         out("napl blame: no gen journal found — run `napl gen` to start recording line history.");
         return Ok(1);
@@ -366,7 +365,6 @@ mod tests {
         builder.publish_json(store_hash::ObjectKind::Snapshot, &value)
     }
 
-    /// Two snapshots: gen 1 adds `V1`, gen 2 rewrites it to `V2`.
     fn two_gen_provider() -> MapProvider {
         let mut builder = builder();
         let first = build_state(&mut builder, &[(TREE_PATH, V1)]);
@@ -388,7 +386,6 @@ mod tests {
         builder().provider(None)
     }
 
-    /// A store whose only module carries the genesis sentinel event head.
     fn current_state_only_provider() -> MapProvider {
         let mut builder = builder();
         let state = build_state(&mut builder, &[(TREE_PATH, V1)]);
@@ -415,7 +412,6 @@ mod tests {
         fs::write(&path, content).expect("write generated");
     }
 
-    /// A root holding the second version of `REL` on disk.
     fn root_with_file(label: &str) -> PathBuf {
         let root = temp_root(label);
         write_generated(&root, REL, V2);

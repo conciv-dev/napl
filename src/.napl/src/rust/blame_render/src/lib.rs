@@ -117,7 +117,7 @@ fn legacy_prompt_diff<P: ObjectProvider>(provider: &P, name: &str) -> Result<Str
         .object_bytes(name)
         .ok_or_else(|| format!("missing object {name}"))?;
     let verified =
-        store_hash::verify_object(name, &bytes).map_err(|error| format!("{error:?}"))?;
+        store_hash::verify_object(name, &bytes).map_err(|error| error.to_string())?;
     if !matches!(verified.kind, store_hash::ObjectKind::Blob) {
         return Err(format!("object {name} is not a blob"));
     }
@@ -138,7 +138,7 @@ pub fn render_prompt_diff<P: ObjectProvider>(
     ordinal: u64,
 ) -> Result<String, String> {
     let Some(event) =
-        store_reduce::event_by_ordinal(provider, ordinal).map_err(|error| format!("{error:?}"))?
+        store_reduce::event_by_ordinal(provider, ordinal).map_err(|error| error.to_string())?
     else {
         return Ok(String::new());
     };
@@ -149,9 +149,9 @@ pub fn render_prompt_diff<P: ObjectProvider>(
 
     let target = event.target.as_deref().unwrap_or("");
     let before = store_reduce::state_view(provider, event.state_before.as_ref(), target)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
     let after = store_reduce::state_view(provider, event.state_after.as_ref(), target)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
     if before.legacy_partial || after.legacy_partial {
         return Ok(String::new());
     }
@@ -170,16 +170,16 @@ pub fn render_gen<P: ObjectProvider>(
     ordinal: u64,
 ) -> Result<Option<BlameGenRender>, String> {
     let Some(event) =
-        store_reduce::event_by_ordinal(provider, ordinal).map_err(|error| format!("{error:?}"))?
+        store_reduce::event_by_ordinal(provider, ordinal).map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
 
     let target = event.target.as_deref().unwrap_or("");
     let before = store_reduce::state_view(provider, event.state_before.as_ref(), target)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
     let after = store_reduce::state_view(provider, event.state_after.as_ref(), target)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
 
     let mut merged: BTreeMap<String, store_tree::Tree> = before.tree_objects;
     merged.extend(after.tree_objects);
@@ -188,7 +188,7 @@ pub fn render_gen<P: ObjectProvider>(
         after.generated_tree.as_deref(),
         &merged,
     )
-    .map_err(|error| format!("{error:?}"))?;
+    .map_err(|error| error.to_string())?;
 
     let prompt_diff = render_prompt_diff(provider, ordinal)?;
 

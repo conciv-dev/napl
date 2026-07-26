@@ -185,7 +185,10 @@ five-field shape, never a two-field stand-in:
   for a legacy event `render_prompt_diff` itself recovers the recorded `promptDiff` from the
   original-line blob, so this shell reads only the seam's returned string and never the event body.
 
-A store error from any query, or a blob read failure, is returned as its `Display` string. This
+A store error from any query, or a blob read failure, is returned as its `Display` string,
+rendered via the error's `Display` implementation and never its `Debug` formatting; this covers a
+`store_reduce::ReduceError` from any reducer query and a `store_hash::VerifyError` from a blob's
+verification alike. This
 history is the store-derived equivalent of the journal's per-gen file history: its patches are
 byte-reconstructed from the exact stored blobs, its timestamps and modules are read from the
 committed events, and its prompt diffs come through the render seam, so `blame_file` drives it to
@@ -230,7 +233,8 @@ Proceed in exactly this order.
    store holds recorded history exactly when this query returns `Ok(Some(_))`; it returns
    `Ok(None)` both when there is no HEAD and when HEAD carries only the genesis sentinel event
    head so no gen was ever committed (a current-state-only store), which are the two no-history
-   cases the pre-store guard covered. Map a `store_reduce::ReduceError` to its `Display` string
+   cases the pre-store guard covered. Map a `store_reduce::ReduceError` to its `Display` string,
+   rendered via the error's `Display` implementation and never its `Debug` formatting,
    and return it as the `Err`. When the query is `Ok(None)`, the store has no recorded history:
    print exactly this line (it contains an em dash, and backticks around `napl gen`), and return
    `Ok(1)`:

@@ -44,6 +44,18 @@ pub enum ReduceError {
     UnsupportedForLegacy,
 }
 
+impl std::fmt::Display for ReduceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReduceError::CorruptObject(name) => write!(f, "corrupt store object {name}"),
+            ReduceError::MissingObject(name) => write!(f, "missing store object {name}"),
+            ReduceError::UnsupportedForLegacy => {
+                write!(f, "query unsupported across a legacy state boundary")
+            }
+        }
+    }
+}
+
 /// A module's status and language-server classification at HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Classification {

@@ -1084,3 +1084,27 @@ fn the_event_head_of_a_fixture_resolves_to_its_own_event() {
     let event = load_event(&fixture.provider, &fixture.event_head).expect("the head event loads");
     assert_eq!(event.ordinal, 1);
 }
+
+#[test]
+fn a_corrupt_object_error_displays_its_bare_line() {
+    assert_eq!(
+        ReduceError::CorruptObject("abc".to_string()).to_string(),
+        "corrupt store object abc"
+    );
+}
+
+#[test]
+fn a_missing_object_error_displays_its_bare_line() {
+    assert_eq!(
+        ReduceError::MissingObject("abc".to_string()).to_string(),
+        "missing store object abc"
+    );
+}
+
+#[test]
+fn an_unsupported_for_legacy_error_displays_its_bare_line() {
+    assert_eq!(
+        ReduceError::UnsupportedForLegacy.to_string(),
+        "query unsupported across a legacy state boundary"
+    );
+}

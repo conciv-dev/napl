@@ -147,6 +147,23 @@ below:
 - `MissingObject`, a diff whose walk references a tree object name that the
   supplied object map does not contain.
 
+Implement `std::fmt::Display` for `StoreTreeError` so a consumer can render a tree
+failure as a bare, human-readable message that carries no `Debug` artifacts: no
+variant name, no quotes, and no braces. Each variant renders exactly one
+deterministic line. `Malformed` renders `malformed tree object: {message}`,
+interpolating its carried deserialization message verbatim after the colon and a
+single space. `MalformedHash` renders `tree entry hash is not sixty-four lowercase
+hex`. `EmptyName` renders `tree entry name is empty`. `InvalidName` renders `tree
+entry name contains a slash or is a dot component`. `UnsortedEntries` renders `tree
+entries are not in ascending name order`. `DuplicateName` renders `tree has two
+entries with the same name`. `InvalidMode` renders `tree entry mode does not match
+its kind`. `InvalidPath` renders `build input path is empty or has a dot component`.
+`PathConflict` renders `build input paths conflict`. `MissingObject` renders
+`referenced tree object is missing from the object map`. This addition is purely
+additive: the `Debug` derive is retained for the test assertions that pin variant
+equality. The `Display` impl and its `fmt` method carry no doc comment, matching the
+crate's existing trait-impl style.
+
 ## Validating a tree
 
 Expose `validate_tree(value: serde_json::Value) -> Result<Tree,
@@ -568,6 +585,19 @@ Supplemental tests beyond the suite are named for what they add and are never
 counted as, nor substituted for, any suite case's dedicated test. The number of
 dedicated tests is therefore at least the number of frontmatter cases, and each
 case above is discharged by its own verbatim test.
+
+Beyond the suite, one dedicated supplemental test per `StoreTreeError` variant
+asserts that variant's exact `Display` line verbatim through `to_string()`: a
+`Malformed("bad")` renders `malformed tree object: bad`, `MalformedHash` renders
+`tree entry hash is not sixty-four lowercase hex`, `EmptyName` renders `tree entry
+name is empty`, `InvalidName` renders `tree entry name contains a slash or is a dot
+component`, `UnsortedEntries` renders `tree entries are not in ascending name
+order`, `DuplicateName` renders `tree has two entries with the same name`,
+`InvalidMode` renders `tree entry mode does not match its kind`, `InvalidPath`
+renders `build input path is empty or has a dot component`, `PathConflict` renders
+`build input paths conflict`, and `MissingObject` renders `referenced tree object is
+missing from the object map`. Each of these ten is its own dedicated test asserting
+only its own line, and none replaces or subsumes a suite case.
 
 Write no explanatory line or block comments in the generated code, and no doc
 comment on any private item. The crate keeps its module-level `//!` summary, and a
