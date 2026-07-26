@@ -65,7 +65,7 @@ Verified already idiomatic — do not "improve" these:
   (`getAppSession`) with correct cookie flags. Keep.
 - Motion: lazy `domMax` via LazyMotion pattern. Keep.
 - Debounce: `@tanstack/react-pacer` is the TanStack-native debounce and STAYS
-  a dependency (moves into `@napl-lang/ui-tutorial` at plan 005 stage E).
+  a dependency (moves into `@napl-lang/ui-kit-tutorial` at plan 005 stage E).
   Never inline a hand-rolled debounce to "save" this dep.
 
 Open library-first opportunities (investigate before any custom work):

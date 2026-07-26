@@ -83,16 +83,17 @@ splits out is view code plus glue libs. Import graph facts (verified):
 
 ### Target packages (extraction order = risk order)
 
-Naming ruling (maintainer, 2026-07-26): the ui-* family under the existing
-scope, aidx ui-kit-* style. No site- prefix anywhere.
+Naming ruling (maintainer, 2026-07-26): the ui-kit-* family under the
+existing scope, matching aidx exactly (ui-kit-system, ui-kit-chat, ...).
+Primitives take the aidx name for that role: ui-kit-system.
 
 | Stage | Package dir | Name | Contents (post-001 paths) | Known seams to cut |
 |---|---|---|---|---|
-| A | `packages/ui-kit` | `@napl-lang/ui-kit` | `components/ui/*` + `cn` (from `lib/utils.ts`) | none — CLEAN-CUT |
-| B | `packages/ui-rendered-doc` | `@napl-lang/ui-rendered-doc` | `components/rendered-doc/*`, `lib/rendered-doc/{ast-types,joins,layer-inputs,slug-index}.ts` | imports ui-kit primitives; `lib/state-codecs/layers-codec` imports `layer-inputs` (invert: layers-codec consumes the package export); rendered-doc fixture LOADER stays in app (plan 004) |
-| C | `packages/ui-playground` | `@napl-lang/ui-playground` | `components/playground/*` (post-002 mounts), `components/napl-example/*`, `lib/{use-napl-wasm,napl-wasm.browser,attribution,use-stable,lazy-mount,container-orientation-store}.ts` | fixture TYPES move to a `types.ts` in this package or into `@napl-lang/editor`; the fixture data LOADER stays in app and is passed in via props/loader injection (see Stage C notes) |
-| D | `packages/ui-replay` | `@napl-lang/ui-replay` | `components/replay/*`, `lib/replay-restore.ts`, `lib/replay-preview.ts`, `lib/replay-selection.ts`, `lib/replay/preview-graph.ts` | consumes `PlayedEntry` — the `state-codecs` contract must be importable without the tutorial runtime (Stage D extracts `lib/state-codecs/*` into this package or a tiny `packages/ui-state-codecs` if tutorial cannot depend on ui-replay) |
-| E | `packages/ui-tutorial` | `@napl-lang/ui-tutorial` | `components/tutorial/*`, `lib/lesson-draft/*`, `lib/tutorial*.ts`, `server/tutorial-content.ts` | depends on ui-replay + state-codecs; `source.config.ts` must import ONLY the schema entry (`@napl-lang/ui-tutorial/schema` subpath export); server fn stays importable by the app's route |
+| A | `packages/ui-kit-system` | `@napl-lang/ui-kit-system` | `components/ui/*` + `cn` (from `lib/utils.ts`) | none — CLEAN-CUT |
+| B | `packages/ui-kit-rendered-doc` | `@napl-lang/ui-kit-rendered-doc` | `components/rendered-doc/*`, `lib/rendered-doc/{ast-types,joins,layer-inputs,slug-index}.ts` | imports ui-kit-system primitives; `lib/state-codecs/layers-codec` imports `layer-inputs` (invert: layers-codec consumes the package export); rendered-doc fixture LOADER stays in app (plan 004) |
+| C | `packages/ui-kit-playground` | `@napl-lang/ui-kit-playground` | `components/playground/*` (post-002 mounts), `components/napl-example/*`, `lib/{use-napl-wasm,napl-wasm.browser,attribution,use-stable,lazy-mount,container-orientation-store}.ts` | fixture TYPES move to a `types.ts` in this package or into `@napl-lang/editor`; the fixture data LOADER stays in app and is passed in via props/loader injection (see Stage C notes) |
+| D | `packages/ui-kit-replay` | `@napl-lang/ui-kit-replay` | `components/replay/*`, `lib/replay-restore.ts`, `lib/replay-preview.ts`, `lib/replay-selection.ts`, `lib/replay/preview-graph.ts` | consumes `PlayedEntry` — the `state-codecs` contract must be importable without the tutorial runtime (Stage D extracts `lib/state-codecs/*` into this package or a tiny `packages/ui-kit-state-codecs` if tutorial cannot depend on ui-kit-replay) |
+| E | `packages/ui-kit-tutorial` | `@napl-lang/ui-kit-tutorial` | `components/tutorial/*`, `lib/lesson-draft/*`, `lib/tutorial*.ts`, `server/tutorial-content.ts` | depends on ui-kit-replay + state-codecs; `source.config.ts` must import ONLY the schema entry (`@napl-lang/ui-kit-tutorial/schema` subpath export); server fn stays importable by the app's route |
 
 The theme components + `server/session.ts` STAY in the app (they are the
 app's session/prefs surface; the seam was judged not worth a package).
@@ -123,7 +124,7 @@ lucide, motion, zustand, TanStack).
 | Purpose   | Command (repo root)                          | Expected |
 |-----------|----------------------------------------------|----------|
 | Install   | `pnpm install`                               | exit 0   |
-| Typecheck one pkg | `pnpm --filter @napl-lang/ui-kit typecheck` | exit 0 |
+| Typecheck one pkg | `pnpm --filter @napl-lang/ui-kit-system typecheck` | exit 0 |
 | Site typecheck | `pnpm --filter site typecheck`          | exit 0   |
 | Site tests | `pnpm --filter site test`                   | all pass |
 | Lint      | `pnpm lint`                                  | exit 0   |
@@ -150,9 +151,9 @@ tests with it.
 
 ## Git workflow
 
-- Branch per stage: `advisor/005a-ui-kit`, `advisor/005b-rendered-doc`,
+- Branch per stage: `advisor/005a-ui-kit-system`, `advisor/005b-rendered-doc`,
   etc. Each stage is independently landable and leaves everything green.
-- Commit style: `site: extract @napl-lang/ui-kit (plan 005 stage A)`
+- Commit style: `site: extract @napl-lang/ui-kit-system (plan 005 stage A)`
 - Do NOT push or open a PR unless the operator instructed it.
 
 ## Steps (repeat this recipe per stage, A through E, in order)
@@ -163,7 +164,7 @@ Create `packages/<dir>/package.json` on the aidx internal pattern:
 
 ```json
 {
-  "name": "@napl-lang/ui-<feature>",
+  "name": "@napl-lang/ui-kit-<feature>",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -179,14 +180,14 @@ Create `packages/<dir>/package.json` on the aidx internal pattern:
 }
 ```
 
-Add subpath exports where the table says so (e.g. ui-tutorial `"./schema"`).
+Add subpath exports where the table says so (e.g. ui-kit-tutorial `"./schema"`).
 Copy the tsconfig shape from `packages/napl-editor/tsconfig.json` and adjust
 includes. Peer/workspace deps: add what the moved code imports
-(`react`, `@napl-lang/editor`, `@napl-lang/ui-kit`, `zustand`, etc.) —
+(`react`, `@napl-lang/editor`, `@napl-lang/ui-kit-system`, `zustand`, etc.) —
 read the moved files' imports and list them exactly; `@tanstack/react-pacer`
-moves INTO ui-tutorial's deps and OUT of the site's (Stage E).
+moves INTO ui-kit-tutorial's deps and OUT of the site's (Stage E).
 
-**Verify**: `pnpm install` → exit 0; `pnpm ls --depth -1 --filter @napl-lang/ui-<feature>` lists it.
+**Verify**: `pnpm install` → exit 0; `pnpm ls --depth -1 --filter @napl-lang/ui-kit-<feature>` lists it.
 
 ### Step 2: `git mv` the sources
 
@@ -195,7 +196,7 @@ exporting the public surface (ONLY what the app or other packages import —
 run `grep -rn "from '@/components/<feature>" apps/site/src` first and export
 exactly that list, nothing more).
 
-**Verify**: `pnpm --filter @napl-lang/ui-<feature> typecheck` → exit 0.
+**Verify**: `pnpm --filter @napl-lang/ui-kit-<feature> typecheck` → exit 0.
 
 ### Step 2b: Hook-approval allowlist paths
 
@@ -214,7 +215,7 @@ hook is a STOP condition.
 
 Replace every `@/components/<feature>/...` (and moved `@/lib/...`) import in
 `apps/site/src` with the package import. Add the workspace dep to
-`apps/site/package.json` (`"@napl-lang/ui-<feature>": "workspace:*"`).
+`apps/site/package.json` (`"@napl-lang/ui-kit-<feature>": "workspace:*"`).
 
 **Verify**: `grep -rn "@/components/<feature>" apps/site/src` → no matches;
 `pnpm --filter site typecheck` → exit 0.
@@ -227,13 +228,13 @@ Replace every `@/components/<feature>/...` (and moved `@/lib/...`) import in
 
 ### Stage-specific notes
 
-- **Stage A**: `cn` moves to `packages/ui-kit/src/cn.ts` and is exported;
+- **Stage A**: `cn` moves to `packages/ui-kit-system/src/cn.ts` and is exported;
   the app's `lib/utils.ts` either re-exports it (keeping `@/lib/utils` alive
   for non-moved code) or every `cn` import in the app switches to the package.
   Pick the re-export: smaller diff, and later stages consume the package
   directly.
 - **Stage B**: after moving, `lib/state-codecs/layers-codec.ts:1` imports
-  `layer-inputs` FROM the package (`@napl-lang/ui-rendered-doc`); that is
+  `layer-inputs` FROM the package (`@napl-lang/ui-kit-rendered-doc`); that is
   the correct direction (codec consumes the feature's input contract).
 - **Stage C**: `NaplPlayground`'s data comes via `useSuspenseQuery(queryFn: () => loadShowcaseModule(module))`.
   The loader stays in the app. Cut: the package components accept the
@@ -248,9 +249,9 @@ Replace every `@/components/<feature>/...` (and moved `@/lib/...`) import in
   sites need the prop), STOP and report the actual count.
 - **Stage D**: consolidate the scattered replay files into `src/` flat; if
   tutorial (Stage E) would need `state-codecs` without wanting all of replay,
-  extract `lib/state-codecs/*` to `packages/ui-state-codecs`
-  (`@napl-lang/ui-state-codecs`, same manifest recipe) FIRST within this
-  stage, then have ui-replay and ui-tutorial both depend on it.
+  extract `lib/state-codecs/*` to `packages/ui-kit-state-codecs`
+  (`@napl-lang/ui-kit-state-codecs`, same manifest recipe) FIRST within this
+  stage, then have ui-kit-replay and ui-kit-tutorial both depend on it.
 - **Stage E**: `source.config.ts` runs at build time in the site — its import
   must be the `./schema` subpath which pulls ONLY `tutorial-schema.ts` (no
   React, no components) to keep the MDX build light. `server/tutorial-content.ts`
@@ -276,7 +277,7 @@ Replace every `@/components/<feature>/...` (and moved `@/lib/...`) import in
 - [ ] `apps/site/src/components/` contains only: `landing`, `mdx.tsx`,
       `mermaid*.tsx`, `not-found.tsx`, `showcase` (unless judged into C),
       `theme` — the split features are gone
-- [ ] `grep -rn "react-pacer" apps/site/package.json` → no match (dep moved to ui-tutorial)
+- [ ] `grep -rn "react-pacer" apps/site/package.json` → no match (dep moved to ui-kit-tutorial)
 - [ ] `pnpm --filter site build` output equivalent: `du -sh apps/site/dist/client` within ±5% of pre-split (this plan must NOT grow the bundle)
 - [ ] No paths under `src/` or `rust/` (repo root) staged or committed
 - [ ] `plans/README.md` status row updated per stage
