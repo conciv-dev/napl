@@ -67,11 +67,14 @@ export function NaplExampleClient({
 
   const data = inline ?? query.data ?? null
   if (!data) {
-    return <div className="napl-example__placeholder">Loading example…</div>
+    return <div className="p-4 text-[13px] text-[var(--fd-muted-foreground)] bg-[var(--fd-card)]">Loading example…</div>
   }
 
   return (
-    <div className="napl-example [&_.napl-playground_.cm-editor]:max-h-[440px]!" data-testid="napl-example">
+    <div
+      className="[&_[data-napl-surface]_.cm-editor]:max-h-[440px]! [&_[data-napl-surface]]:shadow-[0_6px_18px_-12px_rgba(15,23,42,0.22)] [&_[data-testid=napl-playground-output]]:hidden"
+      data-testid="napl-example"
+    >
       <NaplPlaygroundClient key={data.module} module={data} compact={compact} readOnly={readOnly} showGen={showGen} />
     </div>
   )

@@ -168,9 +168,19 @@ const readDir = async (dir: string): Promise<Record<string, string>> => {
   } catch {
     return files
   }
+  const sources: Record<string, string> = {}
   for (const entry of entries) {
     if (entry.isFile()) {
-      files[entry.name] = await readFile(join(dir, entry.name), 'utf8')
+      const stripped = entry.name.slice(0, -4)
+      const displayName = entry.name.endsWith('.txt') && stripped.endsWith('.napl') ? stripped : entry.name
+      if (displayName in sources) {
+        throw new Error(
+          `tutorial build: "${join(dir, sources[displayName] ?? '')}" and "${join(dir, entry.name)}" ` +
+            `both map to the display name "${displayName}"`,
+        )
+      }
+      sources[displayName] = entry.name
+      files[displayName] = await readFile(join(dir, entry.name), 'utf8')
     }
   }
   return files

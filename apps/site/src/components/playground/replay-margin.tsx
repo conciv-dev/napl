@@ -1,4 +1,4 @@
-import type {ProjectedState} from '@napl-lang/editor'
+import {PLACEHOLDER, type ProjectedState} from '@napl-lang/editor'
 import type {ReactElement} from 'react'
 import {MARGIN_ENTRY, MARGIN_KIND, MARGIN_LABEL, MARGIN_LOCK, MARGIN_SECTION, MARGIN_TASK} from './playground-classes'
 
@@ -16,11 +16,7 @@ const KIND_LABEL: Record<string, string> = {
 
 export function ReplayMargin({state, compact = false}: ReplayMarginProps): ReactElement {
   if (!state || (!state.task && state.maplEntries.length === 0 && !state.locked)) {
-    return (
-      <div className="napl-playground__placeholder">
-        Press Generate to watch the agent build this module from the prompt.
-      </div>
-    )
+    return <div className={PLACEHOLDER}>Press Generate to watch the agent build this module from the prompt.</div>
   }
   const lockedCount = state.locks[0]?.files.length ?? 0
   return (

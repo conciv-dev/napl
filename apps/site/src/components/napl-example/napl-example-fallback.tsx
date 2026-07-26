@@ -30,7 +30,7 @@ export function NaplExampleFallback({code, name, title}: NaplExampleFallbackProp
     <DynamicCodeBlock
       lang={shikiLangForFilename(name)}
       code={code}
-      codeblock={{title, className: 'napl-example__fallback my-0'}}
+      codeblock={{title, className: 'm-0 rounded-[12px]'}}
     />
   )
 }

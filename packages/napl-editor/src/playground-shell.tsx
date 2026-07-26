@@ -3,6 +3,23 @@ import {NaplEditor, type HighlightRange} from './napl-editor.tsx'
 import type {DiagnosticsSource, HoverSource} from './editor-extensions.ts'
 import {languageForFilename, type EditorLanguage} from './languages.ts'
 import type {EditorTheme} from './editor-theme.ts'
+import {
+  CHROME,
+  DOT,
+  DOT_AMBER,
+  DOT_GREEN,
+  DOT_RED,
+  DOTS,
+  EDITOR_PANE,
+  MARGIN_PANE,
+  PLACEHOLDER,
+  PLAYGROUND,
+  SHELL_TAB,
+  SHELL_TAB_KIND,
+  SHELL_TAB_NAME,
+  SHELL_TABS,
+  TITLE,
+} from './playground-classes.ts'
 
 export type PlaygroundLanguage = 'napl' | 'source' | 'mapl'
 
@@ -70,16 +87,16 @@ export const PlaygroundShell = ({
   const isPrompt = (current?.language ?? 'napl') === 'napl'
 
   return (
-    <div className="napl-playground dark">
-      <div className="napl-playground__chrome">
-        <div className="napl-playground__dots" aria-hidden="true">
-          <span />
-          <span />
-          <span />
+    <div className={`${PLAYGROUND} dark`} data-napl-surface>
+      <div className={CHROME}>
+        <div className={DOTS} aria-hidden="true">
+          <span className={`${DOT} ${DOT_RED}`} />
+          <span className={`${DOT} ${DOT_AMBER}`} />
+          <span className={`${DOT} ${DOT_GREEN}`} />
         </div>
-        {title ? <span className="napl-playground__title">{title}</span> : null}
+        {title ? <span className={TITLE}>{title}</span> : null}
       </div>
-      <div className="napl-playground__tabs" role="tablist">
+      <div className={SHELL_TABS} role="tablist">
         {files.map((file) => (
           <button
             type="button"
@@ -87,18 +104,16 @@ export const PlaygroundShell = ({
             role="tab"
             aria-selected={file.name === current?.name}
             data-language={file.language ?? 'napl'}
-            className={
-              file.name === current?.name ? 'napl-playground__tab napl-playground__tab--active' : 'napl-playground__tab'
-            }
+            className={SHELL_TAB}
             onClick={() => selectFile(file.name)}
           >
-            <span className="napl-playground__tab-kind">{languageLabel(file.language)}</span>
-            <span className="napl-playground__tab-name">{file.name}</span>
+            <span className={SHELL_TAB_KIND}>{languageLabel(file.language)}</span>
+            <span className={SHELL_TAB_NAME}>{file.name}</span>
           </button>
         ))}
       </div>
-      <div className="napl-playground__body">
-        <div className="napl-playground__editor">
+      <div>
+        <div className={EDITOR_PANE}>
           {current ? (
             <NaplEditor
               key={current.name}
@@ -113,8 +128,8 @@ export const PlaygroundShell = ({
             />
           ) : null}
         </div>
-        <div className="napl-playground__margin">
-          {output ?? <div className="napl-playground__placeholder">Output appears here.</div>}
+        <div className={MARGIN_PANE} data-testid="napl-playground-output">
+          {output ?? <div className={PLACEHOLDER}>Output appears here.</div>}
         </div>
       </div>
     </div>

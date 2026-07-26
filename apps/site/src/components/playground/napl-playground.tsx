@@ -1,5 +1,6 @@
 import {Suspense, lazy, type ReactElement, type ReactNode} from 'react'
 import {useSuspenseQuery} from '@tanstack/react-query'
+import {CHROME, DOT, DOT_AMBER, DOT_GREEN, DOT_RED, DOTS, PLACEHOLDER, PLAYGROUND, TITLE} from '@napl-lang/editor'
 import {loadShowcaseModule} from '@/lib/fixtures'
 import {LazyMount} from '@/lib/lazy-mount'
 
@@ -37,19 +38,17 @@ export function NaplPlayground({module, compact = false, speed = 1, fallback}: N
 
 function PlaygroundFallback({module}: {module: string}): ReactElement {
   return (
-    <div className="napl-playground" data-playground-fallback={module}>
-      <div className="napl-playground__chrome">
-        <div className="napl-playground__dots" aria-hidden="true">
-          <span />
-          <span />
-          <span />
+    <div className={PLAYGROUND} data-napl-surface data-playground-fallback={module}>
+      <div className={CHROME}>
+        <div className={DOTS} aria-hidden="true">
+          <span className={`${DOT} ${DOT_RED}`} />
+          <span className={`${DOT} ${DOT_AMBER}`} />
+          <span className={`${DOT} ${DOT_GREEN}`} />
         </div>
-        <span className="napl-playground__title">{module}.napl</span>
+        <span className={TITLE}>{module}.napl</span>
       </div>
-      <div className="napl-playground__body">
-        <div className="napl-playground__placeholder" style={{padding: '16px'}}>
-          Loading interactive playground…
-        </div>
+      <div>
+        <div className={`${PLACEHOLDER} p-4`}>Loading interactive playground…</div>
       </div>
     </div>
   )

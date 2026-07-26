@@ -33,8 +33,8 @@ const resolveFiles = (props: NaplExampleProps): InlineFile[] | undefined => {
 
 function ExamplePlaceholder(): ReactElement {
   return (
-    <div className="napl-example napl-example--static">
-      <div className="napl-example__placeholder">Loading example…</div>
+    <div className="border border-[var(--fd-border)] rounded-[12px] overflow-hidden">
+      <div className="p-4 text-[13px] text-[var(--fd-muted-foreground)] bg-[var(--fd-card)]">Loading example…</div>
     </div>
   )
 }
@@ -57,7 +57,7 @@ export function NaplExample(props: NaplExampleProps): ReactElement {
 
   return (
     <LazyMount
-      className="napl-example-mount"
+      className="block my-5"
       dataAttributes={{'data-napl-example': module ?? filename ?? 'snippet'}}
       fallback={staticFallback}
     >

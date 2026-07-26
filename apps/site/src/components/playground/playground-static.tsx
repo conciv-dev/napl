@@ -1,4 +1,17 @@
 import '@napl-lang/editor/styles.css'
+import {
+  CHROME,
+  DOT,
+  DOT_AMBER,
+  DOT_GREEN,
+  DOT_RED,
+  DOTS,
+  EDITOR_PANE,
+  MARGIN_PANE,
+  PLACEHOLDER,
+  PLAYGROUND,
+  TITLE,
+} from '@napl-lang/editor'
 import {useId, type ReactElement} from 'react'
 import {displayTabName} from './tab-name'
 import {StaticEditor} from './static-editor'
@@ -71,7 +84,13 @@ export function PlaygroundStatic({data}: {data: HeroFallbackData}): ReactElement
   const genContent = data.generated[0]?.content ?? ''
 
   return (
-    <div className="napl-playground" data-hero-fallback={data.module} role="region" aria-label="Interactive example">
+    <div
+      className={PLAYGROUND}
+      data-napl-surface
+      data-hero-fallback={data.module}
+      role="region"
+      aria-label="Interactive example"
+    >
       <div className={TOOLBAR}>
         <Button type="button" className={GEN_BUTTON} disabled>
           Generate
@@ -82,26 +101,26 @@ export function PlaygroundStatic({data}: {data: HeroFallbackData}): ReactElement
         <Slider className={SCRUB} min={0} max={1} value={[0]} disabled aria-label="Replay position" />
         <span className={STATUS}>loading wasm…</span>
       </div>
-      <div className="napl-playground dark">
-        <div className="napl-playground__chrome">
-          <div className="napl-playground__dots" aria-hidden="true">
-            <span />
-            <span />
-            <span />
+      <div className={`${PLAYGROUND} dark`} data-napl-surface>
+        <div className={CHROME}>
+          <div className={DOTS} aria-hidden="true">
+            <span className={`${DOT} ${DOT_RED}`} />
+            <span className={`${DOT} ${DOT_AMBER}`} />
+            <span className={`${DOT} ${DOT_GREEN}`} />
           </div>
-          <span className="napl-playground__title">{data.module}.napl</span>
+          <span className={TITLE}>{data.module}.napl</span>
         </div>
         {genTabs.length > 0 ? (
           <div className={PANES}>
             <div className={PANE} data-pane="language">
               <StaticTabs tabs={langTabs} label="Prompt and machine layer" controls={langEditorId} />
-              <div id={langEditorId} className="napl-playground__editor" role="region" aria-label="Prompt">
+              <div id={langEditorId} className={EDITOR_PANE} role="region" aria-label="Prompt">
                 <StaticEditor content={data.promptContent} />
               </div>
             </div>
             <div className={`${PANE} ${PANE_DIVIDER}`} data-pane="generated">
               <StaticTabs tabs={genTabs} label="Generated code" controls={genEditorId} />
-              <div id={genEditorId} className="napl-playground__editor" role="region" aria-label="Generated source">
+              <div id={genEditorId} className={EDITOR_PANE} role="region" aria-label="Generated source">
                 <StaticEditor content={genContent} />
               </div>
             </div>
@@ -109,15 +128,13 @@ export function PlaygroundStatic({data}: {data: HeroFallbackData}): ReactElement
         ) : (
           <div className={PANE} data-pane="language">
             <StaticTabs tabs={langTabs} label="Prompt and machine layer" controls={langEditorId} />
-            <div id={langEditorId} className="napl-playground__editor" role="region" aria-label="Prompt">
+            <div id={langEditorId} className={EDITOR_PANE} role="region" aria-label="Prompt">
               <StaticEditor content={data.promptContent} />
             </div>
           </div>
         )}
-        <div className="napl-playground__margin" data-testid="napl-playground-output">
-          <div className="napl-playground__placeholder">
-            Press Generate to watch the agent build this module from the prompt.
-          </div>
+        <div className={MARGIN_PANE} data-testid="napl-playground-output">
+          <div className={PLACEHOLDER}>Press Generate to watch the agent build this module from the prompt.</div>
         </div>
       </div>
     </div>

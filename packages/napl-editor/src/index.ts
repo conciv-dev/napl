@@ -8,6 +8,23 @@ export {
   type PlaygroundShellProps,
 } from './playground-shell.tsx'
 export {
+  CHROME,
+  DOT,
+  DOT_AMBER,
+  DOT_GREEN,
+  DOT_RED,
+  DOTS,
+  EDITOR_PANE,
+  MARGIN_PANE,
+  PLACEHOLDER,
+  PLAYGROUND,
+  SHELL_TAB,
+  SHELL_TAB_KIND,
+  SHELL_TAB_NAME,
+  SHELL_TABS,
+  TITLE,
+} from './playground-classes.ts'
+export {
   naplHover,
   naplLinter,
   type DiagnosticsSource,

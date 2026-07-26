@@ -40,6 +40,7 @@ Operational rules for agents and contributors in this repo. The product story li
 - Verification is visual: playwright e2e (aidx vitest.e2e pattern) plus screenshots at 1440×900 and 1280×720 in BOTH site themes, and you must actually look at every screenshot. curl/status-codes are banned as UI evidence. jsdom green means nothing.
 - Never touch the dev server on :4600, run your own vite on a free port.
 - New `useState`/`useEffect`/`useRef` usage requires maintainer or orchestrator approval, enforced by `napl/approved-react-hooks`; approval is recorded as an allowlist addition in `tools/oxlint`.
+- Tailwind + tokens only for component styling: `className` may use only Tailwind utilities or `.cm-*` classes; custom-token classNames like `napl-playground__tab` are banned — use utilities or arbitrary values (`bg-[var(--napl-bg)]`), enforced by the `napl/tailwind-only-classnames` oxlint rule (`tools/oxlint`). Authored CSS may only target `.cm-*` class selectors (element/`:root`/attribute/at-rule base and token layers are allowed), asserted by `tools/oxlint/test-authored-css-selectors.ts`. The `--napl-*` surface palette lives in `packages/napl-editor/src/styles.css` on `[data-napl-surface]`, so `@napl-lang/editor` styles standalone; both gates run via `pnpm test:oxlint`, prek, and CI.
 
 ## Toolchain work
 

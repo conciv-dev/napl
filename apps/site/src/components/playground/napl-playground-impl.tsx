@@ -1,6 +1,16 @@
 import {
+  CHROME,
+  DOT,
+  DOT_AMBER,
+  DOT_GREEN,
+  DOT_RED,
+  DOTS,
+  EDITOR_PANE,
   languageForFilename,
+  MARGIN_PANE,
   NaplEditor,
+  PLAYGROUND,
+  TITLE,
   type EditorDiagnostic,
   type EditorLanguage,
   type HighlightRange,
@@ -263,7 +273,8 @@ export function NaplPlaygroundClient({
 
   return (
     <div
-      className="napl-playground"
+      className={PLAYGROUND}
+      data-napl-surface
       data-testid="napl-playground-root"
       data-playground-root={module.module}
       role="region"
@@ -271,12 +282,7 @@ export function NaplPlaygroundClient({
     >
       {showGen ? (
         <div className={TOOLBAR}>
-          <Button
-            type="button"
-            className={GEN_BUTTON}
-            onClick={onGen}
-            disabled={!wasmReady || store.length === 0}
-          >
+          <Button type="button" className={GEN_BUTTON} onClick={onGen} disabled={!wasmReady || store.length === 0}>
             {running ? 'Pause' : started && !snapshot.done ? 'Resume' : 'Generate'}
           </Button>
           <Button type="button" className={GHOST_BUTTON} onClick={onReset}>
@@ -303,19 +309,19 @@ export function NaplPlaygroundClient({
           </span>
         </div>
       ) : null}
-      <div className="napl-playground dark" data-testid="napl-playground">
+      <div className={`${PLAYGROUND} dark`} data-napl-surface data-testid="napl-playground">
         <div className="sr-only" role="status" aria-live="polite" data-prompt-diagnostics="">
           {promptDiagnostics.length > 0
             ? promptDiagnostics.map((diagnostic) => `Line ${diagnostic.line + 1}: ${diagnostic.message}`).join('. ')
             : ''}
         </div>
-        <div className="napl-playground__chrome">
-          <div className="napl-playground__dots" aria-hidden="true">
-            <span />
-            <span />
-            <span />
+        <div className={CHROME}>
+          <div className={DOTS} aria-hidden="true">
+            <span className={`${DOT} ${DOT_RED}`} />
+            <span className={`${DOT} ${DOT_AMBER}`} />
+            <span className={`${DOT} ${DOT_GREEN}`} />
           </div>
-          <span className="napl-playground__title">{module.module}.napl</span>
+          <span className={TITLE}>{module.module}.napl</span>
         </div>
         <NaplMotionProvider>
           <PlaygroundPanes
@@ -330,7 +336,7 @@ export function NaplPlaygroundClient({
                 />
                 <div
                   id={langEditorId}
-                  className="napl-playground__editor"
+                  className={EDITOR_PANE}
                   role="region"
                   aria-label={isPromptActive ? 'Prompt' : 'Machine reply'}
                 >
@@ -362,7 +368,7 @@ export function NaplPlaygroundClient({
                     controls={genEditorId}
                     onSelect={store.setActiveGenFile}
                   />
-                  <div id={genEditorId} className="napl-playground__editor" role="region" aria-label="Generated source">
+                  <div id={genEditorId} className={EDITOR_PANE} role="region" aria-label="Generated source">
                     {currentGen ? (
                       <NaplEditor
                         key={currentGen.name}
@@ -380,7 +386,7 @@ export function NaplPlaygroundClient({
             }
           />
         </NaplMotionProvider>
-        <div className="napl-playground__margin" data-testid="napl-playground-output">
+        <div className={MARGIN_PANE} data-testid="napl-playground-output">
           <ReplayMargin state={state} compact={compact} />
         </div>
       </div>

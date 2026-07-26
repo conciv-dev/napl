@@ -201,5 +201,5 @@ export const NaplEditor = ({
     view.dispatch({effects: setHighlightRanges.of(highlightRanges ?? [])})
   }, [highlightRanges])
 
-  return <div ref={hostRef} className={className ? `napl-editor ${className}` : 'napl-editor'} />
+  return <div ref={hostRef} className={className ? `cm-napl-host ${className}` : 'cm-napl-host'} />
 }

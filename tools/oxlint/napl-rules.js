@@ -60,6 +60,250 @@ function nodeStartOffset(node) {
   return node.start
 }
 
+const TAILWIND_ONLY_SCOPE_PREFIXES = ['apps/site/', 'packages/']
+
+const TAILWIND_ONLY_SCOPE_SEGMENTS = ['/apps/site/', '/packages/']
+
+function isTailwindOnlyInScope(filename) {
+  const relative = toRepoRelativePath(filename)
+  for (const prefix of TAILWIND_ONLY_SCOPE_PREFIXES) {
+    if (relative.startsWith(prefix)) return true
+  }
+  const normalized = normalizeAllowlistPath(filename)
+  for (const segment of TAILWIND_ONLY_SCOPE_SEGMENTS) {
+    if (normalized.includes(segment)) return true
+  }
+  return false
+}
+
+function isClassesModuleFile(filename) {
+  const basename = normalizeAllowlistPath(filename).split('/').pop() ?? ''
+  return basename.endsWith('-classes.ts')
+}
+
+const TAILWIND_UTILITY_ROOTS = new Set([
+  'aspect',
+  'container',
+  'columns',
+  'break',
+  'box',
+  'float',
+  'clear',
+  'isolate',
+  'object',
+  'overflow',
+  'overscroll',
+  'static',
+  'fixed',
+  'absolute',
+  'relative',
+  'sticky',
+  'inset',
+  'top',
+  'right',
+  'bottom',
+  'left',
+  'start',
+  'end',
+  'visible',
+  'invisible',
+  'collapse',
+  'z',
+  'hidden',
+  'block',
+  'inline',
+  'flex',
+  'grid',
+  'table',
+  'caption',
+  'contents',
+  'flow',
+  'basis',
+  'grow',
+  'shrink',
+  'order',
+  'col',
+  'row',
+  'auto',
+  'gap',
+  'justify',
+  'content',
+  'items',
+  'self',
+  'place',
+  'space',
+  'p',
+  'px',
+  'py',
+  'pt',
+  'pr',
+  'pb',
+  'pl',
+  'ps',
+  'pe',
+  'm',
+  'mx',
+  'my',
+  'mt',
+  'mr',
+  'mb',
+  'ml',
+  'ms',
+  'me',
+  'w',
+  'h',
+  'size',
+  'min',
+  'max',
+  'font',
+  'text',
+  'tracking',
+  'leading',
+  'list',
+  'placeholder',
+  'decoration',
+  'underline',
+  'overline',
+  'line',
+  'indent',
+  'align',
+  'whitespace',
+  'hyphens',
+  'uppercase',
+  'lowercase',
+  'capitalize',
+  'normal',
+  'italic',
+  'ordinal',
+  'tabular',
+  'truncate',
+  'antialiased',
+  'subpixel',
+  'prose',
+  'not',
+  'bg',
+  'from',
+  'via',
+  'to',
+  'gradient',
+  'border',
+  'divide',
+  'outline',
+  'ring',
+  'rounded',
+  'shadow',
+  'opacity',
+  'mix',
+  'blend',
+  'blur',
+  'brightness',
+  'contrast',
+  'drop',
+  'grayscale',
+  'hue',
+  'invert',
+  'saturate',
+  'sepia',
+  'backdrop',
+  'filter',
+  'transition',
+  'duration',
+  'ease',
+  'delay',
+  'animate',
+  'will',
+  'scale',
+  'rotate',
+  'translate',
+  'skew',
+  'transform',
+  'origin',
+  'perspective',
+  'accent',
+  'appearance',
+  'cursor',
+  'caret',
+  'pointer',
+  'resize',
+  'scroll',
+  'snap',
+  'touch',
+  'select',
+  'user',
+  'fill',
+  'stroke',
+  'sr',
+  'dark',
+  'group',
+  'peer',
+  'marker',
+])
+
+const TAILWIND_KNOWN_FULL = new Set(['fd-prose'])
+
+function splitTailwindSegments(token) {
+  const segments = []
+  let depth = 0
+  let start = 0
+  for (let index = 0; index < token.length; index += 1) {
+    const ch = token[index]
+    if (ch === '[' || ch === '(') depth += 1
+    else if (ch === ']' || ch === ')') depth -= 1
+    else if (ch === ':' && depth === 0) {
+      segments.push(token.slice(start, index))
+      start = index + 1
+    }
+  }
+  segments.push(token.slice(start))
+  return segments
+}
+
+const VARIANT_RE = /^@?[a-z0-9][a-z0-9-]*(-\[[^\]]*\])?(-\([^)]*\))?(\/[a-z0-9-]+)?$/
+
+function isValidTailwindVariant(variant) {
+  if (variant === '') return false
+  if (variant === '*' || variant === '**') return true
+  if (variant[0] === '[' && variant[variant.length - 1] === ']') return true
+  return VARIANT_RE.test(variant)
+}
+
+function isValidTailwindUtility(utility) {
+  let base = utility
+  while (base.startsWith('!')) base = base.slice(1)
+  while (base.endsWith('!')) base = base.slice(0, -1)
+  if (base === '') return false
+  if (base.startsWith('cm-')) return true
+  if (base.startsWith('-')) base = base.slice(1)
+  if (base === '') return false
+  if (base[0] === '[') return base[base.length - 1] === ']'
+  if (base.includes('__')) return false
+  let cut = base.length
+  for (const marker of ['[', '(', '/']) {
+    const idx = base.indexOf(marker)
+    if (idx !== -1 && idx < cut) cut = idx
+  }
+  let head = base.slice(0, cut)
+  if (head.endsWith('-')) head = head.slice(0, -1)
+  if (head === '') return false
+  if (head.includes('--')) return false
+  if (TAILWIND_KNOWN_FULL.has(head)) return true
+  return TAILWIND_UTILITY_ROOTS.has(head.split('-')[0])
+}
+
+function isAllowedClassToken(token) {
+  if (token === '') return true
+  const segments = splitTailwindSegments(token)
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    if (!isValidTailwindVariant(segments[index])) return false
+  }
+  return isValidTailwindUtility(segments[segments.length - 1])
+}
+
+function isCustomClassToken(token) {
+  if (token === '') return false
+  return !isAllowedClassToken(token)
+}
+
 function staticPropertyKey(property, computed) {
   if (property === null || typeof property !== 'object') return null
   if (computed === false) {
@@ -355,7 +599,181 @@ const routerNativeUrls = {
   },
 }
 
-export {isApprovedReactHooksAllowlisted, toRepoRelativePath, APPROVED_REACT_HOOKS_ALLOWLIST, isRouterNativeUrlsInScope}
+const tailwindOnlyClassNames = {
+  meta: {
+    type: 'problem',
+    messages: {
+      customClass:
+        'className may only use Tailwind utilities or .cm-* classes. Custom class "{{token}}" is banned: use a Tailwind utility or an arbitrary value (bg-[var(--napl-bg)]); the --napl-* palette lives on [data-napl-surface] in packages/napl-editor/src/styles.css.',
+    },
+    schema: [],
+  },
+  createOnce(context) {
+    let inScope = false
+    let reported = new Set()
+    let moduleConsts = new Map()
+    function reportToken(node, token) {
+      const start = nodeStartOffset(node)
+      const key = `${start}:${token}`
+      if (reported.has(key)) return
+      reported.add(key)
+      context.report({node, messageId: 'customClass', data: {token}})
+    }
+    function validateClassesModule(programNode) {
+      for (const statement of programNode.body ?? []) {
+        if (statement.type !== 'ExportNamedDeclaration') continue
+        const declaration = statement.declaration
+        if (!declaration || declaration.type !== 'VariableDeclaration') continue
+        for (const declarator of declaration.declarations ?? []) {
+          const init = declarator.init
+          if (!init) continue
+          const parts = []
+          if (init.type === 'Literal') {
+            if (typeof init.value === 'string') parts.push({node: init, value: init.value})
+          } else if (
+            init.type === 'TemplateLiteral' &&
+            Array.isArray(init.expressions) &&
+            init.expressions.length === 0
+          ) {
+            for (const quasi of init.quasis ?? []) {
+              const cooked = quasi.value?.cooked
+              if (typeof cooked === 'string') parts.push({node: quasi, value: cooked})
+            }
+          }
+          for (const part of parts) {
+            for (const token of part.value.split(/\s+/)) {
+              if (isCustomClassToken(token)) reportToken(part.node, token)
+            }
+          }
+        }
+      }
+    }
+    function indexModuleConsts(programNode) {
+      moduleConsts = new Map()
+      for (const statement of programNode.body ?? []) {
+        const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement
+        if (!declaration || declaration.type !== 'VariableDeclaration') continue
+        for (const declarator of declaration.declarations ?? []) {
+          if (declarator.id && declarator.id.type === 'Identifier' && declarator.init) {
+            moduleConsts.set(declarator.id.name, declarator.init)
+          }
+        }
+      }
+    }
+    function collect(node, out, seen) {
+      if (node === null || typeof node !== 'object') return
+      switch (node.type) {
+        case 'Identifier': {
+          if (seen.has(node.name)) return
+          const init = moduleConsts.get(node.name)
+          if (!init) return
+          seen.add(node.name)
+          collect(init, out, seen)
+          return
+        }
+        case 'MemberExpression': {
+          if (
+            node.object &&
+            node.object.type === 'Identifier' &&
+            node.computed === false &&
+            node.property &&
+            node.property.type === 'Identifier'
+          ) {
+            const init = moduleConsts.get(node.object.name)
+            if (init && init.type === 'ObjectExpression') {
+              for (const property of init.properties ?? []) {
+                if (
+                  property.type === 'Property' &&
+                  property.computed === false &&
+                  property.key &&
+                  property.key.type === 'Identifier' &&
+                  property.key.name === node.property.name
+                ) {
+                  collect(property.value, out, seen)
+                }
+              }
+            }
+          }
+          return
+        }
+        case 'Literal':
+          if (typeof node.value === 'string') out.push({node, value: node.value})
+          return
+        case 'TemplateLiteral':
+          for (const quasi of node.quasis ?? []) {
+            const cooked = quasi.value?.cooked
+            if (typeof cooked === 'string') out.push({node: quasi, value: cooked})
+          }
+          for (const expression of node.expressions ?? []) collect(expression, out, seen)
+          return
+        case 'ConditionalExpression':
+          collect(node.consequent, out, seen)
+          collect(node.alternate, out, seen)
+          return
+        case 'LogicalExpression':
+          collect(node.left, out, seen)
+          collect(node.right, out, seen)
+          return
+        case 'BinaryExpression':
+          collect(node.left, out, seen)
+          collect(node.right, out, seen)
+          return
+        case 'CallExpression':
+          for (const argument of node.arguments ?? []) collect(argument, out, seen)
+          return
+        case 'ArrayExpression':
+          for (const element of node.elements ?? []) collect(element, out, seen)
+          return
+        case 'ObjectExpression':
+          for (const property of node.properties ?? []) {
+            if (property.type !== 'Property') continue
+            const key = property.key
+            if (key && key.type === 'Literal' && typeof key.value === 'string') out.push({node: key, value: key.value})
+          }
+          return
+        default:
+      }
+    }
+    return {
+      Program(node) {
+        const filename = context.filename ?? context.physicalFilename ?? ''
+        inScope = isTailwindOnlyInScope(filename)
+        reported = new Set()
+        if (inScope) {
+          indexModuleConsts(node)
+          if (isClassesModuleFile(filename)) validateClassesModule(node)
+        }
+      },
+      JSXAttribute(node) {
+        if (!inScope) return
+        const name = node.name
+        if (!name || name.type !== 'JSXIdentifier' || name.name !== 'className') return
+        const value = node.value
+        if (!value) return
+        const parts = []
+        if (value.type === 'Literal') {
+          if (typeof value.value === 'string') parts.push({node: value, value: value.value})
+        } else if (value.type === 'JSXExpressionContainer') {
+          collect(value.expression, parts, new Set())
+        }
+        for (const part of parts) {
+          for (const token of part.value.split(/\s+/)) {
+            if (isCustomClassToken(token)) reportToken(part.node, token)
+          }
+        }
+      },
+    }
+  },
+}
+
+export {
+  isApprovedReactHooksAllowlisted,
+  toRepoRelativePath,
+  APPROVED_REACT_HOOKS_ALLOWLIST,
+  isRouterNativeUrlsInScope,
+  isTailwindOnlyInScope,
+  isCustomClassToken,
+}
 
 export default {
   meta: {name: 'napl'},
@@ -365,5 +783,6 @@ export default {
     'no-emoji': noEmoji,
     'approved-react-hooks': approvedReactHooks,
     'router-native-urls': routerNativeUrls,
+    'tailwind-only-classnames': tailwindOnlyClassNames,
   },
 }

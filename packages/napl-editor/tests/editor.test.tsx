@@ -105,6 +105,6 @@ describe('PlaygroundShell', () => {
   it('renders a tab per file with an output pane', () => {
     const {container, getAllByRole} = render(<PlaygroundShell files={files} />)
     expect(getAllByRole('tab')).toHaveLength(3)
-    expect(container.querySelector('.napl-playground__margin')).not.toBeNull()
+    expect(container.querySelector('[data-testid="napl-playground-output"]')).not.toBeNull()
   })
 })

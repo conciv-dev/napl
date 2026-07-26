@@ -1,5 +1,5 @@
 import {useCallback, useMemo, type ReactElement} from 'react'
-import {PlaygroundShell, type PlaygroundFile} from '@napl-lang/editor'
+import {PLACEHOLDER, PlaygroundShell, type PlaygroundFile} from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
 import {RotateCcw, Wand2} from 'lucide-react'
 import {parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
@@ -48,7 +48,7 @@ export function TutorialPlayground({
 
   const output =
     engine === 'none' ? (
-      <div className="napl-playground__placeholder">
+      <div className={PLACEHOLDER}>
         This is the prompt itself. The toolchain checks it live as you edit. Later, in Part 2, you load a local model
         and watch the agent generate the code right here.
       </div>
