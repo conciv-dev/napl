@@ -172,7 +172,7 @@ mechanism, generalized to `napl`:
 6. **Smoke test** (`smoke`): after publish, `npx oxlint@<version> test.js` on win/mac/linux/alpine.
 
 **NAPL replication checklist**: (i) `napl/` shim package with `bin/napl` that resolves+execs the
-platform binary via `optionalDependencies`; (ii) `@napl/binding-<triple>` platform packages with
+platform binary via `optionalDependencies`; (ii) `@napl-lang/binding-<triple>` platform packages with
 `os`/`cpu`; (iii) reuse `@napi-rs/cli`'s `create-npm-dirs`/`artifacts`/`pre-publish` to generate
 them; (iv) `cross` + `cargo-zigbuild` build matrix (start with mac-arm64, mac-x64, linux-x64-gnu,
 linux-x64-musl, win-x64 — 5 targets, add later); (v) version-bump-triggers-release; (vi) publish
