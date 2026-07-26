@@ -19,19 +19,35 @@ those paths. Site work stays under `apps/site`, `packages/`, `plans/`.
 | 002  | Playground behind ClientOnly (out of the worker bundle) | P1 | S-M | — | TODO |
 | 003  | Shiki language allowlist + editor sideEffects flag | P1 | S-M | — | TODO |
 | 004  | Fixtures served as static data, not JS chunks | P1 | M | 002 | TODO |
-| 005  | Site package split, aidx pattern (stages A-E, independently landable) | P1 | L | 001 (hard); 002-004 recommended first | TODO |
+| 005  | Site package split, aidx pattern (stages A-E, independently landable) | P1 | L | 001, 002, 004 (all hard); 003 recommended first | TODO |
 | 006  | Client bundle gate in packages/bundle-size | P2 | S-M | 002, 003, 004 | TODO |
-| 007  | Spike @fumadocs/local-md as the tutorial content pipeline (go/no-go gate) | P2 | M | — (paths shift if 005E ran) | TODO |
+| 007  | Spike @fumadocs/local-md as the tutorial content pipeline (go/no-go gate) | P2 | M | 005 stage E (hard; the dep and loader code live in ui-kit-tutorial) | TODO |
 
 ## Dependency notes
 
 - 004 depends on 002 because ClientOnly removes the SSR execution of the
   fixture loaders; without it the fetch rewrite needs an isomorphic branch.
-- 005 hard-depends on 001: the boundary table assumes StaticEditor,
-  ObjectiveBar, and prompt-file live in `@napl-lang/editor` and the
-  lib/server layer violations are gone.
+- 005 hard-depends on 001, 002 AND 004: the boundary table assumes
+  StaticEditor, ObjectiveBar, and prompt-file live in `@napl-lang/editor`,
+  the lib/server layer violations are gone, and Stage C's mount and
+  loader-injection boundaries assume the post-002 ClientOnly mounts and the
+  post-004 fixture data seam.
+- 007 hard-depends on 005 stage E — one supported order, no pre-split
+  variant: the `@fumadocs/local-md` dep and the loader rewrite land in
+  `packages/ui-kit-tutorial` (content and `source.config.ts` stay app-side).
 - 006 last: its budget freezes the improved baseline, not the bloated one.
 - 002/003 are independent quick wins and can run in parallel with 001.
+
+## Global executor requirements (apply to EVERY plan)
+
+- No git: executors never stage or commit (AGENTS.md:67) — leave changes in
+  the working tree and report every changed path; the orchestrator commits
+  with explicit-path staging.
+- `pnpm exec fallow audit --changed-since main --format json` before
+  finishing; fix everything flagged INTRODUCED (AGENTS.md:55).
+- UI-affecting plans: screenshots at 1440x900 AND 1280x720 in BOTH themes
+  for every touched page, each actually inspected and listed in the report;
+  curl/status codes are not UI evidence (AGENTS.md:40).
 
 ## Direction notes (not planned; maintainer options, post-store-migration)
 
@@ -66,7 +82,8 @@ Verified already idiomatic — do not "improve" these:
   (`getAppSession`) with correct cookie flags. Keep.
 - Motion: lazy `domMax` via LazyMotion pattern. Keep.
 - Debounce: `@tanstack/react-pacer` is the TanStack-native debounce and STAYS
-  a dependency (moves into `@napl-lang/ui-kit-tutorial` at plan 005 stage E).
+  a SITE dependency: its only import site is `routes/tutorial/$lessonId.tsx`
+  (verified 2026-07-26), a route file that remains in the app after plan 005.
   Never inline a hand-rolled debounce to "save" this dep.
 
 Open library-first opportunities (investigate before any custom work):

@@ -60,11 +60,16 @@ chunk.
 - `apps/site/src/components/playground/napl-playground.tsx:3` —
   `import {CHROME, DOT, ...} from '@napl-lang/editor'` (barrel import of pure
   string constants; the same barrel's line 1 re-exports the CodeMirror editor).
-- fumadocs-ui version: `^16.10.2` (`apps/site/package.json:35`). fumadocs
-  supports supplying a custom highlighter/langs to its code-block pipeline;
-  find the exact API for THIS version in
-  `node_modules/fumadocs-ui/dist/components/dynamic-codeblock.*` (read the
-  props) rather than assuming docs.
+- fumadocs-ui manifest range `^16.10.2` (`apps/site/package.json:35`);
+  INSTALLED version 16.12.0. Verified against the installed .d.ts
+  (`apps/site/node_modules/fumadocs-ui/dist/components/dynamic-codeblock*.d.ts`):
+  - The PUBLIC `fumadocs-ui/components/dynamic-codeblock` export OMITS the
+    `highlighter` prop (`Omit<..., 'highlighter' | 'options'>` with `options`
+    re-added optional). You cannot inject a custom highlighter through it.
+  - The CORE export `fumadocs-ui/components/dynamic-codeblock.core` exposes
+    `highlighter: HighlighterCore | (() => HighlighterCore | PromiseLike<HighlighterCore>)`
+    plus a REQUIRED `options: DistributiveOmit<UseShikiOptions, 'lang'>`.
+    This is the injection point this plan uses.
 
 ## Commands you will need
 
@@ -90,12 +95,15 @@ against fumadocs docs, sources
   is the fine-grained-bundle path.
 - The shiki options surface includes `fallbackLanguage` (used when a language
   is not in the bundle), `lazy` (default true), and `onError`.
-- `DynamicCodeBlock` accepts an `options` prop that passes through shiki
-  options (themes, components, and other Shiki options).
+- The highlighter is injected via the CORE component
+  (`fumadocs-ui/components/dynamic-codeblock.core`), NOT the public one — see
+  Current state for the verified 16.12.0 prop shapes. Pass the factory
+  function form to `highlighter` and keep passing the shiki options through
+  the required `options` prop.
 
-Confirm the exact prop names against the INSTALLED version's .d.ts (fumadocs-ui
-16.10.x) before writing code; the docs above define the intended mechanism,
-the .d.ts defines this version's spelling.
+Confirm the factory accessor's exact name against the installed
+`fumadocs-core/highlight/shiki` .d.ts before writing code; the docs above
+define the mechanism, the installed .d.ts defines the spelling.
 
 ## Scope
 
@@ -116,11 +124,14 @@ the .d.ts defines this version's spelling.
   current need: typescript, javascript, json, toml, rust, yaml.
 - `packages/napl-editor/src/**` code (no source changes there in this plan).
 
-## Git workflow
+## Handoff (no git)
 
-- Branch: `advisor/003-shiki-allowlist`
-- Commit style: `site: shiki language allowlist + editor sideEffects flag (plan 003)`
-- Do NOT push or open a PR unless the operator instructed it.
+Repository policy (AGENTS.md): executors NEVER stage or commit — the
+orchestrator verifies and commits with explicit-path staging. Do not run
+`git add`, `git commit`, `git stash`, `git checkout`, `git reset`, or
+`git clean`. Leave all changes in the working tree and list every
+changed/created/deleted path in your final report, together with the
+verification outputs and before/after numbers this plan asks for.
 
 ## Steps
 
@@ -134,17 +145,25 @@ what you find in the commit message.
 
 ### Step 2: Constrain the highlighter to the allowlist
 
-Read the installed `DynamicCodeBlock` component's props
-(`node_modules/fumadocs-ui/dist/components/dynamic-codeblock.d.ts`). Restrict
-languages to `['typescript', 'javascript', 'json', 'toml', 'rust', 'yaml']`
-using the documented fumadocs mechanism (see Suggested executor toolkit):
-prefer a custom highlighter built via `createShikiFactory` /
-`createHighlighter({langs: [...]})` from `fumadocs-core/highlight/shiki`,
-wired through `DynamicCodeBlock`'s `options` prop; set `fallbackLanguage` so
-unknown languages FALL BACK to plain-text-safe rendering, never throw (the
-current code maps unknown extensions to `yaml`, which stays the safe
-default). Use ONLY these library APIs; do not hand-roll a highlighter or
-patch the package.
+Create a site-local wrapper (e.g.
+`apps/site/src/components/ui/code-block.tsx`) that:
+1. Builds an allowlisted highlighter with `createShikiFactory` /
+   `createHighlighter({langs: ['typescript', 'javascript', 'json', 'toml', 'rust', 'yaml'], ...})`
+   from `fumadocs-core/highlight/shiki` (module-level singleton factory).
+2. Renders `DynamicCodeBlock` imported from
+   `fumadocs-ui/components/dynamic-codeblock.core` (the PUBLIC export omits
+   `highlighter` — verified, see Current state), passing
+   `highlighter={<the factory function>}` (the
+   `() => HighlighterCore | PromiseLike<HighlighterCore>` form) and the
+   REQUIRED `options` prop carrying the current shiki options plus
+   `fallbackLanguage` so unknown languages FALL BACK to plain-text-safe
+   rendering, never throw (the current code maps unknown extensions to
+   `yaml`, which stays the safe default).
+3. Switch `napl-example-fallback.tsx` (and any other runtime
+   `DynamicCodeBlock` usage found in Step 1) to the wrapper.
+
+Use ONLY these library APIs; do not hand-roll a highlighter or patch the
+package.
 
 **Verify**: `pnpm --filter site build` → exit 0, then the Grammar check command → no output, and `ls apps/site/dist/client/assets | grep -c '\-.*\.js'` shows the client chunk count dropped materially (record before/after in the commit message).
 
@@ -180,21 +199,26 @@ a permanent numeric gate.
 - [ ] Client dist chunk count and `du -sh apps/site/dist/client` decreased; delta recorded in commit message
 - [ ] `pnpm --filter site test` exits 0
 - [ ] `packages/napl-editor/package.json` carries an accurate `sideEffects` declaration
+- [ ] `pnpm exec fallow audit --changed-since main --format json` → nothing flagged INTRODUCED
+- [ ] Screenshots at 1440x900 AND 1280x720 in BOTH themes for: a docs page with highlighted code and a napl-example fallback — each actually inspected and listed in the report
 - [ ] No files outside scope modified; `plans/README.md` updated
 
 ## STOP conditions
 
-- The installed fumadocs-ui version exposes NO way to restrict the language
-  set on its dynamic code block (checked in the actual .d.ts) — report the
-  API surface you found; do not fork or patch the package.
+- The installed .d.ts no longer matches the prop shapes quoted in Current
+  state (a fumadocs-ui upgrade landed since 16.12.0 was verified) — report
+  the actual surface; do not fork or patch the package.
 - After Step 3, any page loses editor styling (e2e screenshot/theme test
   failures) — report which CSS import chain broke instead of reverting to no
   declaration silently.
-- A doc page in `apps/site/content` actually renders a language outside the
-  allowlist (search fenced code blocks:
-  `grep -rEoh '^\x60{3}[a-z-]+' apps/site/content | sort -u`) — extend the
-  allowlist to the real content need and note it, or STOP if the list balloons
-  past ~10 languages.
+- A language outside the allowlist actually reaches the RUNTIME
+  `DynamicCodeBlock` path. Scope the check to that pipeline only: the inputs
+  are filenames mapped through `LANG_BY_EXTENSION` in
+  `napl-example-fallback.tsx` (plus any other runtime usage Step 1 found) —
+  NOT the MDX fences in `apps/site/content`, which go through the separate
+  build-time `source.config.ts` pipeline (out of scope, already
+  allowlisted). If a runtime input needs a language beyond the six, extend
+  the allowlist and note it, or STOP if the list balloons past ~10.
 
 ## Maintenance notes
 

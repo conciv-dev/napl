@@ -111,7 +111,7 @@ hand-roll an isMounted/useEffect gate.
 | Build     | `pnpm --filter site build`                   | exit 0              |
 | Site tests | `pnpm --filter site test`                   | all pass            |
 | Server-graph check | `ls apps/site/dist/server/assets \| grep -E 'napl-motion\|tutorial-playground\|cmd_gen_io'` | NO output after this plan |
-| Worker gate | `pnpm --filter bundle-size run build && node packages/bundle-size/dist/cli.js` (check `packages/bundle-size/package.json` for the exact invocation; CI wires it in `.github/workflows/site.yml:55`) | exit 0, reports worker size |
+| Worker gate | `pnpm exec napl-bundle-size` (the package's bin, source-run; CI invokes it with `--output`/`--baseline` flags at `.github/workflows/site.yml:55` — locally the bare command after a site build is enough) | exit 0, reports worker size |
 
 ## Scope
 
@@ -119,7 +119,9 @@ hand-roll an isMounted/useEffect gate.
 - `apps/site/src/components/playground/napl-playground.tsx`
 - `apps/site/src/components/napl-example/napl-example.tsx` and
   `napl-example-impl.tsx` (mount path only)
-- `apps/site/src/components/tutorial/tutorial-playground.tsx` (mount path only)
+- `apps/site/src/components/tutorial/tutorial-playground.tsx` (becomes the
+  mount) and `tutorial-playground-impl.tsx` (new file created by the Step 2
+  split; content moved verbatim)
 
 **Out of scope**:
 - `playground-static.tsx`, `PlaygroundFallback`, and any fallback content —
@@ -131,11 +133,14 @@ hand-roll an isMounted/useEffect gate.
   other than the playground impl imports them server-side; the done criterion
   for THIS plan is motion + tutorial-playground + playground impl chunks gone.
 
-## Git workflow
+## Handoff (no git)
 
-- Branch: `advisor/002-clientonly-playground`
-- Commit style: `site: playground mounts behind ClientOnly (plan 002)`
-- Do NOT push or open a PR unless the operator instructed it.
+Repository policy (AGENTS.md): executors NEVER stage or commit — the
+orchestrator verifies and commits with explicit-path staging. Do not run
+`git add`, `git commit`, `git stash`, `git checkout`, `git reset`, or
+`git clean`. Leave all changes in the working tree and list every
+changed/created/deleted path in your final report, together with the
+verification outputs and before/after numbers this plan asks for.
 
 ## Steps
 
@@ -150,13 +155,34 @@ render `resolvedFallback`.
 
 **Verify**: `pnpm --filter site typecheck` → exit 0.
 
-### Step 2: Same treatment for napl-example and tutorial-playground mounts
+### Step 2: napl-example mount + tutorial-playground module split
 
-Apply the identical pattern wherever `NaplPlaygroundClient`,
-`ReplayPlayground`, or the tutorial playground impl is mounted without
-`ClientOnly` (grep: `grep -rln "lazy(" apps/site/src/components | xargs grep -Ln ClientOnly`).
+napl-example: `napl-example-impl.tsx` is already the lazy impl module; apply
+the same ClientOnly restructure at its mount in `napl-example.tsx`
+(fallback = the existing `NaplExampleFallback`).
 
-**Verify**: the grep above returns no files that mount interactive impls bare.
+tutorial-playground: wrapping the existing JSX in `ClientOnly` is NOT enough —
+`components/tutorial/tutorial-playground.tsx` statically imports
+`ReplayPlayground` and contains the interactive implementation inline, so the
+whole graph stays in the server bundle without a lazy module boundary. Split
+it:
+1. Move the current file's entire body (the `TutorialPlayground` component
+   and its imports) to a new
+   `components/tutorial/tutorial-playground-impl.tsx`, unchanged.
+2. Recreate `tutorial-playground.tsx` as the mount: it keeps exporting
+   `TutorialPlayground` with the SAME props (`TutorialPlaygroundProps` moves
+   or is re-exported so the route import at
+   `routes/tutorial/$lessonId.tsx:34` does not change), and renders
+   `ClientOnly` (fallback = `<TutorialPlaygroundStatic staticData={staticData} />`,
+   the existing SSR fallback) around `Suspense` around a
+   `lazy(() => import('./tutorial-playground-impl').then((module) => ({default: module.TutorialPlayground})))`
+   mount, mirroring `mermaid.tsx`.
+
+**Verify** (explicit list, not a grep heuristic — the mounts this plan owns
+are exactly these three): `napl-playground.tsx`, `napl-example.tsx`, and
+`tutorial-playground.tsx` each render their interactive impl behind
+ClientOnly + Suspense + lazy(). Typecheck exits 0. The authoritative
+completeness test is Step 3's per-module server-chunk assertions.
 
 ### Step 3: Rebuild and inspect the server graph
 
@@ -186,7 +212,9 @@ that is diagnosis work, not a reason to weaken the criterion.
 - [ ] `pnpm --filter site build` exits 0
 - [ ] `ls apps/site/dist/server/assets | grep -E 'napl-motion|tutorial-playground'` → empty
 - [ ] `pnpm --filter site test` exits 0
-- [ ] Server `du -sh apps/site/dist/server` decreased (record the delta in the commit message)
+- [ ] Server `du -sh apps/site/dist/server` decreased (record the delta in the final report)
+- [ ] `pnpm exec fallow audit --changed-since main --format json` → nothing flagged INTRODUCED
+- [ ] Screenshots at 1440x900 AND 1280x720 in BOTH themes for: landing hero, a docs page with a napl-example, one tutorial lesson — each actually inspected and listed in the report (curl/status codes are not UI evidence)
 - [ ] No files outside the in-scope list modified
 - [ ] `plans/README.md` status row updated
 

@@ -118,23 +118,31 @@ queryFn calls).
   moving it behind a route loader is noted in maintenance, not required here.
 - Query keys / staleTime semantics.
 
-## Git workflow
+## Handoff (no git)
 
-- Branch: `advisor/004-fixtures-as-data`
-- Commit style: `site: fixtures served as static data (plan 004)`
-- Do NOT push or open a PR unless the operator instructed it.
+Repository policy (AGENTS.md): executors NEVER stage or commit — the
+orchestrator verifies and commits with explicit-path staging. Do not run
+`git add`, `git commit`, `git stash`, `git checkout`, `git reset`, or
+`git clean`. Leave all changes in the working tree and list every
+changed/created/deleted path in your final report, together with the
+verification outputs and before/after numbers this plan asks for.
 
 ## Steps
 
 ### Step 1: Move the data
 
-`git mv apps/site/src/fixtures/modules apps/site/public/fixtures/modules` and
-`git mv apps/site/src/fixtures/rendered-docs apps/site/public/fixtures/rendered-docs`.
-Keep `showcase-index.json` in `src/fixtures/` (still eagerly imported).
-Update `scripts/build-fixtures.ts` output dir to the new location (find the
-write path; the script is Node-only).
+Move `apps/site/src/fixtures/modules/*` to `apps/site/public/fixtures/modules/`
+and `apps/site/src/fixtures/rendered-docs/*` to
+`apps/site/public/fixtures/rendered-docs/` with plain `mv` (you do not run
+git commands; the orchestrator stages the moves). Two exceptions stay in
+`src/fixtures/`: `showcase-index.json` (still eagerly imported) and
+`modules/greeting.json` (the hero server fn imports it directly — see
+Step 2; ALSO copy it to `public/fixtures/modules/` so the client path works).
+Update `scripts/build-fixtures.ts` (writes at lines 478 and 495) to emit
+module JSONs into `public/fixtures/modules/`, `showcase-index.json` into its
+current `src/fixtures/` location, and `greeting.json` into BOTH locations.
 
-**Verify**: `ls apps/site/public/fixtures/modules | wc -l` → 63.
+**Verify**: `ls apps/site/public/fixtures/modules | wc -l` → 63; `ls apps/site/src/fixtures/modules` → only `greeting.json`.
 
 ### Step 2: Rewrite the loaders as fetches
 
@@ -142,18 +150,37 @@ In `lib/fixtures.ts`, replace the glob with:
 validate `name` against the known index (`showcaseIndex.some(e => e.module === name)`;
 on miss keep the exact error `unknown fixture module: ${name}`), then
 `fetch('/fixtures/modules/' + name + '.json')`, check `response.ok` (non-ok →
-`throw new Error('fixture fetch failed: ' + name)`), and return
-`await response.json() as ShowcaseModule`. Same treatment in
-`lib/rendered-doc/fixtures.ts` for its 4 files. Preserve the exported
+`throw new Error('fixture fetch failed: ' + name)`), then validate the JSON
+at runtime before returning. NEVER `as ShowcaseModule` — `as` escapes are
+banned repo-wide. Write a type guard (e.g.
+`isShowcaseModule(value: unknown): value is ShowcaseModule`) that narrows by
+checking the fields consumers actually read (`module`, `prompt`, `files`,
+`maplFile`, `maplContent` — confirm the full list against the type at
+`lib/fixtures.ts:4-77`); guard failure →
+`throw new Error('invalid fixture module: ' + name)`. Preserve the exported
 function signatures EXACTLY (callers must not change).
 
-Note the SSR nuance: these loaders now run only where a fetch can resolve.
-`useSuspenseQuery` executes during SSR too. Because plan 002 put every
-interactive consumer behind `ClientOnly`, SSR should no longer reach these
-loaders. If typecheck/build reveals a server-side caller (the hero server fn),
-give the server path its own file-read implementation inside the server fn
-(Node `readFile` from `public/fixtures` at prerender time) rather than making
-the shared loader isomorphic.
+`lib/rendered-doc/fixtures.ts`: the index, `isRenderedDocSlug`, and
+`defaultRenderedDocSlug` are currently DERIVED from the glob keys — replace
+that derivation with the explicit slug allowlist, which is exactly these
+four (the files in `fixtures/rendered-docs/`):
+`['clock-fmt', 'directive-demo', 'hash', 'lsp-hover-render']`. The loader
+validates the slug against that array (unknown →
+`throw new Error('unknown rendered doc: ' + slug)`), fetches
+`/fixtures/rendered-docs/<slug>.json`, and runtime-validates like above
+(guard for `RenderedDocFixture`). Never build a fetch URL from an
+unvalidated string.
+
+Hero server fn RESOLUTION (verified: `routes/index.tsx:6-12` calls
+`loadShowcaseModule('greeting')` inside `createServerFn` — a real
+server-side caller, both at prerender and at runtime in the worker, which
+cannot read disk or fetch relative URLs): the hero does NOT use the fetch
+loader. Change `loadHero` to import its single fixture directly:
+`const {default: greeting} = await import('@/fixtures/modules/greeting.json')`
+stays valid because `greeting.json` (11.8K) is the ONE module file that also
+remains in `src/fixtures/modules/` (see Step 1). The public copy still
+exists for the client showcase path; `scripts/build-fixtures.ts` writes both
+from the same source, so the duplicate cannot drift.
 
 **Verify**: `pnpm --filter site typecheck` → exit 0; `grep -n "import.meta.glob" apps/site/src/lib` → no matches.
 
@@ -188,14 +215,17 @@ drives the playground/showcase (they exercise the new fetch path end to end).
 - [ ] 63 module JSONs + 4 rendered-doc JSONs served from `public/fixtures/`
 - [ ] `pnpm --filter site test` exits 0 (incl. the new rejection test)
 - [ ] Prerendered hero HTML unchanged (fixture-derived text present)
-- [ ] Client and worker dist sizes decreased; deltas in commit message
+- [ ] Client and worker dist sizes decreased; deltas in the final report
+- [ ] `pnpm exec fallow audit --changed-since main --format json` → nothing flagged INTRODUCED
+- [ ] Screenshots at 1440x900 AND 1280x720 in BOTH themes for: landing hero, showcase/playground page, one rendered-doc page — each actually inspected and listed in the report
 - [ ] `plans/README.md` updated
 
 ## STOP conditions
 
-- The hero/prerender path cannot read `public/fixtures` at build time — report
-  how the prerender context resolves assets instead of inlining fixture JSON
-  back into the module graph.
+- Anything beyond `greeting.json` turns out to have a server-side caller
+  (grep `loadShowcaseModule`/`loadRenderedDoc` under `src/server` and
+  `src/routes` first) — report the caller; do not inline more fixtures into
+  the module graph and do not make the shared loader isomorphic.
 - Any consumer relies on the fixture being a synchronous import (no query
   boundary) — list the call sites; do not convert them to fire-and-forget.
 - Cloudflare/wrangler config rejects >1M static assets or the deploy layout

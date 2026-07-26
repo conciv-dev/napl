@@ -53,14 +53,14 @@ client dist and failing CI on regression past a budget.
 | Typecheck | `pnpm --filter bundle-size typecheck`        | exit 0   |
 | Tool tests | `pnpm --filter bundle-size test`            | all pass |
 | Site build | `pnpm --filter site build`                  | exit 0   |
-| Run the gate locally | (read `packages/bundle-size/package.json` for the CLI entry; CI invokes it per `.github/workflows/site.yml:55`) | report incl. client section |
+| Run the gate locally | `pnpm exec napl-bundle-size` (the package bin, source-run; CI adds `--output bundle-size.json --baseline bundle-size-baseline.json` at `.github/workflows/site.yml:55` — both flags optional locally) | report incl. client section |
 
 ## Scope
 
 **In scope**:
 - `packages/bundle-size/src/measure.ts` (client measurement)
 - `packages/bundle-size/src/cli.ts` (report + exit code)
-- `packages/bundle-size/test/*` (new cases)
+- `packages/bundle-size/tests/*` (new cases; the dir is `tests`, plural)
 - The budget constant and a checked-in baseline if the tool already has a
   baseline mechanism (read `src/` first; do not invent a new storage format
   if one exists)
@@ -71,20 +71,26 @@ client dist and failing CI on regression past a budget.
   measurement; only touch it if the CLI needs a new flag — prefer no flag).
 - Any apps/site source.
 
-## Git workflow
+## Handoff (no git)
 
-- Branch: `advisor/006-client-bundle-gate`
-- Commit style: `bundle-size: gate the client dist (plan 006)`
-- Do NOT push or open a PR unless the operator instructed it.
+Repository policy (AGENTS.md): executors NEVER stage or commit — the
+orchestrator verifies and commits with explicit-path staging. Do not run
+`git add`, `git commit`, `git stash`, `git checkout`, `git reset`, or
+`git clean`. Leave all changes in the working tree and list every
+changed/created/deleted path in your final report, together with the
+verification outputs and the budget numbers this plan asks for.
 
 ## Steps
 
 ### Step 1: Measure the client dist
 
-In `measure.ts`, add a client measurement: total bytes (raw and gzip) across
-`apps/site/dist/client/assets/*.js` plus the top-10 largest chunks by gzip
-size. Gzip via Node `zlib.gzipSync` per file (matching however the worker
-path computes gzip — read it first and reuse the helper if one exists).
+In `measure.ts`, add a client measurement. The metric is explicitly CLIENT
+JAVASCRIPT TOTAL (name it that in the report — not "total client dist"):
+total bytes (raw and gzip) across every `*.js` under `apps/site/dist/client`
+RECURSIVELY (not just `assets/`), plus the top-10 largest chunks by gzip
+size. CSS/WASM/static assets are deliberately excluded from this budget.
+Gzip via Node `zlib.gzipSync` per file (matching however the worker path
+computes gzip — read it first and reuse the helper if one exists).
 
 **Verify**: `pnpm --filter bundle-size test` (existing tests still pass) and a
 local run prints the client section with plausible numbers after
@@ -102,10 +108,20 @@ with the message; restore the real limit → exits 0. Show both runs.
 
 ### Step 3: Tests
 
-Model after the existing tests in `packages/bundle-size/test/`. New cases:
-client section renders with top-N chunks sorted desc; over-budget exits 1;
-missing `dist/client` (site not built) produces the same explicit error style
-the worker path uses for missing dist.
+Testable seam (decided — do not invent another): mirror the existing worker
+architecture. `measure.ts` already exports pure functions
+(`workerIsOverBudget`, `formatWorkerOverBudget`) that `cli.ts` merely wires
+up; add the client equivalents as PURE EXPORTED functions in `measure.ts`
+(e.g. measurement-from-directory, over-budget predicate, over-budget
+formatter) and test THOSE directly, exactly like the existing tests exercise
+the worker pair. `cli.ts` stays a thin top-level wiring file with no test of
+its own — do not extract a `run()` harness or spawn the bin in tests.
+
+Model after the existing tests in `packages/bundle-size/tests/`. New cases:
+client section renders with top-N chunks sorted desc; the over-budget
+predicate returns true past the limit (and the CLI wires it to exit 1 —
+verified manually in Step 2); missing `dist/client` (site not built)
+produces the same explicit error style the worker path uses for missing dist.
 
 **Verify**: `pnpm --filter bundle-size test` → all pass including new cases.
 
@@ -119,6 +135,7 @@ Covered in Step 3. No site changes, so no e2e implications.
 - [ ] Over-budget client dist fails the CLI with exit 1 and a named-chunks remedy message
 - [ ] Budget constant reflects post-002/003/004 reality + ~15% headroom, recorded in commit message
 - [ ] `pnpm --filter bundle-size test` and `typecheck` exit 0
+- [ ] `pnpm exec fallow audit --changed-since main --format json` → nothing flagged INTRODUCED
 - [ ] CI workflow unchanged (or a one-line change at `.github/workflows/site.yml:55` if unavoidable, explained in the commit)
 - [ ] `plans/README.md` updated
 
