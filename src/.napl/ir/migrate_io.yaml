@@ -1,0 +1,116 @@
+module: migrate_io
+deps:
+  - migrate_core
+  - store_objects
+  - store_hash
+  - store_blocks
+  - store_tree
+  - store_reduce
+  - store_io
+  - serde
+  - serde_json
+types:
+  - name: MigrateIoError
+    description: "Error enum (Debug, Clone, PartialEq, Eq) with exactly two variants. Io(String) carries a human-readable message for any filesystem read or write failure (missing file, unreadable path, failed directory creation, failed write, failed rename) and for a containment refusal of a relative path that is absolute or climbs to/above root; an std::io::Error is mapped by its display string so the type stays Clone and Eq, and refusal message bytes are not pinned. MalformedMap(String) carries serde's message for a map.json text lacking the shape this module reads.\n"
+  - name: ModuleView
+    description: "One prompt entry of the legacy map reduced to what the migration needs (Debug, Clone, PartialEq, Eq): module (the module name), prompt_path (the prompts-object key), and targets (map of target name to its verbatim list of generated file paths).\n"
+  - name: MapView
+    description: "The legacy map reduced to what this module reads (Debug, Clone, PartialEq, Eq): current_hashes, every files path mapped to its bare content hash, and modules, one ModuleView per prompts entry in ascending prompt-path order.\n"
+  - name: GeneratedFile
+    description: "One generated working file handed to the seeder (Debug, Clone, PartialEq, Eq): path (tree-relative path, verbatim from the map), bytes (exact content), mode (file mode).\n"
+  - name: SeededModule
+    description: "Result of seeding one module (Debug, Clone, PartialEq, Eq): state, the seeded store_objects::ModuleState value, and objects, every component object the state references keyed by object name to its envelope bytes, ready to merge into a staged store. Never contains the module-state object itself.\n"
+  - name: MigrateOutcome
+    description: "What a migrate run did (Debug, Clone, PartialEq, Eq), exactly three variants: Migrated { head: String, object_count: usize }, RefusedDirty, and Aborted(list of offending keys in ascending byte order).\n"
+  - name: GENESIS_PARENT
+    description: "Public constant string: the store-wide genesis sentinel, the character '0' repeated sixty-four times. Shape-valid, never published, absent from every store by construction; also the event_head of a current-state-only module's root entry, which the reducer recognizes as empty history. Never the None of a creation step's absent hashBefore.\n"
+functions:
+  - name: parse_map
+    signature: "parse_map(map_text: string) -> Result<MapView, MigrateIoError>"
+    behavior: "Deserializes a lenient view of the foreign map.json: requires a top-level object with a files object (each entry an object with a string hash) and a prompts object (each entry an object with a string module and a targets object whose values each carry a files array of strings). Any failure of that shape yields MalformedMap carrying serde's message. All other fields (version, promptHash, declaredTargets, promptHashAtGen, a files entry's target and prompts) are ignored, never a parse failure. current_hashes maps each files path to its hash; modules holds one ModuleView per prompts entry, prompt_path the key, module and targets verbatim, ordered by prompt path. Reads no files.\n"
+  - name: contained_path
+    signature: "contained_path(root: path, rel: string) -> Result<path, MigrateIoError>"
+    behavior: "Purely lexical containment guard run by every reader before touching the filesystem. Refuses with Io, touching no file, any rel that is absolute or carries a rooted/prefix component, and any rel whose '.'/'..' components collapsed against root do not stay strictly within root (a '..' climb to or above root). Never canonicalizes, never resolves symlinks, never reads the filesystem, so it is deterministic and unraceable. On success returns root joined with the normalized relative path. Ordinary nested relative paths pass.\n"
+  - name: read_to_string_at
+    signature: "read_to_string_at(root: path, rel: string) -> Result<string, MigrateIoError>"
+    behavior: "Resolves rel through contained_path, then reads that file as text; any io error maps to Io carrying its display string. Never reads a path the guard refuses. Hardcodes no path; root is injected.\n"
+  - name: read_bytes_at
+    signature: "read_bytes_at(root: path, rel: string) -> Result<bytes, MigrateIoError>"
+    behavior: "Same contained read as read_to_string_at but returning raw bytes; io errors map to Io.\n"
+  - name: read_optional_at
+    signature: "read_optional_at(root: path, rel: string) -> Result<Option<bytes>, MigrateIoError>"
+    behavior: "Resolves rel through contained_path, then probes existence with an error-surfacing try-exists: definite non-existence returns None, definite existence reads and returns the bytes, and any error while probing (permission failure, symlink loop, other metadata error) returns Io. Never swallows an io error into None; an absent optional artifact and an unreadable one are different facts.\n"
+  - name: audit_report_from
+    signature: "audit_report_from(journal_text: string, map_text: string) -> Result<string, MigrateIoError>"
+    behavior: "The pure core of the audit command. Parses the map through parse_map, parses the journal through migrate_core::parse_journal, audits through migrate_core::audit against the map's current_hashes and the map's module inventory (the set of ModuleView module names, which is what lets a map-declared module with no journal history surface as a current-state-only scar), and returns migrate_core::render_audit_report's exact string. Touches no disk.\n"
+  - name: run_audit
+    signature: "run_audit(root: path) -> Result<string, MigrateIoError>"
+    behavior: "Reads journal.jsonl and map.json from root through read_to_string_at, then returns audit_report_from over the two texts. Whole body of the read-only audit command; the returned bytes are exactly what render_audit_report pins and are printed byte for byte. Read-only.\n"
+  - name: object_path
+    signature: "object_path(name: string) -> string"
+    behavior: "Returns the store-relative object path: 'objects/', the first two characters of name, '/', then the remaining characters. For a sixty-four-character name this is objects/<2>/<62>. The split is exactly two characters, never one or three.\n"
+  - name: materialize_staged_store
+    signature: "materialize_staged_store(staged: StagedStore, dest: path) -> Result<unit, MigrateIoError>"
+    behavior: "Bulk-writes a fresh single-writer store into dest with no locks and no compare-and-swap, but every published file appears atomically. For each (name, envelope) in staged.objects: create the two-character fan-out directory under dest if absent, write the envelope to a temporary sidecar in that same fan-out directory, then same-directory rename it onto dest joined with object_path(name), so a partial write is never observable at the object's real path. Only after every object is renamed into place, publish HEAD the same way: write staged.head plus one newline to a temporary file in dest and rename it onto dest/HEAD. HEAD last means a reader observing HEAD always finds its snapshot and all objects it reaches. Object files carry the exact envelope bytes handed in, never re-encoded; HEAD carries the head name and exactly one trailing newline. After success the only files under dest are the objects at their fan-out paths and the single HEAD; no sidecar survives. Every filesystem failure maps to Io.\n"
+  - name: seed_module_state
+    signature: "seed_module_state(prompt_bytes: bytes, mapl_bytes: Option<bytes>, ir_bytes: Option<bytes>, target: string, generated: list<GeneratedFile>, attribution_bytes: Option<bytes>) -> SeededModule"
+    behavior: "Pure over the given bytes, no filesystem dependency, fully deterministic. Composes the frozen builders and never reimplements them. Prompt blob: envelope and name from store_hash over ObjectKind::Blob of the raw prompt bytes (never canonical JSON); the name becomes the state's prompt_blob and the object is inserted. Block index: segment the prompt's UTF-8 string through store_blocks::segment under store_blocks::SEG_VERSION, name it through store_blocks::block_index_object_name, set that as the state's block_index, and insert the index's own object as envelope_bytes(BlockIndex, canonical_json(serialized index)) under that name. mapl and ir: when Some, the blob name becomes that module-level field and its blob object is inserted; when None the field is None and no object is added. Generated tree for target: one store_tree::TreeFile per GeneratedFile with path verbatim, hash the blob object name over its bytes, and mode the file's mode; store_tree::build_tree's root becomes the target's generated_tree; every generated file's blob object and every built tree's envelope (Tree kind over canonical JSON of the serialized tree, keyed by store_tree::tree_object_name) are inserted. Attribution: when Some, its blob name becomes the target's attribution and the blob is inserted; when None the attribution is None. Assembles a ModuleState with those fields and a targets map of exactly one entry, target mapped to TargetArtifacts { generated_tree, attribution }. The module-state object itself is not inserted; objects carries only the components the state references.\n"
+  - name: run_migrate
+    signature: "run_migrate(root: path, dest: path, dirty: bool, sanctioned: AuditResult) -> Result<MigrateOutcome, MigrateIoError>"
+    behavior: "The whole migrate command, deterministic: dirty and sanctioned are injected values, no clock and no live git invocation. Order: read journal.jsonl and map.json from root, parse the map through parse_map, parse the journal through migrate_core::parse_journal, and audit against the map's current_hashes and the same module inventory the audit command uses. If dirty, return RefusedDirty writing nothing. Otherwise compute migrate_core::compare_to_sanctioned(current, sanctioned); on Abort(keys) return Aborted(keys) writing nothing. Otherwise seed every ModuleView: prompt bytes via read_bytes_at over its prompt_path; mapl via read_optional_at over .napl/mapl/<module>.mapl; ir via read_optional_at over .napl/ir/<module>.yaml; attribution via read_optional_at over .napl/attribution/<module>.yaml (absent is None, unreadable is an Io error). For the module's one target and its file list, read each generated file's bytes and build a GeneratedFile with the map's path verbatim and mode store_tree::FILE_MODE. Call seed_module_state, assemble the seeds map from module name to seeded state, call migrate_core::build_staged_store(journal, current audit, seeds, GENESIS_PARENT), merge every seeded module's component objects into the staged objects (idempotent, since a shared name maps to identical bytes), materialize into dest, and return Migrated { head, object_count }. Every map-declared module is seeded, including a current-state-only module whose journal events have vanished; the builder gives it a root entry with event_head GENESIS_PARENT, and this shell fabricates no event. Only the Migrated path writes to dest. Bare content hashes (map and journal hashes, used only by the audit) are never substituted for envelope object names (computed through store_hash), and no per-file rehashing occurs.\n"
+tests:
+  - name: MAP_VIEW parse
+    given: "The map fixture text whose version is 2, whose prompts object carries one entry keyed prompts/greeting.md with module greeting, a promptHash, a declaredTargets array, and a targets object with one target rust carrying a promptHashAtGen and a files array holding .napl/src/rust/greeting.rs, and whose files object carries a.rs with target rust, hash A64 and a prompts array, plus .napl/src/rust/greeting.rs with target rust, hash B64 and a prompts array. Parsed through parse_map.\n"
+    expect: "current_hashes maps a.rs to A64 and .napl/src/rust/greeting.rs to B64 exactly; modules is exactly one ModuleView for greeting with prompt_path prompts/greeting.md and target rust mapped to the one file path. The extra version, promptHash, declaredTargets, promptHashAtGen, and per-file target and prompts fields are ignored, never a parse failure.\n"
+  - name: MAP_BAD malformed
+    given: The map text {"version":2}, a JSON object with no files map, parsed through parse_map.
+    expect: An error of variant MigrateIoError::MalformedMap. Does not discharge the MAP_VIEW parse case.
+  - name: ROOT_CLEAN audit report end to end
+    given: "A temporary root holding a journal.jsonl of two lines, gen 1 creating a.rs to A64 with null hashBefore and gen 2 creating b.rs to B64 with null hashBefore, and a map.json whose files object maps a.rs to A64 and b.rs to B64 (prompts may be empty). run_audit over that root.\n"
+    expect: "The returned string equals, byte for byte, the lines napl migrate audit v1, entries 2, corrupt-lines 0, chains 2, exact 2, missing-prefix 0, inconsistent-before 0, inconsistent-after 0, unreconstructable 0, a blank line, and verdict clean, each followed by one newline. Full-bytes equality, never a prefix or contains.\n"
+  - name: ROOT_MIXED audit report end to end
+    given: 'A temporary root holding a journal.jsonl of six lines (gen 1 creates a.rs to A64; gen 2 moves b.rs from E64 to B64; gen 3 creates c.rs to H1_64; gen 4 moves c.rs from H9_64 to H2_64; gen 5 creates d.rs to D64; line 6 is the invalid text "{ this is not valid json") and a map.json whose files object maps a.rs to A64, b.rs to B64, c.rs to H2_64, and d.rs to F64. run_audit over that root.
+'
+    expect: "The returned string equals, byte for byte, napl migrate audit v1, entries 5, corrupt-lines 1, chains 5, exact 1, missing-prefix 1, inconsistent-before 1, inconsistent-after 1, unreconstructable 1, a blank line, then the sorted anomaly lines inconsistent-after d.rs, inconsistent-before c.rs, missing-prefix b.rs, unreconstructable line:6, then verdict anomalies, each followed by one newline.\n"
+  - name: NAME_SNAP object_path
+    given: The object name 8157965a4ea89aff71b226fffc08298376f1cbe6e2b113b7d3b34c5ff7a0e845.
+    expect: "The exact string objects/81/57965a4ea89aff71b226fffc08298376f1cbe6e2b113b7d3b34c5ff7a0e845.\n"
+  - name: STORE_MIN materialize
+    given: 'A StagedStore built directly in the test, head 8157965a...e845, objects holding exactly two entries at distinct fan-out shards: the snapshot object of that name whose envelope is "napl-store snapshot v1 271\n" followed by the canonical snapshot payload {"parents":["<64 zeros>"],"root":{"greeting":{"eventHead":"65407002b376af4c707dbab5e9a668c743cffb1bd14ef427ca64cf49be8c4fff","moduleState":"e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272"}},"seq":2} and a trailing newline, and the blob object ed2f545b2702bcc01d9d013e8c0719e330c176c7729b6fe6b73c0f4310a35360 whose envelope is "napl-store blob v1 168\n" followed by the verbatim journal line for g.rs with hashAfter H2_64 and no trailing newline. Materialized into a fresh temporary dest.
+'
+    expect: "The file at objects/81/57965a...e845 holds the snapshot envelope byte for byte; the file at objects/ed/2f545b...5360 holds the blob envelope byte for byte; the HEAD file holds 8157965a...e845 and exactly one trailing newline. Never a mere existence check and never a length or prefix check.\n"
+  - name: SEED_GREETING
+    given: "seed_module_state called with prompt_bytes the thirty-five-byte prompt \"# Greeting\\n\\nSay hello to the world.\\n\", mapl_bytes Some of \"module: greeting\\n\", ir_bytes None, target rust, generated one GeneratedFile with path greeting.rs, bytes \"pub fn greet() -> &'static str { \\\"hi\\\" }\\n\" and mode store_tree::FILE_MODE, and attribution_bytes Some of \"module: greeting\\ntarget: rust\\nentries: []\\n\".\n"
+    expect: "state.prompt_blob equals 45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f; state.mapl equals Some(4b693e63b8c3b60e9c15db024bf8591e2ebb2af1da3dbe480c1c1a94ec7288ca); state.ir equals None verbatim, never weakened to an is-some check; the target rust's attribution equals Some(f47d3959bc381f2897718c89415d753c084f8f00c1fae74576b0948a69657c5e); state.block_index equals block_index_object_name over segment of the prompt under SEG_VERSION; the target's generated_tree equals the root of build_tree over the one TreeFile with path greeting.rs, hash e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698 and mode FILE_MODE; and SeededModule.objects contains the four pinned blob names, the block-index object name, and the build's tree object names, and does not contain the module-state object.\n"
+  - name: genesis constant
+    given: The GENESIS_PARENT constant.
+    expect: "It equals the sixty-four-character string of the digit 0, never a shorter or differently cased value and never the None of an absent hash.\n"
+  - name: MIG_DIRTY
+    given: "Any valid root (a minimal journal.jsonl and map.json) and a temporary dest, run through run_migrate with dirty true and any sanctioned baseline.\n"
+    expect: "The outcome is MigrateOutcome::RefusedDirty and, separately in the same test, dest holds no HEAD file and no objects directory.\n"
+  - name: MIG_ABORT
+    given: "A root whose one journal line creates c.rs with hashAfter A64 paired with a map giving c.rs the current hash B64 (so c.rs audits inconsistent-after), run with dirty false and a sanctioned baseline whose chains map holds c.rs at LegacyClassification::InconsistentBefore and no corrupt lines.\n"
+    expect: 'The outcome is exactly MigrateOutcome::Aborted with the offending vector ["c.rs"] verbatim in sorted order, never merely "an abort", and dest is left untouched (no HEAD, no objects directory).
+'
+  - name: MIG_PROCEED
+    given: "A clean root for one module greeting target rust: a journal.jsonl of one line creating .napl/src/rust/greeting.rs with hashAfter A64; a map.json whose prompts keys prompts/greeting.md to module greeting with target rust listing that one file and whose files object gives it current hash A64; the thirty-five-byte SEED_GREETING prompt at prompts/greeting.md; the generated file at .napl/src/rust/greeting.rs; a mapl at .napl/mapl/greeting.mapl; an attribution at .napl/attribution/greeting.yaml; no ir file. Run with dirty false and a sanctioned baseline equal to the current audit.\n"
+    expect: "The outcome is MigrateOutcome::Migrated; the written HEAD file's bytes equal the outcome's head followed by exactly one newline; and the store holds the seeded prompt blob object 45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f at objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f.\n"
+  - name: PATH_REJECT_ABSOLUTE
+    given: "A temporary root holding a readable file; read_bytes_at and, in the same test, read_to_string_at called with a rel that is a real absolute path on this platform (the root's own absolute path joined with a filename).\n"
+    expect: "Both return Err of variant MigrateIoError::Io, proving the absolute rel is refused before any read. The message bytes are not asserted.\n"
+  - name: PATH_REJECT_ESCAPE
+    given: "A root directory with a sibling file one level above it; read_bytes_at and read_to_string_at called with the rel ../escape.txt.\n"
+    expect: "Both return Err of variant MigrateIoError::Io, proving the parent climb is refused and the file above root is never read. Only the variant is asserted.\n"
+  - name: MAT_NO_PARTIAL
+    given: "The same two-object STORE_MIN staged store materialized into a fresh temporary dest, then dest walked recursively.\n"
+    expect: "HEAD holds exactly 8157965a4ea89aff71b226fffc08298376f1cbe6e2b113b7d3b34c5ff7a0e845 and one trailing newline, and the count of regular files that are neither the two objects at their fan-out paths nor HEAD is zero: no temporary sidecar and no partial ref survives. The leftover-file assertion is never weakened to an existence check, and this case never discharges the STORE_MIN materialize case.\n"
+  - name: MIG_OPT_UNREADABLE
+    given: "The clean MIG_PROCEED root with one alteration: the optional mapl artifact at .napl/mapl/greeting.mapl is a symlink loop rather than a readable file, so probing its existence raises a metadata io error. Run with dirty false and the equal sanctioned baseline.\n"
+    expect: "run_migrate returns Err of variant MigrateIoError::Io, proving the unreadable optional artifact surfaces as an io error and is never silently seeded as an absent None. Only the variant is asserted.\n"
+  - name: MIG_CURRENT_ONLY
+    given: "A clean root whose one module greeting is current-state-only: an empty journal.jsonl, a map.json keying prompts/greeting.md to module greeting with target rust listing .napl/src/rust/greeting.rs and giving that path current hash A64, and the surviving working files (the thirty-five-byte prompt, the generated file, a mapl, an attribution, no ir). run_audit over the root, then run_migrate with dirty false and a sanctioned baseline equal to the current audit.\n"
+    expect: 'Three assertions in the one test. First, run_audit returns exactly "napl migrate audit v1\nentries 0\ncorrupt-lines 0\nchains 0\nexact 0\nmissing-prefix 0\ninconsistent-before 0\ninconsistent-after 0\nunreconstructable 0\n\ncurrent-state-only greeting\nverdict anomalies\n", carrying the distinct current-state-only greeting line and verdict anomalies, never a clean verdict. Second, the outcome is MigrateOutcome::Migrated. Third, reading HEAD (the head name and one newline), reading the snapshot object at its fan-out path under dest/objects, and parsing its envelope payload as json, the root object carries a greeting entry whose eventHead equals the sixty-four-zero genesis sentinel and whose moduleState names an object file present under dest/objects at its own fan-out path. Never asserts only success, never a clean audit, and never discharges MIG_PROCEED.
+'
+  - name: MIG_CURRENT_ONLY_DOWNSTREAM
+    given: "The identical current-state-only root migrated the same way into a temporary dest with the Migrated outcome, then a store_io::DiskProvider opened over dest.\n"
+    expect: store_reduce::classify(provider, "greeting", "rust", observed) returns Ok of exactly Classification::CurrentStateOnly (the result is decided before the working comparison, so any Observed serves), and store_reduce::event_graph(provider, "greeting") returns Ok of an empty node vector. Neither is a ReduceError::MissingObject over the all-zeros genesis sentinel. Distinct from MIG_CURRENT_ONLY and never a substitute for it.

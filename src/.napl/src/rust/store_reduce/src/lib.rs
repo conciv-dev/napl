@@ -14,6 +14,13 @@ use store_hash::ObjectKind;
 #[cfg(test)]
 mod tests;
 
+const GENESIS_SENTINEL: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn is_genesis_sentinel(name: &str) -> bool {
+    name == GENESIS_SENTINEL
+}
+
 /// The store's read surface: the reducer's entire dependency on storage.
 pub trait ObjectProvider {
     /// The full envelope bytes of the object named `hash`, or `None` when the
@@ -64,6 +71,10 @@ pub enum Classification {
     /// The HEAD event is a move.
     #[serde(rename = "moved")]
     Moved,
+    /// The module has current state at HEAD but no recorded generating event:
+    /// its root entry's `event_head` is the genesis sentinel.
+    #[serde(rename = "current-state-only")]
+    CurrentStateOnly,
 }
 
 /// The caller's snapshot of a module's current on-disk hashes.
@@ -408,6 +419,9 @@ fn module_event_chain<P: ObjectProvider>(
     let Some(entry) = snapshot.root.get(module) else {
         return Ok(Vec::new());
     };
+    if is_genesis_sentinel(&entry.event_head) {
+        return Ok(Vec::new());
+    }
     let mut chain = Vec::new();
     let mut current = load_event(provider, &entry.event_head)?;
     loop {
@@ -442,6 +456,10 @@ pub fn classify<P: ObjectProvider>(
     let Some(artifacts) = state.targets.get(target) else {
         return Ok(Classification::NeverGenerated);
     };
+
+    if is_genesis_sentinel(&entry.event_head) {
+        return Ok(Classification::CurrentStateOnly);
+    }
 
     let event = load_event(provider, &entry.event_head)?;
     match &event.payload {
@@ -654,6 +672,9 @@ pub fn event_by_ordinal<P: ObjectProvider>(
         }
     }
     for entry in current.root.values() {
+        if is_genesis_sentinel(&entry.event_head) {
+            continue;
+        }
         let event = load_event(provider, &entry.event_head)?;
         if event.ordinal == ordinal {
             return Ok(Some(event));

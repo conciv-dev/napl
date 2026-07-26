@@ -6,7 +6,7 @@
 //! content-addressed objects the migrated store is built from. No filesystem, no
 //! clock, no randomness: the same inputs always produce the same bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use store_hash::ObjectKind;
@@ -25,6 +25,8 @@ const VERDICT_CLEAN: &str = "verdict clean";
 const VERDICT_ANOMALIES: &str = "verdict anomalies";
 
 const CORRUPT_KEY_PREFIX: &str = "line:";
+
+const CURRENT_STATE_ONLY_TOKEN: &str = "current-state-only";
 
 /// One file's recorded before and after hashes inside one journal entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +94,8 @@ pub struct AuditResult {
     pub corrupt_lines: Vec<u64>,
     /// Each distinct path mapped to its chain classification, in sorted order.
     pub chains: BTreeMap<String, LegacyClassification>,
+    /// The inventory modules named by no parseable entry, ascending and deduplicated.
+    pub current_state_only: Vec<String>,
 }
 
 /// A built object: its content-addressed name and its full envelope bytes.
@@ -228,7 +232,11 @@ pub fn classify_chain(steps: &[ChainStep], current_hash: Option<&str>) -> Legacy
 }
 
 /// Audit a parsed journal against the current working files' hashes.
-pub fn audit(journal: &ParsedJournal, current_hashes: &BTreeMap<String, String>) -> AuditResult {
+pub fn audit(
+    journal: &ParsedJournal,
+    current_hashes: &BTreeMap<String, String>,
+    inventory: &BTreeSet<String>,
+) -> AuditResult {
     let mut grouped: BTreeMap<String, Vec<ChainStep>> = BTreeMap::new();
     for entry in &journal.entries {
         for file in &entry.files {
@@ -249,10 +257,21 @@ pub fn audit(journal: &ParsedJournal, current_hashes: &BTreeMap<String, String>)
         let classification = classify_chain(&steps, current);
         chains.insert(path, classification);
     }
+    let recorded: BTreeSet<&str> = journal
+        .entries
+        .iter()
+        .map(|entry| entry.module.as_str())
+        .collect();
+    let current_state_only = inventory
+        .iter()
+        .filter(|module| !recorded.contains(module.as_str()))
+        .cloned()
+        .collect();
     AuditResult {
         entries: journal.entries.len() as u64,
         corrupt_lines: journal.corrupt.iter().map(|line| line.line).collect(),
         chains,
+        current_state_only,
     }
 }
 
@@ -315,7 +334,13 @@ pub fn render_audit_report(result: &AuditResult) -> String {
         ));
     }
     anomalies.sort();
-    let verdict = if anomalies.is_empty() {
+    let mut scars: Vec<&str> = result
+        .current_state_only
+        .iter()
+        .map(String::as_str)
+        .collect();
+    scars.sort_unstable();
+    let verdict = if anomalies.is_empty() && scars.is_empty() {
         VERDICT_CLEAN
     } else {
         VERDICT_ANOMALIES
@@ -323,6 +348,9 @@ pub fn render_audit_report(result: &AuditResult) -> String {
     for anomaly in anomalies {
         out.push_str(&anomaly);
         out.push('\n');
+    }
+    for module in scars {
+        out.push_str(&format!("{CURRENT_STATE_ONLY_TOKEN} {module}\n"));
     }
     out.push_str(verdict);
     out.push('\n');
@@ -412,7 +440,7 @@ fn entry_timestamp(raw: &str) -> String {
 }
 
 /// Assemble every object the migrated store is built from, plus its `HEAD`. A
-/// seeded module with no legacy event contributes no root entry.
+/// seeded module with no legacy event roots its `event_head` at `genesis_parent`.
 pub fn build_staged_store(
     journal: &ParsedJournal,
     audit: &AuditResult,
@@ -456,15 +484,17 @@ pub fn build_staged_store(
     for (module, state) in seeds {
         let staged = module_state_object(state);
         objects.insert(staged.name.clone(), staged.envelope);
-        if let Some(head) = heads.get(module) {
-            root.insert(
-                module.clone(),
-                RootEntry {
-                    module_state: staged.name,
-                    event_head: head.clone(),
-                },
-            );
-        }
+        let event_head = heads
+            .get(module)
+            .cloned()
+            .unwrap_or_else(|| genesis_parent.to_string());
+        root.insert(
+            module.clone(),
+            RootEntry {
+                module_state: staged.name,
+                event_head,
+            },
+        );
     }
 
     let seq = if journal.entries.is_empty() {
@@ -502,6 +532,11 @@ pub fn compare_to_sanctioned(current: &AuditResult, sanctioned: &AuditResult) ->
     for line in &current.corrupt_lines {
         if !sanctioned.corrupt_lines.contains(line) {
             offending.push(format!("{CORRUPT_KEY_PREFIX}{line}"));
+        }
+    }
+    for module in &current.current_state_only {
+        if !sanctioned.current_state_only.contains(module) {
+            offending.push(format!("{CURRENT_STATE_ONLY_TOKEN}:{module}"));
         }
     }
     if offending.is_empty() {

@@ -27,6 +27,9 @@ tests:
   - name: the classification moved serializes to the string moved
     given: { classification: moved }
     expect: { serialized_json: "\"moved\"" }
+  - name: the classification current-state-only serializes to the string current-state-only
+    given: { classification: current-state-only }
+    expect: { serialized_json: "\"current-state-only\"" }
   - name: classify over a matching head is clean
     given: { fixture: RS_CLEAN, query: classify, observed: matching }
     expect: { classification: clean }
@@ -126,6 +129,24 @@ tests:
   - name: an event graph node round-trips through its serialization unchanged
     given: { fixture: RS_CLEAN, query: event_graph, roundtrip: node }
     expect: { round_trip_equal: true }
+  - name: classify over a current-state-only head whose event head is the genesis sentinel is current-state-only
+    given: { fixture: RS_CURRENT_ONLY, query: classify, observed: matching }
+    expect: { classification: current-state-only }
+  - name: event_graph over a current-state-only module walks no events and is empty
+    given: { fixture: RS_CURRENT_ONLY, query: event_graph }
+    expect: { node_count: 0 }
+  - name: event_by_ordinal over a current-state-only head skips the historyless root and is none
+    given: { fixture: RS_CURRENT_ONLY, query: event_by_ordinal, ordinal: 1 }
+    expect: { is_none: true }
+  - name: classify over a head whose nonzero event head is absent from the provider is a missing-object error
+    given: { fixture: RS_CLEAN_MISSING_EVENT, query: classify, observed: matching }
+    expect: { error: MissingObject }
+  - name: event_graph over a head whose nonzero event head is absent from the provider is a missing-object error
+    given: { fixture: RS_CLEAN_MISSING_EVENT, query: event_graph }
+    expect: { error: MissingObject }
+  - name: event_by_ordinal over a head whose nonzero event head is absent from the provider is a missing-object error
+    given: { fixture: RS_CLEAN_MISSING_EVENT, query: event_by_ordinal, ordinal: 1 }
+    expect: { error: MissingObject }
 ---
 # Store reduce: the typed query layer over the content-addressed store
 
@@ -334,6 +355,23 @@ A walk follows the first parent of a snapshot and the first parent of an event; 
 chains are linear for a single module because its conflict domain covers all its
 targets, and the snapshot spine's first parent is the mainline history.
 
+One head-referent read has a single, deliberate boundary value: a root entry's
+`event_head`. The genesis sentinel is the all-zeros object name, sixty-four `0`
+characters, the never-published boundary marker the migration writes as the
+`event_head` of a current-state-only module (one whose current state survives on disk
+but whose recorded history was lost, the emptied-mapl scar). A root entry whose
+`event_head` is exactly that all-zeros sentinel denotes empty recorded history, not a
+missing object: it is the module's genesis boundary, answered gracefully exactly as an
+absent spine ancestor is, never `MissingObject`. This is a value refinement of the
+head-referent rule, not a weakening of it: an `event_head` that is any other name yet
+absent from the provider remains a loud `MissingObject`, so genuine corruption of a
+real head event is still caught; only the one deliberate, never-published sentinel is
+read as the empty-history boundary. Recognize it by that exact value before any load;
+never fetch the sentinel from the provider. Every query that loads a root entry's head
+event honors this boundary uniformly: the module's event chain over such a root is
+empty, its classification is `CurrentStateOnly`, and an ordinal lookup skips the
+historyless root.
+
 ## The classification query
 
 Expose a public enum `Classification` (deriving `Debug`, `Clone`, `Copy`,
@@ -349,6 +387,11 @@ a deserialization failure:
 - `Classification::Reworded` renders `reworded`.
 - `Classification::Interrupted` renders `interrupted`.
 - `Classification::Moved` renders `moved`.
+- `Classification::CurrentStateOnly` renders `current-state-only`. The module has
+  current state at HEAD (a seeded module-state and a target) but no recorded
+  generating event: its root entry's `event_head` is the genesis sentinel, the
+  emptied-mapl scar carried through migration. This is distinct from
+  `NeverGenerated`, which has no artifacts at all.
 
 These are the reducer's own canonical tokens. The `drifted` token is deliberately not
 the CLI render label `DRIFT`; mapping this rich classification down to the exact
@@ -376,26 +419,33 @@ total, pinned precedence, returning at the first matching rule:
 1. If HEAD is `None`, or `module` is absent from the head snapshot's root, or the
    module's head module-state has no entry for `target` in its `targets` map, return
    `Classification::NeverGenerated`. No generated artifacts exist for this target.
-2. Otherwise load the module's head event (the root entry's `eventHead`). If that
+2. Otherwise, if the module's root entry `eventHead` is the genesis sentinel (the
+   all-zeros never-published name, empty recorded history), return
+   `Classification::CurrentStateOnly`. The module has current state and a target but no
+   generating event, so there is no head event to read for the nature rules below and
+   nothing a working comparison could restate; this is decided by the sentinel value
+   without fetching any event object. This rule sits above the event-nature and
+   working-comparison rules because a historyless HEAD has no event to classify.
+3. Otherwise load the module's head event (the root entry's `eventHead`). If that
    event's payload is a `Gen` whose outcome is `Interrupted`, or a `Derivation` whose
    outcome is `Interrupted`, return `Classification::Interrupted`. An interrupted
    writer left the module mid-flight, and that qualifies the HEAD baseline before any
    working comparison.
-3. Otherwise, if the head event's payload is a `Move`, return `Classification::Moved`.
-4. Otherwise, if the head event's payload is a `Reword`, return
+4. Otherwise, if the head event's payload is a `Move`, return `Classification::Moved`.
+5. Otherwise, if the head event's payload is a `Reword`, return
    `Classification::Reworded`.
-5. Otherwise compare the observation to the head module-state. If
+6. Otherwise compare the observation to the head module-state. If
    `observed.prompt_blob` is not `Some(state.prompt_blob)` (absent, or a different
    hash), return `Classification::PromptStale`.
-6. Otherwise, if `observed.generated_tree` is not `Some(target.generated_tree)`,
+7. Otherwise, if `observed.generated_tree` is not `Some(target.generated_tree)`,
    return `Classification::Drifted`.
-7. Otherwise, if the target's `attribution` is `None`, return
+8. Otherwise, if the target's `attribution` is `None`, return
    `Classification::Unattributed`. The generated files exist and match but were never
    attributed.
-8. Otherwise return `Classification::Clean`.
+9. Otherwise return `Classification::Clean`.
 
-Rules two through four read the head event's recorded nature and take precedence over
-the working comparison in rules five through seven, because a reworded, moved, or
+Rules three through five read the head event's recorded nature and take precedence over
+the working comparison in rules six through eight, because a reworded, moved, or
 interrupted HEAD changes what the baseline itself means. This precedence is observable
 and pinned; do not reorder it. Classification is exact over legacy history: it depends
 only on the HEAD state, which migration seeds fully, so a chain that contains legacy
@@ -513,7 +563,9 @@ first parents until reaching the snapshot whose `seq` equals `ordinal`, stopping
 `Ok(None)` if the spine reaches the genesis boundary first. In that snapshot, load each
 root entry's `event_head` event and return `Ok(Some(event))` for the one whose
 `ordinal` equals the queried ordinal, the event that snapshot committed; if none
-matches, return `Ok(None)`. A snapshot and its committed event are head-referent within
+matches, return `Ok(None)`. A root entry whose `event_head` is the genesis sentinel
+(empty recorded history) is skipped without a load: it committed no event, so it can
+never match an ordinal and never raises `MissingObject`. A snapshot and its committed event are head-referent within
 the located snapshot, so a corrupt or absent object there is an error, while a missing
 ancestor snapshot on the way down is the genesis boundary.
 
@@ -578,8 +630,9 @@ Result<Vec<store_objects::Event>, ReduceError>` and `reword_chain<P: ObjectProvi
 &P, module: &str) -> Result<Vec<store_objects::Event>, ReduceError>`. Each walks the
 module's linear event chain from its head event backward through first parents, and
 collects, in head-first order, the events whose payload is a `Move` for `move_records`
-or a `Reword` for `reword_chain`. Load HEAD; if HEAD is `None` or `module` is absent
-from its root, return an empty vector. The head event is head-referent, but ancestor
+or a `Reword` for `reword_chain`. Load HEAD; if HEAD is `None`, or `module` is absent
+from its root, or the module's root entry `eventHead` is the genesis sentinel (empty
+recorded history), return an empty vector. The head event is head-referent, but ancestor
 events reached through the chain terminate the walk gracefully at the genesis boundary
 when absent. A chain with no matching event yields an empty vector. Rewords are
 post-migration only, so a legacy chain contributes no reword; `reword_chain` is exact
@@ -603,7 +656,10 @@ node of a module's event graph. Public fields:
   `unknown` sentinel.
 
 Expose `event_graph<P: ObjectProvider>(provider: &P, module: &str) ->
-Result<Vec<EventNode>, ReduceError>`. Walk the module's event chain from its head event
+Result<Vec<EventNode>, ReduceError>`. Load HEAD; if HEAD is `None`, or `module` is
+absent from its root, or the module's root entry `eventHead` is the genesis sentinel
+(empty recorded history), return an empty vector: a current-state-only module has no
+event to graph. Otherwise walk the module's event chain from its head event
 backward through first parents, in head-first order. For each event build an `EventNode`
 whose `event` is the event; whose `state_before` and `state_after` are the concrete
 state names when the corresponding `StateRef` is `State`, and `None` when it is `Unknown`
@@ -676,6 +732,31 @@ index, and sets HEAD.
   not hash to that name, so verifying the head snapshot is `CorruptObject`. Its one
   mutation from RS_CLEAN is those corrupted head bytes; the observation it hands
   `classify` is the RS_CLEAN `matching` observation unchanged.
+- **RS_CLEAN_MISSING_EVENT**: the RS_CLEAN provider with the head event object removed
+  from the index, so its head module-state resolves but resolving its head event is
+  `MissingObject`. The head snapshot's `greeting` root entry still names that event by
+  its real nonzero object name, which is not the genesis sentinel, so its `event_head`
+  is a valid nonzero name absent from the provider rather than the all-zeros boundary.
+  Its one mutation from RS_CLEAN is that absent event object; the observation it hands
+  `classify` is the RS_CLEAN `matching` observation unchanged. This fixture drives every
+  event-head query loud: `classify`, `event_graph`, and `event_by_ordinal` at ordinal
+  one each raise `MissingObject`, the exact failing contrast to RS_CURRENT_ONLY's
+  graceful genesis sentinel.
+- **RS_CURRENT_ONLY**: a current-state-only store, exactly the shape migration writes for
+  an emptied-mapl module. HEAD is a snapshot at `seq` 1 whose root maps `greeting` to a
+  head module-state identical in shape to RS_CLEAN's (the same `promptBlob`, `blockIndex`,
+  and one `rust` target with a `generatedTree` and a present `attribution`) and, as its
+  `eventHead`, the genesis sentinel, the all-zeros object name of sixty-four `0`
+  characters. The module-state object is published into the provider index, but no event
+  object is: the sentinel is never published and is absent from the provider by
+  construction. HEAD is the snapshot's name. The snapshot's own first parent is that same
+  absent genesis sentinel. The `matching` observation is RS_CLEAN's, carrying the head
+  module-state's `promptBlob` and the target's `generatedTree`, though `classify` returns
+  before consulting it. This fixture drives every event-head query: `classify` returns
+  `CurrentStateOnly`, `event_graph` (and through it the private module event-chain walk)
+  returns an empty node list, and `event_by_ordinal` at ordinal 1 returns `Ok(None)` by
+  skipping the historyless root. No object name in this fixture is transcribed; the
+  genesis sentinel is the literal all-zeros string.
 
 ## Test and code discipline
 
@@ -685,15 +766,30 @@ dedicated tests is at least the number of frontmatter cases. Never fold two or m
 cases into one shared test, and a single test that loops over a table of inputs never
 counts as the dedicated test any of those inputs requires: such a combined test may
 exist only as an extra. Cases that differ only in their input while sharing a shape are
-still distinct cases, each owed its own dedicated test. In particular, each of the eight
+still distinct cases, each owed its own dedicated test. In particular, each of the nine
 `Classification` wire-string cases gets its own dedicated test (`clean`,
 `never-generated`, `prompt-stale`, `drifted`, `unattributed`, `reworded`,
-`interrupted`, `moved`), and each of the nine `classify` behavior cases gets its own
+`interrupted`, `moved`, `current-state-only`), and each of the `classify` behavior cases
+gets its own
 dedicated test even where several share a fixture: the clean, the module-absent
 never-generated, the target-absent never-generated, prompt-stale, drifted, unattributed,
-reworded, interrupted, and moved classify cases are nine separate tests, and the
+reworded, interrupted, and moved classify cases are nine separate tests, the
 legacy-exact classify case is a tenth `classify` test distinct from the RS_CLEAN clean
-case. The never-generated classify case whose condition is `module: absent` realizes it
+case, and the current-state-only classify case over RS_CURRENT_ONLY is an eleventh,
+asserting `Classification::CurrentStateOnly` and never weakened into `NeverGenerated`.
+The current-state-only downstream cases each get their own dedicated test: the
+`event_graph` over RS_CURRENT_ONLY asserting an empty node list (proving the private
+module event-chain walk returns the empty chain at the genesis boundary rather than
+raising `MissingObject`), and the `event_by_ordinal` at ordinal one over RS_CURRENT_ONLY
+asserting `Ok(None)` (proving the historyless root is skipped, not loaded). Neither
+discharges the other nor the classify case. The nonzero-absent-event-head cases over
+RS_CLEAN_MISSING_EVENT are three separate dedicated tests, one each for `classify`,
+`event_graph`, and `event_by_ordinal` at ordinal one, every one asserting
+`ReduceError::MissingObject`. They pin that an `event_head` which is any nonzero name
+absent from the provider stays a loud `MissingObject` across all three query paths, the
+value-refinement's failing half that RS_CURRENT_ONLY's genesis sentinel never reaches;
+none discharges another, and none is discharged by the RS_CLEAN_MISSING_STATE case,
+whose absent object is the module-state rather than the event. The never-generated classify case whose condition is `module: absent` realizes it
 as a module name the head snapshot's root does not contain, the same way the
 `prompt_bytes_at_head` absent case does, and never as a target absent from a present
 module's `targets` map; it hands `classify` the RS_CLEAN provider, that absent module

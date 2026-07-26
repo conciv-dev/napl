@@ -54,6 +54,9 @@ tests:
   - name: the audit report of a mixed journal renders its pinned anomaly bytes
     given: { fixture: JRN_MIXED }
     expect: { report_bytes: "napl migrate audit v1\nentries 5\ncorrupt-lines 1\nchains 5\nexact 1\nmissing-prefix 1\ninconsistent-before 1\ninconsistent-after 1\nunreconstructable 1\n\ninconsistent-after d.rs\ninconsistent-before c.rs\nmissing-prefix b.rs\nunreconstructable line:6\nverdict anomalies\n" }
+  - name: an inventory module absent from the journal audits as a distinct current-state-only scar
+    given: { fixture: AUDIT_CURRENT_ONLY }
+    expect: { current_state_only: ["greeting"], report_bytes: "napl migrate audit v1\nentries 0\ncorrupt-lines 0\nchains 0\nexact 0\nmissing-prefix 0\ninconsistent-before 0\ninconsistent-after 0\nunreconstructable 0\n\ncurrent-state-only greeting\nverdict anomalies\n" }
   - name: a verbatim journal line frames its blob envelope and names it
     given: { fixture: LINE_A }
     expect: { envelope_bytes: "napl-store blob v1 168\n{\"gen\":1,\"module\":\"greeting\",\"target\":\"rust\",\"files\":[{\"path\":\"g.rs\",\"hashBefore\":null,\"hashAfter\":\"2222222222222222222222222222222222222222222222222222222222222222\"}]}", object_name: "ed2f545b2702bcc01d9d013e8c0719e330c176c7729b6fe6b73c0f4310a35360" }
@@ -72,6 +75,9 @@ tests:
   - name: the staged store of a two-entry greeting journal names its head snapshot
     given: { fixture: STAGED_GREETING }
     expect: { head: "8e640fcf87640f7432fa44c8e44b81686ad4b6c67dccebe573c463d7fb8172c0" }
+  - name: a current-state-only seed with no legacy event reaches the snapshot root with a genesis-parent event head
+    given: { fixture: STAGED_CURRENT_ONLY }
+    expect: { head: "8ea748a37b92e975faeef61ca5ff0a4fb740c64f48f10f8fb1e706f7ea095a8d", head_object_bytes: "napl-store snapshot v1 271\n{\"parents\":[\"0000000000000000000000000000000000000000000000000000000000000000\"],\"root\":{\"greeting\":{\"eventHead\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"moduleState\":\"e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272\"}},\"seq\":1}\n" }
   - name: a current audit equal to the sanctioned baseline proceeds
     given: { fixture: CMP_SAME }
     expect: { decision: "proceed" }
@@ -84,6 +90,15 @@ tests:
   - name: an anomalous chain that was exact in the sanctioned baseline aborts and names it
     given: { fixture: CMP_NEW_ANOMALY }
     expect: { decision: "abort", offending: ["b.rs"] }
+  - name: a current-state-only scar present in current but absent from the sanctioned baseline aborts and names the module
+    given: { fixture: CMP_NEW_SCAR }
+    expect: { decision: "abort", offending: ["current-state-only:greeting"] }
+  - name: a current-state-only scar present in both current and sanctioned proceeds
+    given: { fixture: CMP_SAME_SCAR }
+    expect: { decision: "proceed" }
+  - name: a current-state-only scar present in the sanctioned baseline but gone from current proceeds
+    given: { fixture: CMP_GONE_SCAR }
+    expect: { decision: "proceed" }
 ---
 
 # Migrate core: the audit classifier, the sanction report, and the migration plan
@@ -243,17 +258,30 @@ the total severity order the classifier and the abort comparison both use.
 Expose a public struct `AuditResult` (deriving `Debug`, `Clone`, `PartialEq`,
 `Eq`) with public fields `entries: u64` (the count of parseable entries),
 `corrupt_lines: Vec<u64>` (the one-based line numbers of corrupt lines, ascending),
-and `chains: std::collections::BTreeMap<String, store_objects::LegacyClassification>`
+`chains: std::collections::BTreeMap<String, store_objects::LegacyClassification>`
 (each distinct path mapped to its chain classification; a `BTreeMap` so paths are in
-sorted order).
+sorted order), and `current_state_only: Vec<String>` (the module names that the caller
+declared in the module inventory but that appear in no parseable journal entry, in
+ascending byte order and deduplicated). A current-state-only module is the emptied-mapl
+scar seen from the audit: a module the repository still carries on disk yet whose
+recorded history is entirely gone, so the ledger holds no event for it. This is a
+distinct fact from any path chain, and it is never folded into `chains`, the corrupt
+lines, or the per-classification counts.
 
 Expose `audit(journal: &ParsedJournal, current_hashes:
-&std::collections::BTreeMap<String, String>) -> AuditResult`. Group every entry's
+&std::collections::BTreeMap<String, String>, inventory:
+&std::collections::BTreeSet<String>) -> AuditResult`. Group every entry's
 `files` by `path` into path chains, each chain's steps built from the entries in
 ascending `gen` order, and classify each chain with `classify_chain` against the
 path's current hash (looked up in `current_hashes`, absent meaning `None`). The
 `corrupt_lines` are the corrupt lines' numbers, and `entries` is the count of
-parseable entries.
+parseable entries. The `inventory` is the caller's declared module set (the modules the
+map declares); `current_state_only` is exactly the inventory modules that are the
+`module` of no parseable journal entry, in ascending order, so a module the inventory
+declares but the journal never mentions is surfaced as current-state-only. An empty
+inventory yields an empty `current_state_only`, and a module present in even one
+parseable entry is never current-state-only. Corrupt lines, whose module cannot be
+read, never remove a module from the current-state-only set.
 
 Expose `render_audit_report(result: &AuditResult) -> String`, the maintainer's
 sanction artifact, deterministic and fully sorted. The exact grammar, every literal
@@ -275,13 +303,23 @@ byte-for-byte:
   token, a space, and the chain's key: a path chain's key is its path, and a corrupt
   line's key is `line:` followed by its one-based line number. All anomaly lines are
   sorted together by ascending byte order of the full rendered line.
-- Then the final line, exactly `verdict clean` when there are no anomaly lines and
-  exactly `verdict anomalies` when there is at least one.
+- Then, after the chain and corrupt anomaly lines and before the verdict, the
+  current-state-only lines, one per module in `current_state_only`, each exactly the
+  fixed token `current-state-only`, a space, and the module name, sorted by ascending
+  byte order of the module name. These are a distinct group from the chain anomaly
+  lines above: the scar is a module-level fact, so it renders as its own
+  `current-state-only <module>` line and is never merged into a path chain's line.
+- Then the final line, exactly `verdict clean` when there are no anomaly lines and no
+  current-state-only lines, and exactly `verdict anomalies` when there is at least one
+  anomaly line or at least one current-state-only line. A current-state-only module is
+  a scar the maintainer must see, so it alone flips the verdict to `anomalies`.
 
 Every line, including the last, is terminated by a single newline, so the report
 ends in a newline. Lines are joined by single newlines and there is exactly one
 blank line, the one before the anomalies. An all-`exact` journal with no corrupt
-lines renders the blank line immediately followed by `verdict clean`.
+lines and no current-state-only modules renders the blank line immediately followed by
+`verdict clean`; when `current_state_only` is empty the report is byte-for-byte what it
+was before the inventory existed, so a healthy ledger's report is unchanged.
 
 ## Building the migration objects
 
@@ -347,10 +385,24 @@ Expose `build_staged_store(journal: &ParsedJournal, audit: &AuditResult, seeds:
   ordinal cannot be read from the line: such an event is not emitted into any
   module's chain, and the corrupt line's verbatim blob is still inserted into
   `objects` so nothing is lost. Corrupt lines contribute no root-map entry.
-- For every module present in `seeds`, the seeded module-state (built by the caller
-  from the current working files) framed through `module_state_object` and inserted
-  into `objects`, and a `store_objects::RootEntry` whose `module_state` is that
-  object's name and whose `event_head` is the module's last legacy event name.
+- For every module present in `seeds`, without exception, the seeded module-state
+  (built by the caller from the current working files) framed through
+  `module_state_object` and inserted into `objects`, and a `store_objects::RootEntry`
+  whose `module_state` is that object's name and whose `event_head` is the module's
+  last legacy event name when the module has at least one parseable legacy event, or
+  the `genesis_parent` sentinel when the module has no legacy event at all. A module
+  present in `seeds` but absent from every journal entry is a current-state-only
+  module: its history was lost yet its current state survives on disk (the
+  emptied-mapl scar), and it must still reach the snapshot's root. Every such seed
+  contributes a root entry pointing its `event_head` at `genesis_parent`, the
+  all-zeros genesis sentinel, which the store's reducer reads as the empty-history
+  boundary for that module: a current-state-only root entry has no recorded event, so
+  the reducer answers its event-chain as empty, its classification as current-state-only,
+  and its ordinal lookup as absent, all by recognizing that sentinel value rather than
+  by fetching a nonexistent event. The snapshot's `root` therefore names every seeded
+  module and drops none. This assembly fabricates no event for a current-state-only
+  module: it reuses the genesis sentinel already handed in, and it never invents a
+  legacy event, a timestamp, or a chain the journal did not record.
 - One final `store_objects::Snapshot` whose `parents` is the single-element vector
   `[genesis_parent.to_string()]`, whose `seq` is the greatest entry `gen` in the
   journal (or one when the journal has no entries), and whose `root` is the sorted
@@ -381,11 +433,25 @@ sanctioned audit allows:
 - For each corrupt line number in `current.corrupt_lines` that is not in
   `sanctioned.corrupt_lines`, that line is offending. Its key is `line:` followed by
   the number.
+- For each module in `current.current_state_only` that is not in
+  `sanctioned.current_state_only`, that module is offending. Its key is
+  `current-state-only:` followed by the module name. A module in
+  `sanctioned.current_state_only` is already sanctioned and never offends when it is
+  also in `current.current_state_only`, and a module in `sanctioned.current_state_only`
+  that is absent from `current.current_state_only` has disappeared and never offends,
+  exactly as a chain path or corrupt line present in the sanctioned baseline yet absent
+  from the current audit is treated as an improvement and never offends: like both other
+  kinds, this comparison iterates the current audit and measures only where current is
+  worse than what the sanctioned baseline already accepted.
 
 When there are no offending keys the decision is `Proceed`; otherwise it is
-`Abort` carrying the offending keys sorted ascending by byte order. A current audit
-no worse than the sanctioned one at every key proceeds even when both carry the same
-anomalies, because the sanctioned report already accepted them.
+`Abort` carrying the offending keys sorted ascending by byte order across all three key
+kinds. A current audit no worse than the sanctioned one at every key proceeds even when
+both carry the same anomalies, because the sanctioned report already accepted them. A
+current-state-only scar is not merely surfaced for the maintainer: it is a drift the
+abort gate measures exactly as a new corrupt line is, so a module that appears
+current-state-only in the current audit without the sanctioned baseline having accepted
+it aborts, and the new scar is never laundered into a silent proceed.
 
 ## Fixtures the tests pin
 
@@ -474,6 +540,24 @@ H2_64, d.rs: F64 }`:
 
 with all sixty-four-character hashes written out in full.
 
+Both `JRN_CLEAN` and `JRN_MIXED` call `audit` with an inventory equal to the set of
+modules their journal already carries, exactly the one module `m`, so no module is
+inventory-present but journal-absent, `current_state_only` is empty, and the rendered
+report is byte-for-byte the pinned literal, with no `current-state-only` line. The
+report fixture `AUDIT_CURRENT_ONLY` is the emptied-mapl scar seen by the audit: an empty
+journal (no parseable entries and no corrupt lines), an empty current-hash map, and an
+inventory of the one module `greeting`. Because `greeting` is declared in the inventory
+yet named by no journal entry, `audit` returns an `AuditResult` whose `entries` is `0`,
+whose `chains` is empty, whose `corrupt_lines` is empty, and whose `current_state_only`
+is exactly `["greeting"]`. Its rendered report is exactly `napl migrate audit v1` then a
+newline, `entries 0`, `corrupt-lines 0`, `chains 0`, `exact 0`, `missing-prefix 0`,
+`inconsistent-before 0`, `inconsistent-after 0`, `unreconstructable 0`, a blank line,
+`current-state-only greeting`, and `verdict anomalies`, each line followed by one
+newline, so the whole report string is
+`napl migrate audit v1\nentries 0\ncorrupt-lines 0\nchains 0\nexact 0\nmissing-prefix 0\ninconsistent-before 0\ninconsistent-after 0\nunreconstructable 0\n\ncurrent-state-only greeting\nverdict anomalies\n`.
+This proves the scar is visibly distinct in the report and never laundered into a clean
+verdict.
+
 The object fixtures pin bytes and names. `LINE_A` is the verbatim line
 `{"gen":1,"module":"greeting","target":"rust","files":[{"path":"g.rs","hashBefore":null,"hashAfter":"H2_64"}]}`
 with `H2_64` written out, whose blob envelope is `napl-store blob v1 168\n` followed
@@ -510,7 +594,9 @@ canonicalizing to its pinned bytes and naming itself
 (gen `2`, `target` `rust`), which differs from `LINE_A` only in its `gen`; both lines
 have `E64`, `B64`, and `H2_64` written out in full and neither records a `timestamp`.
 The `seeds` map holds `greeting` mapped to `MS_SEED`, the `audit` marks `f.rs`
-`MissingPrefix` and `g.rs` `Exact`, and `genesis_parent` is `ZERO64`. The first
+`MissingPrefix` and `g.rs` `Exact` with an empty `current_state_only`, and
+`genesis_parent` is `ZERO64`. `build_staged_store` reads only the audit's `chains`, so
+the audit's `current_state_only` never affects the staged store. The first
 entry's legacy event takes `ordinal` `1`, empty `parents`, no `target`,
 `MissingPrefix`, `original_line` the first line's blob name, and, the entry having
 recorded no timestamp, the empty-string `timestamp`; the second entry's legacy event
@@ -520,14 +606,43 @@ takes `ordinal` `2`, that first event's name as its one parent, `target` `rust`,
 names `MS_SEED` and that event head, `seq` is `2`, and the staged store's `head` is
 `8e640fcf87640f7432fa44c8e44b81686ad4b6c67dccebe573c463d7fb8172c0`.
 
-The abort fixtures are pairs of audit results. `CMP_SAME` has current and sanctioned
+`STAGED_CURRENT_ONLY` is `build_staged_store` over an empty journal (a `ParsedJournal`
+with no entries and no corrupt lines), an `audit` over that empty journal computed with
+an empty inventory (so its `chains`, `corrupt_lines`, and `current_state_only` are all
+empty, and `build_staged_store` reads only `chains`), a
+`seeds` map holding `greeting` mapped to `MS_SEED`, and `genesis_parent` `ZERO64` (the
+digit `0` sixty-four times). Because the journal records nothing, `greeting` has no
+legacy event, so it is the current-state-only scar: the builder still emits its
+`MS_SEED` module-state object and a `greeting` root entry whose `module_state` is the
+`MS_SEED` name and whose `event_head` is `ZERO64`, the genesis sentinel, not any event
+name. With no journal entry the `seq` is `1`. The resulting snapshot canonicalizes to
+`{"parents":["ZERO64"],"root":{"greeting":{"eventHead":"ZERO64","moduleState":"e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272"}},"seq":1}`
+(with `ZERO64` written out as sixty-four `0` characters in both places), framed as the
+snapshot envelope `napl-store snapshot v1 271` then a newline then those canonical
+bytes then a trailing newline, and the staged store's `head` is
+`8ea748a37b92e975faeef61ca5ff0a4fb740c64f48f10f8fb1e706f7ea095a8d`. The seeded module
+is therefore reachable from the head: a current-state-only module is never dropped
+from the snapshot's root.
+
+The abort fixtures are pairs of audit results. The four chain-and-line fixtures each
+construct both their `AuditResult`s with an empty `current_state_only`, so the
+current-state-only comparison contributes no key and only their chains and corrupt lines
+decide them. `CMP_SAME` has current and sanctioned
 both mapping `c.rs` to `InconsistentBefore` with no corrupt lines, so it proceeds.
 `CMP_WORSE` has sanctioned mapping `c.rs` to `InconsistentBefore` and current
 mapping `c.rs` to `InconsistentAfter`, so it aborts naming `c.rs`. `CMP_NEW_CORRUPT`
 has current carrying corrupt line `4` that the sanctioned baseline does not, so it
 aborts naming `line:4`. `CMP_NEW_ANOMALY` has sanctioned with no entry for `b.rs`
 (treated as `Exact`) and current mapping `b.rs` to `MissingPrefix`, so it aborts
-naming `b.rs`.
+naming `b.rs`. The three current-state-only fixtures hold their `chains` and
+`corrupt_lines` empty so only the current-state-only comparison decides them.
+`CMP_NEW_SCAR` has current `current_state_only` exactly `["greeting"]` and sanctioned
+`current_state_only` empty, so `greeting` appears in the current audit but not the
+sanctioned baseline and it aborts naming `current-state-only:greeting`. `CMP_SAME_SCAR`
+has both current and sanctioned `current_state_only` exactly `["greeting"]`, so the scar
+is already sanctioned and it proceeds. `CMP_GONE_SCAR` has current `current_state_only`
+empty and sanctioned `current_state_only` exactly `["greeting"]`, so the sanctioned scar
+has disappeared from the current audit and it proceeds.
 
 ## Test and code discipline
 
@@ -551,12 +666,26 @@ not JSON at all, one JSON of the wrong shape, one omitting `hashBefore`, one omi
 the two missing cases because an explicit `null` is a valid recorded value while an
 absent field is a shape failure. The
 report cases: the `JRN_CLEAN` byte-pinned report and the `JRN_MIXED` byte-pinned
-report, each its own test. The object cases: the `LINE_A` blob envelope-and-name
+report, each its own test, each calling `audit` with an inventory of its journal's own
+modules so `current_state_only` is empty and the pinned bytes are unchanged; and the
+`AUDIT_CURRENT_ONLY` case, its own test, calling `audit` with an empty journal and an
+inventory of the one absent module `greeting`, asserting both that the returned
+`AuditResult.current_state_only` equals exactly `["greeting"]` and that
+`render_audit_report` returns the pinned bytes carrying the distinct
+`current-state-only greeting` line and `verdict anomalies`; it never asserts a clean
+verdict and never folds the module into `chains`. The object cases: the `LINE_A` blob envelope-and-name
 case, the `LEG_MISSING` canonical-and-name case, the `LEG_EXACT` canonical-and-name
 case, the `MS_SEED` canonical-and-name case, and the `SNAP` canonical-and-name case,
-each its own test. The staged-store head case `STAGED_GREETING`, its own test. The
-abort cases: `CMP_SAME`, `CMP_WORSE`, `CMP_NEW_CORRUPT`, and `CMP_NEW_ANOMALY`, each
-its own test.
+each its own test. The staged-store head case `STAGED_GREETING`, its own test, and the
+current-state-only staged-store case `STAGED_CURRENT_ONLY`, its own test, asserting
+both the pinned `head` name and that the store's object under that head equals the
+pinned snapshot envelope bytes, proving the `greeting` root entry carries the
+genesis-parent `event_head` and is reachable rather than dropped; the two staged-store
+cases are distinct and neither discharges the other. The
+abort cases: `CMP_SAME`, `CMP_WORSE`, `CMP_NEW_CORRUPT`, `CMP_NEW_ANOMALY`,
+`CMP_NEW_SCAR`, `CMP_SAME_SCAR`, and `CMP_GONE_SCAR`, each its own test, where the three
+current-state-only cases are distinct from one another and from the four chain-and-line
+cases and none discharges another.
 
 Inside a case's dedicated test, hand the code exactly the fixture that case gives,
 byte for byte, and assert its pinned expectation verbatim: no shorter or more
@@ -599,7 +728,9 @@ or deletion step and is never confused with an absent field. The abort tests ass
 key vector verbatim and in sorted order: `CMP_SAME` asserts `Proceed`; `CMP_WORSE`
 asserts `Abort` carrying exactly `["c.rs"]`; `CMP_NEW_CORRUPT` asserts `Abort`
 carrying exactly `["line:4"]`; `CMP_NEW_ANOMALY` asserts `Abort` carrying exactly
-`["b.rs"]`. Never assert only that the decision is an abort while ignoring its keys.
+`["b.rs"]`; `CMP_NEW_SCAR` asserts `Abort` carrying exactly
+`["current-state-only:greeting"]`; `CMP_SAME_SCAR` asserts `Proceed`; and
+`CMP_GONE_SCAR` asserts `Proceed`. Never assert only that the decision is an abort while ignoring its keys.
 
 The named-substitution prohibitions for this module's confusable tokens are strict.
 Never write `missing-prefix` where a case pins `inconsistent-before`, nor

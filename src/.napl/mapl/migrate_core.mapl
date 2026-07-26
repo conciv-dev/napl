@@ -2,55 +2,62 @@ module: migrate_core
 target: rust
 entries:
   - promptLines:
-      - 259
-      - 262
+      - 463
+      - 484
     kind: ambiguity
-    message: Corrupt lines are told to get "one legacy event" that is then never emitted anywhere.
-    reasoning: "The bullet says every corrupt line gets a verbatim blob AND one legacy event, then immediately says that event is not emitted into any module's chain and contributes no root-map entry, leaving no place it could land (objects is keyed by name, so an emitted event would still appear there). Implemented as: corrupt lines produce only the blob; no event object is built or inserted."
-    suggestion: For every corrupt line, insert only its verbatim line blob into `objects`. No legacy event is built for a corrupt line, and it contributes no root-map entry.
+    message: Object fixtures say values "canonicalize to their pinned bytes" but never give those bytes.
+    reasoning: LEG_MISSING, LEG_EXACT, MS_SEED and SNAP each pin only a 64-hex object name; the prompt repeatedly says they canonicalize "to its pinned bytes" without ever writing the canonical byte literals (unlike STAGED_CURRENT_ONLY, whose canonical JSON is spelled out at line 517). Test discipline (lines 588-591, 601-607) forbids re-deriving a pinned literal, yet there is nothing to transcribe. The tests declare LEG_MISSING_CANON / LEG_EXACT_CANON / MS_SEED_CANON / SNAP_CANON constants whose contents had to be derived from store_objects serialization rather than copied from the prompt.
+    suggestion: Spell out the canonical JSON payload for LEG_MISSING, LEG_EXACT, MS_SEED and SNAP verbatim, the way STAGED_CURRENT_ONLY's payload is given, or say explicitly that only the names are pinned.
   - promptLines:
-      - 217
-      - 218
+      - 236
+      - 248
+    kind: assumption
+    message: legacy_event takes a timestamp, but JournalEntry never stores one; the builder re-parses the raw line.
+    reasoning: The prompt requires the event's timestamp to be "the entry's own recorded timestamp" (line 241) and requires the empty string when the entry recorded none (lines 499-502), yet JournalEntry (lines 85-88) has no timestamp field and parse_journal is told to read only gen/module/target/files. build_staged_store therefore re-parses each entry's `raw` JSON a second time to pull `timestamp`, defaulting to the empty string. A timestamp field on JournalEntry would be cheaper and more direct.
+    suggestion: "Either add `timestamp: String` to JournalEntry (empty when the line records none) or state that build_staged_store re-reads `timestamp` from the entry's raw text."
+  - promptLines:
+      - 123
+      - 129
+    kind: assumption
+    message: classify_chain's empty-slice behavior is unspecified; it returns Exact.
+    reasoning: The prompt guarantees `steps` is non-empty but classify_chain is a public function that cannot enforce that. Rather than panic, it returns `Exact` for an empty slice. No test pins this, since the prompt names no such case.
+    suggestion: 'State the empty-slice contract explicitly: "an empty `steps` returns `Exact`" (or "panics").'
+  - promptLines:
+      - 163
+      - 163
     kind: ambiguity
-    message: legacy_event's timestamp is "the entry's own recorded timestamp", but JournalEntry carries no timestamp field.
-    reasoning: Section 'The parsed journal' explicitly lists `timestamp` among the fields this module does not read, yet build_staged_store must supply each event's recorded timestamp. Implemented by re-parsing the entry's `raw` JSON inside build_staged_store and reading a string `timestamp`, defaulting to the empty string when absent (matching the STAGED_GREETING fixture, whose lines record no timestamp).
-    suggestion: "State explicitly how the timestamp is recovered: either add `timestamp: String` to `JournalEntry` (empty when the line recorded none), or say build_staged_store re-reads the `timestamp` string from the entry's raw line, empty string when absent."
+    message: '"the emptied-mapl scar" is undefined jargon used as if already known.'
+    reasoning: "\"emptied-mapl scar\" (also lines 209, 294, 445) and \"the surgical-removal scar\" (line 134) are referenced as established facts of some external incident, but nothing in this module's prompt defines them. They read as prose imported from another document. They carry no code consequence, so they were treated as flavor and ignored; the behavior was driven only by the mechanical rules."
+    suggestion: Drop the scar narrative or define it once in a sentence, e.g. "a module whose journal history was deleted while its files survived".
   - promptLines:
-      - 263
-      - 266
-    kind: assumption
-    message: Undefined what a seeded module with no legacy event uses as its event_head.
-    reasoning: "The prompt says every module in `seeds` gets a root entry whose `event_head` is the module's last legacy event name, but a seeded module may have zero parseable entries and hence no event name. Implemented as: the module-state object is still inserted into `objects`, but no root entry is emitted for that module."
-    suggestion: For every module in `seeds`, insert its module-state object; emit a `RootEntry` only when that module has at least one legacy event, using that event's name as `event_head`.
-  - promptLines:
-      - 268
-      - 268
+      - 219
+      - 220
     kind: ambiguity
-    message: Snapshot `seq` falls back to one for an empty journal, an unmotivated magic value.
-    reasoning: Every other default in the module is derived from data; a bare `1` for a journal with no entries reads like an arbitrary insertion and is never exercised by a fixture, so nothing pins it. Implemented literally as `seq = 1` when `journal.entries` is empty.
-    suggestion: State the reason for the empty-journal `seq`, or use `0` if the intent is "no generations recorded".
+    message: '"byte-for-byte what it was before the inventory existed" references an unstated prior version.'
+    reasoning: "This constrains the report against a previous revision of this same module that the prompt never shows. It was read as the operational rule actually stated elsewhere: when `current_state_only` is empty, no `current-state-only` lines are emitted and nothing else shifts. Same for line 444's \"the pinned literal\"."
+    suggestion: 'Replace with the direct rule: "when `current_state_only` is empty, no `current-state-only` line is emitted and the rest of the report is unaffected."'
   - promptLines:
-      - 97
-      - 98
-    kind: assumption
-    message: '"an integer `gen`" left the signedness and range unspecified.'
-    reasoning: "`gen` is typed `u64` on JournalEntry, so a negative or fractional JSON number cannot be represented. Implemented as `Value::as_u64()`: a negative, fractional, or out-of-range `gen` fails the shape check and the line becomes a CorruptLine. No fixture pins this."
-  - promptLines:
-      - 124
-      - 125
-    kind: assumption
-    message: "`classify_chain` promises non-empty `steps` but the signature accepts a slice, so a caller can pass an empty one."
-    reasoning: "The precondition is stated in prose only and not enforced by the type. Implemented as: an empty `steps` returns `Exact` rather than panicking or indexing out of bounds."
-  - promptLines:
-      - 98
-      - 106
+      - 85
+      - 87
     kind: note
-    message: Only the hash-field-presence rule needed changing; the rest of the module already matched the prompt.
-    reasoning: The single source edit was in `parse_hash_field`, which previously coerced an absent `hashBefore`/`hashAfter` to `None`; it now accepts only an explicitly present JSON `null` or string, so an omitted field fails the shape check. Everything else in lib.rs (parse, audit, report, builders, staged store, abort comparison) was already conforming; the remaining work was the four new fixtures and four dedicated tests.
+    message: "`gen` is a reserved keyword in Rust 2024; the field name only works on older editions."
+    reasoning: JournalEntry.gen and ChainStep.gen are pinned by name. `gen` is reserved in edition 2024, so these compile only if the crate stays on edition 2021 (or uses `r#gen`). The crate manifest was written accordingly. Any later edition bump breaks this module.
+    suggestion: Note the required edition, or rename the field to `gen_number` with serde `gen`.
   - promptLines:
-      - 305
-      - 308
+      - 20
+      - 22
     kind: note
-    message: The fixture hash roster omits letters used elsewhere in the prompt.
-    reasoning: The list names A64, B64, D64, E64, F64, H1_64, H2_64, H9_64, ZERO64, but later text also needs H5_64 (LEG_MISSING), H3_64 and H4_64 (MS_SEED's generated_tree and attribution). Those were defined by the same repeated-character rule.
-    suggestion: Add H3_64, H4_64, and H5_64 (the digits `3`, `4`, `5` sixty-four times) to the roster in the fixtures preamble.
+    message: The reported diff includes migrate_io files, which line 20 forbids touching.
+    reasoning: '"Touch nothing outside `migrate_core/`" is explicit, yet the change listing carries migrate_io/src/lib.rs and migrate_io/src/tests.rs. Those files call migrate_core::audit with a three-argument signature and construct AuditResult with current_state_only, so they are consistent with this module rather than stale — most likely they are context rather than edits, but the boundary claim should be verified.'
+  - promptLines:
+      - 39
+      - 57
+    kind: note
+    message: "`store_objects::TargetArtifacts` is listed as used but is needed only in tests."
+    reasoning: The API list names TargetArtifacts among the types this module uses, but no function in the module's public surface builds or takes one. It appears only in the test fixture that constructs MS_SEED. The import lives in tests.rs, not lib.rs.
+  - promptLines:
+      - 477
+      - 479
+    kind: note
+    message: MS_SEED's pinned name depends on store_objects' serialization, which this prompt does not fix.
+    reasoning: MS_SEED's fields are described in prose (prompt_blob, block_index, mapl, ir, one target `rust`) but its pinned hash also depends on store_objects' field names, key ordering and Option handling, all defined in a sibling crate. Likewise SNAP's and the LEG_* hashes. The fixture was built against the sibling crate as generated; if that crate's wire shape ever shifts, these pinned names go stale with no signal from this prompt.

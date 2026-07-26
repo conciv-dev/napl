@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use store_objects::{
     LegacyClassification, ModuleState, RootEntry, Snapshot, TargetArtifacts,
@@ -39,6 +39,9 @@ const MS_SEED_NAME: &str = "e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445d
 const SNAP_NAME: &str = "8157965a4ea89aff71b226fffc08298376f1cbe6e2b113b7d3b34c5ff7a0e845";
 const STAGED_GREETING_HEAD: &str =
     "8e640fcf87640f7432fa44c8e44b81686ad4b6c67dccebe573c463d7fb8172c0";
+const STAGED_CURRENT_ONLY_HEAD: &str =
+    "8ea748a37b92e975faeef61ca5ff0a4fb740c64f48f10f8fb1e706f7ea095a8d";
+const STAGED_CURRENT_ONLY_ENVELOPE: &str = "napl-store snapshot v1 271\n{\"parents\":[\"0000000000000000000000000000000000000000000000000000000000000000\"],\"root\":{\"greeting\":{\"eventHead\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"moduleState\":\"e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272\"}},\"seq\":1}\n";
 
 const LEG_TIMESTAMP: &str = "2026-07-25T00:00:00Z";
 
@@ -58,6 +61,10 @@ const JRN_MIXED: &str = concat!(
 
 const STAGED_LINE_1: &str = "{\"gen\":1,\"module\":\"greeting\",\"files\":[{\"path\":\"f.rs\",\"hashBefore\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"hashAfter\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
 const STAGED_LINE_2: &str = "{\"gen\":2,\"module\":\"greeting\",\"target\":\"rust\",\"files\":[{\"path\":\"g.rs\",\"hashBefore\":null,\"hashAfter\":\"2222222222222222222222222222222222222222222222222222222222222222\"}]}";
+
+fn inventory(modules: &[&str]) -> BTreeSet<String> {
+    modules.iter().map(|module| module.to_string()).collect()
+}
 
 fn step(gen: u64, hash_before: Option<&str>, hash_after: Option<&str>) -> ChainStep {
     ChainStep {
@@ -269,7 +276,7 @@ fn jrn_clean_renders_the_clean_report() {
     let mut current = BTreeMap::new();
     current.insert("a.rs".to_string(), A64.to_string());
     current.insert("b.rs".to_string(), B64.to_string());
-    let result = audit(&journal, &current);
+    let result = audit(&journal, &current, &inventory(&["m"]));
     assert_eq!(
         render_audit_report(&result),
         concat!(
@@ -296,7 +303,7 @@ fn jrn_mixed_renders_the_anomaly_report() {
     current.insert("b.rs".to_string(), B64.to_string());
     current.insert("c.rs".to_string(), H2_64.to_string());
     current.insert("d.rs".to_string(), F64.to_string());
-    let result = audit(&journal, &current);
+    let result = audit(&journal, &current, &inventory(&["m"]));
     assert_eq!(
         render_audit_report(&result),
         concat!(
@@ -314,6 +321,34 @@ fn jrn_mixed_renders_the_anomaly_report() {
             "inconsistent-before c.rs\n",
             "missing-prefix b.rs\n",
             "unreconstructable line:6\n",
+            "verdict anomalies\n",
+        )
+    );
+}
+
+#[test]
+fn audit_current_only_reports_the_scar() {
+    let journal = parse_journal("");
+    let current = BTreeMap::new();
+    let result = audit(&journal, &current, &inventory(&["greeting"]));
+    assert_eq!(result.entries, 0);
+    assert!(result.chains.is_empty());
+    assert!(result.corrupt_lines.is_empty());
+    assert_eq!(result.current_state_only, vec!["greeting".to_string()]);
+    assert_eq!(
+        render_audit_report(&result),
+        concat!(
+            "napl migrate audit v1\n",
+            "entries 0\n",
+            "corrupt-lines 0\n",
+            "chains 0\n",
+            "exact 0\n",
+            "missing-prefix 0\n",
+            "inconsistent-before 0\n",
+            "inconsistent-after 0\n",
+            "unreconstructable 0\n",
+            "\n",
+            "current-state-only greeting\n",
             "verdict anomalies\n",
         )
     );
@@ -415,11 +450,26 @@ fn staged_greeting_pins_its_head() {
         entries: 2,
         corrupt_lines: Vec::new(),
         chains,
+        current_state_only: Vec::new(),
     };
     let mut seeds = BTreeMap::new();
     seeds.insert("greeting".to_string(), ms_seed());
     let staged = build_staged_store(&journal, &audit_result, &seeds, ZERO64);
     assert_eq!(staged.head, STAGED_GREETING_HEAD);
+}
+
+#[test]
+fn staged_current_only_roots_at_the_genesis_parent() {
+    let journal = parse_journal("");
+    let audit_result = audit(&journal, &BTreeMap::new(), &BTreeSet::new());
+    let mut seeds = BTreeMap::new();
+    seeds.insert("greeting".to_string(), ms_seed());
+    let staged = build_staged_store(&journal, &audit_result, &seeds, ZERO64);
+    assert_eq!(staged.head, STAGED_CURRENT_ONLY_HEAD);
+    assert_eq!(
+        staged.objects.get(STAGED_CURRENT_ONLY_HEAD),
+        Some(&STAGED_CURRENT_ONLY_ENVELOPE.as_bytes().to_vec())
+    );
 }
 
 #[test]
@@ -430,11 +480,13 @@ fn cmp_same_proceeds() {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: chains.clone(),
+        current_state_only: Vec::new(),
     };
     let sanctioned = AuditResult {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains,
+        current_state_only: Vec::new(),
     };
     assert_eq!(
         compare_to_sanctioned(&current, &sanctioned),
@@ -452,11 +504,13 @@ fn cmp_worse_aborts_naming_the_path() {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: current_chains,
+        current_state_only: Vec::new(),
     };
     let sanctioned = AuditResult {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: sanctioned_chains,
+        current_state_only: Vec::new(),
     };
     assert_eq!(
         compare_to_sanctioned(&current, &sanctioned),
@@ -470,11 +524,13 @@ fn cmp_new_corrupt_aborts_naming_the_line() {
         entries: 1,
         corrupt_lines: vec![4],
         chains: BTreeMap::new(),
+        current_state_only: Vec::new(),
     };
     let sanctioned = AuditResult {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: BTreeMap::new(),
+        current_state_only: Vec::new(),
     };
     assert_eq!(
         compare_to_sanctioned(&current, &sanctioned),
@@ -490,15 +546,77 @@ fn cmp_new_anomaly_aborts_naming_the_new_path() {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: current_chains,
+        current_state_only: Vec::new(),
     };
     let sanctioned = AuditResult {
         entries: 1,
         corrupt_lines: Vec::new(),
         chains: BTreeMap::new(),
+        current_state_only: Vec::new(),
     };
     assert_eq!(
         compare_to_sanctioned(&current, &sanctioned),
         MigrateDecision::Abort(vec!["b.rs".to_string()])
+    );
+}
+
+#[test]
+fn cmp_new_scar_aborts_naming_the_module() {
+    let current = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: vec!["greeting".to_string()],
+    };
+    let sanctioned = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: Vec::new(),
+    };
+    assert_eq!(
+        compare_to_sanctioned(&current, &sanctioned),
+        MigrateDecision::Abort(vec!["current-state-only:greeting".to_string()])
+    );
+}
+
+#[test]
+fn cmp_same_scar_proceeds() {
+    let current = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: vec!["greeting".to_string()],
+    };
+    let sanctioned = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: vec!["greeting".to_string()],
+    };
+    assert_eq!(
+        compare_to_sanctioned(&current, &sanctioned),
+        MigrateDecision::Proceed
+    );
+}
+
+#[test]
+fn cmp_gone_scar_proceeds() {
+    let current = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: Vec::new(),
+    };
+    let sanctioned = AuditResult {
+        entries: 0,
+        corrupt_lines: Vec::new(),
+        chains: BTreeMap::new(),
+        current_state_only: vec!["greeting".to_string()],
+    };
+    assert_eq!(
+        compare_to_sanctioned(&current, &sanctioned),
+        MigrateDecision::Proceed
     );
 }
 

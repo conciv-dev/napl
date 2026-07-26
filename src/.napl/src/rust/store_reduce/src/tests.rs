@@ -480,6 +480,24 @@ fn rs_legacy() -> LegacyFixture {
     }
 }
 
+fn rs_current_only() -> Fixture {
+    let mut builder = builder();
+    let side = build_side(&mut builder, PROMPT, "pub fn greeting() {}\n", true);
+    let head = snapshot(
+        &mut builder,
+        GENESIS_SENTINEL,
+        1,
+        &side.state,
+        GENESIS_SENTINEL,
+    );
+    Fixture {
+        provider: builder.provider(head.clone()),
+        side,
+        head,
+        event_head: GENESIS_SENTINEL.to_string(),
+    }
+}
+
 fn rs_clean_missing_state() -> Fixture {
     let mut fixture = rs_clean();
     fixture.provider.objects.remove(&fixture.side.state);
@@ -490,6 +508,12 @@ fn rs_clean_corrupt_head() -> Fixture {
     let mut fixture = rs_clean();
     let bogus = store_hash::envelope_bytes(ObjectKind::Snapshot, b"{}\n");
     fixture.provider.objects.insert(fixture.head.clone(), bogus);
+    fixture
+}
+
+fn rs_clean_missing_event() -> Fixture {
+    let mut fixture = rs_clean();
+    fixture.provider.objects.remove(&fixture.event_head);
     fixture
 }
 
@@ -575,6 +599,15 @@ fn classification_moved_renders_its_wire_token() {
     assert_eq!(
         serde_json::to_string(&Classification::Moved).expect("a classification serializes"),
         "\"moved\""
+    );
+}
+
+#[test]
+fn classification_current_state_only_renders_its_wire_token() {
+    assert_eq!(
+        serde_json::to_string(&Classification::CurrentStateOnly)
+            .expect("a classification serializes"),
+        "\"current-state-only\""
     );
 }
 
@@ -682,6 +715,29 @@ fn classify_is_exact_over_a_chain_containing_a_legacy_event() {
         classify(&fixture.provider, MODULE, TARGET, &observed),
         Ok(Classification::Clean)
     );
+}
+
+#[test]
+fn classify_reports_current_state_only_over_a_historyless_head_root() {
+    let fixture = rs_current_only();
+    let observed = matching(&fixture.side);
+    assert_eq!(
+        classify(&fixture.provider, MODULE, TARGET, &observed),
+        Ok(Classification::CurrentStateOnly)
+    );
+}
+
+#[test]
+fn event_graph_over_a_historyless_head_root_is_an_empty_node_list() {
+    let fixture = rs_current_only();
+    let nodes = event_graph(&fixture.provider, MODULE).expect("the graph walk succeeds");
+    assert_eq!(nodes, Vec::new());
+}
+
+#[test]
+fn event_by_ordinal_skips_a_historyless_head_root() {
+    let fixture = rs_current_only();
+    assert_eq!(event_by_ordinal(&fixture.provider, 1), Ok(None));
 }
 
 #[test]
@@ -898,6 +954,28 @@ fn a_query_over_an_unverifiable_head_is_a_corrupt_object() {
     let observed = matching(&fixture.side);
     let result = classify(&fixture.provider, MODULE, TARGET, &observed);
     assert!(matches!(result, Err(ReduceError::CorruptObject(_))));
+}
+
+#[test]
+fn classify_over_a_nonzero_absent_event_head_is_a_missing_object() {
+    let fixture = rs_clean_missing_event();
+    let observed = matching(&fixture.side);
+    let result = classify(&fixture.provider, MODULE, TARGET, &observed);
+    assert!(matches!(result, Err(ReduceError::MissingObject(_))));
+}
+
+#[test]
+fn event_graph_over_a_nonzero_absent_event_head_is_a_missing_object() {
+    let fixture = rs_clean_missing_event();
+    let result = event_graph(&fixture.provider, MODULE);
+    assert!(matches!(result, Err(ReduceError::MissingObject(_))));
+}
+
+#[test]
+fn event_by_ordinal_over_a_nonzero_absent_event_head_is_a_missing_object() {
+    let fixture = rs_clean_missing_event();
+    let result = event_by_ordinal(&fixture.provider, 1);
+    assert!(matches!(result, Err(ReduceError::MissingObject(_))));
 }
 
 #[test]
