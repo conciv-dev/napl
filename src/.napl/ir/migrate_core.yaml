@@ -1,0 +1,146 @@
+module: migrate_core
+deps:
+  - store_hash
+  - store_objects
+  - serde
+  - serde_json
+types:
+  - name: FileStep
+    description: "One file's recorded before and after hashes inside one journal entry. Public fields: path (string), hash_before (optional 64-hex string, absent at a creation), hash_after (optional 64-hex string, absent at a deletion). Value type with structural equality."
+  - name: JournalEntry
+    description: "One parseable journal line. Public fields: line (unsigned 64-bit, one-based line number), gen (unsigned 64-bit), module (non-empty string), target (optional string), files (list of FileStep in recorded order), raw (the line's exact original text without terminating newline). Value type with structural equality."
+  - name: CorruptLine
+    description: "One journal line that could not be read as an entry. Public fields: line (unsigned 64-bit, one-based) and raw (verbatim line text). Value type with structural equality."
+  - name: ParsedJournal
+    description: "A whole parsed journal. Public fields: entries (list of JournalEntry, ascending line order) and corrupt (list of CorruptLine, ascending line order). Value type with structural equality."
+  - name: ChainStep
+    description: "One step of a single path's chain. Public fields: gen (unsigned 64-bit of the source entry), hash_before (optional string), hash_after (optional string). Value type with structural equality."
+  - name: AuditResult
+    description: "The audit of a whole journal against the current working files. Public fields: entries (unsigned 64-bit count of parseable entries), corrupt_lines (ascending list of one-based line numbers), chains (sorted map from path to store_objects LegacyClassification). Value type with structural equality."
+  - name: StagedObject
+    description: "A built content-addressed object. Public fields: name (SHA-256 object name string) and envelope (full envelope byte sequence, ready to write). Value type with structural equality."
+  - name: StagedStore
+    description: "Everything the migration writes. Public fields: objects (sorted map from object name to envelope bytes, so duplicate names collapse to one entry) and head (name of the final snapshot, the value HEAD is set to). Value type with structural equality."
+  - name: MigrateDecision
+    description: "Whether a live migration may proceed against a sanctioned audit. Exactly two variants: Proceed, and Abort carrying a list of offending keys in ascending byte order. Value type with structural equality."
+  - name: LegacyClassification (reused from store_objects)
+    description: The classification result type is store_objects LegacyClassification with variants Exact, MissingPrefix, InconsistentBefore, InconsistentAfter, Unreconstructable, serializing to the wire tokens exact, missing-prefix, inconsistent-before, inconsistent-after, unreconstructable. This module defines no second classification enum.
+functions:
+  - name: parse_journal
+    signature: "(text: string) -> ParsedJournal"
+    behavior: "Splits text on the newline character into lines numbered from one; a trailing empty line produced by a final newline is dropped, and entirely empty input yields an empty journal. A line qualifies as an entry only when it is valid JSON, is a JSON object, carries an integer gen, a non-empty string module, and an array files whose every element is an object with a string path and both a hashBefore field and a hashAfter field present, each carrying either JSON null or a string. Presence of both hash fields is required: an absent field is never coerced to null and fails the shape check. target is taken from a string target field when present, otherwise absent. raw is the verbatim line text. Unknown extra fields on the object or on a file element (timestamp, promptHash, promptDiff, mode, per-file patch) are ignored. Any line failing any check becomes a CorruptLine with its number and verbatim raw. Both output lists are in ascending line order."
+  - name: classification_severity
+    signature: "(classification: LegacyClassification) -> unsigned 8-bit integer"
+    behavior: "Total severity order shared by the classifier and the abort comparison: Exact 0, MissingPrefix 1, InconsistentBefore 2, InconsistentAfter 3, Unreconstructable 4. Strictly increasing across that sequence."
+  - name: classify_chain
+    signature: "(steps: list of ChainStep, current_hash: optional string) -> LegacyClassification"
+    behavior: "Precondition: steps are in ascending gen order and non-empty. Starts at Exact and takes the worse of the running result and each applicable condition. MissingPrefix applies when the first step's hash_before is present. InconsistentBefore applies when some step after the first has a hash_before unequal to the immediately preceding step's hash_after. InconsistentAfter applies when the last step's hash_after is unequal to current_hash, compared as optionals so a recorded absent terminal matches an absent current and any mismatch including present-versus-absent applies. Never returns Unreconstructable: that is reserved for corrupt lines. When none applies the result is Exact. A chain both beginning mid-history and disagreeing with the current file yields InconsistentAfter, the more severe."
+  - name: audit
+    signature: "(journal: ParsedJournal, current_hashes: sorted map of path -> hash string) -> AuditResult"
+    behavior: Groups every entry's files by path into path chains, each chain's steps built from the entries in ascending gen order, and classifies each chain with classify_chain against the path's current hash, an absent lookup meaning no current hash. corrupt_lines are the corrupt lines' one-based numbers ascending; entries is the count of parseable entries; chains is sorted by path.
+  - name: render_audit_report
+    signature: "(result: AuditResult) -> string"
+    behavior: "Renders the deterministic, fully sorted sanction artifact. Line one is exactly \"napl migrate audit v1\". Then \"entries \" plus the decimal entries count; \"corrupt-lines \" plus the decimal corrupt-line count; \"chains \" plus the total chain count, which is distinct path chains plus corrupt lines. Then the five per-classification count lines in the fixed order exact, missing-prefix, inconsistent-before, inconsistent-after, unreconstructable, each the wire token, a space, and the decimal count; the unreconstructable count is the corrupt-line count and the other four count path chains, and the five sum to the total. Then exactly one blank line. Then one anomaly line per non-exact chain: the classification wire token, a space, and the key, where a path chain's key is its path and a corrupt line's key is \"line:\" plus its one-based number; all anomaly lines sorted together by ascending byte order of the full rendered line. Then the final line, exactly \"verdict clean\" when there are no anomaly lines and exactly \"verdict anomalies\" otherwise. Every line including the last ends in a single newline."
+  - name: line_blob
+    signature: "(raw_line: string) -> StagedObject"
+    behavior: "Frames the exact UTF-8 bytes of the verbatim journal line (no trailing newline) as a blob: envelope is store_hash envelope_bytes under ObjectKind Blob and name is store_hash object_name under ObjectKind Blob over the same bytes. A blob payload is raw bytes, never canonical JSON."
+  - name: legacy_event
+    signature: "(module: string, target: optional string, ordinal: unsigned 64-bit, classification: LegacyClassification, original_line: string, timestamp: string, parents: list of string) -> store_objects Event"
+    behavior: Builds the legacy event for one journal line. parents, module, target, ordinal (the entry's gen) and timestamp (the entry's own recorded timestamp, so no clock is read) are taken as given; engine is the empty string because a legacy entry named no engine; state_before and state_after are each present carrying the StateRef Unknown sentinel because no historical module-state can be reconstructed; payload is EventPayload Legacy carrying LegacyFields with original_line (the name of the line's verbatim blob) and the given classification.
+  - name: event_object
+    signature: "(event: store_objects Event) -> StagedObject"
+    behavior: Serializes the event to a JSON value, canonicalizes it through store_hash canonical_json, and frames it under ObjectKind Event. Its name equals store_objects event_object_name over the same event.
+  - name: module_state_object
+    signature: "(state: store_objects ModuleState) -> StagedObject"
+    behavior: Same canonical framing under ObjectKind ModuleState. Its name equals store_objects module_state_object_name over the same state.
+  - name: snapshot_object
+    signature: "(snapshot: store_objects Snapshot) -> StagedObject"
+    behavior: Same canonical framing under ObjectKind Snapshot. Its name equals store_objects snapshot_object_name over the same snapshot.
+  - name: build_staged_store
+    signature: "(journal: ParsedJournal, audit: AuditResult, seeds: sorted map of module name -> store_objects ModuleState, genesis_parent: string) -> StagedStore"
+    behavior: "Deterministic assembly, in order. For every parseable entry in file order: a verbatim line blob over the entry's raw, and one legacy event whose classification is the worst among the entry's file paths read from audit.chains under the severity order (an entry touching no files, or only paths absent from audit.chains, takes Exact), whose original_line is that entry's blob name, and whose parents list the immediately preceding legacy event name for the same module so each module forms one linear event chain in gen order, empty at a module's first entry; each event is framed and inserted, and the last event name per module is that module's event head. For every corrupt line: its verbatim blob is inserted so nothing is lost, and its event joins no module chain and contributes no root-map entry. For every module in seeds: the seeded module-state is framed and inserted, and a RootEntry is formed whose module_state is that object's name and whose event_head is the module's last legacy event name. Finally one Snapshot whose parents is the single-element list of genesis_parent, whose seq is the greatest entry gen in the journal or one when the journal has no entries, and whose root is the sorted module-to-root-entry map; it is framed, inserted, and its name is the StagedStore head. genesis_parent is always a parameter, never invented here."
+  - name: compare_to_sanctioned
+    signature: "(current: AuditResult, sanctioned: AuditResult) -> MigrateDecision"
+    behavior: A key is offending when the current audit is worse there than the sanctioned audit allows. For each path in current.chains, its severity is compared to the same path's severity in sanctioned.chains, a path absent from sanctioned.chains being treated as sanctioned Exact (severity zero); it is offending when strictly greater, keyed by the path. For each corrupt line number in current.corrupt_lines not in sanctioned.corrupt_lines, that line is offending, keyed by "line:" plus the number. No offending keys yields Proceed; otherwise Abort carrying the offending keys sorted ascending by byte order. A current audit no worse anywhere proceeds even when both carry the same anomalies.
+tests:
+  - name: CH_EXACT_CREATE classifies exact
+    given: One chain step gen 1, hash_before absent, hash_after A64; current hash A64.
+    expect: classify_chain returns exactly LegacyClassification Exact.
+  - name: CH_EXACT_MULTI classifies exact
+    given: Steps gen 1 (before absent, after H1_64) then gen 2 (before H1_64, after H2_64); current hash H2_64.
+    expect: classify_chain returns exactly LegacyClassification Exact.
+  - name: CH_MISSING_PREFIX classifies missing-prefix
+    given: One step gen 5, before E64, after B64; current hash B64.
+    expect: classify_chain returns exactly LegacyClassification MissingPrefix.
+  - name: CH_INCONSIST_BEFORE classifies inconsistent-before
+    given: Steps gen 1 (before absent, after H1_64) then gen 2 (before H9_64, after H2_64); current hash H2_64.
+    expect: classify_chain returns exactly LegacyClassification InconsistentBefore.
+  - name: CH_INCONSIST_AFTER classifies inconsistent-after
+    given: One step gen 1, before absent, after H1_64; current hash H2_64.
+    expect: classify_chain returns exactly LegacyClassification InconsistentAfter.
+  - name: CH_MISSING_PREFIX_AND_AFTER classifies inconsistent-after
+    given: One step gen 5, before E64, after B64; current hash F64, so both the missing-prefix start and the terminal mismatch apply.
+    expect: classify_chain returns exactly LegacyClassification InconsistentAfter, never MissingPrefix, proving the worse condition wins.
+  - name: severity order is strictly increasing
+    given: classification_severity applied to Exact, MissingPrefix, InconsistentBefore, InconsistentAfter, Unreconstructable.
+    expect: Exactly 0, 1, 2, 3, 4 respectively.
+  - name: LINE_VALID parses to one entry
+    given: Single line {"gen":1,"module":"greeting","target":"rust","files":[{"path":"g.rs","hashBefore":null,"hashAfter":"H2_64"}]} with H2_64 written out in full.
+    expect: No corrupt lines; one entry with line 1, gen 1, module greeting, target rust, one file step path g.rs, hash_before absent, hash_after H2_64, and raw equal to the verbatim line.
+  - name: LINE_CORRUPT_JSON is corrupt
+    given: The single line { this is not valid json, which is not valid JSON.
+    expect: No entries; one corrupt line with line 1 and raw equal to the verbatim text.
+  - name: LINE_CORRUPT_SHAPE is corrupt
+    given: 'The single line {"gen":"one","module":"greeting"}: valid JSON but a non-integer gen and no files.'
+    expect: No entries; one corrupt line with line 1 and raw equal to the verbatim text.
+  - name: LINE_EXTRA_FIELDS parses and ignores extras
+    given: A single line with gen 3, timestamp, module greeting, target rust, promptHash, promptDiff, mode, and a files element carrying path g.rs, a patch field, hashBefore null, and hashAfter H2_64.
+    expect: No corrupt lines; one entry with line 1, gen 3, module greeting, target rust, one file step path g.rs, hash_before absent, hash_after H2_64, raw the verbatim line; the extra fields ignored, never a parse failure.
+  - name: LINE_MISSING_BEFORE is corrupt
+    given: A single otherwise well-shaped line whose one file element omits the hashBefore field entirely rather than recording an explicit null.
+    expect: No entries; one corrupt line with line 1 and raw equal to the verbatim text, proving an absent hash field is a corrupt line and never a creation.
+  - name: LINE_MISSING_AFTER is corrupt
+    given: A single otherwise well-shaped line whose one file element omits the hashAfter field entirely.
+    expect: No entries; one corrupt line with line 1 and raw equal to the verbatim text, proving an absent hash field is a corrupt line and never a deletion.
+  - name: LINE_NULL_BEFORE parses as a creation
+    given: The line {"gen":1,"module":"greeting","files":[{"path":"c.rs","hashBefore":null,"hashAfter":"A64"}]} with A64 written out.
+    expect: No corrupt lines; one entry with gen 1, module greeting, one file step path c.rs whose hash_before is absent and whose hash_after is present carrying A64, proving an explicit null remains a valid creation.
+  - name: LINE_NULL_AFTER parses as a deletion
+    given: The line {"gen":1,"module":"greeting","files":[{"path":"d.rs","hashBefore":"A64","hashAfter":null}]} with A64 written out.
+    expect: No corrupt lines; one entry with gen 1, module greeting, one file step path d.rs whose hash_before is present carrying A64 and whose hash_after is absent, proving an explicit null remains a valid deletion.
+  - name: JRN_CLEAN renders the clean report
+    given: The two-line journal for module m, target rust, creating a.rs to A64 at gen 1 and b.rs to B64 at gen 2, audited against current hashes a.rs A64 and b.rs B64.
+    expect: render_audit_report equals exactly the lines napl migrate audit v1, entries 2, corrupt-lines 0, chains 2, exact 2, missing-prefix 0, inconsistent-before 0, inconsistent-after 0, unreconstructable 0, a blank line, verdict clean, each followed by one newline.
+  - name: JRN_MIXED renders the anomaly report
+    given: The six-line journal (a.rs exact; b.rs from E64 to B64 missing-prefix; c.rs created to H1_64 then a step with before H9_64 after H2_64; d.rs created to D64; line 6 not valid JSON) audited against current hashes a.rs A64, b.rs B64, c.rs H2_64, d.rs F64.
+    expect: render_audit_report equals exactly napl migrate audit v1, entries 5, corrupt-lines 1, chains 5, exact 1, missing-prefix 1, inconsistent-before 1, inconsistent-after 1, unreconstructable 1, a blank line, then the sorted anomaly lines inconsistent-after d.rs, inconsistent-before c.rs, missing-prefix b.rs, unreconstructable line:6, then verdict anomalies, each followed by one newline.
+  - name: LINE_A blob pins its envelope and name
+    given: line_blob over the verbatim line LINE_A.
+    expect: envelope equals the bytes napl-store blob v1 168 followed by a newline and then the line's exact bytes, and name equals ed2f545b2702bcc01d9d013e8c0719e330c176c7729b6fe6b73c0f4310a35360.
+  - name: LEG_MISSING pins its canonical bytes and name
+    given: legacy_event with module greeting, no target, ordinal 1, classification MissingPrefix, original_line H5_64, timestamp 2026-07-25T00:00:00Z, empty parents.
+    expect: The canonical payload equals its pinned literal bytes; event_object name equals fba5e4f9532e4dd01d1f9571b46afafced354533db1730806acb703643fd05f4 and, asserted separately in the same test, equals store_objects event_object_name over the same event.
+  - name: LEG_EXACT pins its canonical bytes and name
+    given: legacy_event with module greeting, target rust, ordinal 2, classification Exact, original_line the LINE_A blob name, timestamp 2026-07-25T00:00:00Z, one parent the LEG_MISSING name.
+    expect: The canonical payload equals its pinned literal bytes; event_object name equals 65407002b376af4c707dbab5e9a668c743cffb1bd14ef427ca64cf49be8c4fff and equals store_objects event_object_name over the same event.
+  - name: MS_SEED pins its canonical bytes and name
+    given: The module-state with prompt_blob H1_64, block_index H2_64, mapl present carrying H5_64, ir absent, and one target rust whose generated_tree is H3_64 and attribution is present carrying H4_64.
+    expect: The canonical payload equals its pinned literal bytes; module_state_object name equals e4351cea324d75b2362a7321008ddc4d9b98b0ea13f57650445dab61bb0aa272 and equals store_objects module_state_object_name over the same state.
+  - name: SNAP pins its canonical bytes and name
+    given: The snapshot with parents the single element ZERO64, seq 2, and one root entry for greeting whose module_state is the MS_SEED name and whose event_head is the LEG_EXACT name.
+    expect: The canonical payload equals its pinned literal bytes; snapshot_object name equals 8157965a4ea89aff71b226fffc08298376f1cbe6e2b113b7d3b34c5ff7a0e845 and equals store_objects snapshot_object_name over the same snapshot.
+  - name: STAGED_GREETING pins its head
+    given: build_staged_store over the two-entry greeting journal (gen 1, no target, missing-prefix f.rs from E64 to B64; gen 2, target rust, g.rs created to H2_64, neither line recording a timestamp), with seeds mapping greeting to MS_SEED, an audit marking f.rs MissingPrefix and g.rs Exact, and genesis_parent ZERO64.
+    expect: The staged store's head equals 8e640fcf87640f7432fa44c8e44b81686ad4b6c67dccebe573c463d7fb8172c0, the first event taking ordinal 1, empty parents, no target, MissingPrefix, the first blob name, and the empty-string timestamp; the second taking ordinal 2, the first event's name as its one parent, target rust, Exact, the second blob name, and the empty-string timestamp, and being the module's event head with seq 2.
+  - name: CMP_SAME proceeds
+    given: Current and sanctioned audits both mapping c.rs to InconsistentBefore, with no corrupt lines in either.
+    expect: compare_to_sanctioned returns exactly MigrateDecision Proceed.
+  - name: CMP_WORSE aborts naming the path
+    given: Sanctioned mapping c.rs to InconsistentBefore and current mapping c.rs to InconsistentAfter.
+    expect: compare_to_sanctioned returns exactly Abort carrying exactly the single key list ["c.rs"].
+  - name: CMP_NEW_CORRUPT aborts naming the line
+    given: Current carrying corrupt line 4 that the sanctioned baseline does not carry.
+    expect: compare_to_sanctioned returns exactly Abort carrying exactly the single key list ["line:4"].
+  - name: CMP_NEW_ANOMALY aborts naming the new path
+    given: Sanctioned with no entry for b.rs (treated as Exact) and current mapping b.rs to MissingPrefix.
+    expect: compare_to_sanctioned returns exactly Abort carrying exactly the single key list ["b.rs"].
