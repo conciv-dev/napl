@@ -8,10 +8,21 @@ import {Mermaid} from './mermaid'
 import {NaplPlayground} from './playground/napl-playground'
 import {NaplExample} from './napl-example/napl-example'
 import type {MDXComponents} from 'mdx/types'
+import type {ComponentProps, ReactElement} from 'react'
+
+const DefaultAnchor = defaultMdxComponents.a ?? 'a'
+
+function MdxAnchor(props: ComponentProps<'a'>): ReactElement {
+  if ((props.href ?? '').startsWith('#')) {
+    return <a {...props} />
+  }
+  return <DefaultAnchor {...props} />
+}
 
 function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
+    a: MdxAnchor,
     ...TabsComponents,
     ...FilesComponents,
     Step,

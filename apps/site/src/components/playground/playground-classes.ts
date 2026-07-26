@@ -42,28 +42,6 @@ export const TAB_NAME = '[font-family:var(--napl-code)] text-[12.5px] leading-no
 
 export const TAB_INDICATOR = 'absolute left-3 right-3 bottom-0 h-0.5 rounded-t-sm bg-[var(--napl-accent)]'
 
-export const STATIC_EDITOR = 'h-full max-h-[min(72vh,620px)] overflow-hidden bg-[var(--napl-bg)]'
-
-export const STATIC_SCROLLER =
-  "flex items-start [font-family:var(--napl-code)] text-[13.5px] leading-[1.62] overflow-hidden [font-feature-settings:'calt'_1,'liga'_0]"
-
-export const STATIC_GUTTER = 'flex-none py-3 text-[var(--napl-gutter-text)] text-right select-none'
-
-export const STATIC_GUTTER_LINE = 'px-2 min-w-[20px]'
-
-export const STATIC_CONTENT =
-  'flex-auto min-w-0 py-3 text-[var(--napl-text)] whitespace-pre overflow-x-auto ' +
-  'supports-[(scrollbar-width:thin)_and_(not_selector(::-webkit-scrollbar))]:[scrollbar-width:thin] ' +
-  'supports-[(scrollbar-width:thin)_and_(not_selector(::-webkit-scrollbar))]:[scrollbar-color:var(--napl-border)_transparent] ' +
-  '[&::-webkit-scrollbar]:w-[11px] [&::-webkit-scrollbar]:h-[11px] ' +
-  '[&::-webkit-scrollbar-track]:bg-transparent ' +
-  '[&::-webkit-scrollbar-thumb]:bg-[var(--napl-border)] [&::-webkit-scrollbar-thumb]:bg-clip-content ' +
-  '[&::-webkit-scrollbar-thumb]:border-2 [&::-webkit-scrollbar-thumb]:border-transparent [&::-webkit-scrollbar-thumb]:rounded-[7px] ' +
-  '[&::-webkit-scrollbar-thumb:hover]:bg-[var(--napl-muted)] ' +
-  '[&::-webkit-scrollbar-corner]:bg-transparent'
-
-export const STATIC_LINE = 'pr-0.5 pl-1.5'
-
 export const MARGIN_SECTION = 'mb-4 last:mb-0'
 
 export const MARGIN_LABEL = 'uppercase tracking-[0.07em] text-[10px] font-semibold text-[var(--napl-muted)] mb-[7px]'

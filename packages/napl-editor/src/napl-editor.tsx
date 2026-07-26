@@ -32,7 +32,17 @@ const readOnlyExtension = (readOnly: boolean): Extension => [
 
 const setHighlightRanges = StateEffect.define<HighlightRange[]>()
 
-const highlightLineDecoration = Decoration.line({class: 'cm-napl-linked', attributes: {'aria-current': 'true'}})
+const linkedLineDecoration = (lineNumber: number, text: string): Decoration => {
+  const trimmed = text.trim()
+  return Decoration.line({
+    class: 'cm-napl-linked',
+    attributes: {
+      role: 'note',
+      'aria-current': 'true',
+      'aria-label': trimmed.length > 0 ? `Linked line ${lineNumber}: ${trimmed}` : `Linked line ${lineNumber}`,
+    },
+  })
+}
 
 const highlightField = StateField.define<HighlightRange[]>({
   create: () => [],
@@ -61,8 +71,9 @@ const highlightPlugin = EditorView.decorations.compute([highlightField], (state)
       }
     }
   }
-  for (const line of [...lines].toSorted((a, b) => a - b)) {
-    builder.add(state.doc.line(line).from, state.doc.line(line).from, highlightLineDecoration)
+  for (const lineNumber of [...lines].toSorted((a, b) => a - b)) {
+    const line = state.doc.line(lineNumber)
+    builder.add(line.from, line.from, linkedLineDecoration(lineNumber, line.text))
   }
   return builder.finish()
 })

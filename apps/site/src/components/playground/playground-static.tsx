@@ -1,6 +1,7 @@
 import '@napl-lang/editor/styles.css'
 import {useId, type ReactElement} from 'react'
 import {displayTabName} from './tab-name'
+import {StaticEditor} from './static-editor'
 import {Button} from '@/components/ui/button'
 import {Slider} from '@/components/ui/slider'
 import {
@@ -10,12 +11,6 @@ import {
   PANE_DIVIDER,
   PANES,
   SCRUB,
-  STATIC_CONTENT,
-  STATIC_EDITOR,
-  STATIC_GUTTER,
-  STATIC_GUTTER_LINE,
-  STATIC_LINE,
-  STATIC_SCROLLER,
   STATUS,
   TAB,
   TAB_DOT,
@@ -39,30 +34,6 @@ export interface HeroFallbackData {
 }
 
 type StaticTab = {name: string; language: 'napl' | 'source' | 'mapl'}
-
-function StaticEditor({content}: {content: string}): ReactElement {
-  const lines = content.split('\n')
-  return (
-    <div className={STATIC_EDITOR} aria-hidden="true">
-      <div className={STATIC_SCROLLER}>
-        <div className={STATIC_GUTTER}>
-          {lines.map((line, index) => (
-            <div key={index} className={STATIC_GUTTER_LINE}>
-              {index + 1}
-            </div>
-          ))}
-        </div>
-        <div className={STATIC_CONTENT} data-static-content="">
-          {lines.map((line, index) => (
-            <div key={index} className={STATIC_LINE}>
-              {line === '' ? '​' : line}
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
 
 function StaticTabs({tabs, label, controls}: {tabs: StaticTab[]; label: string; controls: string}): ReactElement {
   return (

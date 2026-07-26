@@ -34,6 +34,7 @@ import type {TutorialDraftStore} from '@/lib/lesson-draft/draft-store'
 import {TutorialRail} from '@/components/tutorial/tutorial-rail'
 import {TutorialNavSheet} from '@/components/tutorial/tutorial-nav-sheet'
 import {TutorialPlayground} from '@/components/tutorial/tutorial-playground'
+import type {TutorialStaticData} from '@/components/tutorial/tutorial-playground-static'
 
 export const Route = createFileRoute('/tutorial/$lessonId')({
   validateSearch: (search: Record<string, unknown>): {p?: string} => ({
@@ -79,7 +80,12 @@ const serverLoader = createServerFn({method: 'GET'})
           `Run pnpm --filter site build:tutorial.`,
       )
     }
-    return {metadata, path: page.path}
+    const fixture = await loadTutorialLesson(lessonId)
+    const staticData: TutorialStaticData = {
+      title: promptFileName(fixture.files),
+      files: fixture.files.map((file) => ({name: file.name, language: file.language, content: file.content})),
+    }
+    return {metadata, path: page.path, staticData}
   })
 
 const clientLoader = browserCollections.tutorial.createClientLoader({
@@ -358,7 +364,7 @@ function useLessonDraftController(lessonId: string, completeOnVisit: boolean): L
 
 function LessonPage() {
   const {metadata} = useFumadocsLoader(Route.useLoaderData())
-  const {path} = Route.useLoaderData()
+  const {path, staticData} = Route.useLoaderData()
   const lesson = metadata
   const search = Route.useSearch()
   const {sessionStore} = Route.useRouteContext()
@@ -439,6 +445,7 @@ function LessonPage() {
               objective={lesson.objective}
               engine={lesson.engine}
               completeOnVisit={lesson.completeOnVisit}
+              staticData={staticData}
               controller={controller}
             />
           </div>
