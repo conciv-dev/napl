@@ -221,12 +221,24 @@ app. It remains a site dependency.
 
 **Verify**: `pnpm install` → exit 0; `pnpm ls --depth -1 --filter @napl-lang/ui-kit-<feature>` lists it.
 
-### Step 2: `git mv` the sources
+### Step 2: Move the sources (plain `mv` — you do not run git)
 
 Move the table's files into `packages/<dir>/src/`, create `src/index.ts`
 exporting the public surface (ONLY what the app or other packages import —
 run `grep -rn "from '@/components/<feature>" apps/site/src` first and export
 exactly that list, nothing more).
+
+Import/export hygiene (hard rules, matching `packages/napl-editor` and the
+aidx exemplars):
+- Consumers import ONLY the package name and its DECLARED subpaths
+  (`@napl-lang/ui-kit-<feature>`, `@napl-lang/ui-kit-tutorial/schema`).
+  NEVER a deep path into another package (`@napl-lang/<pkg>/src/...`) and
+  never a relative path that crosses a package boundary.
+- The `exports` map lists each entry explicitly — no `"./*"` wildcard
+  subpaths, no glob patterns.
+- `src/index.ts` uses explicit named exports; no `export *` barrels.
+- WITHIN a package, files import each other by relative path as usual.
+- `turbo.json` needs NO change for the new packages.
 
 **Verify**: `pnpm --filter @napl-lang/ui-kit-<feature> typecheck` → exit 0.
 
