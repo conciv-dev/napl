@@ -7,12 +7,12 @@ export {maplGrammar, naplGrammar, naplHelpGrammar}
 
 export const naplLanguage = {
   ...naplGrammar,
-  aliases: ['🧑'],
+  aliases: ['napl', '🧑'],
 } satisfies LanguageInput
 
 export const maplLanguage = {
   ...maplGrammar,
-  aliases: ['🤖'],
+  aliases: ['mapl', '🤖'],
 } satisfies LanguageInput
 
 export const naplHelpLanguage = {

@@ -23,8 +23,6 @@ export const tutorial = defineDocs({
   },
 })
 
-const naplLang = {...naplLanguage, name: 'napl'}
-const maplLang = {...maplLanguage, name: 'mapl'}
 const naplHelpLang = {...naplHelpLanguage, name: 'napl-help'}
 
 export default defineConfig({
@@ -35,7 +33,7 @@ export default defineConfig({
         light: 'github-light',
         dark: 'github-dark',
       },
-      langs: [naplLang, maplLang, naplHelpLang, 'yaml', 'markdown'],
+      langs: [naplLanguage, maplLanguage, naplHelpLang, 'yaml', 'markdown'],
     },
   },
 })

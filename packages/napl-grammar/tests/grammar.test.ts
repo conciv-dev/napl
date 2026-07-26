@@ -386,6 +386,36 @@ describe('NAPL TextMate grammars', () => {
     highlighter.dispose()
   })
 
+  it('resolves the lowercase napl and mapl aliases after loading', async () => {
+    const highlighter = (await createHighlighter({
+      themes: ['github-dark'],
+      langs: ['yaml', 'markdown'],
+    })) as unknown as HighlighterGeneric<string, string>
+
+    await loadNaplLanguages(highlighter)
+
+    expect(naplLanguage.aliases).toContain('napl')
+    expect(maplLanguage.aliases).toContain('mapl')
+
+    const loaded = highlighter.getLoadedLanguages()
+    expect(loaded).toContain('napl')
+    expect(loaded).toContain('mapl')
+
+    const naplTokens = highlighter.codeToTokensBase('module: sample\n', {
+      lang: 'napl',
+      theme: 'github-dark',
+    })
+    expect(naplTokens.flat().length).toBeGreaterThan(0)
+
+    const maplTokens = highlighter.codeToTokensBase('module: sample\n', {
+      lang: 'mapl',
+      theme: 'github-dark',
+    })
+    expect(maplTokens.flat().length).toBeGreaterThan(0)
+
+    highlighter.dispose()
+  })
+
   it('registers napl-help via the aggregate loadNaplLanguages() loader', async () => {
     const source = ['Usage: napl gen <TARGET>', '', 'Options:', '  -f, --force  Overwrite existing files'].join('\n')
     const highlighter = (await createHighlighter({
