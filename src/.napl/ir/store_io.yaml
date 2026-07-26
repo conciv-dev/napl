@@ -1,0 +1,185 @@
+module: store_io
+deps:
+  - store_hash
+  - store_objects
+  - store_reduce
+  - store_txn_core
+  - store_tree
+  - serde_json
+types:
+  - name: StoreIoError
+    description: "Public tagged union of failure reasons with exactly four cases. Io(string): an underlying filesystem error carrying a human-readable context string. Integrity(string): an already-present object, marker, or authority/payload object whose bytes fail to verify against the expected name, carrying the offending name; never degraded into a silent replacement. HeadConflict{expected: optional string, found: optional string}: a compare-and-set whose expected prior HEAD does not match the current HEAD, carrying both values, with HEAD left unchanged. Corrupt(string): a marker file whose bytes fail to parse into the decision core's type, carrying the marker's key."
+  - name: LockGuard
+    description: Opaque handle to a held lock, carrying the store root, the lock name, and the owner token used to authorize release. Produced only by acquire_lock and consumed only by release_lock.
+  - name: DiskProvider
+    description: Disk-backed implementation of the reducer's read trait over one store root. Holds only the root path. Implements exactly the two trait methods object_bytes and head_snapshot_hash and widens the trait in no way. Its answers are byte-for-byte identical to an in-memory provider built from the same objects and head.
+functions:
+  - name: DiskProvider.open
+    signature: "open(root: path) -> DiskProvider"
+    behavior: Records the store root and performs no I/O. Never fails.
+  - name: DiskProvider.object_bytes
+    signature: "object_bytes(self, hash: string) -> optional bytes"
+    behavior: Reads objects/<hash[0..2]>/<hash[2..]> under the root and returns its raw bytes exactly as they sit on disk, never re-framed and never verified here; returns none when the file is absent. The name is used verbatim, never re-cased or re-encoded.
+  - name: DiskProvider.head_snapshot_hash
+    signature: head_snapshot_hash(self) -> optional string
+    behavior: Reads the HEAD file, strips exactly one trailing newline if present, and returns the remaining hash; returns none when HEAD is absent.
+  - name: publish_object
+    signature: "publish_object(root: path, kind: ObjectKind, payload: bytes, owner_token: string) -> result<string, StoreIoError>"
+    behavior: "Publishes an object exactly once and returns its name. Frames the envelope and computes the name through store_hash (never reimplementing framing or hashing). Stages the envelope bytes at a temp file under tmp/ named by the caller-supplied owner token (no self-invented randomness), fsyncs it, ensures the fan-out directory exists, then no-replace links the temp file into objects/<name[0..2]>/<name[2..]>; on success fsyncs the fan-out directory, unlinks the temp file, and returns the name. On the already-exists condition it reads the existing bytes and verifies them against the expected name: matching bytes are an idempotent success returning the name and leaving the existing object untouched; mismatched bytes yield Integrity naming the object and never replace the existing bytes. A crash at any point leaves only verified-or-invisible objects."
+  - name: read_head
+    signature: "read_head(root: path) -> result<optional string, StoreIoError>"
+    behavior: Returns the current snapshot hash with its single trailing newline trimmed, or none when HEAD is absent.
+  - name: write_head
+    signature: "write_head(root: path, snapshot: string) -> result<void, StoreIoError>"
+    behavior: "Writes the snapshot hash plus exactly one trailing newline over HEAD in the normative durability order: temp file write, file fsync, atomic rename over HEAD, store directory fsync."
+  - name: compare_and_set_head
+    signature: "compare_and_set_head(root: path, expected: optional string, next: string) -> result<void, StoreIoError>"
+    behavior: "The HEAD critical section. Acquires the lock named HEAD (locks/HEAD.lock) via the exclusive-creation lock primitive, re-reads HEAD under the lock, and writes next only when the current value equals expected (both absent for a first-ever HEAD, or the same hash). A mismatch returns HeadConflict carrying expected and found and performs no write at all, leaving HEAD byte-identical. The lock is released before returning on every path: success, conflict, or failure. Two writers can never both observe the expected value and both win. Defined as compare_and_set_head_observed with a no-op callback; both share one implementation and one lock discipline."
+  - name: compare_and_set_head_observed
+    signature: "compare_and_set_head_observed(root: path, expected: optional string, next: string, on_locked: mutable callback(path) -> void) -> result<void, StoreIoError>"
+    behavior: "compare_and_set_head with one added seam: while locks/HEAD.lock is held and before it is released, on_locked is invoked exactly once with the store root, on both the success and the conflict paths, so a caller can observe that the critical section spans the whole read-compare-write."
+  - name: acquire_lock
+    signature: "acquire_lock(root: path, name: string, this_host: string, is_alive: callback(pid: integer) -> boolean) -> result<LockGuard, StoreIoError>"
+    behavior: "Takes the lock named <name> at locks/<name>.lock by exclusive atomic creation that fails rather than replaces, writing the core's canonical lock serialization of a LockFile (owner token, pid, process start time, host, purpose). Lock keys are hash-encoded or fixed literals; a module or target name never forms a lock path. On an existing file the holder's liveness is judged, never assumed: the bytes are read, parsed with the core's parse_lock, and a parsed lock is judged by the core's liveness decision over the lock's host, this_host, and the injected is_alive probe on the lock's pid; a lock that fails to parse is stale-eligible per the core and a lock on a foreign host is never judged dead. No wall clock is read and no process tool is shelled out to. The verdict feeds the core's steal decision: a live or foreign holder is refused, the lock left exactly as it was, failing with Io. A dead-local or malformed holder is stolen only under the janitor lock: the janitor lock is acquired first, the stale lock is re-read, re-parsed, and re-judged so a revived holder is not stolen, locks/<name>.lock is atomically renamed aside to locks/<name>.lock.stolen (a rename, never an unlink of the live path), a fresh locks/<name>.lock is exclusively created, and the janitor lock is released. The core is never told the janitor lock is held unless it is. If the janitor lock cannot be taken, no steal occurs: the stale lock is left in place and the call fails with Io, so two recoverers can never race a steal."
+  - name: release_lock
+    signature: "release_lock(guard: LockGuard) -> result<void, StoreIoError>"
+    behavior: Checks ownership of the held lock through the core's release decision against the guard's owner token and removes locks/<name>.lock when the core says released.
+  - name: write_commit_marker
+    signature: "write_commit_marker(root: path, marker: CommitMarker) -> result<void, StoreIoError>"
+    behavior: "Publishes the marker's canonical bytes, produced only by the core's canonical_commit_marker and never re-derived here, at markers/<marker.snapshot>.json. Publication is no-replace like an object: write the canonical bytes to a temp file under tmp/, fsync it, then link or create the marker file with a primitive that fails rather than replaces, and on success fsync the marker directory. On already-exists the existing bytes are compared to the canonical bytes: identical bytes are an idempotent success leaving the file untouched; differing bytes yield Integrity naming the marker's snapshot and replace nothing. A commit marker on disk is never overwritten in place."
+  - name: write_attempt_marker
+    signature: "write_attempt_marker(root: path, owner_token: string, marker: AttemptMarker) -> result<void, StoreIoError>"
+    behavior: Writes the marker's canonical bytes, from the core's canonical_attempt_marker only, to attempts/<owner_token>.json through a temp write, a file fsync, a replacing atomic rename, and a directory fsync, in that order. The attempt marker is the one marker deliberately replaced in place, atomically, once per fallible step; the file is keyed by the owner token.
+  - name: read_commit_marker
+    signature: "read_commit_marker(root: path, snapshot: string) -> result<optional CommitMarker, StoreIoError>"
+    behavior: Reads markers/<snapshot>.json and parses it back into the core's type; returns none when absent. Bytes that fail to parse are a loud Corrupt naming the marker's key; a marker is never silently dropped.
+  - name: read_attempt_marker
+    signature: "read_attempt_marker(root: path, owner_token: string) -> result<optional AttemptMarker, StoreIoError>"
+    behavior: Reads attempts/<owner_token>.json and parses it back into the core's type; returns none when absent. Bytes that fail to parse are a loud Corrupt naming the owner token.
+  - name: install_to_head
+    signature: "install_to_head(root: path, live_tree: path) -> result<void, StoreIoError>"
+    behavior: "The monotonic stabilized installer. Reads HEAD as the target snapshot S and the INSTALLED stamp (absent means nothing installed yet). Verification of the authority path is total and precedes the first write to the live tree: S, each module state S's root names, and each generated tree those states name are verified against the name they are filed under and validated by their owning validator. It then obtains the ordered install steps from the core's plan_install_steps over the verified tree diff produced by store_tree's diff_trees (tree diffing is never reimplemented), and preflights every planned writeFile payload to completion before the first payload byte is written: each payload object must be present, must verify against the step's content hash, and must be of kind exactly Blob. Any authority or payload object that is absent, fails verification, is of the wrong kind, or fails validation aborts the whole install with Integrity naming the offending object, before a single step is applied and before the stamp is written; a healthy payload that sorts earlier is never materialized. An abort leaves the live tree and the INSTALLED stamp exactly as they were, byte for byte. Otherwise every step is applied to the live tree (each file install is a copy of the object payload to a same-directory temp file, an fsync, and an atomic rename; deletions and new directory entries are followed by parent-directory fsyncs; mode changes by an fsync of the affected file), and only after every step of S is durable is the INSTALLED stamp written equal to S through a temp write, a file fsync, a rename, and a directory fsync. The stamp is written last, so it never certifies files not durably in place. After stamping, HEAD is re-read and the pass loops when HEAD moved past S, so a slow installer never regresses newer work and the live tree is never a mix of two snapshots at rest. All steps are idempotent, so a crash mid-install is repaired by reinstalling the diff between INSTALLED and HEAD."
+  - name: recover
+    signature: "recover(root: path, live_tree: path, this_host: string, is_alive: callback(pid: integer) -> boolean) -> result<void, StoreIoError>"
+    behavior: "The startup pass every command runs. Under the install lock it enumerates the commit markers and, for each, hands observed facts to the pure core rather than deciding policy. Ancestry: whether the marker's snapshot is HEAD or an ancestor of HEAD is computed by walking only the snapshot spine (parents and seq) through this module's own provider; module-state and event bodies are never deserialized to answer an ancestry question. A snapshot that cannot be loaded is the genesis boundary: an unloadable candidate carries no sequence floor, so the walk descends the full spine, dequeues the genesis sentinel parent, finds it absent, and terminates with a clean non-ancestor answer rather than erroring, so a marker keyed by a never-published snapshot is a non-ancestor, not a load failure. Liveness: the owner's lock file is read, parsed with the core's parse_lock, and judged by the core's liveness decision over the lock's host, this_host, and the injected is_alive probe on the lock's pid; a foreign-host owner is never judged dead and its marker is left alone. Liveness is never decided by the mere presence of a lock file, by a wall clock, or by shelling out to a process tool. The ancestry and liveness facts go to the core's classify_marker and its verdict is obeyed: roll-forward-and-delete runs install_to_head then deletes the marker; leave leaves the marker in place; delete-and-collect deletes the marker and lets the janitor collect its objects. Recovery is idempotent: every action is an idempotent install step or an atomic delete, so rerunning converges. This shell never fabricates a sentinel such as an attempts/<attempt id>.interrupted file and never treats such a file as a store event; it only surfaces the dead-owner attempt marker and the core's attempt_disposition verdict (an in-flight record yields an interrupted event, a completed record yields none), keyed by attempt id so a crash between the event's commit and the marker's deletion cannot fabricate a duplicate. The interrupted event itself is recorded as a real content-addressed event by the commit layer above."
+  - name: janitor
+    signature: "janitor(root: path, this_host: string, is_alive: callback(pid: integer) -> boolean) -> result<void, StoreIoError>"
+    behavior: "Under its own lock it collects dead-writer litter: tmp/ entries, dead-owner attempt markers, dead non-ancestor commit markers, and unreferenced objects owned by dead writers. It judges an owner exactly as recovery does, by parsing the owner's lock with the core's parse_lock and applying the core's liveness decision over the lock's host, this_host, and the injected probe, never by the mere presence of the lock file: a dead-local owner's non-ancestor marker is collected and a foreign-host owner's marker is left, because a foreign host is never judged dead. Ancestry uses the same spine walk and the same genesis boundary recovery uses. It never invents a sentinel file to stand in for an interrupted event and collects a dead-owner attempt marker only after that event exists. In this module's tested surface it unconditionally clears the tmp/ staging scratch."
+  - name: stage_object_payload
+    signature: "stage_object_payload(root: path, staging: path, name: string) -> result<path, StoreIoError>"
+    behavior: Materializes an object's payload into a staging tree by copying the payload bytes into a new file, never by hardlinking the store object into a writable tree, and returns the staged path. A staged file and its store object are always distinct inodes, so mutating a staged file can never reach the published object. Staging copies payload bytes out of store objects, seeds a build-local lockfile, and projects the workspace manifest; those broader steps are build-local ephemera by the core's classify_path and never enter the store.
+tests:
+  - name: READ_BLOB
+    given: A store holding BLOB1 at its fan-out path; the provider is queried for BLOB1's name.
+    expect: object_bytes returns BLOB1's full envelope bytes "napl-store blob v1 21\nThe greeting module.\n", compared to the full literal, never a prefix.
+  - name: READ_SNAPSHOT
+    given: A store holding SNAP0 at its fan-out path; the provider is queried for SNAP0's name.
+    expect: object_bytes returns SNAP0's full envelope bytes "napl-store snapshot v1 99\n{\"parents\":[\"9999999999999999999999999999999999999999999999999999999999999999\"],\"root\":{},\"seq\":0}\n".
+  - name: READ_ABSENT
+    given: A store holding BLOB1 only; the provider is queried for the all-zero sixty-four-hex name.
+    expect: object_bytes returns none.
+  - name: READ_HEAD_PRESENT
+    given: A store whose HEAD file holds SNAP0's name followed by one newline.
+    expect: head_snapshot_hash returns SNAP0's name b7281259c1fa6f5b9fa3b295d6ee09705ddb02a3387bdd111888d697b63a4242 with no newline.
+  - name: READ_HEAD_ABSENT
+    given: A store with no HEAD file.
+    expect: head_snapshot_hash returns none.
+  - name: PARITY
+    given: A store holding BLOB1 and SNAP0 at their fan-out paths with HEAD at SNAP0, and an in-memory provider built from the same two objects and the same head; both are queried for BLOB1's name, SNAP0's name, the all-zero absent name, and the head.
+    expect: Every one of the four answers is fully equal between the two providers, never a subset or spot check.
+  - name: PUBLISH_NEW name
+    given: An empty store; publish_object publishes a blob with BLOB1's payload under owner token tok-aaaa.
+    expect: The returned name equals 0965493c60ab6b118535fc59c5a793c753295acd9fd8d75e084288459624fe93. Asserts only the returned name; does not discharge the bytes case.
+  - name: PUBLISH_NEW bytes
+    given: An empty store; publish_object publishes a blob with BLOB1's payload under owner token tok-aaaa.
+    expect: The file at BLOB1's fan-out path holds BLOB1's exact envelope bytes. Asserts only the stored bytes; does not discharge the name case.
+  - name: PUBLISH_IDEMPOTENT
+    given: A store already holding BLOB1 at its fan-out path; publish_object publishes a blob with BLOB1's payload again under owner token tok-aaaa.
+    expect: It returns BLOB1's name and the existing object's bytes are untouched.
+  - name: PUBLISH_MISMATCH
+    given: A store whose file at BLOB1's fan-out path holds BLOB2's envelope bytes; publish_object publishes BLOB1's payload.
+    expect: Returns StoreIoError::Integrity naming BLOB1's name (exact variant, never a mere is_err), and the existing bytes at that path are unchanged, proving nothing was replaced.
+  - name: SET_HEAD
+    given: An empty store; write_head writes SNAP0's name.
+    expect: The HEAD file holds SNAP0's name followed by one newline, compared as full bytes.
+  - name: CAS_SUCCESS
+    given: A store whose HEAD holds SNAP0's name; compare_and_set_head with expected SNAP0 and next SNAP1.
+    expect: The call succeeds and the HEAD file holds SNAP1's name 289f591aec3ebd915526648ad486d6b028dca5200e9c392b7fdaf4c498f6ec09 followed by one newline.
+  - name: CAS_CONFLICT error
+    given: A store whose HEAD holds SNAP0's name; compare_and_set_head with expected the all-zero name and next SNAP1.
+    expect: Returns StoreIoError::HeadConflict carrying expected the all-zero name and found SNAP0's name. Does not discharge the head-unchanged case.
+  - name: CAS_CONFLICT head unchanged
+    given: The same fixture and the same conflicting compare_and_set_head call.
+    expect: The HEAD file still holds SNAP0's name followed by one newline. Does not discharge the error case.
+  - name: COMMIT_MARKER bytes
+    given: An empty store; write_commit_marker writes COMMIT_M.
+    expect: The marker file holds COMMIT_M's exact canonical bytes {"domain":"greeting","owner":"tok-aaaa","snapshot":"111...1","steps":[{"hash":"222...2","mode":33188,"op":"writeFile","path":"greeting/src/lib.rs"}]} followed by one newline.
+  - name: COMMIT_MARKER path
+    given: An empty store; write_commit_marker writes COMMIT_M.
+    expect: A file exists at exactly markers/1111111111111111111111111111111111111111111111111111111111111111.json relative to the store root.
+  - name: ATTEMPT_MARKER bytes
+    given: An empty store; write_attempt_marker writes ATTEMPT_M under owner token tok-aaaa.
+    expect: The attempt file holds ATTEMPT_M's exact canonical bytes {"attemptId":"att-0001","diagnostics":[],"module":"greeting","operation":"agent-run","state":"inFlight","target":"rust"} followed by one newline.
+  - name: ATTEMPT_MARKER path
+    given: An empty store; write_attempt_marker writes ATTEMPT_M under owner token tok-aaaa.
+    expect: A file exists at exactly attempts/tok-aaaa.json relative to the store root.
+  - name: INSTALL_STAMP
+    given: A store whose HEAD holds SNAP0's name and a live tree the installer materializes; install_to_head runs.
+    expect: The INSTALLED stamp holds SNAP0's name followed by one newline.
+  - name: RECOVER_ANCESTOR marker deleted
+    given: A store with HEAD at SNAP1, INSTALLED at SNAP0, and a commit marker keyed by SNAP0, an ancestor of SNAP1 by the spine; recover runs.
+    expect: The SNAP0 marker file is absent. Does not discharge the installed-advanced case.
+  - name: RECOVER_ANCESTOR installed advanced
+    given: The same fixture; recover runs.
+    expect: The INSTALLED stamp holds SNAP1's name followed by one newline. Does not discharge the marker-deleted case.
+  - name: RECOVER_FOREIGN
+    given: A store with HEAD at SNAP0 carrying a commit marker keyed by SNAP1 (not an ancestor of SNAP0) whose owner lock names a host different from this_host; recover runs.
+    expect: The SNAP1 marker file is still present, because a foreign-host owner is never judged dead.
+  - name: JANITOR_TMP
+    given: A store whose tmp/ directory holds a scratch entry; janitor runs.
+    expect: The tmp/ directory holds no entries.
+  - name: STAGE_INODE
+    given: A store holding BLOB1 at its fan-out path; stage_object_payload materializes BLOB1's payload into a staging tree.
+    expect: The staged file and the store object file have distinct inode numbers.
+  - name: CAS_LOCK_HELD
+    given: A store whose HEAD holds SNAP0's name; compare_and_set_head_observed with expected SNAP0 and next SNAP1 runs with an observer recording whether locks/HEAD.lock exists when called.
+    expect: The observer finds the lock present; after return locks/HEAD.lock is absent and the HEAD file holds SNAP1's name followed by one newline.
+  - name: CAS_SERIALIZED_LOSER
+    given: A store whose HEAD holds SNAP0's name; two compare_and_set_head calls run one after the other, both with expected SNAP0 and next SNAP1.
+    expect: The first succeeds and moves HEAD to SNAP1; the second returns StoreIoError::HeadConflict carrying expected SNAP0's name and found SNAP1's name; afterward HEAD still holds SNAP1's name followed by one newline and locks/HEAD.lock is absent.
+  - name: STEAL_SUCCESS
+    given: A store whose locks/greeting.lock holds a stale lock owned on this_host whose pid the is_alive probe reports dead, with no janitor lock present; acquire_lock for greeting on this_host with that probe.
+    expect: locks/greeting.lock.stolen exists (the stale lock renamed aside) and locks/greeting.lock exists (the freshly acquired lock).
+  - name: STEAL_BLOCKED
+    given: The same stale dead-local lock but with locks/janitor.lock already held by an owner on a foreign host, which is never stealable; acquire_lock for greeting on this_host.
+    expect: locks/greeting.lock.stolen is absent, the stale locks/greeting.lock still holds its original bytes, and the call returns StoreIoError::Io.
+  - name: COMMIT_MARKER_REPUBLISH_IDENTICAL
+    given: A store already holding COMMIT_M at markers/111...1.json; write_commit_marker writes COMMIT_M again.
+    expect: The call succeeds idempotently and the file still holds COMMIT_M's canonical bytes, unchanged.
+  - name: COMMIT_MARKER_CONFLICT
+    given: A store already holding COMMIT_M at markers/111...1.json; write_commit_marker writes COMMIT_M2, a different marker keyed by the same all-ones snapshot.
+    expect: Returns StoreIoError::Integrity naming the all-ones snapshot, and the file still holds COMMIT_M's original canonical bytes, proving COMMIT_M2 replaced nothing.
+  - name: INSTALL_MISSING_MODULE_STATE
+    given: A store whose HEAD holds a published snapshot S whose root names the greeting module with a module-state hash absent from the store, and no INSTALLED stamp; install_to_head runs.
+    expect: Returns StoreIoError::Integrity before any install step; afterward the INSTALLED stamp is absent and the live tree holds no files.
+  - name: INSTALL_CORRUPT_TREE
+    given: A store whose HEAD holds a published snapshot S naming a valid greeting module state, that state naming its generated tree under FOURS, with the object at FOURS's fan-out path holding CORRUPT_TREE's bytes (true name 88d1a2f9d9f9b4293f90ff789723e66b9cd973d9edffb955d736a7e840766d6e), and no INSTALLED stamp; install_to_head runs.
+    expect: Returns StoreIoError::Integrity before any install step; afterward the INSTALLED stamp is absent and the live tree holds no files.
+  - name: RECOVER_GENESIS_PARENT
+    given: A store holding SNAP0 and SNAP1 as objects, HEAD at SNAP1, no INSTALLED stamp, and a commit marker keyed by THREES (never published) whose owner lock names a foreign host; recover runs.
+    expect: The walk carries no sequence floor, descends SNAP1 to SNAP0 to the absent genesis sentinel parent, and answers non-ancestor cleanly; the foreign owner is treated as live, so the THREES marker file at markers/3333333333333333333333333333333333333333333333333333333333333333.json is still present, HEAD still holds SNAP1's name, and no INSTALLED stamp exists.
+  - name: JANITOR_DEAD_LOCAL_COLLECTS
+    given: A store holding SNAP0 and SNAP1, HEAD at SNAP0, and a commit marker keyed by SNAP1 (not an ancestor) whose owner lock names this_host with a pid the probe reports dead; janitor runs on this_host with that probe.
+    expect: The SNAP1 marker file is absent, collected as a dead-local non-ancestor.
+  - name: JANITOR_FOREIGN_LEAVES
+    given: The same store shape but the owner lock names a foreign host; janitor runs.
+    expect: The SNAP1 marker file is still present, because a foreign-host owner is judged live.
+  - name: INSTALL_PAYLOAD_ABSENT
+    given: The two-file greeting tree fixture (a.rs -> BLOB1 published and healthy, b.rs -> BLOB2's name never published), both at mode 33188, with a valid module state and published snapshot S at HEAD and no INSTALLED stamp; install_to_head runs.
+    expect: Returns StoreIoError::Integrity naming BLOB2's name ee9b438b4cf07aa2fd3296dcef33b8c72f6c78bd2571ef9f430a4813f080b98d before any step; the INSTALLED stamp is absent and the live tree holds no files, so greeting/a.rs was never written even though BLOB1 is present.
+  - name: INSTALL_PAYLOAD_CORRUPT
+    given: The same two-file shape with b.rs naming FOURS and the object at FOURS's fan-out path holding BLOB2's envelope bytes, which verify to BLOB2 and not to FOURS; install_to_head runs.
+    expect: Returns StoreIoError::Integrity naming FOURS before any step; the INSTALLED stamp is absent and the live tree holds no files.
+  - name: INSTALL_PAYLOAD_WRONG_KIND
+    given: The same two-file shape with b.rs naming SNAP0, published as a snapshot object so the name resolves to an object that verifies but whose kind is snapshot; install_to_head runs.
+    expect: Returns StoreIoError::Integrity naming SNAP0's name before any step; the INSTALLED stamp is absent and the live tree holds no files, proving a verifying non-Blob payload is rejected.

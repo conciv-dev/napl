@@ -1,0 +1,71 @@
+module: store_io
+target: rust
+entries:
+  - promptLines:
+      - 28
+      - 28
+    kind: ambiguity
+    message: "`serde_json` dependency contradicts the rule that only store_txn_core parses marker bytes."
+    reasoning: Line 28 says to bring in serde_json for reading marker bytes back into the core's types, but lines 64-82 say the core owns every marker serialization and the module never re-derives one, and line 42 says depend on exactly the five sibling crates. The implementation read markers via `store_txn_core::parse_commit_marker` / `parse_attempt_marker`, so serde_json is only used in tests (building fixture payloads via `serde_json::to_value`). It is unclear whether serde_json was meant as a production parsing path at all.
+    suggestion: "\"Bring in `serde_json` only for constructing test fixture payloads; marker bytes are always parsed through `store_txn_core`'s own parse functions.\""
+  - promptLines:
+      - 174
+      - 191
+    kind: assumption
+    message: compare_and_set_head has no host or liveness-probe parameter, so its HEAD lock cannot judge a stale holder.
+    reasoning: The HEAD critical section is specified as the same exclusive-creation lock primitive, but `acquire_lock` requires `this_host` and an `is_alive` probe and neither appears in `compare_and_set_head`'s signature. Implementation passes an empty host string and an always-alive probe, so a HEAD lock left behind by a crashed writer is never stolen and every later compare-and-set fails with `Io`. No fixture exercises that path.
+    suggestion: "Give `compare_and_set_head`/`_observed` explicit `this_host: &str` and `is_alive: &dyn Fn(u64) -> bool` parameters, or state that the HEAD lock is taken with a fixed never-steal policy."
+  - promptLines:
+      - 205
+      - 209
+    kind: ambiguity
+    message: LockGuard must carry an owner token but acquire_lock takes no owner token argument.
+    reasoning: "Line 207 says the guard carries the lock name and owner token, and release checks ownership via `release_decision`, yet no owner token is supplied by the caller. The implementation derives the token from the lock name (`lock_token(name)`), which makes the ownership check tautological: any process acquiring the same name produces the same token and could release another's lock."
+    suggestion: "`acquire_lock(root, name, owner_token, this_host, is_alive)` — the caller supplies the owner token that the guard carries and release checks."
+  - promptLines:
+      - 220
+      - 231
+    kind: assumption
+    message: Stealing the janitor lock itself is unspecified; implemented as never stealable.
+    reasoning: Every steal must happen under the janitor lock, which leaves the janitor lock's own stale case undefined (taking it to steal it is circular). The implementation refuses to steal `locks/janitor.lock` outright, so a dead-local janitor lock permanently blocks all stealing. STEAL_BLOCKED only pins the foreign-host variant, so this choice is untested.
+    suggestion: State explicitly whether a stale `janitor` lock is stealable, and if so under what discipline.
+  - promptLines:
+      - 195
+      - 198
+    kind: assumption
+    message: Lock `process start time` has no source; written as 0.
+    reasoning: "`LockFile` carries a process start time, but lines 216-218 forbid reading a wall clock or shelling out to a process tool, and no start-time argument is threaded in. The implementation writes `start_time: 0` for every lock it creates. Liveness therefore rests entirely on the injected `is_alive` probe over the pid."
+  - promptLines:
+      - 348
+      - 358
+    kind: ambiguity
+    message: '"the janitor collects the marker only after that event exists" is unobservable from this shell.'
+    reasoning: The interrupted event is committed by the layer above, and this module is told never to fabricate it, yet the janitor is told to collect the dead-owner attempt marker only after that event exists — with no way to check. The implementation deletes the attempt marker only when `attempt_disposition` is not `EmitInterrupted` (i.e. completed records), leaving in-flight dead-owner markers in place forever. No fixture pins either behaviour.
+    suggestion: 'Specify the observable rule directly: "the janitor deletes a dead-owner attempt marker only when `attempt_disposition` yields no interrupted event; an in-flight record is left for the layer above."'
+  - promptLines:
+      - 374
+      - 375
+    kind: ambiguity
+    message: "\"In this module's tested surface\" hedges the janitor tmp rule instead of stating it."
+    reasoning: This qualifier reads as an accidental leak of test-authoring intent into a normative statement. It leaves open whether the janitor always clears `tmp/` or only does so under some untested condition. Implemented as unconditional.
+    suggestion: The janitor unconditionally clears `tmp/` staging scratch.
+  - promptLines:
+      - 379
+      - 386
+    kind: ambiguity
+    message: stage_object_payload's signature covers only the byte copy, not the lockfile/manifest steps described.
+    reasoning: Lines 384-386 attribute lockfile seeding, workspace-manifest projection, and a `classify_path` judgment to staging, but the exposed function takes only (root, staging, name) and returns one path. Implemented as the copy alone (with a `verify_object` check before writing); `classify_path` is used elsewhere in the crate, not here. STAGE_INODE only pins the distinct-inode property.
+    suggestion: Drop the broader steps from this section, or expose them as separate functions with their own pinned cases.
+  - promptLines:
+      - 406
+      - 412
+    kind: note
+    message: Reference computation `store-io-ref.py` is named but not present in the workspace.
+    reasoning: The pinned names and envelope byte strings are attributed to a reference script that is not supplied. They were transcribed verbatim as literals and cross-checked only by the tests themselves (e.g. PUBLISH_MISMATCH asserts `object_name` over BLOB2's payload equals BLOB2_NAME). If a literal is wrong upstream, nothing in this crate detects it.
+  - promptLines:
+      - 519
+      - 521
+    kind: assumption
+    message: INSTALL_STAMP's snapshot has an empty root, so the installer materializes nothing.
+    reasoning: The fixture says "whose live tree the installer materializes" but pins HEAD to SNAP0, whose canonical payload has `"root":{}`. The install therefore plans zero steps and the case only exercises stamp writing. Implemented on that reading; the phrase suggests actual file materialization was intended.
+    suggestion: Either state that SNAP0's empty root yields an empty step list, or key the fixture to a snapshot that names real files.
