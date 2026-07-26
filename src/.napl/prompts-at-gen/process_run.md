@@ -19,7 +19,10 @@ input is part of launching the child: a failure to write the input to the child'
 stdin is never swallowed and never allows the function to go on to read the
 child's output. Such a write failure returns the very same launch-failure error
 the function returns when the spawn itself fails, with the write error's display
-filling the same `{e}` slot as a spawn error would.
+filling the same `{e}` slot as a spawn error would. `run_agent` and `run_codex`
+share one internal stdin-feeding path, while `llm_complete` feeds its child on its
+own completion path; each path carries its own dedicated broken-pipe test named
+below, so a swallowed write error reintroduced on either path fails a test.
 
 ## Where this code lives
 
@@ -121,6 +124,18 @@ empty. If the exit code is zero but the trimmed stdout is empty, return `the
 "claude" CLI returned an empty response`. Otherwise return the raw (untrimmed)
 stdout.
 
+So this completion path can be tested against a chosen child without a live
+`claude` on `PATH`, `llm_complete` builds the `claude` command described above and
+then hands that already-built `std::process::Command` to an internal helper that
+performs the rest: it spawns the command with stdin, stdout and stderr piped,
+writes `user` to the child's stdin, waits, and applies the spawn-failure,
+non-zero-exit, empty-response, and raw-stdout rules just described. The stdin write
+lives inside that helper, and a broken-pipe write failure there returns the same
+`failed to spawn the "claude" CLI: {e}` message, never swallowed, exactly as a
+spawn failure does. `llm_complete` delegates to this helper and returns its result
+unchanged; the message bytes are identical whether the command is built here or
+handed in by a test.
+
 ## The gen lock
 
 The gen lock is a single file whose contents are the holder's process id followed
@@ -159,11 +174,12 @@ exists):
 
 - If the create succeeds, write `{pid}\n` **through the file handle the exclusive
   create returned** and return the held `GenLock` only after that write has
-  completed. This is a single-writer concurrency invariant: the exclusively
-  created lock file must never be observable as empty by a competing acquirer, so
-  the holder pid is written through the same handle the exclusive create returned,
-  never by dropping that handle and reopening the path. A failure to write the pid
-  is propagated as its bare error display.
+  completed. This is the single-writer discipline for the create path: the holder
+  pid is written through the same handle the exclusive create returned, never by
+  dropping that handle and reopening the path, and the held `GenLock` is never
+  returned before that write has completed, so the gap between creating the lock
+  and populating it is kept as small as the file handle allows rather than widened
+  by a reopen. A failure to write the pid is propagated as its bare error display.
 - If the create fails because the file already exists, read the currently held pid
   from the file (its trimmed contents parsed as an `i32`; treat an unreadable or
   unparseable file as no held pid). If a held pid was read, it differs from `pid`,
@@ -210,11 +226,20 @@ using an injected liveness closure:
   pid, never an empty or unparseable lock file, and fails with the live-holder
   contention error. No two threads may both come away holding the lock.
 
-## Subprocess stdin-write failure test to include
+## Subprocess stdin-write failure tests to include
 
-Add a `#[cfg(test)]` test proving a broken stdin pipe is propagated, not swallowed.
-Drive the crate's internal stdin-feeding path against a child that exits without
-ever reading its stdin (for example a shell invoked to exit immediately), feeding
-an input larger than the operating-system pipe buffer so the write to the
-now-closed pipe must fail. Assert the call surfaces an error rather than a
-successful `RunOutput`.
+Add a `#[cfg(test)]` test proving a broken stdin pipe is propagated, not swallowed,
+on the agent-runner path. Drive the crate's internal stdin-feeding path (the one
+`run_agent` and `run_codex` share) against a child that exits without ever reading
+its stdin (for example a shell invoked to exit immediately), feeding an input
+larger than the operating-system pipe buffer so the write to the now-closed pipe
+must fail. Assert the call surfaces an error rather than a successful `RunOutput`.
+
+Add a second `#[cfg(test)]` test that guards `llm_complete`'s own stdin write the
+same way, because `llm_complete` reaches its child on a separate completion path
+from the agent runners. Drive the internal completion helper `llm_complete`
+delegates to, handing it a command for a child that exits without ever reading its
+stdin (a shell invoked to exit immediately) together with a `user` input larger
+than the operating-system pipe buffer, so the write to the now-closed pipe must
+fail. Assert the call returns an `Err` rather than an `Ok` completion, so
+reintroducing a swallowed write error on the completion path fails this test.

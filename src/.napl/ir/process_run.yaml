@@ -2,74 +2,80 @@ module: process_run
 deps: []
 types:
   - name: RunOutput
-    description: "Uniform result of running a child process. Two public fields: `output` (string, the captured process text) and `code` (integer, the process exit code)."
+    description: "Public record of a finished child process with two public fields: `output` (string, the captured process text) and `code` (integer, the process exit code). Uniform result of running the coding agent or a command."
   - name: GenLock
-    description: A held gen lock. Carries the lock file's path internally (not public). Exposes one method, `release()`, which removes the lock file if it still exists, ignoring any error. The lock file's contents are always the holder process id followed by a newline (`{pid}\n`); it is the CLI's single-writer guard so only one `napl gen` runs at a time per working directory.
+    description: Public handle representing a held gen lock. Carries the lock file's path internally (not public). Exposes one method, `release`, which removes the lock file if it still exists, ignoring any error. The lock file's contents are the holder's process id followed by a newline (`{pid}\n`); it is the CLI's single-writer guard so only one `napl gen` runs at a time against a working directory.
 functions:
   - name: run_command
     signature: "run_command(command: string, args: list<string>, cwd: path) -> RunOutput"
-    behavior: Runs `command` with `args` in directory `cwd`, stdin connected to null, stdout and stderr captured. On success `output` is lossy-UTF-8 stdout immediately followed by lossy-UTF-8 stderr with no separator, and `code` is the exit code or 1 when the process reported no code. If the process cannot be spawned, returns output `"\n{error}"` (leading newline then the spawn error's display) and code 1. Never returns an error value.
+    behavior: Runs `command` with `args` in directory `cwd`, stdin connected to null, stdout and stderr captured. On success `output` is the lossy-UTF-8 stdout immediately followed by the lossy-UTF-8 stderr with no separator, and `code` is the process exit code or 1 if the process reported no code. If the process cannot be spawned at all, returns `output` = a leading newline followed by the spawn error's display, and `code` = 1. Never fails.
   - name: program_available
     signature: "program_available(program: string) -> bool"
     behavior: Runs `program --version` with stdout and stderr discarded; returns true only if it launched and exited successfully. Any spawn failure or non-success exit yields false. Used as the installed-CLI probe.
   - name: run_agent
     signature: "run_agent(task: string, cwd: path, model: string, allowed_tools: list<string>) -> Result<RunOutput, string>"
-    behavior: "Runs the `claude` CLI as a coding agent in `cwd` with stdin, stdout and stderr piped; writes `task` to the child's stdin, then waits. Arguments in order: `-p`, `--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`, `--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of `allowed_tools` in order. Streams are captured as lossy UTF-8; `output` is stdout alone when trimmed stderr is empty, otherwise `{stdout}\\n{stderr}`; `code` is the exit code or 1 if none. On spawn failure returns the error `failed to spawn the \"claude\" agent: {e}`. A failure to write `task` to the child's stdin is not swallowed and yields that same launch-failure message with the write error filling `{e}`; the function never goes on to read output after such a failure."
+    behavior: "Spawns the `claude` CLI as a coding agent in `cwd` with stdin, stdout and stderr piped, writes `task` to its stdin, and waits. Arguments in order: `-p`, `--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`, `--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of `allowed_tools` in order. Streams are captured as lossy UTF-8; `output` is stdout alone when the trimmed stderr is empty, otherwise stdout, a newline, then stderr; `code` is the exit code or 1 if none. If the child cannot be spawned, returns the error string `failed to spawn the \"claude\" agent: {e}` with `{e}` the spawn error's display. A failure to write `task` to the child's stdin is never swallowed and never allows output to be read: it returns that same launch-failure message with the write error's display filling the `{e}` slot. Shares one internal stdin-feeding path with run_codex."
   - name: run_codex
     signature: "run_codex(task: string, cwd: path, model: string) -> Result<RunOutput, string>"
-    behavior: "Runs the `codex` CLI headless in `cwd` with the three streams piped, writes `task` to stdin, waits, and merges output exactly as `run_agent` does (stdout alone when trimmed stderr is empty, else `{stdout}\\n{stderr}`; code or 1). Arguments in order: `exec`, `--full-auto`, `--model`, `{model}`. On spawn failure, or on failure to write the task to the child's stdin, returns `failed to spawn the \"codex\" agent: {e}`."
+    behavior: "Spawns the `codex` CLI in headless mode in `cwd` with the three streams piped, writes `task` to stdin, and waits. Arguments in order: `exec`, `--full-auto`, `--model`, `{model}`. `output` and `code` are combined exactly as in run_agent (stdout alone when trimmed stderr is empty, else stdout + newline + stderr; exit code or 1). On spawn failure returns `failed to spawn the \"codex\" agent: {e}`. A stdin write failure returns the same message with the write error's display in the `{e}` slot, never swallowed."
   - name: run_custom
     signature: "run_custom(task: string, cwd: path, command: list<string>) -> Result<RunOutput, string>"
-    behavior: "Runs a user-supplied agent command template. If `command` is empty returns the error `the custom agent command is empty`. Otherwise writes `task` to a fresh temporary file named `napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is the current process id and `{nanos}` is nanoseconds since the Unix epoch (0 if the clock precedes the epoch); a write failure returns `could not write the custom agent task file: {e}`. Then in every element of `command`, `{task}` is replaced by the temp file's lossy-UTF-8 path and `{dir}` by `cwd`'s lossy-UTF-8 path. The first substituted element is spawned as the program with the remaining substituted elements as arguments, in `cwd`, stdin null, stdout and stderr piped. The temporary task file is always removed afterward, removal errors ignored. On success `output` is the merged streams (stdout alone when trimmed stderr is empty, else `{stdout}\\n{stderr}`) and `code` is the exit code or 1. On spawn failure returns `failed to spawn the custom agent \"{program}\": {error}` with `{program}` the first substituted element."
+    behavior: "Runs a user-supplied agent command template. If `command` is empty, returns the error `the custom agent command is empty`. Otherwise writes `task` to a fresh temporary file named `napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is the current process id and `{nanos}` is the current time in nanoseconds since the Unix epoch (0 if the clock is before the epoch); a write failure returns `could not write the custom agent task file: {e}`. Then in every argument of `command`, `{task}` is replaced with the temp file's path and `{dir}` with `cwd`'s path (both lossy UTF-8). The first substituted argument is spawned as the program with the remaining substituted arguments, in `cwd`, stdin null, stdout and stderr piped. The temporary task file is always removed afterward, ignoring any removal error. On success `output` is stdout alone when trimmed stderr is empty, else stdout + newline + stderr, and `code` is the exit code or 1. On spawn failure returns `failed to spawn the custom agent \"{program}\": {error}` where `{program}` is the first substituted argument."
   - name: llm_complete
     signature: "llm_complete(model: string, system: string, user: string) -> Result<string, string>"
-    behavior: "Runs the `claude` CLI as a one-shot completion with no working-directory override and the three streams piped; writes `user` to stdin and waits. Arguments in order: `-p`, `--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`, and then, only when the trimmed `system` prompt is non-empty, `--system-prompt` followed by `{system}`. Streams captured as lossy UTF-8. On spawn failure — or on failure to write `user` to the child's stdin, which is never swallowed and stops the call before output is read — returns `failed to spawn the \"claude\" CLI: {e}`. If the exit code is non-zero returns `the \"claude\" CLI exited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the literal `the claude CLI produced no stderr output` when trimmed stderr is empty. If the exit code is zero but trimmed stdout is empty returns `the \"claude\" CLI returned an empty response`. Otherwise returns the raw, untrimmed stdout."
+    behavior: Runs the `claude` CLI as a one-shot completion. Builds the command with arguments in order `-p`, `--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`, and only if the trimmed `system` prompt is non-empty also `--system-prompt` followed by `{system}`; no working-directory override. It then delegates the whole remainder to an internal completion helper (see complete_with) and returns that result unchanged, so message bytes are identical whether the command is built here or handed in by a test.
+  - name: complete_with
+    signature: "complete_with(command: process-command, user: string) -> Result<string, string>  [internal helper, test seam]"
+    behavior: "Takes an already-built command, spawns it with stdin, stdout and stderr piped, writes `user` to the child's stdin, and waits, capturing both streams as lossy UTF-8. Spawn failure returns `failed to spawn the \"claude\" CLI: {e}`; a broken-pipe or any other stdin write failure returns that same message with the write error's display, never swallowed and never letting output be read. If the exit code is non-zero, returns `the \"claude\" CLI exited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the literal `the claude CLI produced no stderr output` when the trimmed stderr is empty. If the exit code is zero but the trimmed stdout is empty, returns `the \"claude\" CLI returned an empty response`. Otherwise returns the raw, untrimmed stdout. This is the separate completion path from the agent-runner stdin path."
   - name: GenLock.release
-    signature: "release(self: GenLock) -> void"
-    behavior: Removes the lock file if it still exists; any removal error is ignored. Never fails.
+    signature: "release(lock: GenLock) -> void"
+    behavior: Removes the lock file at the held path if it still exists, ignoring any error. Never fails and reports nothing.
   - name: is_alive
-    signature: "is_alive(pid: integer) -> bool"
-    behavior: Reports whether a process with the given id is alive by running `kill -0 {pid}` with output discarded and returning whether that command launched and exited successfully. This exact `kill -0` probe is the contract; it is the liveness check used to decide whether a lock held by another pid is stale.
+    signature: "is_alive(pid: integer32) -> bool"
+    behavior: Reports whether a process with the given id is alive by running `kill -0 {pid}` with output discarded and returning whether that command launched and exited successfully. This exact probe is the liveness mechanism used to decide whether a lock held by another pid is stale; its contract is pinned only transitively through lock contention.
   - name: acquire_gen_lock_with
-    signature: "acquire_gen_lock_with(lock_path: path, pid: integer, is_alive: function(integer) -> bool) -> Result<GenLock, string>"
-    behavior: "Acquires the gen lock atomically with the process id and liveness check injected. First ensures the parent directory of `lock_path` exists, recursively creating it and all ancestors when the parent component is non-empty; a parent-directory creation failure aborts acquisition immediately and is propagated as the bare I/O error display with no added wrapping, and the lock file is never created after such a failure. Then attempts an exclusive create-new of the lock file. On successful create, the holder pid is written as `{pid}\\n` through the very handle the exclusive create returned, and the held GenLock is returned only after that write completes, so a competing acquirer can never observe the file as empty; a write failure is propagated as its bare error display. If the create fails because the file already exists, the currently held pid is read as the file's trimmed contents parsed as an integer, treating an unreadable or unparseable file as no held pid; when a held pid was read, differs from `pid`, and `is_alive(held)` is true, returns the error `another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.` with `{path}` the lossy-UTF-8 `lock_path`. Otherwise the lock is stale or self-held and is stolen by overwriting it with `{pid}\\n` (a write failure propagated as its bare error display) and returning the held GenLock. Any other create failure returns `could not acquire gen lock at {path}: {error}`."
+    signature: "acquire_gen_lock_with(lock_path: path, pid: integer32, is_alive: function(integer32) -> bool) -> Result<GenLock, string>"
+    behavior: "Acquires the gen lock atomically with the process id and liveness check injected for determinism. First ensures the parent directory of `lock_path` exists, recursively creating it and all ancestors when the parent component is non-empty; a parent-directory creation failure aborts acquisition immediately and is propagated as the bare error display (the I/O error's string, no added wrapping), so acquisition never continues on to create the lock file and a later error can never mask the real cause. Then attempts an exclusive create-new of the lock file. If the create succeeds, `{pid}\\n` is written through the very file handle the exclusive create returned (never by dropping that handle and reopening the path) and the held lock is returned only after that write completes; a write failure is propagated as the bare error display. If the create fails because the file already exists, the currently held pid is read as the file's trimmed contents parsed as a signed 32-bit integer, with an unreadable or unparseable file treated as no held pid; when a held pid was read, differs from `pid`, and `is_alive(held)` is true, returns the error string `another napl gen is already running (pid {held}); the lock {path} is held. Wait for it to finish or remove the lock if the process is gone.` where `{path}` is `lock_path`'s lossy-UTF-8 string. Otherwise the lock is stale (no live holder, or held by this same pid): it is overwritten with `{pid}\\n`, any write failure propagated as the bare error display, and the held lock is returned (the lock is stolen). If the create fails for any other reason, returns `could not acquire gen lock at {path}: {error}`. Under concurrent acquirers a racing observer never sees an empty or partially written lock file as \"no holder\": an existing but empty file means a competing acquirer has not yet written its pid, and that write is given a bounded chance to land before the lock is called unheld."
   - name: acquire_gen_lock
     signature: "acquire_gen_lock(lock_path: path) -> Result<GenLock, string>"
-    behavior: Acquires the lock with the real process id and the real `is_alive` probe. The pid is the current process id converted to a 32-bit signed integer, or 0 if it does not fit. Delegates entirely to `acquire_gen_lock_with`, so all of that function's outcomes and messages apply unchanged.
+    behavior: Acquires the lock with the real process id and the real `is_alive` probe. The pid is the current process id converted to a signed 32-bit integer, or 0 if it does not fit. Delegates entirely to acquire_gen_lock_with and returns its result unchanged.
 tests:
-  - name: run_command concatenates stdout then stderr
-    given: "`run_command` invoked on a shell that prints `OUT` to stdout, `ERR` to stderr, and exits with code 3, in a fresh temp directory."
+  - name: run_command_concatenates_stdout_then_stderr
+    given: A shell command in a fresh temp directory that prints `OUT` to stdout, `ERR` to stderr, and exits with code 3.
     expect: output is exactly `OUTERR` (no separator) and code is 3.
-  - name: run_command reports a spawn failure as a leading newline
-    given: "`run_command` invoked with a program name that does not exist on PATH."
-    expect: output begins with a newline character and code is 1.
-  - name: program_available reflects whether the program launches
-    given: "`program_available` called for an installed program and for a nonexistent one."
-    expect: true for the installed program, false for the nonexistent one.
-  - name: run_custom rejects an empty command
-    given: "`run_custom` called with an empty command list."
-    expect: an error equal to `the custom agent command is empty`.
-  - name: run_custom substitutes the task file and the directory
-    given: "`run_custom` called with command `[cat, {task}]` and task text `the task body`; then with command `[printf, %s, {dir}]` in directory `dir`."
-    expect: first call succeeds with output `the task body` and code 0; second call's output equals `dir`'s lossy path string.
-  - name: run_custom reports a spawn failure with the program name
-    given: "`run_custom` called with a command whose first element is a nonexistent program."
-    expect: 'an error beginning with `failed to spawn the custom agent "napl-no-such-program": `.'
-  - name: acquires a fresh lock and releases it
-    given: "`acquire_gen_lock_with` at a fresh nested path that does not yet exist, pid 4242, liveness closure always returning false."
-    expect: acquisition succeeds, the lock file contents are `4242\n`, and after `release()` the file no longer exists.
-  - name: refuses a lock held by a live other process
-    given: lock file pre-populated with `9999\n`; acquire with pid 4242 and a liveness closure returning true.
-    expect: an error containing `another napl gen is already running (pid 9999)` and the lock file left untouched at `9999\n`.
-  - name: steals a lock whose holder is dead
-    given: lock file pre-populated with `9999\n`; acquire with pid 4242 and a liveness closure returning false.
-    expect: acquisition succeeds and the lock file is overwritten with `4242\n`.
-  - name: reacquires a lock held by this same pid
-    given: lock file pre-populated with `4242\n`; acquire with pid 4242 and a liveness closure returning true.
-    expect: acquisition succeeds and the lock file still contains `4242\n`.
-  - name: only one racing thread acquires a fresh lock
-    given: eight threads racing to acquire the same fresh lock path, each with a distinct pid and a liveness closure reporting every recorded holder as alive.
-    expect: exactly one thread acquires the lock; every failing thread's error contains the live-holder contention message naming a recorded holder pid; the lock file always parses as a whole integer, never empty or partial.
-  - name: a broken child stdin pipe is an error
-    given: the internal stdin-feeding path driven against a child that exits immediately without reading stdin, fed an input far larger than the OS pipe buffer.
-    expect: an error is surfaced rather than a successful RunOutput.
+  - name: run_command_reports_a_spawn_failure_as_a_leading_newline
+    given: run_command is asked to run a program that does not exist, with no args.
+    expect: output starts with a newline and code is 1; no panic.
+  - name: program_available_reflects_whether_the_program_launches
+    given: A program known to be installed (`cargo`) and a program that does not exist.
+    expect: true for the installed program, false for the missing one.
+  - name: run_custom_rejects_an_empty_command
+    given: run_custom called with an empty command template list.
+    expect: Err whose message is exactly `the custom agent command is empty`.
+  - name: run_custom_substitutes_the_task_file_and_the_directory
+    given: run_custom with template `["cat", "{task}"]` and task text `the task body`; then run_custom with template `["printf", "%s", "{dir}"]` in a temp directory.
+    expect: The first returns output equal to `the task body` with code 0, proving `{task}` was replaced by a temp file holding the task; the second returns output equal to the working directory's path, proving `{dir}` substitution.
+  - name: run_custom_reports_a_spawn_failure_with_the_program_name
+    given: run_custom with a template whose first entry is a nonexistent program.
+    expect: 'Err whose message starts with `failed to spawn the custom agent "napl-no-such-program": `.'
+  - name: acquires_a_fresh_lock_and_releases_it
+    given: A lock path under a not-yet-existing nested directory, acquired with pid 4242 and a liveness closure that always reports dead.
+    expect: Ok; the lock file exists with contents `4242\n` (parent directories created); after release() the file no longer exists.
+  - name: refuses_a_lock_held_by_a_live_other_process
+    given: An existing lock file containing `9999\n`; acquisition with pid 4242 and a liveness closure that always reports alive.
+    expect: Err whose message contains `another napl gen is already running (pid 9999)`, and the lock file is left untouched at `9999\n`.
+  - name: steals_a_lock_whose_holder_is_dead
+    given: An existing lock file containing `9999\n`; acquisition with pid 4242 and a liveness closure that always reports dead.
+    expect: Ok, and the lock file is overwritten with `4242\n`.
+  - name: reacquires_a_lock_held_by_this_same_pid
+    given: An existing lock file containing `4242\n`; acquisition with pid 4242 and a liveness closure that always reports alive.
+    expect: Ok, and the lock file still contains `4242\n`.
+  - name: only_one_racing_thread_acquires_a_fresh_lock
+    given: Eight threads racing to acquire the same fresh lock path, each with a distinct pid (5000..5007) and a liveness closure reporting every recorded holder as alive.
+    expect: Exactly one thread comes away holding the lock; every other thread fails with the live-holder contention error naming a holder pid in that range (never an empty or unparseable lock file); the final lock file contents parse as an integer pid.
+  - name: a_broken_child_stdin_pipe_is_an_error
+    given: The internal stdin-feeding path shared by run_agent and run_codex, driven against a shell child that exits immediately without reading its stdin, fed an input larger than the OS pipe buffer (about 4 MiB).
+    expect: The call surfaces an error rather than a successful RunOutput, proving the stdin write failure is propagated and not swallowed on the agent-runner path.
+  - name: a_broken_completion_stdin_pipe_is_an_error
+    given: The internal completion helper that llm_complete delegates to, handed a command for a shell child that exits immediately without reading its stdin, together with a `user` input larger than the OS pipe buffer.
+    expect: Err rather than an Ok completion, so a swallowed write error on the completion path fails this test.

@@ -186,6 +186,12 @@ pub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, Str
     if !system.trim().is_empty() {
         command.args(["--system-prompt", system]);
     }
+    complete_with(command, user)
+}
+
+/// Spawn an already-built `claude` completion command with the three streams
+/// piped, feed `user` to its stdin, and apply the completion result rules.
+fn complete_with(mut command: Command, user: &str) -> Result<String, String> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -496,6 +502,18 @@ mod tests {
         assert!(
             run_piped(command, &task).is_err(),
             "a broken stdin pipe must surface as an error"
+        );
+    }
+
+    #[test]
+    fn a_broken_completion_stdin_pipe_is_an_error() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        let user = "x".repeat(4 * 1024 * 1024);
+
+        assert!(
+            complete_with(command, &user).is_err(),
+            "a broken stdin pipe on the completion path must surface as an error"
         );
     }
 }

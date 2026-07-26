@@ -190,7 +190,7 @@ fn refresh_declared_crate(
         .iter()
         .map(|module| format!("pub mod {module};\n"))
         .collect();
-    fsutil_io::write(&src_dir.join("lib.rs"), &lib_rs).map_err(|err| err.to_string())?;
+    write_toolchain_owned(&src_dir.join("lib.rs"), &lib_rs)?;
 
     let mut manifest = format!(
         "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
@@ -198,7 +198,17 @@ fn refresh_declared_crate(
     for dep in path_deps {
         manifest.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
     }
-    fsutil_io::write(&crate_dir.join("Cargo.toml"), &manifest).map_err(|err| err.to_string())
+    write_toolchain_owned(&crate_dir.join("Cargo.toml"), &manifest)
+}
+
+/// Write a toolchain-owned generated file, unlocking any previously locked copy
+/// first and re-locking it read-only afterwards.
+fn write_toolchain_owned(path: &Path, content: &str) -> Result<(), String> {
+    if path.exists() {
+        let _ = fsutil_io::set_mode(path, fsutil_io::WRITABLE_MODE);
+    }
+    fsutil_io::write(path, content).map_err(|err| err.to_string())?;
+    fsutil_io::set_mode(path, fsutil_io::READONLY_MODE).map_err(|err| err.to_string())
 }
 
 /// Merge every module's declared `deps:` into its member crate's sibling
@@ -363,8 +373,8 @@ struct DepsGate {
     target: String,
 }
 
-/// The path-dependency crate names declared in a Cargo manifest's
-/// `[dependencies]` section, sorted and deduped.
+/// The path-dependency crate names declared in a Cargo manifest's runtime
+/// `[dependencies]` table, sorted and deduped.
 fn path_dependency_names(manifest: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut in_dependencies = false;
@@ -1624,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn path_dependency_names_reads_only_the_dependencies_section() {
+    fn path_dependency_names_reads_the_runtime_dependency_table() {
         let manifest = concat!(
             "[package]\nname = \"m\"\nfoo = { path = \"../foo\" }\n\n",
             "[dependencies]\n# comment\nzed = { path = \"../zed\" }\n",
@@ -1669,6 +1679,27 @@ mod tests {
             deps_gate_error(&undeclared),
             Some("gen failed for module 'm' (rust): the generated Cargo.toml declares a path dependency on the sibling crate 'hash', which is not declared in the prompt's `deps:` frontmatter \u{2014} declare it in `deps:` or remove the dependency.".to_string())
         );
+    }
+
+    #[test]
+    fn deps_gate_exempts_a_dev_dependency_sibling() {
+        let tmp = TmpRoot::new("gate-dev");
+        tmp.write(
+            "Cargo.toml",
+            concat!(
+                "[package]\nname = \"m\"\n\n",
+                "[dependencies]\nserde = \"1\"\n\n",
+                "[dev-dependencies]\nhash = { path = \"../hash\" }\n"
+            ),
+        );
+
+        let gate = DepsGate {
+            declared: BTreeSet::new(),
+            manifest: tmp.path.join("Cargo.toml"),
+            module: "m".to_string(),
+            target: "rust".to_string(),
+        };
+        assert_eq!(deps_gate_error(&gate), None);
     }
 
     #[test]
@@ -1816,6 +1847,21 @@ mod tests {
                 "[dependencies]\nhash = { path = \"../hash\" }\nyaml = { path = \"../yaml\" }\n"
             )
         );
+    }
+
+    #[test]
+    fn declared_crate_files_end_every_refresh_locked_read_only() {
+        let tmp = TmpRoot::new("crate-lock");
+        tmp.write("shared/src/a.rs", "");
+
+        refresh_declared_crate(&tmp.path, "shared", "a", &BTreeSet::new()).expect("crate");
+        assert_eq!(tmp.mode("shared/src/lib.rs"), fsutil_io::READONLY_MODE);
+        assert_eq!(tmp.mode("shared/Cargo.toml"), fsutil_io::READONLY_MODE);
+
+        refresh_declared_crate(&tmp.path, "shared", "b", &BTreeSet::new()).expect("rewrite");
+        assert_eq!(tmp.read("shared/src/lib.rs"), "pub mod a;\npub mod b;\n");
+        assert_eq!(tmp.mode("shared/src/lib.rs"), fsutil_io::READONLY_MODE);
+        assert_eq!(tmp.mode("shared/Cargo.toml"), fsutil_io::READONLY_MODE);
     }
 
     #[test]

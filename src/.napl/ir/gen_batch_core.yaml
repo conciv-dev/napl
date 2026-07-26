@@ -1,0 +1,125 @@
+module: gen_batch_core
+deps: []
+types:
+  - name: ModuleInput
+    description: "One candidate module of a sweep, as plain data gathered by the wave driver. Fields: name (string, the module identity used in every output); deps (list of strings, the declared dependency names, where only edges between two stale modules carry scheduling weight); writes (list of strings, the already-computed planned write set of domain-owned paths, never derived here); stale (boolean, the structural-diff verdict that the module must regenerate). Value semantics: comparable for equality and cloneable.\n"
+  - name: DomainAssignment
+    description: "A pairing of a stale module with the id of the conflict domain it belongs to. Fields: module (string, the stale module name); domain (string, the domain id, which is the lexicographically smallest member name of the domain). Value semantics: comparable for equality and cloneable.\n"
+  - name: BatchPlan
+    description: "The complete plan for one sweep. Fields: stale (list of module names, equal to the stale set of the same input); domains (list of DomainAssignment, equal to the domain assignment of the same input); waves (list of waves, each wave a list of module names sorted ascending, the outer list in wave order earliest first).\n"
+  - name: BatchError
+    description: "The single failure mode of planning. Exactly one variant: DependencyCycle, carrying a list of the still-unplaced stale module names, sorted ascending, that form a dependency cycle.\n"
+  - name: Verdict
+    description: "The outcome recorded for a stale module. Exactly three variants: Passed (the module's gen was not failed and not halted), Failed (the module's own gen ran and failed), Halted (the module never ran because a module it transitively depends on failed).\n"
+  - name: ModuleVerdict
+    description: "One entry of the per-module report. Fields: module (string, the stale module name); verdict (Verdict). Value semantics: comparable for equality and cloneable.\n"
+functions:
+  - name: stale_set
+    signature: "stale_set(modules: list<ModuleInput>) -> list<string>"
+    behavior: "Pure. Returns the names of exactly the modules whose stale flag is true, sorted ascending by name. Input order never affects the result. An input with no stale modules yields an empty list. Never fails.\n"
+  - name: assign_domains
+    signature: "assign_domains(modules: list<ModuleInput>) -> list<DomainAssignment>"
+    behavior: "Pure. Groups the stale modules only (non-stale modules are excluded entirely and never pull a stale module into a domain) into maximal conflict domains: two stale modules share a domain when their write sets intersect on any path, and the relation is transitive. A module with an empty write set intersects nothing and is always a singleton domain. Each domain's id is the lexicographically smallest member name. Returns exactly one entry per stale module, sorted ascending by module name. Input order never affects the result. Never fails.\n"
+  - name: plan_batch
+    signature: "plan_batch(modules: list<ModuleInput>) -> Result<BatchPlan, BatchError>"
+    behavior: "Pure and total; never panics. On success returns a BatchPlan whose stale field equals stale_set(modules), whose domains field equals assign_domains(modules), and whose waves are computed by deterministic list scheduling over the stale modules: repeatedly form the ready set (not-yet-placed modules all of whose stale dependencies are already placed in an earlier wave), consider ready modules in ascending name order, admit each unless its domain is already claimed by a module admitted to the same wave (in which case it defers to a later wave), and emit the admitted modules as the next wave sorted ascending. Guarantees: every module lands in a strictly later wave than each of its stale dependencies, direct or transitive; no two modules in one wave share a conflict domain. Non-stale dependencies carry no scheduling weight. An empty stale set yields an empty wave list. If the unplaced set is non-empty while the ready set is empty, returns BatchError::DependencyCycle carrying the remaining unplaced names sorted ascending.\n"
+  - name: halted_modules
+    signature: "halted_modules(modules: list<ModuleInput>, failed: list<string>) -> list<string>"
+    behavior: "Pure and total. Returns every stale module that transitively depends on a module in the failed set and is not itself in the failed set, following dependency edges downstream to full closure so a dependent of a halted module is itself halted. Names in failed that are not stale modules are ignored. An empty failed set yields an empty result. A module in an unrelated chain, with no dependency path through a failed module, is never halted. The result is sorted ascending by name and never contains a name from the failed set.\n"
+  - name: classify_batch
+    signature: "classify_batch(modules: list<ModuleInput>, failed: list<string>) -> list<ModuleVerdict>"
+    behavior: "Pure and total. Returns exactly one verdict per stale module, sorted ascending by name: Failed when the module is in the failed set, Halted when the module is exactly one of those halted_modules reports, Passed otherwise. A failed name that is not a stale module contributes no verdict and is ignored. With an empty failed set every stale module passes.\n"
+tests:
+  - name: stale_set_mixed_flags
+    given: G_MIXED_STALE (a stale writes a/lib.rs; b not stale writes b/lib.rs; c stale writes c/lib.rs deps b; d not stale writes d/lib.rs) to stale_set
+    expect: stale set renders as "a,c"
+  - name: stale_set_none_stale
+    given: G_NONE_STALE (a, b, c all not stale) to stale_set
+    expect: stale set renders as the empty string
+  - name: stale_set_all_stale
+    given: G_INDEPENDENT (stale a, b, c, no deps, disjoint writes a/lib.rs, b/lib.rs, c/lib.rs) to stale_set
+    expect: stale set renders as "a,b,c"
+  - name: domains_disjoint
+    given: G_INDEPENDENT to assign_domains
+    expect: domain assignment renders as "a=a,b=b,c=c"
+  - name: domains_two_module_group
+    given: G_GROUPED (stale a and b, no deps, both writing grp/lib.rs) to assign_domains
+    expect: domain assignment renders as "a=a,b=a"
+  - name: domains_transitive_group
+    given: G_CHAIN_DOMAIN (stale a writes p; b writes p and q; c writes q; no deps) to assign_domains
+    expect: domain assignment renders as "a=a,b=a,c=a"
+  - name: domains_empty_write_sets
+    given: G_EMPTYWRITES (stale a and b, no deps, both with empty write sets) to assign_domains
+    expect: domain assignment renders as "a=a,b=b"
+  - name: domains_smallest_name_id
+    given: G_GROUPED2 (stale modules in input order m then b, no deps, both writing grp/lib.rs) to assign_domains
+    expect: domain assignment renders as "b=b,m=b", the id being the smallest member name b and never m
+  - name: domains_stale_only_grouping
+    given: G_NONSTALE_SHARE (a stale and b not stale, both writing grp/lib.rs) to assign_domains
+    expect: domain assignment renders as "a=a"; the non-stale module is neither grouped nor listed
+  - name: waves_single_independent_wave
+    given: G_INDEPENDENT to plan_batch
+    expect: waves render as the single wave "a,b,c"
+  - name: waves_linear_chain
+    given: G_LINEAR (stale a, b deps a, c deps b; writes a/lib.rs, b/lib.rs, c/lib.rs) to plan_batch
+    expect: waves render as "a|b|c", one module per wave
+  - name: waves_diamond
+    given: G_DIAMOND (stale a, b deps a, c deps a, d deps b and c; disjoint writes) to plan_batch
+    expect: waves render as "a|b,c|d"
+  - name: waves_grouped_serialization
+    given: G_GROUPED to plan_batch
+    expect: waves render as "a|b", serialized by the shared domain
+  - name: waves_transitive_domain_serialization
+    given: G_CHAIN_DOMAIN to plan_batch
+    expect: waves render as "a|b|c", every member serialized by the transitive domain
+  - name: waves_domain_plus_dependency
+    given: G_GROUPED_DEP (stale a and b both writing grp/lib.rs; c writes c/lib.rs and deps a) to plan_batch
+    expect: 'waves render as "a|b,c": b defers for the shared domain and joins c in the second wave'
+  - name: waves_empty_stale_set
+    given: G_NONE_STALE to plan_batch
+    expect: waves render as the empty string
+  - name: waves_new_module
+    given: G_NEW (one stale module x, no deps, writes x/lib.rs) to plan_batch
+    expect: waves render as the single wave "x"
+  - name: waves_non_stale_dependency
+    given: G_MIXED_STALE to plan_batch
+    expect: waves render as the single wave "a,c", because c's only dependency b is not stale
+  - name: whole_plan_grouped_dep
+    given: G_GROUPED_DEP to plan_batch, asserting all three BatchPlan fields together
+    expect: stale renders as "a,b,c"; domains render as "a=a,b=a,c=c"; waves render as "a|b,c"
+  - name: cycle_rejected
+    given: G_CYCLE (stale a deps b, b deps a) to plan_batch
+    expect: the result is the error BatchError::DependencyCycle
+  - name: cycle_member_names_sorted
+    given: G_CYCLE to plan_batch, inspecting the error payload
+    expect: the cycle member list renders as "a,b"
+  - name: halted_direct_dependents
+    given: G_HALT (stale a, b deps a, c deps a, d independent; disjoint writes) with failed set [a] to halted_modules
+    expect: halted set renders as "b,c"
+  - name: halted_transitive_dependents
+    given: G_LINEAR with failed set [a] to halted_modules
+    expect: halted set renders as "b,c"
+  - name: halted_mid_chain_failure
+    given: G_LINEAR with failed set [b] to halted_modules
+    expect: halted set renders as "c"
+  - name: halted_no_failures
+    given: G_LINEAR with an empty failed set to halted_modules
+    expect: halted set renders as the empty string
+  - name: halted_non_member_failure
+    given: G_LINEAR with failed set [z], a name that is not a stale module, to halted_modules
+    expect: halted set renders as the empty string
+  - name: verdicts_all_pass
+    given: G_HALT with an empty failed set to classify_batch
+    expect: verdict report renders as "a=passed,b=passed,c=passed,d=passed"
+  - name: verdicts_isolated_failure
+    given: G_HALT with failed set [a] to classify_batch
+    expect: verdict report renders as "a=failed,b=halted,c=halted,d=passed"; the unrelated module d still passes
+  - name: verdicts_chain_failure
+    given: G_LINEAR with failed set [a] to classify_batch
+    expect: verdict report renders as "a=failed,b=halted,c=halted"
+  - name: verdicts_mid_chain_failure
+    given: G_LINEAR with failed set [b] to classify_batch
+    expect: verdict report renders as "a=passed,b=failed,c=halted"
+  - name: verdicts_two_chain_double_failure
+    given: G_TWOCHAIN (stale a, b deps a, c, d deps c; disjoint writes) with failed set [a, c] to classify_batch
+    expect: verdict report renders as "a=failed,b=halted,c=failed,d=halted"; each failure halts only its own chain
