@@ -1,6 +1,6 @@
 import {useState, type ReactElement} from 'react'
 import {ListChecks} from 'lucide-react'
-import {tutorialLessons} from '@/lib/tutorial-index.gen'
+import type {TutorialLessonMeta, TutorialPart} from '@/server/tutorial-content'
 import type {TutorialLessonLinkProps} from '@/lib/lesson-draft/controller-types'
 import {Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger} from '@/components/ui/sheet'
 import {TutorialRail} from './tutorial-rail'
@@ -9,9 +9,17 @@ export interface TutorialNavSheetProps {
   currentId: string
   completed: string[]
   linkProps: (lessonId: string) => TutorialLessonLinkProps
+  lessons: TutorialLessonMeta[]
+  parts: TutorialPart[]
 }
 
-export function TutorialNavSheet({currentId, completed, linkProps}: TutorialNavSheetProps): ReactElement {
+export function TutorialNavSheet({
+  currentId,
+  completed,
+  linkProps,
+  lessons: tutorialLessons,
+  parts,
+}: TutorialNavSheetProps): ReactElement {
   const [open, setOpen] = useState(false)
   const current = tutorialLessons.find((lesson) => lesson.id === currentId)
   const completedCount = new Set(completed).size
@@ -44,6 +52,8 @@ export function TutorialNavSheet({currentId, completed, linkProps}: TutorialNavS
           currentId={currentId}
           completed={completed}
           linkProps={linkProps}
+          lessons={tutorialLessons}
+          parts={parts}
           onNavigate={() => setOpen(false)}
         />
       </SheetContent>

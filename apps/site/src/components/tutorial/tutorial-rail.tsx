@@ -1,7 +1,7 @@
 import type {ReactElement} from 'react'
 import {Link} from '@tanstack/react-router'
 import {Check} from 'lucide-react'
-import {tutorialLessons, tutorialParts} from '@/lib/tutorial-index.gen'
+import type {TutorialLessonMeta, TutorialPart} from '@/server/tutorial-content'
 import type {TutorialLessonLinkProps} from '@/lib/lesson-draft/controller-types'
 import {cn} from '@/lib/utils'
 
@@ -9,10 +9,19 @@ export interface TutorialRailProps {
   currentId: string
   completed: string[]
   linkProps: (lessonId: string) => TutorialLessonLinkProps
+  lessons: TutorialLessonMeta[]
+  parts: TutorialPart[]
   onNavigate?: () => void
 }
 
-export function TutorialRail({currentId, completed, linkProps, onNavigate}: TutorialRailProps): ReactElement {
+export function TutorialRail({
+  currentId,
+  completed,
+  linkProps,
+  lessons: tutorialLessons,
+  parts: tutorialParts,
+  onNavigate,
+}: TutorialRailProps): ReactElement {
   const byId = new Map(tutorialLessons.map((lesson) => [lesson.id, lesson]))
   const completedSet = new Set(completed)
 

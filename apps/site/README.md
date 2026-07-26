@@ -33,27 +33,48 @@ These are invoked directly rather than through a package script:
 - Run one test project in isolation: `pnpm exec vitest run --config vitest.e2e.config.ts`
   (or `vitest.worker.config.ts` after `pnpm build`, or `vitest.validators.config.ts`).
 
-## Generated content fixtures (legacy)
+## Content fixtures
 
-The `scripts/build-fixtures.ts`, `scripts/build-tutorial.ts`, and
-`scripts/build-replay-preview.ts` generators still write the committed
-`src/fixtures/**` JSON and `src/lib/tutorial-index.gen.ts`. Regenerate with:
+Tutorial lessons and the replay-harness preview no longer ship committed fixtures.
+Tutorial lesson data (frontmatter, `files/`, `solution/`, and any replay slot) is read
+from real `content/tutorial/**` at request time by a TanStack Start server function and
+the route loaders in `src/server/tutorial-content.ts`; the catalog and ordering derive
+from `content/tutorial/registry.json` (append-only) plus the fumadocs lesson pages. The
+replay-harness preview is computed from a synthetic graph in
+`src/lib/replay/preview-graph.ts`. Real tutorial payloads are server-only; only the
+visited route's data is delivered to the client. The synthetic replay-harness demo
+graph is the deliberate exception, bundled to the client as a self-contained preview
+that ships no real tutorial lesson or replay fixture content. The former
+`scripts/build-tutorial.ts` and `scripts/build-replay-preview.ts` generators, their
+shared replay libraries under `scripts/`, `src/lib/tutorial-index.gen.ts`,
+`src/fixtures/tutorial/`, and `src/fixtures/replay/` are deleted. Their build-time
+validation guarantees (solution self-checks, prompt-contains justifications,
+frontmatter enforcement, replay-trace validation) move to two places: pure vitest tests
+over the `content/tutorial/**` fixtures, and the zod enforcement the build and prerender
+run themselves (the `loadTutorialIndex` registry checks and the fixture-payload schemas
+in `src/server/tutorial-content.ts`). No test imports the server functions. The
+`test/helpers/*` replay validators remain authoritative.
+
+### build-fixtures survives until #14 (tombstone)
+
+`scripts/build-fixtures.ts` and its committed outputs (`src/fixtures/modules/*` and
+`src/fixtures/showcase-index.json`, consumed through `src/lib/fixtures.ts`) are kept on
+the generate-and-commit pipeline on purpose. The showcase loads module data at Worker
+runtime through a client query, where there is no filesystem and no wasm (wasm is
+stripped from the server bundle by `dropWasmFromServerBundle` in `vite.config.ts`).
+`build-fixtures.ts` reads arbitrary map-driven file paths and parses `.mapl` through
+wasm, so a faithful server-side replacement cannot run at Worker runtime with the
+current toolchain. It needs #14 to provide a runtime-capable parser and runtime file
+access. Regenerate the retained fixtures with:
 
 ```bash
 node --experimental-strip-types scripts/build-fixtures.ts
-node --experimental-strip-types scripts/build-tutorial.ts
-node --experimental-strip-types scripts/build-replay-preview.ts
 ```
 
-This generate-and-commit pipeline is slated for replacement by vite/fumadocs-native
-loading; the `scripts/` folder is removed by that follow-up slice. Its validation
-guarantees (solution self-checks, prompt-contains justifications, frontmatter
-enforcement, replay-trace validation) are already covered by
-`test/build-tutorial-justifications.test.ts`, `test/tutorial-frontmatter.test.ts`,
-and `test/validators/verify-replay-build.test.ts`.
-
-The validation helpers exist in two copies. The `test/helpers/*` copies are
-authoritative for validation and are the only ones that may change. The `scripts/*`
-copies are frozen at their current content and must never be edited: they are deleted
-wholesale by the upcoming content-pipeline slice. No synchronization between the two
-sets is performed or expected in the interim.
+Recommended replacement for #14: prerender per-module JSON as static assets at build,
+where filesystem and wasm are available, reusing the `build-fixtures.ts` derivation
+verbatim, and have the client fetch them by URL. Confirm first that TanStack Start
+prerenders enumerated `pages` server-route endpoints into static assets in this
+version, since the existing `llms.txt` and `docs/{$}.md` server routes are not
+auto-prerendered. `build-fixtures.ts` is standalone and imports none of the
+`test/helpers/*` validators.

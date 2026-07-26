@@ -11,11 +11,8 @@ import {useFumadocsLoader} from 'fumadocs-core/source/client'
 import browserCollections from 'collections/browser'
 import {baseOptions} from '@/lib/layout.shared'
 import {useMDXComponents} from '@/components/mdx'
-import {tutorialSource} from '@/lib/tutorial-source'
-import {tutorialRouteMetadataSchema} from '@/lib/tutorial-schema'
-import {lessonById, tutorialLessons} from '@/lib/tutorial-index.gen'
 import {ensureNaplWasm} from '@/lib/napl-wasm.browser'
-import {loadTutorialLesson, promptFileName, type TutorialLessonData} from '@/lib/tutorial'
+import {promptFileName, type TutorialLessonData} from '@/lib/tutorial'
 import {getTutorialDraftStore} from '@/lib/lesson-draft/get-draft-store'
 import {progressRegistry} from '@/lib/state-codecs/progress-registry'
 import {decodeProgress} from '@/lib/state-codecs/p-codec'
@@ -35,7 +32,6 @@ import type {TutorialDraftStore} from '@/lib/lesson-draft/draft-store'
 import {TutorialRail} from '@/components/tutorial/tutorial-rail'
 import {TutorialNavSheet} from '@/components/tutorial/tutorial-nav-sheet'
 import {TutorialPlayground} from '@/components/tutorial/tutorial-playground'
-import type {TutorialStaticData} from '@/components/tutorial/tutorial-playground-static'
 
 export const Route = createFileRoute('/tutorial/$lessonId')({
   validateSearch: (search: Record<string, unknown>): {p?: string} => ({
@@ -52,41 +48,10 @@ export const Route = createFileRoute('/tutorial/$lessonId')({
 const serverLoader = createServerFn({method: 'GET'})
   .validator((lessonId: string) => lessonId)
   .handler(async ({data: lessonId}) => {
-    const lesson = lessonById(lessonId)
-    if (!lesson) throw notFound()
-    const page = tutorialSource.getPage(lesson.slug)
-    if (!page) throw notFound()
-    const metadata = tutorialRouteMetadataSchema.parse({
-      id: page.data.id,
-      part: page.data.part,
-      partTitle: page.data.partTitle,
-      order: page.data.order,
-      title: page.data.title,
-      objective: page.data.objective,
-      engine: page.data.engine,
-      completeOnVisit: page.data.checks.length === 0,
-    })
-    if (
-      metadata.id !== lesson.id ||
-      metadata.part !== lesson.part ||
-      metadata.partTitle !== lesson.partTitle ||
-      metadata.order !== lesson.order ||
-      metadata.title !== lesson.title ||
-      metadata.objective !== lesson.objective ||
-      metadata.engine !== lesson.engine ||
-      metadata.completeOnVisit !== lesson.completeOnVisit
-    ) {
-      throw new Error(
-        `tutorial drift for "${lessonId}": lesson.mdx frontmatter and the generated catalog disagree. ` +
-          `Run node --experimental-strip-types scripts/build-tutorial.ts from apps/site.`,
-      )
-    }
-    const fixture = await loadTutorialLesson(lessonId)
-    const staticData: TutorialStaticData = {
-      title: promptFileName(fixture.files),
-      files: fixture.files.map((file) => ({name: file.name, language: file.language, content: file.content})),
-    }
-    return {metadata, path: page.path, staticData}
+    const {loadLessonBundle, loadTutorialIndex} = await import('@/server/tutorial-content')
+    const bundle = loadLessonBundle(lessonId)
+    if (!bundle) throw notFound()
+    return {...bundle, index: loadTutorialIndex()}
   })
 
 const clientLoader = browserCollections.tutorial.createClientLoader({
@@ -171,7 +136,11 @@ function useRunCheck(store: TutorialDraftStore, router: RouterHandle, navigate: 
   )
 }
 
-function useLessonDraftController(lessonId: string, completeOnVisit: boolean): LessonDraftController {
+function useLessonDraftController(
+  lessonId: string,
+  completeOnVisit: boolean,
+  lesson: TutorialLessonData,
+): LessonDraftController {
   const {sessionStore} = Route.useRouteContext()
   const store = getTutorialDraftStore(sessionStore)
   const router = useRouter()
@@ -187,14 +156,6 @@ function useLessonDraftController(lessonId: string, completeOnVisit: boolean): L
     staleTime: Number.POSITIVE_INFINITY,
   })
   const wasmReady = wasmQuery.data === true
-
-  const fixtureQuery = useQuery({
-    queryKey: ['tutorial-fixture', lessonId],
-    queryFn: () => loadTutorialLesson(lessonId),
-    enabled: isClient,
-    staleTime: Number.POSITIVE_INFINITY,
-  })
-  const lesson = fixtureQuery.data
 
   const draftState = useStore(
     store,
@@ -368,13 +329,13 @@ function useLessonDraftController(lessonId: string, completeOnVisit: boolean): L
 
 function LessonPage() {
   const {metadata} = useFumadocsLoader(Route.useLoaderData())
-  const {path, staticData} = Route.useLoaderData()
+  const {path, staticData, lessonData, index} = Route.useLoaderData()
   const lesson = metadata
   const search = Route.useSearch()
   const {sessionStore} = Route.useRouteContext()
   const store = getTutorialDraftStore(sessionStore)
 
-  const controller = useLessonDraftController(lesson.id, lesson.completeOnVisit)
+  const controller = useLessonDraftController(lesson.id, lesson.completeOnVisit, lessonData)
   const progress = decodeProgress(search.p ?? '', progressRegistry)
   const completed = useMemo(() => [...progress.completed], [progress])
 
@@ -388,23 +349,36 @@ function LessonPage() {
     [search.p, store],
   )
 
-  const orderedIds = tutorialLessons.map((entry) => entry.id)
-  const index = orderedIds.indexOf(lesson.id)
-  const prevId = index > 0 ? orderedIds[index - 1] : undefined
-  const nextId = index >= 0 && index < orderedIds.length - 1 ? orderedIds[index + 1] : undefined
+  const titleById = useMemo(() => new Map(index.lessons.map((entry) => [entry.id, entry.title])), [index])
+  const orderedIds = index.lessons.map((entry) => entry.id)
+  const position = orderedIds.indexOf(lesson.id)
+  const prevId = position > 0 ? orderedIds[position - 1] : undefined
+  const nextId = position >= 0 && position < orderedIds.length - 1 ? orderedIds[position + 1] : undefined
 
   return (
     <HomeLayout {...baseOptions()}>
       <div className="mx-auto grid w-full max-w-[1400px] gap-8 px-4 py-8 lg:grid-cols-[210px_minmax(0,1fr)_minmax(0,520px)] lg:px-8">
         <aside className="hidden lg:block">
           <div className="sticky top-20">
-            <TutorialRail currentId={lesson.id} completed={completed} linkProps={linkProps} />
+            <TutorialRail
+              currentId={lesson.id}
+              completed={completed}
+              linkProps={linkProps}
+              lessons={index.lessons}
+              parts={index.parts}
+            />
           </div>
         </aside>
 
         <main className="min-w-0">
           <div className="mb-4 lg:hidden">
-            <TutorialNavSheet currentId={lesson.id} completed={completed} linkProps={linkProps} />
+            <TutorialNavSheet
+              currentId={lesson.id}
+              completed={completed}
+              linkProps={linkProps}
+              lessons={index.lessons}
+              parts={index.parts}
+            />
           </div>
           <div className="mb-1 text-[11px] font-semibold uppercase tracking-widest text-fd-muted-foreground">
             Part {lesson.part} · {lesson.partTitle}
@@ -423,7 +397,7 @@ function LessonPage() {
                 className="inline-flex items-center gap-1.5 text-fd-muted-foreground hover:text-fd-foreground"
               >
                 <ArrowLeft className="size-4" />
-                {lessonById(prevId)?.title ?? 'Previous'}
+                {titleById.get(prevId) ?? 'Previous'}
               </Link>
             ) : (
               <span />
@@ -433,7 +407,7 @@ function LessonPage() {
                 {...linkProps(nextId)}
                 className="inline-flex items-center gap-1.5 font-medium text-fd-foreground hover:text-fd-primary"
               >
-                {lessonById(nextId)?.title ?? 'Next'}
+                {titleById.get(nextId) ?? 'Next'}
                 <ArrowRight className="size-4" />
               </Link>
             ) : (

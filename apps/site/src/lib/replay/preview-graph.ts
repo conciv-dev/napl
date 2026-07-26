@@ -18,8 +18,8 @@ import {
   type TutorialCheck,
   type WorkflowActionId,
 } from '@napl-lang/editor/replay'
-import type {ReplaySelectionRegion} from '../src/lib/replay-selection.ts'
-import {REQUIRED_CONTRACT_VERSION} from './replay-contract.ts'
+import type {ReplaySelectionRegion} from '../replay-selection'
+import {REQUIRED_CONTRACT_VERSION} from './contract'
 
 const PROMPT_START = '---\nmodule: greeting\ntargets: [typescript]\n---\n# Greeting\n\nSay hi.\n'
 const PROMPT_FIXED = '---\nmodule: greeting\ntargets: [typescript]\n---\n# Greeting\n\nReturn Hello, <name>!\n'

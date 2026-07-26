@@ -13,16 +13,6 @@ export interface TutorialLessonData {
   replay: {fixture: ReplayFixture} | null
 }
 
-const lessonFiles = import.meta.glob<{default: TutorialLessonData}>('../fixtures/tutorial/*.json')
-
-export async function loadTutorialLesson(id: string): Promise<TutorialLessonData> {
-  const load = lessonFiles[`../fixtures/tutorial/${id}.json`]
-  if (!load) {
-    throw new Error(`unknown tutorial lesson: ${id}`)
-  }
-  return (await load()).default
-}
-
 export function promptFileName(files: TutorialLessonFile[]): string {
   return files.find((file) => file.language === 'napl')?.name ?? files[0]?.name ?? ''
 }
