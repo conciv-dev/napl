@@ -49,8 +49,8 @@ export function TutorialPlayground({
   const output =
     engine === 'none' ? (
       <div className={PLACEHOLDER}>
-        This is the prompt itself. The toolchain checks it live as you edit. Later, in Part 2, you load a local model
-        and watch the agent generate the code right here.
+        This is the prompt itself. The toolchain checks it live as you edit. In Part 2 you watch a recorded run: the
+        agent generates the code from this prompt and replies with what it understood, right here.
       </div>
     ) : undefined
 
