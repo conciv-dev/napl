@@ -72,7 +72,8 @@ export function ModuleTree({entries, selected, onSelect}: ModuleTreeProps): Reac
                     onClick={() => onSelect(entry.module)}
                     className={cn(
                       'h-auto w-full justify-start gap-1.5 px-2 py-1 text-[13px] font-normal text-fd-foreground/80 max-sm:justify-center max-sm:px-1',
-                      active && 'bg-fd-primary/10 font-medium text-fd-primary hover:bg-fd-primary/10 hover:text-fd-primary',
+                      active &&
+                        'bg-fd-primary/10 font-medium text-fd-primary hover:bg-fd-primary/10 hover:text-fd-primary',
                     )}
                   >
                     <FileText

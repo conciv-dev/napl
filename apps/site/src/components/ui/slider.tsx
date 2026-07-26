@@ -1,6 +1,6 @@
-import { Slider as SliderPrimitive } from "@base-ui/react/slider"
+import {Slider as SliderPrimitive} from '@base-ui/react/slider'
 
-import { cn } from "@/lib/utils"
+import {cn} from '@/lib/utils'
 
 function Slider({
   className,
@@ -8,18 +8,14 @@ function Slider({
   value,
   min = 0,
   max = 100,
-  "aria-label": ariaLabel,
+  'aria-label': ariaLabel,
   ...props
-}: SliderPrimitive.Root.Props & { "aria-label"?: string }) {
-  const _values = Array.isArray(value)
-    ? value
-    : Array.isArray(defaultValue)
-      ? defaultValue
-      : [min, max]
+}: SliderPrimitive.Root.Props & {'aria-label'?: string}) {
+  const _values = Array.isArray(value) ? value : Array.isArray(defaultValue) ? defaultValue : [min, max]
 
   return (
     <SliderPrimitive.Root
-      className={cn("data-horizontal:w-full data-vertical:h-full", className)}
+      className={cn('data-horizontal:w-full data-vertical:h-full', className)}
       data-slot="slider"
       defaultValue={defaultValue}
       value={value}
@@ -38,7 +34,7 @@ function Slider({
             className="bg-primary select-none data-horizontal:h-full data-vertical:w-full"
           />
         </SliderPrimitive.Track>
-        {Array.from({ length: _values.length }, (_, index) => (
+        {Array.from({length: _values.length}, (_, index) => (
           <SliderPrimitive.Thumb
             data-slot="slider-thumb"
             key={index}
@@ -51,4 +47,4 @@ function Slider({
   )
 }
 
-export { Slider }
+export {Slider}
