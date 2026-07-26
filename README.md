@@ -373,7 +373,7 @@ pinned via a `NAPL_FIXED_NOW` env override read only at the CLI entry; absolute
 paths are normalized to `{{CWD}}`.
 
 ```bash
-corepack pnpm turbo run conformance   # run the whole corpus against the current CLI
+cd conformance && node --experimental-strip-types runner/cli.ts   # run the whole corpus against the current CLI
 ```
 
 This corpus was the **acceptance gate for the Rust rewrite**, which has since
@@ -391,9 +391,10 @@ This is a pnpm + [turborepo](https://turborepo.dev) monorepo. Node >= 22 and
 is pinned via the root `packageManager` field.
 
 ```bash
-corepack pnpm install     # install all workspace packages
-corepack pnpm lint        # oxlint + the content checks
-corepack pnpm format      # oxfmt --write .
+corepack pnpm install         # install all workspace packages
+corepack pnpm lint            # oxlint + content checks + oxfmt --check
+corepack pnpm exec oxfmt --write .   # auto-format (pnpm lint verifies formatting)
+corepack pnpm test            # oxlint gate suite + e2e-contract + conformance battery
 ```
 
 The shipping `napl` toolchain is Rust, under `rust/`:

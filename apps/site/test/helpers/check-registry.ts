@@ -7,12 +7,12 @@ import {
   type CheckMode,
   checkRegistryAppendOnly,
   parseRegistry,
-} from '../src/lib/state-codecs/registry-check.ts'
+} from '../../src/lib/state-codecs/registry-check.ts'
 
 const REGISTRY_PATH = 'apps/site/content/tutorial/registry.json'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
-const repoRoot = resolve(scriptDir, '../../..')
+const repoRoot = resolve(scriptDir, '../../../..')
 
 const git = (args: string[]): string | null => {
   try {
@@ -51,27 +51,36 @@ const isRegistryDirty = (): boolean => {
   return status !== null && status.trim().length > 0
 }
 
-const run = (): number => {
+export interface RegistryCheckReport {
+  ok: boolean
+  skipped: boolean
+  summary: string
+  errors: string[]
+}
+
+export const checkRegistry = (explicitShaArg?: string): RegistryCheckReport => {
   const mode: CheckMode = process.env.CI ? 'ci' : 'local'
-  const explicitSha = process.argv[2] ?? process.env.REGISTRY_BASE_SHA
+  const explicitSha = explicitShaArg ?? process.env.REGISTRY_BASE_SHA
   const current = readCurrent()
   const trustedBase = resolveTrustedBase(explicitSha)
   const headBase = registryAtRef('HEAD')
   const registryDirty = isRegistryDirty()
   const result = checkRegistryAppendOnly({current, trustedBase, headBase, registryDirty, mode})
   if (result.skipped) {
-    process.stdout.write('registry append-only check skipped: no base available (local mode)\n')
-    return 0
+    return {
+      ok: true,
+      skipped: true,
+      summary: 'registry append-only check skipped: no base available (local mode)',
+      errors: [],
+    }
   }
   if (result.ok) {
-    process.stdout.write(`registry append-only check passed (${mode} mode)\n`)
-    return 0
+    return {ok: true, skipped: false, summary: `registry append-only check passed (${mode} mode)`, errors: []}
   }
-  process.stderr.write(`registry append-only check FAILED (${mode} mode):\n`)
-  for (const error of result.errors) {
-    process.stderr.write(`  - ${error}\n`)
+  return {
+    ok: false,
+    skipped: false,
+    summary: `registry append-only check FAILED (${mode} mode)`,
+    errors: result.errors,
   }
-  return 1
 }
-
-process.exit(run())

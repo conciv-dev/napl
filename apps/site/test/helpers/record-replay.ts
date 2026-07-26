@@ -27,7 +27,7 @@ import {
 } from '@napl-lang/editor'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const repoRoot = resolve(here, '../../..')
+const repoRoot = resolve(here, '../../../..')
 const fakeClaudeDir = join(repoRoot, 'conformance/fake-claude')
 
 export interface RecipeCommandStep {

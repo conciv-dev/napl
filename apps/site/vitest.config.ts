@@ -1,12 +1,13 @@
-import {fileURLToPath} from 'node:url'
 import {defineConfig} from 'vitest/config'
 
 export default defineConfig({
-  resolve: {
-    alias: {'@': fileURLToPath(new URL('./src', import.meta.url))},
-  },
   test: {
-    environment: 'node',
-    include: ['test/*.test.ts'],
+    globalSetup: ['./test/site-global-setup.ts'],
+    projects: [
+      './vitest.unit.config.ts',
+      './vitest.validators.config.ts',
+      './vitest.e2e.config.ts',
+      './vitest.worker.config.ts',
+    ],
   },
 })

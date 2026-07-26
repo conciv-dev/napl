@@ -25,9 +25,9 @@ Operational rules for agents and contributors in this repo. The product story li
 - Functions, not classes. No IIFEs.
 - TypeScript only for JS surfaces: no authored `.js`/`.mjs` files. Node scripts are `.ts` (native type stripping). Exceptions: generated artifacts (wasm pkg) and the published npm shim (`npm/napl-lang/bin`, CommonJS by design).
 - Filenames: kebab-case everywhere. Component names stay PascalCase; files do not.
-- Formatting/linting: oxfmt + oxlint at the root (`pnpm format`, `pnpm lint`): no semicolons, single quotes, printWidth 120. Run both before finishing.
+- Formatting/linting: oxfmt + oxlint at the root. `pnpm lint` runs oxlint, the content checks, and `oxfmt --check`; auto-format with `pnpm exec oxfmt --write .`. No semicolons, single quotes, printWidth 120. Run lint before finishing.
 - No em dashes anywhere, including inside string literals and test names. Use a comma, colon, or period.
-- No emoji anywhere, with one exception: the two NAPL file-extension alias code points U+1F9D1 and U+1F916. The three `napl/*` oxlint rules (`napl/no-comments`, `napl/no-em-dash`, `napl/no-emoji`, custom rules in `tools/oxlint/napl-rules.js`) plus `pnpm lint:content` (`scripts/check-content.ts`, over `apps/site/content`) enforce comments, em dashes, and emoji mechanically, so a violation fails lint rather than review.
+- No emoji anywhere, with one exception: the two NAPL file-extension alias code points U+1F9D1 and U+1F916. The three `napl/*` oxlint rules (`napl/no-comments`, `napl/no-em-dash`, `napl/no-emoji`, custom rules in `tools/oxlint/napl-rules.js`) plus the content check folded into `pnpm lint` (`scripts/check-content.ts`, over `apps/site/content`) enforce comments, em dashes, and emoji mechanically, so a violation fails lint rather than review.
 - Strict TS: no `any`, no `as` escapes, named exports.
 
 ## UI work (apps/site, packages/napl-editor)
@@ -40,7 +40,7 @@ Operational rules for agents and contributors in this repo. The product story li
 - Verification is visual: playwright e2e (aidx vitest.e2e pattern) plus screenshots at 1440×900 and 1280×720 in BOTH site themes, and you must actually look at every screenshot. curl/status-codes are banned as UI evidence. jsdom green means nothing.
 - Never touch the dev server on :4600, run your own vite on a free port.
 - New `useState`/`useEffect`/`useRef` usage requires maintainer or orchestrator approval, enforced by `napl/approved-react-hooks`; approval is recorded as an allowlist addition in `tools/oxlint`.
-- Tailwind + tokens only for component styling: `className` may use only Tailwind utilities or `.cm-*` classes; custom-token classNames like `napl-playground__tab` are banned — use utilities or arbitrary values (`bg-[var(--napl-bg)]`), enforced by the `napl/tailwind-only-classnames` oxlint rule (`tools/oxlint`). Authored CSS may only target `.cm-*` class selectors (element/`:root`/attribute/at-rule base and token layers are allowed), asserted by `tools/oxlint/test-authored-css-selectors.ts`. The `--napl-*` surface palette lives in `packages/napl-editor/src/styles.css` on `[data-napl-surface]`, so `@napl-lang/editor` styles standalone; both gates run via `pnpm test:oxlint`, prek, and CI.
+- Tailwind + tokens only for component styling: `className` may use only Tailwind utilities or `.cm-*` classes; custom-token classNames like `napl-playground__tab` are banned — use utilities or arbitrary values (`bg-[var(--napl-bg)]`), enforced by the `napl/tailwind-only-classnames` oxlint rule (`tools/oxlint`). Authored CSS may only target `.cm-*` class selectors (element/`:root`/attribute/at-rule base and token layers are allowed), asserted by `tools/oxlint/test-authored-css-selectors.ts`. The `--napl-*` surface palette lives in `packages/napl-editor/src/styles.css` on `[data-napl-surface]`, so `@napl-lang/editor` styles standalone; both gates run via `pnpm test` (the root oxlint gate suite), prek, and CI.
 
 ## Toolchain work
 
@@ -60,7 +60,7 @@ Operational rules for agents and contributors in this repo. The product story li
 
 - `prek` (devDep `@j178/prek`, config `.pre-commit-config.yaml`) runs oxfmt then oxlint on staged files. The `prepare` script auto-installs the hook on `pnpm install`; there is no per-clone step. The byte-sensitive and generated trees (`conformance/`, `rust/`, any `.napl/`, `dist`, `build`, `.turbo`) are excluded from both hooks.
 - The hook entries call the binaries directly from `node_modules/.bin` (resolved via `git rev-parse --show-toplevel`), never through `pnpm exec`. Going through `pnpm exec` inside a hook triggers pnpm's verify-deps-before-run install against the stashed (committed) manifest, which uninstalls the very devDeps the hook needs and then fails with `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL: Command "oxfmt" not found`. Do not reintroduce `pnpm exec` there.
-- If a hook run races the index and aborts (a `.lock.lock` file-lock error or a stash-restore conflict on a large working tree), recover with `pnpm format` then `git commit --no-verify`. Whole-project gates (typecheck, tests, conformance) are not in the hooks; run them manually.
+- If a hook run races the index and aborts (a `.lock.lock` file-lock error or a stash-restore conflict on a large working tree), recover with `pnpm exec oxfmt --write .` then `git commit --no-verify`. Whole-project gates (typecheck, tests, conformance) are not in the hooks; run them manually.
 
 ## Process
 

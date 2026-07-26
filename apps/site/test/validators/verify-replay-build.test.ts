@@ -1,14 +1,13 @@
 import {spawnSync} from 'node:child_process'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {dirname, join, resolve} from 'node:path'
-import {fileURLToPath} from 'node:url'
+import {join, resolve} from 'node:path'
+import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 import type {TraceStep} from '@napl-lang/editor/replay'
-import {buildReplayGraph, eid, nid, trees} from './replay-graph.ts'
-import type {ReplayTraceDoc} from './replay-build.ts'
+import {buildReplayGraph, eid, nid, trees} from '../helpers/replay-graph.ts'
+import type {ReplayTraceDoc} from '../helpers/replay-build.ts'
 
-const here = dirname(fileURLToPath(import.meta.url))
-const siteRoot = resolve(here, '..')
+const siteRoot = resolve(import.meta.dirname, '../..')
 
 const FIXED_PROMPT = trees.fixed['greeting.napl'] as string
 
@@ -79,65 +78,49 @@ const runBuild = (root: string): {code: number; output: string} => {
       TUTORIAL_INDEX_FILE: join(out, 'index.gen.ts'),
     },
   })
-  return {code: proc.status ?? 1, output: `${proc.stdout}${proc.stderr}`}
+  return {code: proc.status ?? 1, output: `${proc.stdout ?? ''}${proc.stderr ?? ''}`}
 }
 
-interface Case {
-  name: string
-  doc: ReplayTraceDoc
-  expectCode: number
-  expectContains?: string
-}
+describe('the tutorial build validates a replay trace against its checks', () => {
+  let root: string
 
-const cases: Case[] = [
-  {name: 'canonical trace passes every check at its step', doc: traceDoc(goodPlans()), expectCode: 0},
-  {
-    name: 'an invalidator that does not break its check fails the build',
-    doc: traceDoc([
-      {checkId: 'flagged-then-clean', step: 3, invalidator: noopInvalidator},
-      {checkId: 'reach-clean', step: 3, invalidator: editInvalidator},
-    ]),
-    expectCode: 1,
-    expectContains: 'invalidator does not break',
-  },
-  {
-    name: 'a check that does not pass at its declared step fails the build',
-    doc: traceDoc([
-      {checkId: 'flagged-then-clean', step: 1, invalidator: editInvalidator},
-      {checkId: 'reach-clean', step: 3, invalidator: editInvalidator},
-    ]),
-    expectCode: 1,
-    expectContains: 'does not pass at step',
-  },
-]
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'replay-proof-'))
+  })
 
-const run = (): void => {
-  const failures: string[] = []
-  for (const testCase of cases) {
-    const root = mkdtempSync(join(tmpdir(), 'replay-proof-'))
-    try {
-      writeLesson(root, testCase.doc)
-      const result = runBuild(root)
-      const codeOk = result.code === testCase.expectCode
-      const textOk = testCase.expectContains === undefined || result.output.includes(testCase.expectContains)
-      if (codeOk && textOk) {
-        process.stdout.write(`ok: ${testCase.name}\n`)
-      } else {
-        failures.push(
-          `${testCase.name}: expected code ${testCase.expectCode}` +
-            `${testCase.expectContains ? ` and text "${testCase.expectContains}"` : ''}, ` +
-            `got code ${result.code}\n${result.output}`,
-        )
-      }
-    } finally {
-      rmSync(root, {recursive: true, force: true})
-    }
-  }
-  if (failures.length > 0) {
-    for (const failure of failures) process.stderr.write(`FAIL: ${failure}\n`)
-    process.exit(1)
-  }
-  process.stdout.write(`replay build integration proven: ${cases.length} synthetic cases passed\n`)
-}
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true})
+  })
 
-run()
+  it('accepts a canonical trace whose checks each pass at their declared step', () => {
+    writeLesson(root, traceDoc(goodPlans()))
+    const result = runBuild(root)
+    expect(result.code, result.output).toBe(0)
+  }, 180_000)
+
+  it('fails the build when an invalidator does not break its check', () => {
+    writeLesson(
+      root,
+      traceDoc([
+        {checkId: 'flagged-then-clean', step: 3, invalidator: noopInvalidator},
+        {checkId: 'reach-clean', step: 3, invalidator: editInvalidator},
+      ]),
+    )
+    const result = runBuild(root)
+    expect(result.code).toBe(1)
+    expect(result.output).toContain('invalidator does not break')
+  }, 180_000)
+
+  it('fails the build when a check does not pass at its declared step', () => {
+    writeLesson(
+      root,
+      traceDoc([
+        {checkId: 'flagged-then-clean', step: 1, invalidator: editInvalidator},
+        {checkId: 'reach-clean', step: 3, invalidator: editInvalidator},
+      ]),
+    )
+    const result = runBuild(root)
+    expect(result.code).toBe(1)
+    expect(result.output).toContain('does not pass at step')
+  }, 180_000)
+})
