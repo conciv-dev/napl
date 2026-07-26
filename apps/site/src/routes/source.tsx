@@ -5,6 +5,10 @@ import {baseOptions} from '@/lib/layout.shared'
 import {showcaseIndex} from '@/lib/fixtures'
 import {getPrefs, updatePrefs} from '@/server/session'
 import {resolveShowcaseModule, showcaseSearchFor, validateShowcaseSearch} from '@/lib/showcase-search'
+import type {ShowcaseView} from '@/lib/showcase-search'
+import {renderedDocSlugByModule} from '@/lib/rendered-doc/slug-index'
+import {decodeLayers, encodeLayers} from '@/lib/state-codecs/layers-codec'
+import type {LayerVisibility} from '@/lib/rendered-doc/layer-inputs'
 import {ShowcaseBrowser} from '@/components/showcase/showcase-browser'
 
 const moduleIds = showcaseIndex.map((entry) => entry.module)
@@ -20,14 +24,44 @@ export const Route = createFileRoute('/source')({
 
 function Source() {
   const {hintDismissed} = Route.useLoaderData()
-  const {module} = Route.useSearch()
+  const {module, view, layers} = Route.useSearch()
   const navigate = Route.useNavigate()
   const router = useRouter()
   const selected = resolveShowcaseModule(module, moduleIds)
+  const docSlug = renderedDocSlugByModule[selected] ?? null
+  const docView = view === 'doc' && docSlug !== null
+  const visibility = decodeLayers(layers)
 
   const onSelect = useCallback(
     (next: string) => {
       void navigate({search: showcaseSearchFor(next, moduleIds), replace: true, resetScroll: false})
+    },
+    [navigate],
+  )
+
+  const onViewChange = useCallback(
+    (next: ShowcaseView) => {
+      void navigate({
+        search: (prev) => ({
+          ...prev,
+          view: next === 'doc' ? 'doc' : undefined,
+          layers: next === 'doc' ? prev.layers : undefined,
+        }),
+        replace: true,
+        resetScroll: false,
+      })
+    },
+    [navigate],
+  )
+
+  const onVisibilityChange = useCallback(
+    (next: LayerVisibility) => {
+      const encoded = encodeLayers(next)
+      void navigate({
+        search: (prev) => ({...prev, layers: encoded === '' ? undefined : encoded}),
+        replace: true,
+        resetScroll: false,
+      })
     },
     [navigate],
   )
@@ -58,6 +92,11 @@ function Source() {
           onSelect={onSelect}
           hintDismissed={hintDismissed}
           onDismissHint={onDismissHint}
+          docSlug={docSlug}
+          docView={docView}
+          onViewChange={onViewChange}
+          visibility={visibility}
+          onVisibilityChange={onVisibilityChange}
         />
       </main>
     </HomeLayout>

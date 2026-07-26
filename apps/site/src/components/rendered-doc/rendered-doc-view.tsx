@@ -1,3 +1,4 @@
+import '@napl-lang/editor/styles.css'
 import {Fragment, type ReactElement} from 'react'
 import type {Block} from '@/lib/rendered-doc/ast-types'
 import type {LayerKey, LayerVisibility, MaplRecord, RenderedDocFixture} from '@/lib/rendered-doc/layer-inputs'

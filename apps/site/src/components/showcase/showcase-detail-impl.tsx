@@ -35,9 +35,13 @@ import {
 } from '@/lib/attribution'
 import {loadShowcaseModule} from '@/lib/fixtures'
 import type {ShowcaseModule} from '@/lib/fixtures'
+import {loadRenderedDoc} from '@/lib/rendered-doc/fixtures'
+import type {LayerVisibility, RenderedDocFixture} from '@/lib/rendered-doc/layer-inputs'
+import type {ShowcaseView} from '@/lib/showcase-search'
 import {cn} from '@/lib/utils'
 import {Button} from '@/components/ui/button'
 import {ToggleGroup, ToggleGroupItem} from '@/components/ui/toggle-group'
+import {RenderedDocView} from '@/components/rendered-doc/rendered-doc-view'
 import {createShowcaseDetailStore} from './showcase-detail-store'
 
 export interface ShowcaseDetailProps {
@@ -45,6 +49,11 @@ export interface ShowcaseDetailProps {
   theme: EditorTheme
   hintDismissed: boolean
   onDismissHint: () => void
+  docSlug: string | null
+  docView: boolean
+  onViewChange: (view: ShowcaseView) => void
+  visibility: LayerVisibility
+  onVisibilityChange: (next: LayerVisibility) => void
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -77,12 +86,28 @@ const preferredFileIndex = (data: ShowcaseModule): number => {
   return preferred >= 0 ? preferred : Math.max(0, data.files.length - 1)
 }
 
-export function ShowcaseDetailClient({name, hintDismissed, onDismissHint}: ShowcaseDetailProps): ReactElement {
+export function ShowcaseDetailClient({
+  name,
+  hintDismissed,
+  onDismissHint,
+  docSlug,
+  docView,
+  onViewChange,
+  visibility,
+  onVisibilityChange,
+}: ShowcaseDetailProps): ReactElement {
   const wasm = useNaplWasmReady()
   const moduleQuery = useQuery({
     queryKey: ['showcase-module', name],
     queryFn: () => loadShowcaseModule(name),
     enabled: typeof window !== 'undefined',
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+  })
+  const docQuery = useQuery({
+    queryKey: ['rendered-doc', docSlug],
+    queryFn: () => loadRenderedDoc(docSlug as string),
+    enabled: typeof window !== 'undefined' && docSlug !== null && docView,
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: Number.POSITIVE_INFINITY,
   })
@@ -100,6 +125,12 @@ export function ShowcaseDetailClient({name, hintDismissed, onDismissHint}: Showc
       wasmReady={wasm.ready}
       hintDismissed={hintDismissed}
       onDismissHint={onDismissHint}
+      docSlug={docSlug}
+      docView={docView}
+      onViewChange={onViewChange}
+      visibility={visibility}
+      onVisibilityChange={onVisibilityChange}
+      renderedDoc={docQuery.data ?? null}
     />
   )
 }
@@ -109,9 +140,26 @@ interface ShowcaseDetailViewProps {
   wasmReady: boolean
   hintDismissed: boolean
   onDismissHint: () => void
+  docSlug: string | null
+  docView: boolean
+  onViewChange: (view: ShowcaseView) => void
+  visibility: LayerVisibility
+  onVisibilityChange: (next: LayerVisibility) => void
+  renderedDoc: RenderedDocFixture | null
 }
 
-function ShowcaseDetailView({data, wasmReady, hintDismissed, onDismissHint}: ShowcaseDetailViewProps): ReactElement {
+function ShowcaseDetailView({
+  data,
+  wasmReady,
+  hintDismissed,
+  onDismissHint,
+  docSlug,
+  docView,
+  onViewChange,
+  visibility,
+  onVisibilityChange,
+  renderedDoc,
+}: ShowcaseDetailViewProps): ReactElement {
   const store = useStable(() => createShowcaseDetailStore(data.session, preferredFileIndex(data)))
   const promptApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
   const genApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
@@ -306,17 +354,60 @@ function ShowcaseDetailView({data, wasmReady, hintDismissed, onDismissHint}: Sho
             <div className="flex shrink-0 items-center gap-1.5 border-b border-fd-border/70 bg-fd-secondary/60 px-4 py-1.5 text-[11px] font-medium text-fd-muted-foreground">
               <span className="uppercase tracking-wide text-fd-foreground/70">Prompt</span>
               <span className="font-mono lowercase">{data.prompt.file}</span>
+              {docSlug !== null ? (
+                <ToggleGroup
+                  aria-label="Prompt view"
+                  value={[docView ? 'doc' : 'source']}
+                  onValueChange={(next) => {
+                    const chosen = next[0]
+                    if (chosen === 'source' || chosen === 'doc') onViewChange(chosen)
+                  }}
+                  spacing={1}
+                  className="ml-auto rounded-lg border border-fd-border bg-fd-card p-0.5"
+                >
+                  <ToggleGroupItem
+                    value="source"
+                    size="sm"
+                    className="h-auto rounded-md px-2 py-0.5 text-[11px] font-normal text-fd-muted-foreground aria-pressed:bg-fd-primary/10 aria-pressed:font-medium aria-pressed:text-fd-primary"
+                  >
+                    Source
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="doc"
+                    size="sm"
+                    className="h-auto rounded-md px-2 py-0.5 text-[11px] font-normal text-fd-muted-foreground aria-pressed:bg-fd-primary/10 aria-pressed:font-medium aria-pressed:text-fd-primary"
+                  >
+                    Document
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              ) : null}
             </div>
             <div className="min-h-0 flex-1 overflow-hidden" data-testid="prompt-pane" role="region" aria-label="Prompt">
-              <NaplEditor
-                value={data.prompt.content}
-                readOnly
-                language="napl"
-                theme="dark"
-                hover={promptHover}
-                highlightRanges={promptHighlight}
-                apiRef={promptApiRef}
-              />
+              {docView ? (
+                renderedDoc ? (
+                  <div className="h-full overflow-auto px-4 py-5">
+                    <RenderedDocView
+                      fixture={renderedDoc}
+                      visibility={visibility}
+                      onVisibilityChange={onVisibilityChange}
+                    />
+                  </div>
+                ) : (
+                  <div className="flex h-full items-center justify-center text-sm text-fd-muted-foreground">
+                    Loading document…
+                  </div>
+                )
+              ) : (
+                <NaplEditor
+                  value={data.prompt.content}
+                  readOnly
+                  language="napl"
+                  theme="dark"
+                  hover={promptHover}
+                  highlightRanges={promptHighlight}
+                  apiRef={promptApiRef}
+                />
+              )}
             </div>
           </Panel>
           <Separator

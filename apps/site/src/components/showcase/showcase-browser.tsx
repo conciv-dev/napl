@@ -2,6 +2,8 @@ import {lazy, Suspense, type ReactElement} from 'react'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {useResolvedTheme} from '@/components/theme/theme-context'
 import {showcaseIndex} from '@/lib/fixtures'
+import type {ShowcaseView} from '@/lib/showcase-search'
+import type {LayerVisibility} from '@/lib/rendered-doc/layer-inputs'
 import {ModuleTree} from './module-tree'
 
 const ShowcaseDetail = lazy(() =>
@@ -13,6 +15,11 @@ export interface ShowcaseBrowserProps {
   onSelect: (module: string) => void
   hintDismissed: boolean
   onDismissHint: () => void
+  docSlug: string | null
+  docView: boolean
+  onViewChange: (view: ShowcaseView) => void
+  visibility: LayerVisibility
+  onVisibilityChange: (next: LayerVisibility) => void
 }
 
 const DetailFallback = (): ReactElement => (
@@ -24,6 +31,11 @@ export function ShowcaseBrowser({
   onSelect,
   hintDismissed,
   onDismissHint,
+  docSlug,
+  docView,
+  onViewChange,
+  visibility,
+  onVisibilityChange,
 }: ShowcaseBrowserProps): ReactElement {
   const resolvedTheme = useResolvedTheme()
   const theme = resolvedTheme === 'light' ? 'light' : 'dark'
@@ -54,6 +66,11 @@ export function ShowcaseBrowser({
               theme={theme}
               hintDismissed={hintDismissed}
               onDismissHint={onDismissHint}
+              docSlug={docSlug}
+              docView={docView}
+              onViewChange={onViewChange}
+              visibility={visibility}
+              onVisibilityChange={onVisibilityChange}
             />
           </Suspense>
         </Panel>

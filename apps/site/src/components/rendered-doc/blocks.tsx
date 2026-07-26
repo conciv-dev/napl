@@ -73,7 +73,7 @@ export function BlockView({block, ctx}: {block: Block; ctx: RenderContext}): Rea
           data-napl-surface
           role="region"
           aria-label={block.info ? `code sample, ${block.info}` : 'code sample'}
-          className="dark my-4 overflow-hidden rounded-lg border border-[var(--napl-border)] [--napl-bg:#0d1117] [--napl-border:#2b313a] [--napl-chrome:#161b22] [--napl-code:ui-monospace,_SFMono-Regular,_Menlo,_Consolas,_monospace] [--napl-gutter-text:#6e7681] [--napl-muted:#8b949e] [--napl-text:#e6edf3]"
+          className="dark my-4 overflow-hidden rounded-lg border border-[var(--napl-border)]"
         >
           {block.info ? (
             <div className="border-b border-[var(--napl-border)] bg-[var(--napl-chrome)] px-3 py-1.5 font-mono text-xs text-[var(--napl-muted)]">
