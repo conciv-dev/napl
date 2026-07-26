@@ -19,7 +19,8 @@ import {
   type PlaygroundFile,
 } from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
-import {useCallback, useId, useMemo, useSyncExternalStore, type ReactElement, type ReactNode} from 'react'
+import {useCallback, useId, useMemo, type ReactElement, type ReactNode} from 'react'
+import {useStore} from 'zustand'
 import {parseFrontmatterDiagnostics} from '@/lib/napl-wasm.browser'
 import {excerptFromContent, promptHighlightsFor, resolveGeneratedHover, resolvePromptHover} from '@/lib/attribution'
 import type {ShowcaseModule} from '@/lib/fixtures'
@@ -131,8 +132,7 @@ export function NaplPlaygroundClient({
     }),
   )
 
-  const subscribe = useCallback((onChange: () => void) => store.subscribe(onChange), [store])
-  const snap = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot)
+  const snap = useStore(store)
   const {prompt, activeLangFile, activeGenFile, promptHighlight, genHighlight} = snap
   const snapshot = snap.replay
 

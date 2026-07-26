@@ -1,4 +1,5 @@
-import {useCallback, useMemo, useSyncExternalStore, type ReactElement} from 'react'
+import {useCallback, useMemo, type ReactElement} from 'react'
+import {useStore} from 'zustand'
 import {
   PlaygroundShell,
   runChecks,
@@ -186,22 +187,12 @@ export function ReplayPlayground({
   const onHistoryChange = controller?.onHistoryChange
   const emitHistory = useCallback(() => {
     if (!onHistoryChange) return
-    onHistoryChange(serializeReplayHistory(store.getSnapshot().player.played))
+    onHistoryChange(serializeReplayHistory(store.getState().player.played))
   }, [onHistoryChange, store])
   const wasm = useNaplWasmReady()
   const wasmReady = wasm.ready
 
-  const subscribe = useCallback(
-    (onChange: () => void) => {
-      const unsubscribe = store.subscribe(onChange)
-      return () => {
-        unsubscribe()
-        store.dispose()
-      }
-    },
-    [store],
-  )
-  const snap = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot)
+  const snap = useStore(store)
   const {outcome, generated, selection, highlight, activeFile} = snap
   const files = snap.player.files
   const played = snap.player.played
@@ -264,7 +255,7 @@ export function ReplayPlayground({
 
   const hover = useCallback(
     (context: HoverContext): HoverResult => {
-      const state = store.getSnapshot()
+      const state = store.getState()
       const liveFiles = state.player.files
       const names = Object.keys(liveFiles)
       const promptFile = names.find(isPromptName) ?? ''

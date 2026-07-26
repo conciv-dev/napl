@@ -1,16 +1,12 @@
 import {createReplayEngine, type HighlightRange, type RecordedSession, type ReplaySnapshot} from '@napl-lang/editor'
-import {createReplayEngineAdapter} from '@/lib/engine-store-adapter'
-import type {SessionStoreSlice} from '@/lib/session-store'
+import {createStore, type StoreApi} from 'zustand/vanilla'
 
-export interface PlaygroundUiState {
+export interface PlaygroundState {
   prompt: string
   activeLangFile: string
   activeGenFile: string
   promptHighlight: HighlightRange[]
   genHighlight: Record<string, HighlightRange[]>
-}
-
-export interface PlaygroundSnapshot extends PlaygroundUiState {
   replay: ReplaySnapshot
 }
 
@@ -22,12 +18,8 @@ export interface PlaygroundStoreConfig {
   speed: number
 }
 
-export interface PlaygroundStore extends SessionStoreSlice {
+export interface PlaygroundStore extends StoreApi<PlaygroundState> {
   readonly length: number
-  subscribe: (onChange: () => void) => () => void
-  getSnapshot: () => PlaygroundSnapshot
-  getServerSnapshot: () => PlaygroundSnapshot
-  getState: () => PlaygroundUiState
   setPrompt: (next: string) => void
   setActiveLangFile: (name: string) => void
   setActiveGenFile: (name: string) => void
@@ -40,58 +32,59 @@ export interface PlaygroundStore extends SessionStoreSlice {
 
 export function createPlaygroundStore(session: RecordedSession, config: PlaygroundStoreConfig): PlaygroundStore {
   const engine = createReplayEngine(session, {speed: config.speed})
-  const adapter = createReplayEngineAdapter(engine)
-  const listeners = new Set<() => void>()
-
-  let ui: PlaygroundUiState = {
+  const store = createStore<PlaygroundState>(() => ({
     prompt: config.prompt,
     activeLangFile: config.activeLangFile,
     activeGenFile: config.defaultGenFile,
     promptHighlight: [],
     genHighlight: {},
-  }
+    replay: engine.snapshot(),
+  }))
+  const {getState, setState} = store
+  const baseSubscribe = store.subscribe.bind(store)
 
-  const build = (): PlaygroundSnapshot => ({...ui, replay: adapter.getSnapshot()})
-  let cached = build()
+  let subscriberCount = 0
+  let detachEngine: (() => void) | null = null
 
-  const notify = (): void => {
-    cached = build()
-    for (const listener of listeners) listener()
-  }
-
-  const patch = (next: Partial<PlaygroundUiState>): void => {
-    ui = {...ui, ...next}
-    notify()
-  }
-
-  const unsubscribeAdapter = adapter.subscribe(notify)
-
-  return {
-    length: engine.length,
-    subscribe(onChange) {
-      listeners.add(onChange)
-      return () => {
-        listeners.delete(onChange)
-        if (listeners.size === 0) engine.pause()
+  store.subscribe = ((listener: Parameters<typeof baseSubscribe>[0]) => {
+    if (subscriberCount === 0) {
+      const unsubscribeEngine = engine.subscribe((snapshot) => setState({replay: snapshot}))
+      detachEngine = () => {
+        unsubscribeEngine()
+        engine.pause()
       }
+    }
+    subscriberCount += 1
+    const off = baseSubscribe(listener)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      off()
+      subscriberCount -= 1
+      if (subscriberCount === 0 && detachEngine) {
+        detachEngine()
+        detachEngine = null
+      }
+    }
+  }) as typeof store.subscribe
+
+  return Object.assign(store, {
+    length: engine.length,
+    setPrompt(next: string) {
+      if (next === getState().prompt) return
+      setState({prompt: next})
     },
-    getSnapshot: () => cached,
-    getServerSnapshot: () => cached,
-    getState: () => ui,
-    setPrompt(next) {
-      if (next === ui.prompt) return
-      patch({prompt: next})
+    setActiveLangFile(name: string) {
+      if (name === getState().activeLangFile) return
+      setState({activeLangFile: name})
     },
-    setActiveLangFile(name) {
-      if (name === ui.activeLangFile) return
-      patch({activeLangFile: name})
+    setActiveGenFile(name: string) {
+      if (name === getState().activeGenFile) return
+      setState({activeGenFile: name})
     },
-    setActiveGenFile(name) {
-      if (name === ui.activeGenFile) return
-      patch({activeGenFile: name})
-    },
-    setHighlights(prompt, gen) {
-      patch({promptHighlight: prompt, genHighlight: gen})
+    setHighlights(prompt: HighlightRange[], gen: Record<string, HighlightRange[]>) {
+      setState({promptHighlight: prompt, genHighlight: gen})
     },
     play() {
       return engine.play()
@@ -99,20 +92,14 @@ export function createPlaygroundStore(session: RecordedSession, config: Playgrou
     pause() {
       engine.pause()
     },
-    seek(position) {
+    seek(position: number) {
       engine.pause()
       engine.seek(position)
     },
     reset() {
       engine.pause()
       engine.reset()
-      patch({activeLangFile: config.defaultLangFile, activeGenFile: config.defaultGenFile})
+      setState({activeLangFile: config.defaultLangFile, activeGenFile: config.defaultGenFile})
     },
-    dispose() {
-      unsubscribeAdapter()
-      adapter.dispose()
-      engine.pause()
-      listeners.clear()
-    },
-  }
+  })
 }

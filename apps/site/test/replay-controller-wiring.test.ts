@@ -34,7 +34,7 @@ describe('replay mutation lands in the draft store as serialized entries', () =>
     if (!startEdge) throw new Error('fixture has no edge playable from the start node')
     playground.runCommand(startEdge.commandId, startEdge.args)
 
-    const entries = serializeReplayHistory(playground.getSnapshot().player.played)
+    const entries = serializeReplayHistory(playground.getState().player.played)
     expect(entries.length).toBeGreaterThan(0)
 
     const store = createTutorialDraftStore()
@@ -58,8 +58,8 @@ describe('seeded replay history reaches the restore call with exact args', () =>
 
     const playground = createReplayPlaygroundStore(fixture, played)
 
-    expect(playground.getSnapshot().player.files).toEqual(expectedFiles)
-    expect(serializeReplayHistory(playground.getSnapshot().player.played)).toEqual(played)
+    expect(playground.getState().player.files).toEqual(expectedFiles)
+    expect(serializeReplayHistory(playground.getState().player.played)).toEqual(played)
   })
 
   it('falls back to a fresh workspace when the seeded history is incoherent', () => {
@@ -67,7 +67,7 @@ describe('seeded replay history reaches the restore call with exact args', () =>
     const playground = createReplayPlaygroundStore(fixture, bogus)
     const fresh = createReplayPlaygroundStore(fixture)
 
-    expect(playground.getSnapshot().player.files).toEqual(fresh.getSnapshot().player.files)
-    expect(playground.getSnapshot().player.played).toEqual([])
+    expect(playground.getState().player.files).toEqual(fresh.getState().player.files)
+    expect(playground.getState().player.played).toEqual([])
   })
 })

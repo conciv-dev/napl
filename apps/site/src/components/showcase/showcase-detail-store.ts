@@ -1,21 +1,14 @@
 import {createReplayEngine, type HighlightRange, type RecordedSession, type ReplaySnapshot} from '@napl-lang/editor'
-import {createReplayEngineAdapter} from '@/lib/engine-store-adapter'
-import type {SessionStoreSlice} from '@/lib/session-store'
+import {createStore, type StoreApi} from 'zustand/vanilla'
 
-export interface ShowcaseDetailUiState {
+export interface ShowcaseDetailState {
   fileIndex: number
   promptHighlight: HighlightRange[]
   genHighlight: HighlightRange[]
-}
-
-export interface ShowcaseDetailSnapshot extends ShowcaseDetailUiState {
   replay: ReplaySnapshot
 }
 
-export interface ShowcaseDetailStore extends SessionStoreSlice {
-  subscribe: (onChange: () => void) => () => void
-  getSnapshot: () => ShowcaseDetailSnapshot
-  getServerSnapshot: () => ShowcaseDetailSnapshot
+export interface ShowcaseDetailStore extends StoreApi<ShowcaseDetailState> {
   setFileIndex: (index: number) => void
   setPromptHighlight: (ranges: HighlightRange[]) => void
   setGenHighlight: (ranges: HighlightRange[]) => void
@@ -27,51 +20,54 @@ export interface ShowcaseDetailStore extends SessionStoreSlice {
 
 export function createShowcaseDetailStore(session: RecordedSession, initialFileIndex: number): ShowcaseDetailStore {
   const engine = createReplayEngine(session, {speed: 1.3})
-  const adapter = createReplayEngineAdapter(engine)
-  const listeners = new Set<() => void>()
-
-  let ui: ShowcaseDetailUiState = {
+  const store = createStore<ShowcaseDetailState>(() => ({
     fileIndex: initialFileIndex,
     promptHighlight: [],
     genHighlight: [],
-  }
+    replay: engine.snapshot(),
+  }))
+  const {getState, setState} = store
+  const baseSubscribe = store.subscribe.bind(store)
 
-  const build = (): ShowcaseDetailSnapshot => ({...ui, replay: adapter.getSnapshot()})
-  let cached = build()
+  let subscriberCount = 0
+  let detachEngine: (() => void) | null = null
 
-  const notify = (): void => {
-    cached = build()
-    for (const listener of listeners) listener()
-  }
-
-  const patch = (next: Partial<ShowcaseDetailUiState>): void => {
-    ui = {...ui, ...next}
-    notify()
-  }
-
-  const unsubscribeAdapter = adapter.subscribe(notify)
-
-  return {
-    subscribe(onChange) {
-      listeners.add(onChange)
-      return () => {
-        listeners.delete(onChange)
+  store.subscribe = ((listener: Parameters<typeof baseSubscribe>[0]) => {
+    if (subscriberCount === 0) {
+      const unsubscribeEngine = engine.subscribe((snapshot) => setState({replay: snapshot}))
+      detachEngine = () => {
+        unsubscribeEngine()
+        engine.pause()
       }
+    }
+    subscriberCount += 1
+    const off = baseSubscribe(listener)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      off()
+      subscriberCount -= 1
+      if (subscriberCount === 0 && detachEngine) {
+        detachEngine()
+        detachEngine = null
+      }
+    }
+  }) as typeof store.subscribe
+
+  return Object.assign(store, {
+    setFileIndex(index: number) {
+      if (index === getState().fileIndex) return
+      setState({fileIndex: index})
     },
-    getSnapshot: () => cached,
-    getServerSnapshot: () => cached,
-    setFileIndex(index) {
-      if (index === ui.fileIndex) return
-      patch({fileIndex: index})
+    setPromptHighlight(ranges: HighlightRange[]) {
+      setState({promptHighlight: ranges})
     },
-    setPromptHighlight(ranges) {
-      patch({promptHighlight: ranges})
+    setGenHighlight(ranges: HighlightRange[]) {
+      setState({genHighlight: ranges})
     },
-    setGenHighlight(ranges) {
-      patch({genHighlight: ranges})
-    },
-    setHighlights(prompt, gen) {
-      patch({promptHighlight: prompt, genHighlight: gen})
+    setHighlights(prompt: HighlightRange[], gen: HighlightRange[]) {
+      setState({promptHighlight: prompt, genHighlight: gen})
     },
     play() {
       return engine.play()
@@ -80,11 +76,5 @@ export function createShowcaseDetailStore(session: RecordedSession, initialFileI
       engine.pause()
     },
     playing: () => engine.playing(),
-    dispose() {
-      unsubscribeAdapter()
-      adapter.dispose()
-      engine.pause()
-      listeners.clear()
-    },
-  }
+  })
 }

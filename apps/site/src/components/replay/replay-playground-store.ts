@@ -8,7 +8,7 @@ import {
   type ReplayFixture,
   type ReplayPlayerState,
 } from '@napl-lang/editor'
-import type {SessionStoreSlice} from '@/lib/session-store'
+import {createStore, type StoreApi} from 'zustand/vanilla'
 import type {ReplaySelectionRegion} from '@/lib/replay-selection'
 import {selectionForRegion} from '@/lib/replay-selection'
 import {replayHistory} from '@/lib/replay-restore'
@@ -19,22 +19,16 @@ export interface HighlightTarget {
   ranges: HighlightRange[]
 }
 
-export interface ReplayPlaygroundUiState {
+export interface ReplayPlaygroundState {
   outcome: CommandOutcome | null
   generated: string[]
   selection: AttributionSelection | null
   highlight: HighlightTarget | null
   activeFile: string
-}
-
-export interface ReplayPlaygroundSnapshot extends ReplayPlaygroundUiState {
   player: ReplayPlayerState
 }
 
-export interface ReplayPlaygroundStore extends SessionStoreSlice {
-  subscribe: (onChange: () => void) => () => void
-  getSnapshot: () => ReplayPlaygroundSnapshot
-  getServerSnapshot: () => ReplayPlaygroundSnapshot
+export interface ReplayPlaygroundStore extends StoreApi<ReplayPlaygroundState> {
   runCommand: (commandId: ReplayCommandId, args: CommandArgs) => void
   mutateFile: (name: string, content: string) => void
   deleteFile: (name: string) => void
@@ -71,81 +65,61 @@ export function createReplayPlaygroundStore(
   initialPlayed: readonly PlayedEntry[] = [],
 ): ReplayPlaygroundStore {
   const player = seedPlayer(fixture, initialPlayed)
-  const listeners = new Set<() => void>()
-
-  let ui: ReplayPlaygroundUiState = {
+  const store = createStore<ReplayPlaygroundState>(() => ({
     outcome: null,
     generated: [],
     selection: null,
     highlight: null,
     activeFile: defaultActiveFile(player.files()),
-  }
+    player: player.snapshot(),
+  }))
+  const {getState, setState} = store
 
-  const build = (): ReplayPlaygroundSnapshot => ({...ui, player: player.snapshot()})
-  let cached = build()
-
-  const notify = (): void => {
-    cached = build()
-    for (const listener of listeners) listener()
-  }
-
-  const clearSelectionState = (): void => {
-    ui = {...ui, selection: null, highlight: null}
-  }
-
-  return {
-    subscribe(onChange) {
-      listeners.add(onChange)
-      return () => {
-        listeners.delete(onChange)
-      }
-    },
-    getSnapshot: () => cached,
-    getServerSnapshot: () => cached,
-    runCommand(commandId, args) {
+  return Object.assign(store, {
+    runCommand(commandId: ReplayCommandId, args: CommandArgs) {
       const before = player.files()
       const outcome = player.runCommand(commandId, args)
-      clearSelectionState()
-      ui = {...ui, outcome, generated: outcome.matched ? changedPaths(before, player.files()) : []}
-      notify()
+      setState({
+        outcome,
+        generated: outcome.matched ? changedPaths(before, player.files()) : [],
+        selection: null,
+        highlight: null,
+        player: player.snapshot(),
+      })
     },
-    mutateFile(name, content) {
+    mutateFile(name: string, content: string) {
       player.mutate({[name]: content})
-      clearSelectionState()
-      notify()
+      setState({selection: null, highlight: null, player: player.snapshot()})
     },
-    deleteFile(name) {
+    deleteFile(name: string) {
       player.mutate({[name]: null})
-      clearSelectionState()
-      ui = {...ui, outcome: null, generated: []}
-      notify()
+      setState({outcome: null, generated: [], selection: null, highlight: null, player: player.snapshot()})
     },
     reset() {
       player.reset()
-      clearSelectionState()
-      ui = {...ui, outcome: null, generated: [], activeFile: defaultActiveFile(player.files())}
-      notify()
+      setState({
+        outcome: null,
+        generated: [],
+        selection: null,
+        highlight: null,
+        activeFile: defaultActiveFile(player.files()),
+        player: player.snapshot(),
+      })
     },
-    setActiveFile(name) {
-      if (name === ui.activeFile) return
-      ui = {...ui, activeFile: name}
-      notify()
+    setActiveFile(name: string) {
+      if (name === getState().activeFile) return
+      setState({activeFile: name})
     },
-    applySelection(region, focus, promptFile) {
+    applySelection(region: ReplaySelectionRegion, focus: 'prompt' | 'generated', promptFile: string) {
       const selection = selectionForRegion(region)
       if (focus === 'prompt') {
-        ui = {...ui, selection, activeFile: promptFile, highlight: {file: promptFile, ranges: [region.promptLines]}}
+        setState({selection, activeFile: promptFile, highlight: {file: promptFile, ranges: [region.promptLines]}})
       } else {
-        ui = {...ui, selection, activeFile: region.file, highlight: {file: region.file, ranges: [region.genLines]}}
+        setState({selection, activeFile: region.file, highlight: {file: region.file, ranges: [region.genLines]}})
       }
-      notify()
     },
     clearSelection() {
-      clearSelectionState()
-      notify()
+      setState({selection: null, highlight: null})
     },
-    dispose() {
-      listeners.clear()
-    },
-  }
+  })
 }

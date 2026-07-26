@@ -2,7 +2,8 @@ import {createFileRoute, Link, notFound, useRouter, useRouterState} from '@tanst
 import {createServerFn} from '@tanstack/react-start'
 import {useQuery} from '@tanstack/react-query'
 import {useDebouncedCallback, useDebouncer, type ReactDebouncer} from '@tanstack/react-pacer'
-import {Suspense, useCallback, useEffect, useMemo, useSyncExternalStore} from 'react'
+import {Suspense, useCallback, useEffect, useMemo} from 'react'
+import {useStore} from 'zustand'
 import {allPass} from '@napl-lang/editor'
 import {ArrowLeft, ArrowRight} from 'lucide-react'
 import {HomeLayout} from 'fumadocs-ui/layouts/home'
@@ -77,7 +78,7 @@ const serverLoader = createServerFn({method: 'GET'})
     ) {
       throw new Error(
         `tutorial drift for "${lessonId}": lesson.mdx frontmatter and the generated catalog disagree. ` +
-          `Run pnpm --filter site build:tutorial.`,
+          `Run node --experimental-strip-types scripts/build-tutorial.ts from apps/site.`,
       )
     }
     const fixture = await loadTutorialLesson(lessonId)
@@ -195,7 +196,10 @@ function useLessonDraftController(lessonId: string, completeOnVisit: boolean): L
   })
   const lesson = fixtureQuery.data
 
-  const draftState = useSyncExternalStore(store.subscribe, () => store.getSnapshot(lessonId), store.getServerSnapshot)
+  const draftState = useStore(
+    store,
+    useCallback((state) => state.lessons.get(lessonId), [lessonId]),
+  )
 
   const currentProgress = useCallback(() => {
     const search = router.state.location.search as {p?: string}

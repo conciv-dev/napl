@@ -91,3 +91,16 @@ Per wave: full site unit + e2e suites green, lint green with the shrunken allowl
 1. Registry file location: `content/tutorial/registry.json` (beside content) or `src/lib/`? Recommend content/ (it versions with lessons).
 2. Showcase `selected` module as a search param changes /source URLs (shareable deep links to a module). Confirm wanted. Recommend yes.
 3. W2's fresh-context share journey needs a second browser context; playwright supports it in the existing harness. No decision needed, noted as scope.
+
+## Amendment (2026-07-26): zustand sanctioned for global state
+
+Maintainer ruling after discovering hand-rolled external stores (mutable module
+state + listener Set + useSyncExternalStore) circumventing the hooks allowlist:
+that pattern is banned everywhere in apps/site. Global/shared ephemeral state
+uses zustand stores (`create()` with typed state and actions, selector-hook
+consumption, SSR-safe per zustand's documented patterns). The URL contract in
+decision 3 is unchanged — zustand replaces the hand-rolled stores, never the
+URL persistence layer. The declared seams (system-theme matchMedia bridge,
+theme toggle-bridge, CodeMirror internals) remain the only sanctioned
+useSyncExternalStore sites; engine-internal event emission in napl-editor
+stays library-imperative.

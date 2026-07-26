@@ -7,8 +7,9 @@ import {
   type NaplEditorApi,
 } from '@napl-lang/editor'
 import '@napl-lang/editor/styles.css'
-import {useCallback, useMemo, useSyncExternalStore, type ReactElement} from 'react'
+import {useCallback, useMemo, type ReactElement} from 'react'
 import {useQuery} from '@tanstack/react-query'
+import {useStore} from 'zustand'
 import {Group, Panel, Separator} from 'react-resizable-panels'
 import {
   Bot,
@@ -164,17 +165,7 @@ function ShowcaseDetailView({
   const promptApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
   const genApiRef = useStable(() => ({current: null as NaplEditorApi | null}))
 
-  const subscribe = useCallback(
-    (onChange: () => void) => {
-      const unsubscribe = store.subscribe(onChange)
-      return () => {
-        unsubscribe()
-        store.dispose()
-      }
-    },
-    [store],
-  )
-  const snap = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot)
+  const snap = useStore(store)
   const {fileIndex, promptHighlight, genHighlight} = snap
   const snapshot = snap.replay
 

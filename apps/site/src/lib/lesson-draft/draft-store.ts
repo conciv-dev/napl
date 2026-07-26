@@ -1,3 +1,4 @@
+import {createStore, type StoreApi} from 'zustand/vanilla'
 import type {CheckResult, TutorialCheck} from '@napl-lang/editor'
 import type {PlayedEntry} from '../state-codecs/draft-codec'
 import type {SessionStoreSlice} from '../session-store'
@@ -34,9 +35,11 @@ export interface ReseedInput {
   readonly replay?: readonly PlayedEntry[]
 }
 
-export interface TutorialDraftStore extends SessionStoreSlice {
-  subscribe(listener: () => void): () => void
-  getServerSnapshot(): undefined
+export interface DraftStoreState {
+  readonly lessons: ReadonlyMap<string, LessonDraftState>
+}
+
+export interface TutorialDraftStore extends StoreApi<DraftStoreState>, SessionStoreSlice {
   getSnapshot(lessonId: string): LessonDraftState | undefined
   getConfig(lessonId: string): LessonDraftConfig | undefined
   hasLesson(lessonId: string): boolean
@@ -55,35 +58,19 @@ const frozenRecord = (record: Readonly<Record<string, string>>): Readonly<Record
 
 export function createTutorialDraftStore(): TutorialDraftStore {
   const configs = new Map<string, LessonDraftConfig>()
-  const states = new Map<string, LessonDraftState>()
-  const listeners = new Set<() => void>()
+  const store = createStore<DraftStoreState>(() => ({lessons: new Map<string, LessonDraftState>()}))
+  const {getState, setState} = store
 
-  const notify = (): void => {
-    for (const listener of listeners) listener()
-  }
+  const read = (lessonId: string): LessonDraftState | undefined => getState().lessons.get(lessonId)
 
   const write = (lessonId: string, state: LessonDraftState): void => {
-    states.set(lessonId, Object.freeze(state))
-    notify()
+    const lessons = new Map(getState().lessons)
+    lessons.set(lessonId, Object.freeze(state))
+    setState({lessons})
   }
-
-  const subscribe = (listener: () => void): (() => void) => {
-    listeners.add(listener)
-    return () => {
-      listeners.delete(listener)
-    }
-  }
-
-  const getServerSnapshot = (): undefined => undefined
-
-  const getSnapshot = (lessonId: string): LessonDraftState | undefined => states.get(lessonId)
-
-  const getConfig = (lessonId: string): LessonDraftConfig | undefined => configs.get(lessonId)
-
-  const hasLesson = (lessonId: string): boolean => states.has(lessonId)
 
   const seed = (lessonId: string, input: SeedInput): LessonDraftState => {
-    const existing = states.get(lessonId)
+    const existing = read(lessonId)
     if (existing) return existing
     configs.set(lessonId, input.config)
     const state: LessonDraftState = Object.freeze({
@@ -94,12 +81,12 @@ export function createTutorialDraftStore(): TutorialDraftStore {
       results: [],
       replay: input.replay ? Object.freeze([...input.replay]) : undefined,
     })
-    states.set(lessonId, state)
+    write(lessonId, state)
     return state
   }
 
   const applySeed = (lessonId: string, input: ReseedInput): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current) return
     write(lessonId, {
       ...current,
@@ -110,26 +97,26 @@ export function createTutorialDraftStore(): TutorialDraftStore {
   }
 
   const setFile = (lessonId: string, name: string, content: string): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current) return
     if (current.files[name] === content) return
     write(lessonId, {...current, files: frozenRecord({...current.files, [name]: content})})
   }
 
   const setActiveFile = (lessonId: string, name: string): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current || current.activeFile === name) return
     write(lessonId, {...current, activeFile: name})
   }
 
   const setReplay = (lessonId: string, played: readonly PlayedEntry[]): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current) return
     write(lessonId, {...current, replay: Object.freeze([...played])})
   }
 
   const setSolved = (lessonId: string, baseline: Readonly<Record<string, string>>): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current) return
     write(lessonId, {
       ...current,
@@ -140,13 +127,13 @@ export function createTutorialDraftStore(): TutorialDraftStore {
   }
 
   const setResults = (lessonId: string, results: readonly CheckResult[]): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     if (!current) return
     write(lessonId, {...current, results: Object.freeze([...results])})
   }
 
   const reset = (lessonId: string): void => {
-    const current = states.get(lessonId)
+    const current = read(lessonId)
     const config = configs.get(lessonId)
     if (!current || !config) return
     write(lessonId, {
@@ -159,17 +146,14 @@ export function createTutorialDraftStore(): TutorialDraftStore {
   }
 
   const dispose = (): void => {
-    listeners.clear()
     configs.clear()
-    states.clear()
+    setState({lessons: new Map<string, LessonDraftState>()})
   }
 
-  return {
-    subscribe,
-    getServerSnapshot,
-    getSnapshot,
-    getConfig,
-    hasLesson,
+  return Object.assign(store, {
+    getSnapshot: read,
+    getConfig: (lessonId: string): LessonDraftConfig | undefined => configs.get(lessonId),
+    hasLesson: (lessonId: string): boolean => getState().lessons.has(lessonId),
     seed,
     applySeed,
     setFile,
@@ -179,5 +163,5 @@ export function createTutorialDraftStore(): TutorialDraftStore {
     setResults,
     reset,
     dispose,
-  }
+  })
 }

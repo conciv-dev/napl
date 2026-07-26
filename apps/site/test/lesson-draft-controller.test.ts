@@ -253,9 +253,10 @@ describe('draft store', () => {
     expect(store.getSnapshot('frontmatter')?.baseline).toBeNull()
   })
 
-  it('returns undefined server snapshots so SSR renders the loading fallback', () => {
+  it('starts with no seeded lessons so SSR reads render the loading fallback', () => {
     const store = createTutorialDraftStore()
-    expect(store.getServerSnapshot()).toBeUndefined()
+    expect(store.getState().lessons.size).toBe(0)
+    expect(store.getSnapshot('frontmatter')).toBeUndefined()
   })
 })
 
