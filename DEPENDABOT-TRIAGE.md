@@ -19,7 +19,7 @@ The alerts span three manifests:
 | 11 | esbuild | medium | direct (devDep of apps/vscode) | No: build.ts calls esbuild `build()`, never `serve()`; the dev-server CORS path is never invoked | BUMP apps/vscode esbuild `^0.24.0` -> `^0.25.0` (resolves 0.24.2 -> 0.25.12) | install clean; vscode bundle rebuilt OK (781.8kb) |
 | 12 | sharp | high | transitive (miniflare -> wrangler + @cloudflare/vite-plugin -> site devDeps) | No: dev-only miniflare Images emulation; native build blocked (allowBuilds sharp:false); site deploys to Cloudflare Workers where sharp is not used | OVERRIDE `sharp@<0.35.0: '>=0.35.0'` (0.34.5 -> 0.35.3); miniflare pinned 0.34.5 exact, override wins | install clean; site client + SSR bundles build |
 | 13 | brace-expansion | high | transitive (two paths) | No: minimatch globs are extension-internal patterns, not attacker input, so the ReDoS is not triggerable | 5.x path (minimatch@10.2.5 -> ts-morph -> shadcn -> site) ALREADY patched at 5.0.8 via ESM import. 2.x path (minimatch@5.1.9 -> vscode-languageclient -> vscode ext) stays at 2.1.2. Any override to 5.0.8 = **BLOCKED-INCOMPATIBLE** (see evidence below) | vscode bundle builds with brace-expansion 2.1.2 preserved; no override added |
-| 14 | @hono/node-server | medium | transitive (@modelcontextprotocol/sdk -> shadcn -> site deps) | No: Windows-only serve-static path traversal; shadcn is a dev-time CLI; site deploys to Cloudflare Workers, not a Windows Node host | **ACCEPTED + MAINTAINER DECISION**: patched 2.0.5 is a major bump (1.x -> 2.x); MCP SDK pins `@hono/node-server ^1.19.9`, so forcing 2.x risks breaking the MCP SDK / shadcn. Deferred | no change |
+| 14 | @hono/node-server | medium | transitive (@modelcontextprotocol/sdk -> shadcn -> site deps) | No: Windows-only serve-static path traversal; shadcn is a dev-time CLI; site deploys to Cloudflare Workers, not a Windows Node host | **OVERRIDE** `@hono/node-server@<2.0.5: '>=2.0.5'` (1.19.15 -> 2.0.11), maintainer-sanctioned major 1.x -> 2.x | install clean; site typecheck + client/SSR bundles PASS; consumer smoke PASS (see below) |
 | 3 | vitest | critical | direct dev (.napl/src/typescript) | No: dev-only Vitest UI server; generated fixture outside the workspace; not built or tested in the root CI gate; never shipped | **ACCEPTED + MAINTAINER DECISION**: patched 3.2.6 is major (2.x -> 3.x) in generated code; durable fix belongs in the codegen target template | n/a (outside gate) |
 | 4 | vite | high | transitive dev (.napl/src/typescript) | No: dev-server `fs.deny` bypass, Windows; generated fixture, dev-only, not shipped | ACCEPTED (major 5.x -> 6.4.3; codegen template) | n/a |
 | 5 | vite | medium | transitive dev (.napl/src/typescript) | No: dev-server only | ACCEPTED (same as #4) | n/a |
@@ -69,8 +69,52 @@ glob patterns, no attacker input).
    Direct devDependency bump. Resolves esbuild 0.24.2 -> 0.25.12.
 2. `deps: sharp 0.34.5 -> 0.35.3 via override (GHSA-f88m-g3jw-g9cj)`
    pnpm override in pnpm-workspace.yaml.
+3. `deps: @hono/node-server 1.19.15 -> 2.0.11 via override (GHSA-frvp-7c67-39w9)`
+   pnpm override in pnpm-workspace.yaml. Maintainer sanctioned the 1.x -> 2.x
+   major under a "nothing breaks" bar (see #14 verification below).
 
-Both ran `pnpm install`; the lockfile passes the repo supply-chain policies.
+All ran `pnpm install`; the lockfile passes the repo supply-chain policies.
+
+## #14 @hono/node-server: major bump verification (nothing-breaks bar)
+
+Maintainer sanctioned bumping the major as long as nothing breaks. Override
+applied: `@hono/node-server@<2.0.5: '>=2.0.5'` (resolves 1.19.15 -> 2.0.11;
+hono core peer 4.12.32 satisfies node-server 2.x `peerDependencies.hono ^4`).
+
+- `pnpm i --frozen-lockfile`: exit 0, passes supply-chain policies.
+- `pnpm --filter site typecheck`: PASS.
+- `pnpm --filter site build`: client + SSR bundles PASS (prerender still 500s
+  environmentally, unchanged and unrelated).
+- Consumer API smoke: @hono/node-server 2.0.11 still exports
+  `getRequestListener` (function) - the single symbol the MCP SDK imports
+  (`streamableHttp.js:9 import { getRequestListener } from '@hono/node-server'`).
+- Consumer load smoke: the MCP SDK `streamableHttp.js` loads under the linked
+  hono 2.0.11 (exports `StreamableHTTPServerTransport`).
+- CLI smoke: `shadcn --version` (4.14.1) and `shadcn mcp --help` (the command
+  tree that wires the MCP SDK transport) run without error.
+
+Nothing broke; the override is kept.
+
+## CI lockfile drift fix (napl-lang binary optionalDeps)
+
+CI was red on main at `pnpm i --frozen-lockfile` (ERR_PNPM_OUTDATED_LOCKFILE:
+"5 dependencies were added"). `npm/napl-lang` declared its five `@napl-lang/binary-*`
+optionalDependencies at exact `0.1.0`, but pnpm 11 defaults `link-workspace-packages`
+to `false`, so an exact (non-`workspace:`) specifier resolves from the registry
+instead of linking the workspace project. The binaries are unpublished (npm 404),
+so the optional deps were silently skipped and never entered the lockfile importer
+(`npm/napl-lang: {}`); `--frozen-lockfile` then saw the declared specifiers missing.
+
+Fix: switch the five specifiers to the `workspace:*` protocol so pnpm links the
+projects regardless of `link-workspace-packages`. Published shape is preserved:
+`pnpm pack` of `npm/napl-lang` rewrites `workspace:*` back to exact `0.1.0` in the
+packed `package.json` (verified), matching the oxc-style binary distribution. The
+oxc reference (`npm/oxlint`) uses the alternative of an empty source
+`optionalDependencies` with publish-time injection; the `workspace:` protocol is the
+lower-churn fix here because the declarations already exist and pack-time rewrite
+keeps them exact.
+
+Verification: `rm -rf node_modules && pnpm i --frozen-lockfile` exits 0.
 
 ## Verification results
 
@@ -107,9 +151,8 @@ dependency and is not embedded in the site build output. The site is deployed vi
 
 ## Alerts needing a maintainer decision
 
-- **#14 @hono/node-server**: patched 2.0.5 is a major (1.x -> 2.x); MCP SDK pins
-  `^1.19.9`. Breaking-major override deferred. Revisit when the MCP SDK widens its
-  range. Unreachable in the meantime (Windows-only serve-static; CF Workers deploy).
+- **#14 @hono/node-server**: RESOLVED. Maintainer sanctioned the 1.x -> 2.x major;
+  override applied and verified under the nothing-breaks bar (see section above).
 - **#1-10 (npm sub-projects `.napl/src/typescript`, `examples/todo-app/.napl/src/react`)**:
   patched vitest (2 -> 3.2.6) and vite (5 -> 6.4.3) are major bumps in NAPL
   generated fixture apps that are regenerated by the toolchain. The durable fix
