@@ -159,6 +159,33 @@ pub struct DriftBaseline {
     pub tree: store_tree::Tree,
 }
 
+/// The resolved view of one state for one target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateView {
+    /// `true` when the state is the `unknown` sentinel, so the state could not
+    /// be materialized and every other field is empty or `None`.
+    #[serde(rename = "legacyPartial")]
+    pub legacy_partial: bool,
+    /// The resolved module-state's prompt blob object name; `None` when the
+    /// state is absent or `legacy_partial`.
+    #[serde(rename = "promptBlob", skip_serializing_if = "Option::is_none")]
+    pub prompt_blob: Option<String>,
+    /// The resolved module-state's prompt body; the empty string when the state
+    /// is absent or `legacy_partial`.
+    #[serde(rename = "prompt")]
+    pub prompt: String,
+    /// The requested target's generated tree root object name in this state;
+    /// `None` when the state is absent, `legacy_partial`, or carries no such
+    /// target.
+    #[serde(rename = "generatedTree", skip_serializing_if = "Option::is_none")]
+    pub generated_tree: Option<String>,
+    /// The requested target's generated tree root and every subtree reachable
+    /// through its `Dir` entries, each under its own object name.
+    #[serde(rename = "treeObjects")]
+    pub tree_objects: BTreeMap<String, store_tree::Tree>,
+}
+
 /// One node of a module's event graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -742,6 +769,49 @@ pub fn tree_at<P: ObjectProvider>(
         return Ok(None);
     };
     load_tree(provider, &artifacts.generated_tree).map(Some)
+}
+
+/// The resolved view of one arbitrary state for one target: its prompt body and
+/// its generated tree objects, explicitly partial over the `unknown` sentinel.
+pub fn state_view<P: ObjectProvider>(
+    provider: &P,
+    state: Option<&store_objects::StateRef>,
+    target: &str,
+) -> Result<StateView, ReduceError> {
+    let empty = StateView {
+        legacy_partial: false,
+        prompt_blob: None,
+        prompt: String::new(),
+        generated_tree: None,
+        tree_objects: BTreeMap::new(),
+    };
+    let name = match state {
+        Some(store_objects::StateRef::Unknown) => {
+            return Ok(StateView {
+                legacy_partial: true,
+                ..empty
+            })
+        }
+        None => return Ok(empty),
+        Some(store_objects::StateRef::State(name)) => name,
+    };
+
+    let resolved = load_module_state(provider, name)?;
+    let prompt = load_prompt(provider, &resolved.prompt_blob)?;
+    let generated_tree = resolved
+        .targets
+        .get(target)
+        .map(|artifacts| artifacts.generated_tree.clone());
+    let mut tree_objects = BTreeMap::new();
+    collect_tree_objects(provider, generated_tree.as_deref(), &mut tree_objects)?;
+
+    Ok(StateView {
+        legacy_partial: false,
+        prompt_blob: Some(resolved.prompt_blob),
+        prompt,
+        generated_tree,
+        tree_objects,
+    })
 }
 
 /// The module's move events, head-first along its event chain.

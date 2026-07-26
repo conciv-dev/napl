@@ -935,6 +935,76 @@ fn event_graph_marks_a_legacy_node_as_not_materialized() {
     assert!(!nodes[1].materialized);
 }
 
+fn head_state_ref(fixture: &Fixture) -> StateRef {
+    let event = load_event(&fixture.provider, &fixture.event_head).expect("the head event loads");
+    event.state_after.expect("the head event carries an after state")
+}
+
+#[test]
+fn state_view_resolves_the_head_state_for_its_target() {
+    let fixture = rs_clean();
+    let state = head_state_ref(&fixture);
+    let view = state_view(&fixture.provider, Some(&state), TARGET).expect("the head state resolves");
+    assert!(!view.legacy_partial);
+    assert_eq!(view.prompt, "The greeting module.\n");
+    assert_eq!(
+        view.generated_tree,
+        Some(fixture.side.generated_tree.clone())
+    );
+    let root = view
+        .tree_objects
+        .get(&fixture.side.generated_tree)
+        .expect("the root tree is in the object map");
+    assert_eq!(root.entries.len(), 1);
+    assert_eq!(root.entries[0].name, GENERATED_FILE);
+}
+
+#[test]
+fn state_view_over_an_absent_state_is_the_empty_prior() {
+    let fixture = rs_clean();
+    let view = state_view(&fixture.provider, None, TARGET).expect("an absent state resolves");
+    assert!(!view.legacy_partial);
+    assert_eq!(view.prompt, "");
+    assert_eq!(view.prompt_blob, None);
+    assert_eq!(view.generated_tree, None);
+    assert_eq!(view.tree_objects, BTreeMap::new());
+}
+
+#[test]
+fn state_view_over_an_unknown_state_is_partial_for_legacy() {
+    let fixture = rs_clean();
+    let view = state_view(&fixture.provider, Some(&StateRef::Unknown), TARGET)
+        .expect("the unknown sentinel short-circuits");
+    assert!(view.legacy_partial);
+    assert_eq!(view.prompt, "");
+    assert_eq!(view.prompt_blob, None);
+    assert_eq!(view.generated_tree, None);
+    assert_eq!(view.tree_objects, BTreeMap::new());
+}
+
+#[test]
+fn state_view_over_a_target_absent_from_a_present_state_carries_no_tree() {
+    let fixture = rs_clean();
+    let state = head_state_ref(&fixture);
+    let view = state_view(&fixture.provider, Some(&state), "typescript")
+        .expect("the head state resolves");
+    assert_eq!(view.prompt, "The greeting module.\n");
+    assert_eq!(view.prompt_blob, Some(fixture.side.prompt_blob.clone()));
+    assert_eq!(view.generated_tree, None);
+    assert_eq!(view.tree_objects, BTreeMap::new());
+}
+
+#[test]
+fn state_view_over_an_absent_state_object_is_a_missing_object() {
+    let clean = rs_clean();
+    let state = head_state_ref(&clean);
+    let fixture = rs_clean_missing_state();
+    assert_eq!(
+        state_view(&fixture.provider, Some(&state), TARGET),
+        Err(ReduceError::MissingObject(fixture.side.state.clone()))
+    );
+}
+
 #[test]
 fn event_node_round_trips_through_serde_json() {
     let fixture = rs_clean();

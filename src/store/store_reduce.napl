@@ -147,6 +147,21 @@ tests:
   - name: event_by_ordinal over a head whose nonzero event head is absent from the provider is a missing-object error
     given: { fixture: RS_CLEAN_MISSING_EVENT, query: event_by_ordinal, ordinal: 1 }
     expect: { error: MissingObject }
+  - name: state_view over a present head state resolves the prompt body and the target generated tree
+    given: { fixture: RS_CLEAN, query: state_view, state: head, target: rust }
+    expect: { legacy_partial: false, prompt: "The greeting module.\n", generated_tree_is_head_tree: true, tree_entry_name: "greeting.rs" }
+  - name: state_view over an absent prior state is the empty prior view
+    given: { fixture: RS_CLEAN, query: state_view, state: none, target: rust }
+    expect: { legacy_partial: false, prompt: "", prompt_blob_is_none: true, generated_tree_is_none: true, tree_objects_empty: true }
+  - name: state_view over an unknown legacy state is legacy partial
+    given: { fixture: RS_CLEAN, query: state_view, state: unknown, target: rust }
+    expect: { legacy_partial: true, prompt: "", prompt_blob_is_none: true, generated_tree_is_none: true, tree_objects_empty: true }
+  - name: state_view over a present state for a target absent from the state has no generated tree
+    given: { fixture: RS_CLEAN, query: state_view, state: head, target: typescript }
+    expect: { legacy_partial: false, prompt: "The greeting module.\n", generated_tree_is_none: true, tree_objects_empty: true }
+  - name: state_view over a state whose module-state object is absent is a missing-object error
+    given: { fixture: RS_CLEAN_MISSING_STATE, query: state_view, state: head, target: rust }
+    expect: { error: MissingObject }
 ---
 # Store reduce: the typed query layer over the content-addressed store
 
@@ -161,7 +176,8 @@ object against its name before any field is believed.
 It answers exactly the queries the design's binding consumer matrix names, and no
 universal fold: a status and LSP classification, the head prompt bytes, a change
 bundle since a baseline state, a file's tree-diff history, an event by its global
-ordinal, the prompt diff of one event, a drift baseline, the head generated tree, a
+ordinal, the prompt diff of one event, a drift baseline, the head generated tree, the
+resolved view of one arbitrary state for a target, a
 module's move and reword events, and a materialized-where-available event graph.
 Every query declares its behavior over migrated `legacy` events that carry the
 `unknown` state sentinel: it returns an exact result, an explicitly partial result
@@ -623,6 +639,77 @@ return `Ok(None)`. Otherwise resolve the target's `generated_tree` root, load an
 validate that tree object, and return `Ok(Some(tree))`. This is the head generated
 tree, exact at head.
 
+## The state-view query
+
+This query is additive over the committed reducer and resolves one arbitrary state
+name (an event's `state_before` or `state_after`) to the concrete per-event view its
+consumers diff against. It is the public completion of the resolution `bundle_since`
+performs internally: HALT 1 BLOCKER B observed that `store_reduce` exposed no public
+"resolve a state name to its module-state and generated tree" query, so the blame
+render store variant had to hand-walk module-states; `state_view` is that resolution,
+so no consumer reimplements it. It resolves both consumer needs from one call: the
+per-event prompt body two of these views diff, and the per-event generated tree two of
+these views diff for a target through the committed `store_tree` walk.
+
+Expose a public struct `StateView` (deriving `Debug`, `Clone`, `PartialEq`, `Eq`,
+`serde::Serialize`, `serde::Deserialize`, with `#[serde(deny_unknown_fields)]`), the
+resolved view of one state for one target. Public fields:
+
+- `legacy_partial: bool`, serde field name `legacyPartial`. `true` when the state is
+  `Some(store_objects::StateRef::Unknown)`, the migrated `unknown` sentinel, so the
+  state could not be materialized and every other field is empty or `None`; `false`
+  when the state was concrete or absent and the view was resolved. This mirrors
+  `prompt_diff_of`'s partial-legacy contract exactly: the reducer never fabricates a
+  materialized view over an `unknown` state.
+- `prompt_blob: Option<String>`, serde field name `promptBlob`, skipped from
+  serialization when `None`. The resolved module-state's prompt blob object name; `None`
+  when the state is absent (no prior) or `legacy_partial`.
+- `prompt: String`, serde field name `prompt`. The resolved module-state's prompt body,
+  read from its prompt blob's bytes as a UTF-8 string exactly as `bundle_since` and
+  `prompt_diff_of` read a prompt blob; the empty string when the state is absent or
+  `legacy_partial`. This is the exact prompt body a prompt-diff consumer diffs; it is
+  never re-encoded and never a lossy round-trip.
+- `generated_tree: Option<String>`, serde field name `generatedTree`, skipped when
+  `None`. The requested `target`'s generated tree root object name in this state; `None`
+  when the state is absent or `legacy_partial`, or when the resolved module-state has no
+  entry for `target` in its `targets` map.
+- `tree_objects: std::collections::BTreeMap<String, store_tree::Tree>`, serde field
+  name `treeObjects`. The requested target's generated tree root and every subtree
+  reachable through its `Dir` entries, each loaded, validated, and inserted under its
+  own object name, exactly as `bundle_since` builds its tree object map for one root.
+  Empty when `generated_tree` is `None`. A files-touched consumer merges the
+  `tree_objects` of two `StateView`s and calls `store_tree::diff_trees(old_root,
+  new_root, merged)` over them, so it never reimplements the tree walk.
+
+Expose `state_view<P: ObjectProvider>(provider: &P, state: Option<&store_objects::StateRef>,
+target: &str) -> Result<StateView, ReduceError>`, taking the state as an `Option` so an
+absent `state_before` (an added-from-nothing event) is modeled directly:
+
+- If `state` is `Some(store_objects::StateRef::Unknown)`, return `StateView {
+  legacy_partial: true, prompt_blob: None, prompt: String::new(), generated_tree: None,
+  tree_objects: empty }` without reading any object, exactly as `prompt_diff_of` and
+  `bundle_since` short-circuit the `unknown` sentinel before any provider read.
+- If `state` is `None`, there is no prior state to resolve: return `StateView {
+  legacy_partial: false, prompt_blob: None, prompt: String::new(), generated_tree: None,
+  tree_objects: empty }`, the empty prior an added-from-nothing side diffs against, the
+  same empty prior `prompt_diff_of` uses for an absent `state_before`.
+- If `state` is `Some(store_objects::StateRef::State(name))`, resolve it head-referent:
+  load and validate the module-state named `name` (a named-but-absent state object is
+  `ReduceError::MissingObject` with that name, and a corrupt one is
+  `ReduceError::CorruptObject`, through the trusted gate, never a silent empty view).
+  Set `prompt_blob` to `Some(state.prompt_blob)`; load that prompt blob as a `Blob`
+  object and set `prompt` to its bytes read as a UTF-8 string. For the requested
+  `target`, if the module-state's `targets` map has an entry, set `generated_tree` to
+  `Some(that target's generated_tree root)` and build `tree_objects` by loading that
+  root tree and every subtree reachable through its `Dir` entries under their own names;
+  if the module-state has no entry for `target`, leave `generated_tree` `None` and
+  `tree_objects` empty. Return the assembled `StateView` with `legacy_partial: false`.
+
+This query is exact over concrete and absent states and explicitly partial over the
+`unknown` sentinel, honoring the same legacy contract every other query declares. It
+adds no new spine walk: it resolves one named state object head-referent, precisely the
+resolution `bundle_since` already performs for its two states, now exposed as one query.
+
 ## The move-records and reword-chain queries
 
 Expose `move_records<P: ObjectProvider>(provider: &P, module: &str) ->
@@ -858,7 +945,35 @@ present case asserts the returned tree's single entry name is `greeting.rs`, and
 absent case realizes its `module: absent` condition as a module name the head snapshot's
 root does not contain, exactly as the never-generated classify case does and never as a
 target absent from a present module, hands `tree_at` the RS_CLEAN provider and that absent
-module name with target `rust`, and asserts `None`. The event-graph node round-trip case serializes one `EventNode`,
+module name with target `rust`, and asserts `None`.
+
+The five `state_view` cases are five separate dedicated tests, none discharging another.
+The present-head case hands `state_view` the RS_CLEAN provider, the RS_CLEAN head event's
+`state_after` (the head module-state name, obtained from the fixture's own head event or
+root entry, never transcribed as a literal name), and target `rust`, and asserts
+`legacy_partial` is `false`, that `prompt` equals exactly `The greeting module.\n` (the
+whole literal including its trailing newline, never a prefix and never a recomputed hash),
+that `generated_tree` equals the head target's generated tree root the fixture built, and
+that the single `tree_objects` entry resolved at that root names `greeting.rs`. The
+absent-state case hands `state_view` the RS_CLEAN provider, `None` for the state, and target
+`rust`, and asserts `legacy_partial` `false`, `prompt` the empty string, `prompt_blob`
+`None`, `generated_tree` `None`, and `tree_objects` empty. The unknown-state case hands
+`state_view` the RS_CLEAN provider, `Some(store_objects::StateRef::Unknown)`, and target
+`rust`, and asserts `legacy_partial` `true`, `prompt` empty, `prompt_blob` `None`,
+`generated_tree` `None`, and `tree_objects` empty, proving the sentinel short-circuits
+before any provider read exactly as the `prompt_diff_of` legacy case does. The
+target-absent case hands `state_view` the RS_CLEAN provider, the head state, and target
+`typescript` (which the RS_CLEAN head module-state's `targets` map does not contain), and
+asserts `prompt` still equals `The greeting module.\n`, `prompt_blob` `Some`,
+`generated_tree` `None`, and `tree_objects` empty, pinning the present-state-but-target-absent
+branch distinct from the absent-state branch. The missing-state-object case hands
+`state_view` the RS_CLEAN_MISSING_STATE provider, the head state name (now absent from the
+index), and target `rust`, and asserts `ReduceError::MissingObject`, never a silent empty
+view. The `prompt` value is asserted as its full literal, never re-derived; the
+`legacy_partial` boolean is never swapped between the concrete and the unknown cases; and
+the missing-state error is never weakened into an empty `StateView`.
+
+The event-graph node round-trip case serializes one `EventNode`,
 recovers it through `serde_json`, and asserts the recovered node equals the original
 verbatim, never weakening that equality into an `is_ok` acceptance.
 
@@ -919,7 +1034,8 @@ the unsupported case, the two `file_history` cases never discharge one another, 
 `event_by_ordinal` cases never discharge one another, the two `prompt_diff_of` cases never
 discharge one another, the two `tree_at` cases never discharge one another, the two
 `move_records` cases never discharge one another, the two `reword_chain` cases never
-discharge one another, the two `event_graph` cases never discharge one another, and the
+discharge one another, the two `event_graph` cases never discharge one another, the five
+`state_view` cases never discharge one another, and the
 three legacy-capability cases never discharge one another. Supplemental tests beyond the
 suite are named for what they add and are never counted as, nor substituted for, any suite
 case's dedicated test. The number of dedicated tests is therefore at least the number of
