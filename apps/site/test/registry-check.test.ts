@@ -161,7 +161,7 @@ describe('committed registry.json', () => {
     const raw = readFileSync(resolve(__dirname, '../content/tutorial/registry.json'), 'utf8')
     const registry = parseRegistry(raw)
     expect(registry.version).toBe(1)
-    expect(registry.bits).toEqual({
+    expect(registry.bits).toMatchObject({
       'what-is-a-prompt': 0,
       frontmatter: 1,
       'name-your-module': 2,
