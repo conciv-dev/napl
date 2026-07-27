@@ -89,6 +89,7 @@ fn attribution_matches_pinned_bytes() {
             lines: LineRange::new(1, 1),
             note: "builds the greeting string".to_string(),
         }],
+        generated_by: None,
     };
     assert_eq!(
         attribution_to_yaml(&attribution),

@@ -23,6 +23,7 @@ fn diagnostics_surface_machine_layer_ambiguity_on_clean_prompt() {
 #[test]
 fn diagnostics_report_drift_when_generated_file_edited() {
     let fixture = greeting();
+    std::fs::remove_file(fixture.root.join(".napl/mapl/greeting.mapl")).unwrap();
     std::fs::write(fixture.generated_path(), "export const greet = 1;\n").unwrap();
     let diags = diagnostics::compute(&fixture.prompt_path(), crate::testkit::PROMPT_RAW);
     let drift = diags

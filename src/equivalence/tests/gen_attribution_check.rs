@@ -23,6 +23,7 @@ fn attribution(entries: Vec<AttributionEntry>) -> Attribution {
         module: "m".to_string(),
         target: "rust".to_string(),
         entries,
+        generated_by: None,
     }
 }
 
