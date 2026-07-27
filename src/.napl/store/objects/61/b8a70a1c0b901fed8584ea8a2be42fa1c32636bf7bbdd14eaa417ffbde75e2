@@ -1,0 +1,207 @@
+napl-store blob v1 11843
+You are a coding agent implementing the module "schemas_lock" as real, runnable
+source code in the current working directory. Write and edit files directly; scaffold the
+project and install dependencies as needed. The prompt below is the durable source of truth.
+
+Target idiom guidance:
+Target: a Rust library crate tested with `cargo test`. The working directory is a Cargo WORKSPACE whose root `Cargo.toml` is written and owned by the toolchain — do not create, edit, or delete it. Write idiomatic, modern Rust.
+
+Module: schemas_lock
+Declared dependencies: extensions
+
+Other modules in this project (for context, do not reimplement them):
+- blame_render: Rendering `napl blame` output across the journal-to-store transition
+- build_notice: The deprecated `napl build` command
+- clock_fmt: Formatting a Unix timestamp as ISO-8601 UTC
+- cmd_blame_io: The `napl blame` command over the content-addressed store
+- cmd_cost_io: The cost report: aggregating gen usage from the store event graph
+- cmd_gen_io: The `napl gen <target>` command over the content-addressed store
+- cmd_init_io: The `napl init` command
+- cmd_reconcile_io: The `napl reconcile <target>` command over the content-addressed store
+- cmd_status_io: The `napl status` command over the content-addressed store
+- cmd_test_io: The `napl test [target]` command
+- cmd_watch_io: The `napl watch <target>` command
+- discovery_core: Location-free prompt identity: the pure decisions
+- driftdetect_io: Generation-time drift detection over the content-addressed store
+- driftdetect_replay: Reconstructing a generated file's baseline from the content-addressed store
+- fsutil_io: Small filesystem primitives for the CLI
+- gen_attribution_check: The attribution sanity gate
+- gen_batch_core: Batch gen planner: the pure changeset compiler core
+- gen_batch_driver: Batch gen wave driver: the sweep orchestrator over the pure planner
+- gen_classify: Pure classification and derivation helpers for the generator
+- gen_mode: Full-vs-incremental mode selection
+- gen_prompt_diff: Deriving the prompt diff for a journal entry
+- healing_io: Generated-file healing over the content-addressed store: detecting moves and committing them
+- paths_core: Path algebra for the `.napl` project layout
+- paths_walk: Prompt-file discovery: the filesystem walk
+- process_run: Subprocess orchestration and the gen lock
+- reconcile_derive: Deriving reconcile inputs from drifted files
+- snapshot_diff: Diffing two directory snapshots
+- snapshot_filter: The snapshot exclusion filter
+- snapshot_io: Directory snapshots: the filesystem walk, plus the store-tree observer
+- state_io: On-disk state: the map, the journal, and the lock
+- statusclass_io: Per-prompt status classification across the map-to-store transition
+- statusclass_render: Rendering a prompt's status line
+- watch_filter: The watch ignore filter
+- blame: Patch-replay line ancestry ("blame")
+- body_lines: Body lines
+- drift: Drift model and the guided drift report
+- extensions: Prompt and machine file extensions
+- guard: Guard-rail content and Claude settings merge
+- hash: Content hashing
+- healing_core: The move-match verdict: healing decisions without any I/O
+- incremental: Incremental regeneration: body-line diffing and the unlock list
+- parse_output: Extracting YAML from an agent response
+- prompts: Coding-agent task and derivation-prompt builders
+- reverse: Reverse navigation: from generated code back to the prompt sentence
+- scanner: Prompt span scanner
+- targets: Target adapters
+- text_diff: Line-oriented text diffing
+- yaml: A focused YAML emitter matching `eemeli/yaml` block style
+- lsp_classify: Read-only prompt status classification for the language server, across the map-to-store transition
+- lsp_context: Pure resolution helpers for the language server
+- lsp_convert: Position, range, and URI conversions for the language server
+- lsp_diagnostics_render: Frontmatter and status diagnostics for the language server
+- lsp_hover_render: Markdown builders for the language-server hover layer
+- lsp_ml: Machine-layer diagnostics and hover for the language server
+- lsp_navigation_render: CodeLens and definition builders for the language server
+- lsp_state_io: The language server's read-only state shell, store-backed
+- schemas_attribution: The attribution schema: prompt-line to file-line mappings
+- schemas_frontmatter: Prompt frontmatter parsing
+- schemas_ir: The intermediate-representation (IR) schema
+- schemas_journal: The generation journal: an append-only JSONL history
+- schemas_line_range: A 1-based inclusive line range
+- schemas_map: The NAPL map v2 schema and its pure query/mutation helpers
+- schemas_ml: The machine-layer (mapl) schema: model annotations keyed to prompt lines
+- schemas_ordered_map: An insertion-order-preserving string-keyed map
+- migrate_core: Migrate core: the audit classifier, the sanction report, and the migration plan
+- migrate_io: Migrate io: the command shell that reads the legacy ledger and writes the staged store
+- store_blocks: Store block index: two-level prompt segmentation over the content-addressed store
+- store_diff: Store diff: hierarchical prompt alignment, attribution ownership, and the LLM bundle
+- store_hash: Store object hashing: the typed envelope and the read verifier
+- store_io: Store I/O: the on-disk object store, publication, HEAD, markers, and recovery
+- store_objects: Store object model: strict serde types for module-state, event, and snapshot
+- store_reduce: Store reduce: the typed query layer over the content-addressed store
+- store_tree: Store tree: git-style Merkle directory trees over generated files
+- store_txn_core: Store transaction core: markers, locks, recovery, and install planning as a pure decision core
+
+Specification to implement (implement exactly this behavior):
+"""
+# The lock document: model / backend / agent / prompt-alias configuration
+
+This module defines the serde types and validators for the NAPL lock document,
+the small JSON configuration that pins which model, code-generation backend,
+coding-agent engine, and prompt aliases the toolchain compiles through. It is
+pure: no I/O. Bring in `serde` and `serde_json`.
+
+## Where this code lives
+
+The working directory is a Cargo workspace whose root manifest is written and
+owned by the toolchain, leave it alone. Create this module as its own member
+crate in a subdirectory named `schemas_lock/`: `schemas_lock/Cargo.toml`
+(package name `schemas_lock`) and `schemas_lock/src/lib.rs`. Touch nothing
+outside `schemas_lock/`. Ensure `cargo test` passes from the workspace root
+before finishing.
+
+## Builds on the `extensions` module of this workspace
+
+This module builds on the **`extensions`** module of this same workspace. The
+`extensions` module is generated as a sibling member crate in the `extensions/`
+directory (so `../extensions` relative to this crate). It exposes a public
+function `default_prompt_aliases() -> Vec<String>` returning the curated default
+list of prompt-alias strings.
+
+Call that generated sibling crate's `default_prompt_aliases()` for the curated default below, do not reimplement the alias list here, and do not depend on any hand-written crate.
+
+## The value types
+
+Expose these public types, deriving the serde traits noted:
+
+- `Backend`: an enum with two variants, `ClaudeCli` and `AnthropicApi`,
+  serialized/deserialized in **kebab-case** (so the JSON spellings are
+  `"claude-cli"` and `"anthropic-api"`). It derives serialize and deserialize,
+  and is comparable and copyable.
+- `AgentPreset`: an enum with three variants, `Claude`, `Codex`, and `Custom`,
+  serialized/deserialized in **lowercase** (`"claude"`, `"codex"`, `"custom"`).
+- `AgentConfig`: a struct with a public `preset: AgentPreset` and an optional
+  public `command: Option<Vec<String>>` (a command template; omitted from
+  serialized output and defaulting to `None` when absent). It **denies unknown
+  fields**, any JSON key other than `preset` and `command` is a deserialization
+  error.
+- `HlLock`: the lock document itself, with a public `model: String`; a
+  `backend: Backend` that defaults to claude-cli when the key is absent; an
+  optional `check_model: Option<String>` whose JSON key is **`checkModel`**
+  (camelCase), omitted from serialized output and defaulting to `None` when the
+  key is absent; an optional `prompt_aliases: Option<Vec<String>>` whose JSON key
+  is **`promptAliases`** (camelCase), omitted when absent; and an optional
+  `agent: Option<AgentConfig>` omitted when absent. The `check_model` field is the
+  model the drift-check and comparison completions run on, split off from the
+  coding-agent `model` so the two tiers can differ; it is a model alias or full
+  model id string, exactly like `model`.
+
+Expose these public constants and defaults:
+
+- `DEFAULT_MODEL: &str` equal to `"claude-sonnet-5"`.
+- `DEFAULT_CHECK_MODEL: &str` equal to `"sonnet"`. This is the model the
+  drift-check and comparison completions fall back to when the lock names no
+  `checkModel`.
+- `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.
+- `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.
+- `default_agent_config() -> AgentConfig`: the claude preset with no command.
+
+## Parsing and validating a lock
+
+Expose `parse_lock(raw: &str) -> Result<HlLock, _>` that deserializes a JSON
+string into an `HlLock` and then validates it. Deserialization failures (corrupt
+JSON, unknown backend spelling, unknown preset, unknown agent field, wrong
+types) are errors, not panics. After a structural parse, enforce:
+
+- `model` must not be empty, an empty model string is a validation error.
+- If `checkModel` is present, it must not be empty; an empty check-model string is
+  a validation error.
+- If `promptAliases` is present, every alias must be valid (see below).
+- If `agent` is present, it must be valid (see below).
+
+### Prompt-alias validation
+
+A prompt alias is a short string. Validate each one:
+
+- It must start with a `.` (dot). An alias not beginning with `.` is rejected.
+- After the leading dot it must have **1 or 2 Unicode code points**, no more,
+  no fewer. So `".abc"` (three code points after the dot) is rejected.
+- It must not contain a ZWJ (zero-width joiner, U+200D) anywhere. A ZWJ-joined
+  emoji sequence such as `".👨‍💻"` (man + ZWJ + laptop) is rejected even though it
+  is visually one glyph.
+
+The exact error wording does not matter, only which aliases are accepted versus
+rejected. A valid override list is kept verbatim.
+
+### Agent-config validation
+
+Validate the agent configuration by preset:
+
+- The `custom` preset **requires** a non-empty `command` array. A custom preset
+  with no `command`, or with an empty `command`, is a validation error.
+- The `claude` and `codex` presets **must not** carry a `command`. Either of
+  those presets with a `command` present is a validation error.
+
+## Resolving effective configuration
+
+Expose two resolvers:
+
+- `resolve_prompt_aliases(lock: &HlLock) -> Vec<String>`: the lock's
+  `promptAliases` override if present, otherwise the curated default obtained by
+  calling the `extensions` module's `default_prompt_aliases()`.
+- `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`
+  override if present, otherwise `default_agent_config()` (the claude preset).
+- `resolve_check_model(lock: &HlLock) -> String`: the lock's `check_model`
+  override if present, otherwise `DEFAULT_CHECK_MODEL`. This is the model the gen
+  orchestrator's drift-check and comparison completions run on, resolved in one
+  place so the fallback lives beside the other resolvers.
+"""
+
+Requirements:
+- Ensure "cargo test" passes from this directory before you finish.
+- Write a real test suite covering the described behavior.
+- Use only functions/hooks, named exports, and no dead code.
+- Do not edit files under node_modules; use the package manager for dependencies.

@@ -2,6 +2,11 @@
 
 Date: 2026-07-24. Status: future plan, not scheduled, revised after one adversarial review round (gpt-5.6-sol: 5 high, 5 medium, verdict sound with fixes; all ten findings addressed in this revision). Foundations are independent of the AST/docs feature; the tools that consume its surfaces are sequenced against its slices (see Phasing).
 
+The deterministic compiler and generation evidence plan supersedes this document's
+agent-executing `gen` operation, model configuration, and in-language gate execution.
+The typed application layer, versioned JSON envelope, protocol-neutral queries, and
+thin CLI, LSP, and MCP adapters remain adopted foundations.
+
 ## Problem
 
 NAPL is a language whose compiler back end is a coding agent, and whose own toolchain is written by coding agents. Yet a harness working ON a NAPL project today gets none of the language's intelligence. It edits `.napl` files as plain text, shells out to `napl gen` and scrapes stdout, and never sees what the LSP serves a human in an editor: ambiguity diagnostics anchored to prompt lines, assumption warnings, hover context from the `.mapl` reply, prompt-to-code navigation through attribution, blame history from the journal. Each harness reinvents the workflow from scratch, and each reinvention risks violating the discipline the toolchain exists to enforce (editing locked generated files, skipping gates, wholesale-checkout of shared state).

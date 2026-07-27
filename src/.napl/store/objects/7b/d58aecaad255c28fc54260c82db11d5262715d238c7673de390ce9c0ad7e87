@@ -1,0 +1,139 @@
+napl-store blob v1 7611
+---
+module: lock_audit
+deps: []
+targets: [rust]
+tests:
+  - name: a pointer-keyed lock with a clean critical section passes gate 19
+    given: { name: "HEAD", key_class: pointer, compilation: false, hashing: false, verification: false }
+    expect: { compliant: true, reasons: [] }
+  - name: a module-keyed lock with a clean critical section passes gate 19
+    given: { name: "per-module", key_class: module, compilation: false, hashing: false, verification: false }
+    expect: { compliant: true, reasons: [] }
+  - name: the gen lock is the worst offender, global and holding all three forbidden kinds of work
+    given: { name: "gen", key_class: global, compilation: true, hashing: true, verification: true }
+    expect: { compliant: false, reasons: ["global_key", "compilation", "hashing", "verification"] }
+  - name: the install lock is global and hashes and verifies inside its critical section
+    given: { name: "install", key_class: global, compilation: false, hashing: true, verification: true }
+    expect: { compliant: false, reasons: ["global_key", "hashing", "verification"] }
+  - name: the janitor lock violates only on its global key
+    given: { name: "janitor", key_class: global, compilation: false, hashing: false, verification: false }
+    expect: { compliant: false, reasons: ["global_key"] }
+  - name: a pointer-keyed lock that hashes content inside its critical section still fails
+    given: { name: "hashing-pointer", key_class: pointer, compilation: false, hashing: true, verification: false }
+    expect: { compliant: false, reasons: ["hashing"] }
+  - name: a module-keyed lock that compiles inside its critical section fails on the compilation axis alone
+    given: { name: "compiling-module", key_class: module, compilation: true, hashing: false, verification: false }
+    expect: { compliant: false, reasons: ["compilation"] }
+  - name: the reasons list is always ordered global key then compilation then hashing then verification
+    given: { name: "ordering", key_class: global, compilation: false, hashing: false, verification: true }
+    expect: { compliant: false, reasons: ["global_key", "verification"] }
+  - name: the frozen inherited inventory of the four store coordination locks tallies its known violations
+    given:
+      locks:
+        - { name: "gen", key_class: global, compilation: true, hashing: true, verification: true }
+        - { name: "install", key_class: global, compilation: false, hashing: true, verification: true }
+        - { name: "janitor", key_class: global, compilation: false, hashing: false, verification: false }
+        - { name: "HEAD", key_class: pointer, compilation: false, hashing: false, verification: false }
+    expect: { global_keyed: 3, contains_compilation: 1, contains_hashing: 2, contains_verification: 2, compliant: 1 }
+---
+# Gate 19 lock audit: classify a lock acquisition against the parallelism invariant
+
+This module is the pure decision core of the gate 19 lock audit. Gate 19 is the
+project's permanent parallelism invariant: every lock acquisition in the toolchain
+must be keyed to a single module or to a single pointer, never held globally
+across the whole workspace, and no lock's critical section may contain
+compilation, content hashing, or candidate verification. Those three kinds of work
+are unbounded by content size, so holding a lock across them serializes writers
+that should proceed in parallel.
+
+This module decides, from already-gathered facts about one lock, whether that lock
+satisfies gate 19, and names exactly which axes it violates. It is pure: no
+filesystem, no process spawning, no clock, no randomness, and no dependency on any
+other project module. The fact gathering itself, walking the source tree and
+reading each acquisition site, happens in the hand-written audit harness that
+calls this core over the facts it has already extracted.
+
+## Where this code lives
+
+The working directory is a Cargo workspace whose root manifest is written and
+owned by the toolchain, leave it alone. Create this module as its own member crate
+in a subdirectory named `lock_audit/`: `lock_audit/Cargo.toml` (package name
+`lock_audit`) and `lock_audit/src/lib.rs`. Touch nothing outside `lock_audit/`.
+Ensure `cargo test` passes from the workspace root before finishing.
+
+## The key class of a lock
+
+A lock is keyed in one of three ways. Expose a public enum with exactly these
+three variants:
+
+- module-keyed: the lock names a single module, so disjoint modules never contend.
+- pointer-keyed: the lock guards a single pointer swap, held only across the swap.
+- global: one lock covers the whole workspace, serializing every writer.
+
+Gate 19 accepts module-keyed and pointer-keyed acquisitions and rejects global
+ones.
+
+## The facts about one lock
+
+Expose a public struct carrying the facts the harness extracts about a single lock
+acquisition:
+
+- its name (a short identifying string),
+- its key class (one of the three above),
+- whether its critical section contains compilation,
+- whether its critical section contains content hashing,
+- whether its critical section contains candidate verification.
+
+The last three are the three forbidden kinds of work; each is an independent
+boolean.
+
+## The verdict
+
+Expose a public function that takes the facts about one lock and returns a verdict
+carrying two things: whether the lock is compliant with gate 19, and the ordered
+list of reasons it is not.
+
+A lock is compliant exactly when its key class is module-keyed or pointer-keyed
+and none of the three forbidden kinds of work appear in its critical section. A
+global key alone makes it non-compliant; any one forbidden kind of work makes it
+non-compliant; a lock may fail on several axes at once.
+
+The reasons are reported as short lowercase string tokens, always in this fixed
+order, each present only when it applies:
+
+1. `global_key`, when the key class is global,
+2. `compilation`, when the critical section contains compilation,
+3. `hashing`, when the critical section contains content hashing,
+4. `verification`, when the critical section contains candidate verification.
+
+A compliant lock has an empty reasons list. The order is fixed regardless of which
+axes apply, so two locks failing the same axes always produce the same reasons
+list.
+
+Worked verdicts: a pointer-keyed lock with a clean critical section is compliant
+with no reasons; a global lock whose critical section compiles, hashes, and
+verifies is non-compliant with reasons `global_key`, `compilation`, `hashing`,
+`verification` in that order; a global lock that neither compiles, hashes, nor
+verifies is non-compliant with the single reason `global_key`; a pointer-keyed
+lock that hashes is non-compliant with the single reason `hashing`.
+
+## The audit tally
+
+Expose a public function that takes a slice of lock facts and returns a tally of
+the inherited known violations across the whole set, counting:
+
+- how many locks are global-keyed,
+- how many hold compilation in their critical section,
+- how many hold content hashing in their critical section,
+- how many hold candidate verification in their critical section,
+- how many are fully compliant.
+
+Each count is an independent tally over the set; a single lock contributes to
+every count whose axis it matches, and to the compliant count only when it
+satisfies gate 19 on every axis.
+
+The frozen inherited inventory of the four store coordination locks (the global
+gen lock, the global install lock, the global janitor lock, and the pointer-keyed
+HEAD lock) tallies to three global-keyed, one holding compilation, two holding
+hashing, two holding verification, and exactly one compliant.

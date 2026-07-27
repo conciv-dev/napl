@@ -1,10 +1,6 @@
 import {beforeAll, describe, expect, it} from 'vitest'
 import type {ReplayFixture} from '@napl-lang/editor/replay'
-import {
-  deterministicStageReplay,
-  validateReplayFixtures,
-  type DiagnoseFn,
-} from '../helpers/validate-replay-fixtures.ts'
+import {deterministicStageReplay, validateReplayFixtures, type DiagnoseFn} from '../helpers/validate-replay-fixtures.ts'
 import {checkRegistry} from '../helpers/check-registry.ts'
 import {buildReplayGraph as buildSyntheticGraph, eid} from '../helpers/replay-graph.ts'
 import {buildReplayGraph, previewChecks, previewRegions} from '../../src/lib/replay/preview-graph.ts'
@@ -37,13 +33,19 @@ describe('replay and registry validators', () => {
   it('deterministic-stage re-run rejects a fixture that records success for a deterministically failing input', () => {
     const tampered = withEdgeClass(buildSyntheticGraph(), eid('err'), 'ok')
     const failures = deterministicStageReplay(tampered, diagnose, 'tampered')
-    expect(failures.some((failure) => failure.includes('deterministic parse/frontmatter stage re-run produced a rejection'))).toBe(true)
+    expect(
+      failures.some((failure) => failure.includes('deterministic parse/frontmatter stage re-run produced a rejection')),
+    ).toBe(true)
   })
 
   it('deterministic-stage re-run rejects a fixture that records a parse error for a cleanly parsing input', () => {
     const tampered = withEdgeClass(buildSyntheticGraph(), eid('flagged'), 'error')
     const failures = deterministicStageReplay(tampered, diagnose, 'tampered')
-    expect(failures.some((failure) => failure.includes('deterministic parse/frontmatter stage re-run produced a clean parse'))).toBe(true)
+    expect(
+      failures.some((failure) =>
+        failure.includes('deterministic parse/frontmatter stage re-run produced a clean parse'),
+      ),
+    ).toBe(true)
   })
 
   it('check-registry-append-only holds', () => {

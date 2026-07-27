@@ -83,9 +83,10 @@ describe('every tutorial solution passes its own static checks', () => {
       }
 
       const staticChecks = manifest.checks.filter((check) => !RUNTIME_ONLY.has(check.kind))
-      expect(staticChecks.length, `lesson ${manifest.id} declares a runtime-only check the static gate cannot run`).toBe(
-        manifest.checks.length,
-      )
+      expect(
+        staticChecks.length,
+        `lesson ${manifest.id} declares a runtime-only check the static gate cannot run`,
+      ).toBe(manifest.checks.length)
 
       const solution = readNamedDir(join(contentDir, dir, 'solution'))
       const promptContent = solution[promptNameOf(manifest)] ?? ''

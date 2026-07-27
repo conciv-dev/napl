@@ -49,7 +49,7 @@ const replayEdgeDeterministicStage = (
 
   if (stageRejects !== recordedRejection) {
     const reason = stageRejects
-      ? diagnostics.find((diagnostic) => diagnostic.severity === 'error')?.message ?? 'a parse/frontmatter error'
+      ? (diagnostics.find((diagnostic) => diagnostic.severity === 'error')?.message ?? 'a parse/frontmatter error')
       : 'no parse/frontmatter error'
     failures.push(
       `${where}: edge ${edge.edgeId}: deterministic parse/frontmatter stage re-run produced ${stageRejects ? 'a rejection' : 'a clean parse'} (${reason}), but the fixture stores result class "${edge.result.class}"`,
@@ -85,11 +85,7 @@ const replayEdgeDeterministicStage = (
   return failures
 }
 
-export const deterministicStageReplay = (
-  fixture: ReplayFixture,
-  diagnose: DiagnoseFn,
-  where = 'fixture',
-): string[] => {
+export const deterministicStageReplay = (fixture: ReplayFixture, diagnose: DiagnoseFn, where = 'fixture'): string[] => {
   const treeByNodeId = new Map(fixture.nodes.map((node) => [node.nodeId, node.tree]))
   const failures: string[] = []
   for (const edge of fixture.edges) {
@@ -174,7 +170,8 @@ export const validateReplayFixtures = async (
   const failures: string[] = []
   for (const path of paths) await validateOne(path, failures, options.diagnose)
   const ok = failures.length === 0
-  const stage = options.diagnose === undefined ? 'structure and hashes' : 'structure, hashes, and deterministic-stage re-run'
+  const stage =
+    options.diagnose === undefined ? 'structure and hashes' : 'structure, hashes, and deterministic-stage re-run'
   const summary = ok
     ? `validated ${paths.length} replay fixture(s) against contract ${REQUIRED_CONTRACT_VERSION} (${stage}); all deterministic`
     : `replay fixture validation found ${failures.length} issue(s)`

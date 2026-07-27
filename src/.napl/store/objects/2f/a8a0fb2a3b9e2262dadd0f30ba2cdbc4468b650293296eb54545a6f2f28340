@@ -1,0 +1,197 @@
+napl-store blob v1 11026
+You are a coding agent implementing the module "lock_audit" as real, runnable
+source code in the current working directory. Write and edit files directly; scaffold the
+project and install dependencies as needed. The prompt below is the durable source of truth.
+
+Target idiom guidance:
+Target: a Rust library crate tested with `cargo test`. The working directory is a Cargo WORKSPACE whose root `Cargo.toml` is written and owned by the toolchain — do not create, edit, or delete it. Write idiomatic, modern Rust.
+
+Module: lock_audit
+
+Other modules in this project (for context, do not reimplement them):
+- arch_boundaries: Architectural boundary audit: the hard invariant, decided over module facts
+- blame_render: Rendering `napl blame` output across the journal-to-store transition
+- build_notice: The deprecated `napl build` command
+- clock_fmt: Formatting a Unix timestamp as ISO-8601 UTC
+- cmd_blame_io: The `napl blame` command over the content-addressed store
+- cmd_cost_io: The cost report: aggregating gen usage from the store event graph
+- cmd_gen_io: The `napl gen <target>` command over the content-addressed store
+- cmd_init_io: The `napl init` command
+- cmd_reconcile_io: The `napl reconcile <target>` command over the content-addressed store
+- cmd_status_io: The `napl status` command over the content-addressed store
+- cmd_test_io: The `napl test [target]` command
+- cmd_watch_io: The `napl watch <target>` command
+- discovery_core: Location-free prompt identity: the pure decisions
+- driftdetect_io: Generation-time drift detection over the content-addressed store
+- driftdetect_replay: Reconstructing a generated file's baseline from the content-addressed store
+- fsutil_io: Small filesystem primitives for the CLI
+- gen_attribution_check: The attribution sanity gate
+- gen_batch_core: Batch gen planner: the pure changeset compiler core
+- gen_batch_driver: Batch gen wave driver: the sweep orchestrator over the pure planner
+- gen_classify: Pure classification and derivation helpers for the generator
+- gen_mode: Full-vs-incremental mode selection
+- gen_prompt_diff: Deriving the prompt diff for a journal entry
+- healing_io: Generated-file healing over the content-addressed store: detecting moves and committing them
+- paths_core: Path algebra for the `.napl` project layout
+- paths_walk: Prompt-file discovery: the filesystem walk
+- process_run: Subprocess orchestration and the gen lock
+- reconcile_derive: Deriving reconcile inputs from drifted files
+- snapshot_diff: Diffing two directory snapshots
+- snapshot_filter: The snapshot exclusion filter
+- snapshot_io: Directory snapshots: the filesystem walk, plus the store-tree observer
+- state_io: On-disk state: the map, the journal, and the lock
+- statusclass_io: Per-prompt status classification across the map-to-store transition
+- statusclass_render: Rendering a prompt's status line
+- watch_filter: The watch ignore filter
+- blame: Patch-replay line ancestry ("blame")
+- body_lines: Body lines
+- drift: Drift model and the guided drift report
+- extensions: Prompt and machine file extensions
+- guard: Guard-rail content and Claude settings merge
+- hash: Content hashing
+- healing_core: The move-match verdict: healing decisions without any I/O
+- incremental: Incremental regeneration: body-line diffing and the unlock list
+- parse_output: Extracting YAML from an agent response
+- prompts: Coding-agent task and derivation-prompt builders
+- reverse: Reverse navigation: from generated code back to the prompt sentence
+- scanner: Prompt span scanner
+- targets: Target adapters
+- text_diff: Line-oriented text diffing
+- yaml: A focused YAML emitter matching `eemeli/yaml` block style
+- lsp_classify: Read-only prompt status classification for the language server, across the map-to-store transition
+- lsp_context: Pure resolution helpers for the language server
+- lsp_convert: Position, range, and URI conversions for the language server
+- lsp_diagnostics_render: Frontmatter and status diagnostics for the language server
+- lsp_hover_render: Markdown builders for the language-server hover layer
+- lsp_ml: Machine-layer diagnostics and hover for the language server
+- lsp_navigation_render: CodeLens and definition builders for the language server
+- lsp_state_io: The language server's read-only state shell, store-backed
+- schemas_attribution: The attribution schema: prompt-line to file-line mappings
+- schemas_frontmatter: Prompt frontmatter parsing
+- schemas_ir: The intermediate-representation (IR) schema
+- schemas_journal: The generation journal: an append-only JSONL history
+- schemas_line_range: A 1-based inclusive line range
+- schemas_lock: The lock document: model / backend / agent / prompt-alias configuration
+- schemas_map: The NAPL map v2 schema and its pure query/mutation helpers
+- schemas_ml: The machine-layer (mapl) schema: model annotations keyed to prompt lines
+- schemas_ordered_map: An insertion-order-preserving string-keyed map
+- migrate_core: Migrate core: the audit classifier, the sanction report, and the migration plan
+- migrate_io: Migrate io: the command shell that reads the legacy ledger and writes the staged store
+- store_blocks: Store block index: two-level prompt segmentation over the content-addressed store
+- store_diff: Store diff: hierarchical prompt alignment, attribution ownership, and the LLM bundle
+- store_hash: Store object hashing: the typed envelope and the read verifier
+- store_io: Store I/O: the on-disk object store, publication, HEAD, markers, and recovery
+- store_objects: Store object model: strict serde types for module-state, event, and snapshot
+- store_reduce: Store reduce: the typed query layer over the content-addressed store
+- store_tree: Store tree: git-style Merkle directory trees over generated files
+- store_txn_core: Store transaction core: markers, locks, recovery, and install planning as a pure decision core
+
+Specification to implement (implement exactly this behavior):
+"""
+# Gate 19 lock audit: classify a lock acquisition against the parallelism invariant
+
+This module is the pure decision core of the gate 19 lock audit. Gate 19 is the
+project's permanent parallelism invariant: every lock acquisition in the toolchain
+must be keyed to a single module or to a single pointer, never held globally
+across the whole workspace, and no lock's critical section may contain
+compilation, content hashing, or candidate verification. Those three kinds of work
+are unbounded by content size, so holding a lock across them serializes writers
+that should proceed in parallel.
+
+This module decides, from already-gathered facts about one lock, whether that lock
+satisfies gate 19, and names exactly which axes it violates. It is pure: no
+filesystem, no process spawning, no clock, no randomness, and no dependency on any
+other project module. The fact gathering itself, walking the source tree and
+reading each acquisition site, happens in the hand-written audit harness that
+calls this core over the facts it has already extracted.
+
+## Where this code lives
+
+The working directory is a Cargo workspace whose root manifest is written and
+owned by the toolchain, leave it alone. Create this module as its own member crate
+in a subdirectory named `lock_audit/`: `lock_audit/Cargo.toml` (package name
+`lock_audit`) and `lock_audit/src/lib.rs`. Touch nothing outside `lock_audit/`.
+Ensure `cargo test` passes from the workspace root before finishing.
+
+## The key class of a lock
+
+A lock is keyed in one of three ways. Expose a public enum with exactly these
+three variants:
+
+- module-keyed: the lock names a single module, so disjoint modules never contend.
+- pointer-keyed: the lock guards a single pointer swap, held only across the swap.
+- global: one lock covers the whole workspace, serializing every writer.
+
+Gate 19 accepts module-keyed and pointer-keyed acquisitions and rejects global
+ones.
+
+## The facts about one lock
+
+Expose a public struct carrying the facts the harness extracts about a single lock
+acquisition:
+
+- its name (a short identifying string),
+- its key class (one of the three above),
+- whether its critical section contains compilation,
+- whether its critical section contains content hashing,
+- whether its critical section contains candidate verification.
+
+The last three are the three forbidden kinds of work; each is an independent
+boolean.
+
+## The verdict
+
+Expose a public function that takes the facts about one lock and returns a verdict
+carrying two things: whether the lock is compliant with gate 19, and the ordered
+list of reasons it is not.
+
+A lock is compliant exactly when its key class is module-keyed or pointer-keyed
+and none of the three forbidden kinds of work appear in its critical section. A
+global key alone makes it non-compliant; any one forbidden kind of work makes it
+non-compliant; a lock may fail on several axes at once.
+
+The reasons are reported as short lowercase string tokens, always in this fixed
+order, each present only when it applies:
+
+1. `global_key`, when the key class is global,
+2. `compilation`, when the critical section contains compilation,
+3. `hashing`, when the critical section contains content hashing,
+4. `verification`, when the critical section contains candidate verification.
+
+A compliant lock has an empty reasons list. The order is fixed regardless of which
+axes apply, so two locks failing the same axes always produce the same reasons
+list.
+
+Worked verdicts: a pointer-keyed lock with a clean critical section is compliant
+with no reasons; a global lock whose critical section compiles, hashes, and
+verifies is non-compliant with reasons `global_key`, `compilation`, `hashing`,
+`verification` in that order; a global lock that neither compiles, hashes, nor
+verifies is non-compliant with the single reason `global_key`; a pointer-keyed
+lock that hashes is non-compliant with the single reason `hashing`.
+
+## The audit tally
+
+Expose a public function that takes a slice of lock facts and returns a tally of
+the inherited known violations across the whole set, counting:
+
+- how many locks are global-keyed,
+- how many hold compilation in their critical section,
+- how many hold content hashing in their critical section,
+- how many hold candidate verification in their critical section,
+- how many are fully compliant.
+
+Each count is an independent tally over the set; a single lock contributes to
+every count whose axis it matches, and to the compliant count only when it
+satisfies gate 19 on every axis.
+
+The frozen inherited inventory of the four store coordination locks (the global
+gen lock, the global install lock, the global janitor lock, and the pointer-keyed
+HEAD lock) tallies to three global-keyed, one holding compilation, two holding
+hashing, two holding verification, and exactly one compliant.
+"""
+
+Requirements:
+- Ensure "cargo test" passes from this directory before you finish.
+- Write a real test suite covering the described behavior.
+- Use only functions/hooks, named exports, and no dead code.
+- Do not edit files under node_modules; use the package manager for dependencies.
