@@ -620,6 +620,23 @@ Expose a public enum `StoreIoError` (deriving `Debug`) with exactly these varian
   core's type, carrying the marker's key. Recovery never silently drops a marker it
   cannot parse.
 
+## Rendering a store I/O failure
+
+Implement `std::fmt::Display` for `StoreIoError` so a consumer, in particular the recover
+seam that today `Debug`-formats it, can render a store I/O failure as a bare,
+human-readable message that carries no `Debug` artifacts: no variant name, no quotes, and
+no braces. Each variant renders exactly one deterministic line. `Io` renders `store
+filesystem error: {context}`, interpolating its carried context string verbatim.
+`Integrity` renders `store object failed its integrity check: {name}`, interpolating its
+carried object name verbatim. `Corrupt` renders `corrupt store marker: {key}`,
+interpolating its carried marker key verbatim. `HeadConflict` renders `head
+compare-and-set conflict: expected {expected}, found {found}`, where each of `expected`
+and `found` renders its inner string verbatim when it is `Some` and the bare word `none`
+when it is `None`. This addition is purely additive: the `Debug` derive is retained for
+the existing variant assertions, and the module's error construction and propagation are
+unchanged. The `Display` impl and its `fmt` method carry no doc comment, matching the
+crate's existing trait-impl style.
+
 ## Fixtures the tests pin
 
 Every case builds its store in a fresh temporary directory, performs the case's one
@@ -1059,6 +1076,17 @@ removal and the absent case proving idempotent success. Each of these twelve is 
 dedicated test, and none discharges another; `surface_attempt_markers` writes and deletes
 nothing, so a surfacing case that finds a marker removed or a lock rewritten does not
 discharge its case and fails.
+
+Beyond the suite, one dedicated supplemental test per `StoreIoError` variant asserts that
+variant's exact `Display` line verbatim through `to_string()`: an `Io("disk full")`
+renders `store filesystem error: disk full`, an `Integrity("abc")` renders `store object
+failed its integrity check: abc`, a `Corrupt("tok-aaaa")` renders `corrupt store marker:
+tok-aaaa`, and a `HeadConflict { expected: Some("aaa"), found: Some("bbb") }` renders
+`head compare-and-set conflict: expected aaa, found bbb` while the same test also asserts a
+`HeadConflict { expected: None, found: None }` renders `head compare-and-set conflict:
+expected none, found none`, pinning both the present and absent arms of its two fields.
+Each of these four is its own dedicated test asserting only its own variant's line, and
+none replaces or subsumes a suite case.
 
 Write no explanatory line or block comments in the generated code, and no doc comment
 on any private item. The crate keeps its module-level `//!` summary. Every public

@@ -35,10 +35,22 @@ export interface ScenarioExpect {
   agentInputs?: AgentInputExpectation[];
 }
 
+export interface PreludeStep {
+  run?: string[];
+  script?: FakeScript;
+  testExit?: number;
+  testOutput?: string;
+  env?: Record<string, string>;
+  files?: Record<string, string>;
+  remove?: string[];
+  move?: Record<string, string>;
+}
+
 export interface Scenario {
   name: string;
   description: string;
   setup?: Record<string, string>;
+  prelude?: PreludeStep[];
   env?: Record<string, string>;
   run: string[];
   testExit?: number;

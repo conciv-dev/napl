@@ -546,8 +546,8 @@ Expose a public struct `FileHistoryEntry` (deriving `Debug`, `Clone`, `PartialEq
 `Eq`, `serde::Serialize`, `serde::Deserialize`, with `#[serde(deny_unknown_fields)]`),
 one step at which a generated path changed. Public fields:
 
-- `seq: u64`, serde field name `seq`. The sequence number of the snapshot at which the
-  change was committed.
+- `seq: u64`, serde field name `seq`. The global ordinal of the event that committed the
+  change, the store's gen number for that step.
 - `change: store_diff::ChangeKind`, serde field name `change`. Whether the path was
   added, removed, or modified at that step.
 - `path: String`, serde field name `path`. The generated path, echoing the query's
@@ -560,41 +560,55 @@ one step at which a generated path changed. Public fields:
 Expose `file_history<P: ObjectProvider>(provider: &P, module: &str, target: &str, path:
 &str) -> Result<Vec<FileHistoryEntry>, ReduceError>`. Trees are per module and per
 target, so the query names the module and target whose generated tree carries the
-path; the blame consumer already resolves a file to its owning module. Walk the
-snapshot spine from HEAD backward through first parents. At each snapshot, resolve the
-module's generated tree root for `target` (the module's module-state, then its target
-artifacts) as the new side, and the same in that snapshot's first-parent snapshot as
-the old side; a snapshot that lacks the module contributes a `None` root on its side.
-Load each present root and its subtrees into the object map, call
-`store_tree::diff_trees(old_root, new_root, objects)`, and for every returned
-`TreeChange` whose `path` equals the queried `path`, push a `FileHistoryEntry` carrying
-the child snapshot's `seq`, the projected `ChangeKind` and hashes (an `Added` change
-sets `new_hash` only, a `Removed` change sets `old_hash` only, a `Modified` change sets
-both), and the path. When the current snapshot's first parent is absent from the
-provider, that parent contributes a `None` old root, so the diff of the current
-snapshot against `None` still runs and a first appearance of the path surfaces as an
-`Added` entry; the walk then stops at that genesis boundary. Otherwise continue to the
-parent. Entries are ordered head-first, most recent first. Over legacy history
-the tree-diff entries render exactly; where a legacy step referenced no materialized
-tree, that step simply contributes no tree change and no entry.
+path; the blame consumer already resolves a file to its owning module. A module's whole
+recorded history lives on its linear event chain, not on the snapshot spine: after
+migration the snapshot spine may hold only a single head snapshot while every recorded
+gen survives as an event on the module's chain, so this query walks that chain and never
+the snapshot spine. Walking the chain reaches every recorded step both on the migrated
+store and on a future store whose gens also extend the snapshot spine, because every gen
+appends an event to the module's chain in either regime. Walk the module's event chain
+from its head event backward through first parents, the same private module event-chain
+walk `event_graph` uses, so every event that ever changed the target's tree is visited
+in head-first order. For each event, resolve its `state_after` to the module's generated
+tree root for `target` as the new side and its `state_before` to that same target's
+generated tree root as the old side, each through the same state resolution `state_view`
+performs: a `State` name loads and validates that module-state and takes its target's
+`generated_tree` root, an absent side (an added-from-nothing event) contributes a `None`
+root, and an `unknown` sentinel side likewise contributes a `None` root so a legacy step
+degrades to an added or removed appearance rather than erroring. Load each present root
+and its subtrees into the object map, call `store_tree::diff_trees(old_root, new_root,
+objects)`, and for every returned `TreeChange` whose `path` equals the queried `path`,
+push a `FileHistoryEntry` carrying the event's `ordinal` as `seq`, the projected
+`ChangeKind` and hashes (an `Added` change sets `new_hash` only, a `Removed` change sets
+`old_hash` only, a `Modified` change sets both), and the path. The head event is
+head-referent, so a corrupt or absent head event is an error; an ancestor event reached
+through the chain terminates the walk gracefully at the genesis boundary when absent, and
+a module whose root entry `event_head` is the genesis sentinel has an empty chain and so
+an empty history. Entries are ordered head-first, most recent first, the order the chain
+walk yields. Over legacy history the tree-diff entries render exactly where both of a
+step's states materialize; where a legacy step referenced an `unknown` state, that side
+is the empty tree and the step still surfaces its added or removed change against it.
 
 ## The event-by-ordinal query
 
 Expose `event_by_ordinal<P: ObjectProvider>(provider: &P, ordinal: u64) ->
-Result<Option<store_objects::Event>, ReduceError>`. The global ordinal equals the
-sequence number of the snapshot that committed the event, so the lookup is a spine
-walk, never a body scan of unrelated objects. If `ordinal` is zero return `Ok(None)`
-(ordinals start at one). Load HEAD; if HEAD is `None` or `ordinal` exceeds the head
-snapshot's `seq`, return `Ok(None)`. Otherwise walk the snapshot spine backward through
-first parents until reaching the snapshot whose `seq` equals `ordinal`, stopping with
-`Ok(None)` if the spine reaches the genesis boundary first. In that snapshot, load each
-root entry's `event_head` event and return `Ok(Some(event))` for the one whose
-`ordinal` equals the queried ordinal, the event that snapshot committed; if none
-matches, return `Ok(None)`. A root entry whose `event_head` is the genesis sentinel
-(empty recorded history) is skipped without a load: it committed no event, so it can
-never match an ordinal and never raises `MissingObject`. A snapshot and its committed event are head-referent within
-the located snapshot, so a corrupt or absent object there is an error, while a missing
-ancestor snapshot on the way down is the genesis boundary.
+Result<Option<store_objects::Event>, ReduceError>`. The global ordinal names one event on
+one module's event chain, so the lookup walks module event chains, never the snapshot
+spine and never a body scan of unrelated objects: after migration every recorded event
+lives on a module chain while the snapshot spine may hold only the head snapshot, so a
+spine walk would reach only the head ordinal. If `ordinal` is zero return `Ok(None)`
+(ordinals start at one). Load HEAD; if HEAD is `None`, return `Ok(None)`. Otherwise, for
+each module named in the head snapshot's root, walk that module's event chain from its
+head event backward through first parents, the same private module event-chain walk
+`event_graph` uses, and return `Ok(Some(event))` for the first event whose `ordinal`
+equals the queried ordinal. A root entry whose `event_head` is the genesis sentinel
+(empty recorded history) is skipped without a load: it names no event, so it can never
+match an ordinal and never raises `MissingObject`. The head event of each walked chain is
+head-referent, so a corrupt or absent head event is an error, while an ancestor event
+absent on the way back is the genesis boundary and terminates that chain's walk
+gracefully. When no chain carries the ordinal, return `Ok(None)`. Because event ordinals
+are globally unique across the module chains that partition all recorded events, at most
+one event ever matches the queried ordinal.
 
 ## The prompt-diff-of-event query
 
@@ -812,11 +826,20 @@ index, and sets HEAD.
   new prompt, and a head event whose `stateBefore` is a concrete baseline module-state
   with an older prompt and whose `stateAfter` is the head module-state, so
   `prompt_diff_of` over the head event returns a non-empty prompt-change list.
-- **RS_HISTORY**: two snapshots. The parent snapshot at `seq` 1 maps `greeting` to a
-  module-state whose `rust` target tree has `greeting.rs` at one blob hash; the head
-  snapshot at `seq` 2, whose first parent is the `seq` 1 snapshot, maps `greeting` to a
-  module-state whose `rust` target tree has `greeting.rs` at a different blob hash. The
-  `seq` 1 snapshot's own first parent is absent from the provider, the genesis boundary.
+- **RS_HISTORY**: two snapshots and the module's two-event chain across them. The parent
+  snapshot at `seq` 1 maps `greeting` to a module-state whose `rust` target tree has
+  `greeting.rs` at one blob hash, and its root entry names a `gen` event at `ordinal` 1
+  whose `stateAfter` is that older module-state and whose `stateBefore` is absent; the
+  head snapshot at `seq` 2, whose first parent is the `seq` 1 snapshot, maps `greeting` to
+  a module-state whose `rust` target tree has `greeting.rs` at a different blob hash, and
+  its root entry names a `gen` event at `ordinal` 2 whose first parent is the `ordinal` 1
+  event, whose `stateBefore` is the older module-state, and whose `stateAfter` is the
+  newer, so the two events form one linear chain. The `ordinal` 1 event has no first
+  parent, the genesis boundary of the chain, and the `seq` 1 snapshot's own first parent
+  is absent from the provider. Walking `greeting`'s event chain from the head event yields
+  the `ordinal` 2 step (older tree to newer, a `Modified` of `greeting.rs`) then the
+  `ordinal` 1 step (nothing to older, an `Added` of `greeting.rs`), so `file_history` over
+  `greeting.rs` reports two entries head-first, the first `Modified`.
 - **RS_LEGACY**: HEAD is a snapshot whose root maps `greeting` to a concrete head
   module-state (migration seeds the head fully) and a head `gen` event with outcome `ok`
   whose first parent is a `legacy` event carrying `unknown` for both `stateBefore` and

@@ -2,81 +2,27 @@ module: cmd_gen_io
 target: rust
 entries:
   - promptLines:
-      - 1319
-      - 1319
+      - 1
+      - 1362
     kind: note
-    message: Only a truncated 500-line prefix of the changed file was provided; the diff below line 500 was not reviewable.
-    reasoning: The change listing for cmd_gen_io/src/lib.rs stops mid-function at line 500 (`let name = &entry.module_state;`). The prompt describes a much larger contract (commit critical section, per-prompt loop, fixtures, test discipline), so most of the compiled output could not be checked against the prompt. Entries below are based on the visible prefix and the agent's final message only.
+    message: Huge spec, agent shipped small diff — only step-12 ownership gate + one fixture.
+    reasoning: Prompt spans full module (store commit, locking, derivation, etc). Diff shown only adds module_owned gate, owned_changed_paths, filters attributed/incremental sets, and FX_OWN_CRATE_ONLY test. Rest of module presumably pre-existing from prior revision; this compile pass targeted just the module-ownership requirement (step 12 / FX_OWN_CRATE_ONLY), not a full rewrite.
+    suggestion: When only one requirement changed, scope the prompt delta explicitly so diff size expectation is clear.
   - promptLines:
-      - 229
-      - 239
-    kind: ambiguity
-    message: Prompt pins only a per-module gen lock, but the code defines a whole-target lock constant `WHOLE_TARGET_LOCK = "gen"`.
-    reasoning: "Line 229-235 says the gen lock is keyed by the module name (`locks/<module>.lock`) and explicitly says this replaces the former process-wide `gen.lock`. The generated source still carries `const WHOLE_TARGET_LOCK: &str = \"gen\";` with a doc comment about a run that gens every module of a target. The prompt never describes a non-module-scoped run's lock name, so behavior for an unscoped (`module == None`) run was left open and the agent kept/introduced a `gen` lock for that case."
-    suggestion: "State explicitly what lock an unscoped run (module == None, gen every module of the target) acquires: either one `locks/<module>.lock` per module as it reaches it, or a single named lock (give the exact name)."
-  - promptLines:
-      - 96
-      - 96
+      - 458
+      - 472
     kind: assumption
-    message: "\"never calls the store's attempt-marker primitives\" was implemented by removing the imports and helpers entirely."
-    reasoning: The prompt forbids calling the attempt-marker primitives but does not say whether the types/imports may remain. The agent dropped `AttemptMarker`, `AttemptState`, `attempt_disposition`, `AttemptOutcome` from the imports and deleted `in_flight_marker`, `convert_attempt_markers`, `interrupted_*`, and `attempt_recorded`. This is a stronger removal than the literal wording requires but matches lines 894-902.
+    message: Assumed pre-existing changed_paths kept untouched, wrapped instead of modified.
+    reasoning: Prompt says ownership test "is the single gate applied wherever a path could enter this module's changed set... generated tree... or incremental owned files." Agent chose to add a wrapper `owned_changed_paths` around existing `changed_paths` rather than editing `changed_paths` itself, citing an existing unit test. Prompt doesn't say whether to preserve that helper's signature; agent assumed backward-compat wrapping satisfies "single gate" requirement.
   - promptLines:
-      - 1176
-      - 1180
-    kind: ambiguity
-    message: Fixture clock is pinned to 2026-07-25T00:00:00Z with no explanation of why that specific instant matters.
-    reasoning: Line 1177 fixes `now` to a literal timestamp and line 1180 pins `MS_SEED` to a specific 64-hex module-state hash. Neither is derived from anything else in the prompt, and no assertion described depends on the clock value (the FX_NO_CONVERSION assertions are HEAD-unchanged and no-interrupted-event). A careful reader cannot tell whether these literals are load-bearing (golden bytes) or arbitrary.
-    suggestion: Say whether the fixed clock and MS_SEED value are load-bearing for any asserted hash, or are merely arbitrary determinism anchors that a test may change freely.
-  - promptLines:
-      - 1046
-      - 1048
+      - 654
+      - 661
     kind: assumption
-    message: '"a short fixed interval" between install-lock retries was chosen as 20ms.'
-    reasoning: 'The prompt pins the retry count (fifty) but leaves the wait interval unspecified beyond "short fixed". The code uses `const INSTALL_LOCK_WAIT: Duration = Duration::from_millis(20);` (worst case ~1s total wait).'
-    suggestion: Pin the retry interval explicitly (e.g. "wait twenty milliseconds between attempts"), or state that the interval is unconstrained.
+    message: Assumed `select_mode` should take `member_dir` param to apply ownership gate to incremental owned files.
+    reasoning: Prompt states owned files must be "restricted to the module-owned paths defined in step 12" but doesn't specify how that threads into the mode-selection function signature. Agent added `member_dir` parameter to `select_mode`.
   - promptLines:
-      - 183
-      - 189
-    kind: ambiguity
-    message: NO_BUNDLE and GENESIS are defined as the identical all-zeros 64-char string but named as two separate constants.
-    reasoning: Lines 183 and 186 both define a sixty-four-`0` sentinel, and the prompt names them separately (`NO_BUNDLE`, `GENESIS`) without saying whether they are intentionally the same value or coincidentally so. The code emits two constants with byte-identical values, which reads as duplication a reviewer would question. It is unclear whether a future divergence is anticipated.
-    suggestion: State whether NO_BUNDLE and GENESIS are deliberately the same all-zeros name (and must stay so), or are independent sentinels that merely happen to coincide today.
-  - promptLines:
-      - 986
-      - 991
+      - 1271
+      - 1284
     kind: note
-    message: Event `provenance` is pinned to `None` while the attribution still carries a `generatedBy` block built from the same usage list.
-    reasoning: Lines 986-991 forbid setting `store_objects::Provenance` on the event because `usage` is the cost channel, yet lines 571-599 require building a full `GeneratedBy` provenance summary from that same usage list into the attribution YAML. The two rules are not contradictory but they do duplicate the same aggregate in two places, which the prompt itself calls out as "a future consolidation may fold the two". Worth surfacing as intentional duplication.
-  - promptLines:
-      - 1111
-      - 1121
-    kind: ambiguity
-    message: The printed line still literally says `journal:` even though the journal is retired.
-    reasoning: "Lines 12-14 state there is no journal at all, but the pinned stdout line is `journal: gen #{gen} recorded ({count} file patch(es)) -> {path}` with the path pointing at `.napl/store`. The prompt justifies this as byte-compat with pre-store goldens, but the resulting line is self-contradictory to any reader of the output and is exactly the kind of stale token a careful engineer would flag."
-    suggestion: If the `journal:` prefix must be preserved for goldens, say so once and note the planned rename; otherwise change the prefix to `store:` here rather than at C5.
-  - promptLines:
-      - 149
-      - 149
-    kind: assumption
-    message: The liveness probe takes a `u64` pid with no stated meaning; treated as an opaque owner pid.
-    reasoning: "`is_alive: &dyn Fn(u64) -> bool` never says what the `u64` is (pid? owner id? epoch?). The code threads it straight through to `store_io::acquire_lock`/`recover` without interpreting it, which is the only safe reading."
-  - promptLines:
-      - 1233
-      - 1247
-    kind: note
-    message: FX_INSTALL_STALE_STEAL deliberately leaves the live-owner wait-then-give-up path unpinned by any fixture.
-    reasoning: Lines 1242-1247 explicitly decline to test the bounded-wait exhaustion path, citing the no-threads rule and the absence of a clock injection seam. That means the fifty-attempt retry bound and the 20ms interval are entirely untested by this module's suite; the only coverage is a claimed "real two-process proof" outside this crate.
-  - promptLines:
-      - 915
-      - 921
-    kind: assumption
-    message: "`Reconcile` variant needs `store_objects::ReconcileFields`, imported even though the prompt's type list at lines 69-75 omits it."
-    reasoning: Lines 69-75 enumerate the `store_objects` types this module uses and do not list `ReconcileFields`, but line 921 requires a `Reconcile` variant whose event payload must be built. The code imports `ReconcileFields` anyway. Same gap for `Classification`/`Observed` (line 391 requires `store_reduce::classify` with an `observed` value, but `store_reduce`'s listed surface at lines 79-83 omits `classify`, `Classification`, and `Observed`).
-    suggestion: Extend the `store_objects` and `store_reduce` API lists to include every type actually required by the protocol (`ReconcileFields`, `classify`, `Classification`, `Observed`), or state that the lists are illustrative rather than exhaustive.
-  - promptLines:
-      - 1149
-      - 1149
-    kind: note
-    message: The path-dep manifest line contains unescaped braces that collide with Rust format-string syntax.
-    reasoning: Line 1149 pins the literal `{dep} = { path = "../{dep}" }`. In a Rust `format!` the inner literal braces must be doubled (`{{`/`}}`), which the prompt never mentions. An implementer reading it literally would produce a compile error or, worse, silently wrong output; the prompt should flag the escaping.
-    suggestion: Note that the literal braces around `path = "../{dep}"` are output bytes and must be written as `{{ path = "../{dep}" }}` in a Rust format string.
+    message: FX_OWN_CRATE_ONLY fixture implemented as single dedicated test per "Test and code discipline" mandate.
+    reasoning: Prompt (line 1336) requires this fixture be its own dedicated test asserting tree-path prefix and sibling absence. Agent's final message confirms one new test matching this, and states it verified failure when gate disabled — satisfies the closing mandate on one-to-one case fidelity for this specific case.

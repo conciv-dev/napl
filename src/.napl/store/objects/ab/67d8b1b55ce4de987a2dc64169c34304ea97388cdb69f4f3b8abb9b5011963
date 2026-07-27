@@ -1,0 +1,72 @@
+napl-store blob v1 10650
+module: cmd_cost_io
+deps:
+  - paths_core
+  - store_io
+  - store_reduce
+  - store_objects
+  - store_hash
+types:
+  - name: OutputFormat
+    description: "Enum selecting the report's rendering format. Variants Text (default, plain aligned columns) and Json (versioned JSON envelope). Copy/Eq/PartialEq/Debug value type chosen explicitly by the CLI shell from a --format flag, never by terminal auto-detection.\n"
+  - name: CampaignTotals
+    description: "Campaign-wide aggregate over every gen event: total cost (decimal string), gens, attempts, burnedAttempts, burnedCostUsd (decimal string), and the four token totals (input, output, cacheRead, cacheWrite).\n"
+  - name: ModuleRow
+    description: "One module's totals: module name, cost (decimal string), gens, attempts, burnedAttempts, and the four token totals. One row per module with at least one gen event, ordered by module name.\n"
+  - name: DayRow
+    description: "One day's totals: date (YYYY-MM-DD or full timestamp if shorter), cost (decimal string), gens, attempts, burnedAttempts. One row per distinct event date, ordered ascending by date.\n"
+  - name: ModelRow
+    description: "One resolved model's slice: model id (empty resolved model grouped under \"unknown\"), cost (decimal string), attempts, burnedAttempts, and the four token totals. Ordered by descending cost then ascending model id.\n"
+  - name: TopRow
+    description: "One of the top-N most expensive modules: module name, cost (decimal string), gens, attempts. Per-module rows sorted by descending cost then ascending module name, truncated to N.\n"
+  - name: PinRotRow
+    description: "One module whose frontmatter-pinned tier retries enough to look too weak: module name, pinned requested-model tier (most recently seen frontmatter- sourced requested model), gens, attempts, mean attempts per gen (decimal string to two places). Only included when mean attempts per gen >= 2 and at least one usage record has source \"frontmatter\". Ordered by descending mean attempts per gen then ascending module name.\n"
+  - name: CostReport
+    description: "The whole aggregated report, a pure function of the gen event list: campaign totals, byModule rows, byDay rows, byModel rows, top rows, and an optional pinRot row list (present only when pin-rot was requested).\n"
+functions:
+  - name: run
+    signature: "run(root: Path, format: OutputFormat, top: usize, pin_rot: bool) -> Result<i32, String>"
+    behavior: "Resolves store paths from root, opens the disk provider, and reads the committed event graph for every module recorded in the head snapshot (empty store with no HEAD yields zero events and an all-zero report). Loads the head snapshot via the provider, verifies its envelope as kind Snapshot, JSON- decodes it, and validates it; the snapshot root's keys give the module names. For each module, walks its own event-parent chain via event_graph (never the snapshot spine) to collect that module's committed events; a reduce error from any chain is returned as Err with its context string. The union of all module chains is every committed event, each visited exactly once, no de-duplication needed. Builds the aggregation over only Gen-payload events, renders it in the requested format, prints the rendered report (with its own single trailing newline) to standard output, and returns Ok(0). Performs no store writes, no state mutation, and never logs to standard error itself; a read failure surfaces only as the returned Err string. top bounds the top-N list; pin_rot gates computation and rendering of the pin-rot section.\n"
+  - name: aggregate
+    signature: "aggregate(events: &[Event], top: usize, pin_rot: bool) -> CostReport"
+    behavior: "Pure aggregation over a list of events, independent of any store. Only events whose payload is Gen contribute; every other payload kind is ignored. Each gen event's date is the first ten characters of its timestamp (or the whole timestamp if shorter). A gen event's attempt count is the length of its usage list; an empty usage list counts as one gen with zero attempts and zero cost, never dropped or errored. An attempt whose outcome is not \"ok\" is burned: its cost is added to the burned-cost tally and counted in module/campaign burnedAttempts. Produces per-module rows (ordered by module name), per-day rows (ordered by date ascending), per-model rows keyed by resolved model with empty resolved model grouped under \"unknown\" (ordered by descending cost then ascending model id), campaign totals over all gen events, the top-N module rows (descending cost then ascending module name, truncated to top), and, only when pin_rot is true, pin-rot rows: one per module whose usage includes source \"frontmatter\" and whose mean attempts per gen is >= 2, carrying the most recently seen frontmatter-sourced requested model as its tier, ordered by descending mean attempts per gen then ascending module name. When pin_rot is false the pin-rot field is absent (None).\n"
+  - name: sum_costs
+    signature: "sum_costs(costs: &[String]) -> String"
+    behavior: "Sums a set of decimal cost strings exactly with no floating point: finds the greatest number of fractional digits among present costs, scales each cost to that many fractional digits as an integer, sums the integers, and renders the total back at that scale, stripping trailing fractional zeros and a bare trailing dot. Yields \"0\" when the total is zero or when no cost was present (empty input).\n"
+  - name: compare_costs
+    signature: "compare_costs(left: &str, right: &str) -> std::cmp::Ordering"
+    behavior: "Orders two decimal cost strings by their scaled integer value (scaling both to the greater of the two strings' fractional-digit counts), never by string comparison, so \"0.9\" never sorts below \"0.12\".\n"
+  - name: render_text (implied private renderer exercised via tests)
+    signature: "render_text(report: &CostReport) -> String"
+    behavior: "Renders the plain aligned POSIX-friendly text format: a campaign summary line, then by-module, by-day, by-model, top, and (only when pin_rot was requested) pin-rot blocks, each a header line plus one line per row, columns separated by two or more spaces and aligned to each column's widest cell, blocks separated by exactly one blank line, ending with a single trailing newline. An empty pin-rot row set renders its header followed by a single \"pin-rot  (none)\" line. A block with no rows emits only its header line.\n"
+  - name: render_json (implied private renderer exercised via tests)
+    signature: "render_json(report: &CostReport) -> String"
+    behavior: "Renders one versioned JSON envelope with sorted object keys and no incidental whitespace, ending in a single trailing newline: cliJsonVersion (1), command (\"cost\"), ok (true), result (the report, with byModule, byDay, byModel always the complete unbounded dataset and top the trimmed view; the pinRot key present only when pin_rot was requested), and warnings (empty array).\n"
+tests:
+  - name: campaign_aggregates_modules_totals_and_burned_cost
+    given: "Two modules' gen events: one module with a burned first attempt then an ok second attempt, one module with a single ok attempt.\n"
+    expect: "Per-module rows show correct cost/gens/attempts/burnedAttempts/tokens per module; campaign totals match the sum across modules; burnedCostUsd equals only the burned attempt's cost; by-day rows ordered by date; top row lists the higher-cost module first.\n"
+  - name: top_is_truncated_to_the_requested_bound
+    given: A two-module campaign aggregated with top = 1.
+    expect: top contains exactly 1 row (the higher-cost module) while byModule still lists both modules.
+  - name: decimal_summation_is_exact_and_ordering_uses_scaled_values
+    given: Costs 0.9, 0.12, 0.006 summed; also empty, 0.10+0.20, 0.000, 1.500+2.
+    expect: "sum_costs yields \"1.026\" for the trio, \"0\" for empty and for \"0.000\", \"0.3\" for 0.10+0.20, \"3.5\" for 1.500+2; compare_costs orders \"0.12\" below \"0.9\" and treats \"0.50\" equal to \"0.5\".\n"
+  - name: a_gen_with_no_usage_counts_as_one_gen_with_zero_cost
+    given: A single gen event with an empty usage list, pin_rot requested.
+    expect: "Campaign gens=1, attempts=0, costUsd=\"0\", burnedCostUsd=\"0\"; one byModule row with attempts=0 and cost \"0\"; pinRot is Some(empty); rendered text ends with \"pin-rot  (none)\\n\".\n"
+  - name: model_slices_group_across_modules_and_fold_the_empty_model_under_unknown
+    given: "Two modules' gen events where two attempts share resolved model \"opus-5\" across different modules, and one attempt has an empty resolved model.\n"
+    expect: "byModel has 2 rows: \"opus-5\" aggregating both attempts' cost/attempts/ tokens, and \"unknown\" aggregating the empty-resolved-model attempt including its burned status.\n"
+  - name: pin_rot_lists_only_pinned_modules_that_retry
+    given: "A module \"retrier\" with two gens whose frontmatter-sourced usage averages 2.5 attempts/gen, a module \"steady\" with one frontmatter attempt averaging 1 attempt/gen, and a module \"unpinned\" using a non-frontmatter source.\n"
+    expect: "pin_rot rows contain only \"retrier\", with tier set to the most recently seen frontmatter requested model, gens=2, attempts=5, meanAttempts=\"2.50\".\n"
+  - name: the_pin_rot_section_is_absent_from_both_renderers_when_not_requested
+    given: The pin-rot fixture events aggregated with pin_rot = false.
+    expect: "report.pin_rot is None; rendered text contains no \"pin-rot\" text; rendered JSON contains no \"pinRot\" key but still contains \"byModel\".\n"
+  - name: json_renders_the_versioned_envelope_with_sorted_keys
+    given: A two-module campaign aggregated with top=2, pin_rot=true, rendered as JSON.
+    expect: "Output ends with exactly one trailing newline and no other newlines, no indentation whitespace; envelope keys in order cliJsonVersion, command, ok, result, warnings; result keys sorted as byDay, byModel, byModule, campaign, pinRot, top; campaign.costUsd \"0.875\", campaign.attempts 3; byModule[0] module \"alpha\"; top array length 2.\n"
+  - name: text_blocks_are_whitespace_aligned_and_separated_by_one_blank_line
+    given: The pin-rot fixture events aggregated with top=3, pin_rot=true, rendered as text.
+    expect: Output ends with one trailing newline and never contains a triple newline; splitting on blank lines yields exactly 6 sections (campaign, by-module, by-day, by-model, top, pin-rot); each block's header and rows split into the same whitespace-separated field count, have no trailing padding, use double-space column separation, and the first column is a uniform width across all lines in the block.

@@ -1,0 +1,236 @@
+napl-store blob v1 28108
+module: store_reduce
+deps:
+  - store_hash
+  - store_objects
+  - store_blocks
+  - store_tree
+  - store_diff
+  - serde
+  - serde_json
+types:
+  - name: ObjectProvider
+    description: "Public trait, the reducer's entire dependency on storage, with exactly two methods and no others. `object_bytes(hash) -> Option<bytes>` yields the full unverified envelope bytes of the named object, or absent when the provider does not hold it. `head_snapshot_hash() -> Option<hash>` yields the current HEAD snapshot's object name, or absent when the store has no HEAD. Read-only: the reducer never mutates, writes, or holds any other capability, so every query is deterministic and pure relative to the provider's contents.\n"
+  - name: ReduceError
+    description: "Public error enum (Debug, Clone, PartialEq, Eq) with exactly three variants. `CorruptObject(name)`: bytes failed verification against the name, verified kind differs from the demanded kind, or the payload failed its upstream validator. `MissingObject(name)`: a name the answer depends on that the provider does not hold. `UnsupportedForLegacy`: the query cannot answer across the `unknown` state sentinel (a `bundle_since` baseline of `unknown`). Models no consumer error policy. Renders through Display as a bare message with no Debug artifacts: `corrupt store object {name}`, `missing store object {name}`, `query unsupported across a legacy state boundary`.\n"
+  - name: Classification
+    description: "Public enum (Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize) serializing as one JSON string, each variant pinned to a wire token, any other string a deserialization failure: Clean -> `clean`, NeverGenerated -> `never-generated`, PromptStale -> `prompt-stale`, Drifted -> `drifted`, Unattributed -> `unattributed`, Reworded -> `reworded`, Interrupted -> `interrupted`, Moved -> `moved`, CurrentStateOnly -> `current-state-only`. CurrentStateOnly means current state and a target exist at HEAD but the root entry's event head is the genesis sentinel (the emptied-mapl migration scar), distinct from NeverGenerated which has no artifacts at all. These are the reducer's canonical tokens, not CLI render labels.\n"
+  - name: Observed
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied): the caller's snapshot of a module's current on-disk hashes, supplied because the reducer cannot see the working tree. Fields `prompt_blob` (wire `promptBlob`, optional, omitted when absent) and `generated_tree` (wire `generatedTree`, optional, omitted when absent), each a hash string or absent when the corresponding file is absent.\n"
+  - name: BundleMode
+    description: "Public enum (Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize) serializing as one JSON string: Full -> `full`, Diff -> `diff`.\n"
+  - name: BundleQuery
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), the answer of a bundle-since query. `mode` (wire `mode`) is Full when there is no baseline to diff against, Diff when a bundle was assembled. `bundle` (wire `bundle`, optional, omitted when absent) is the assembled upstream bundle, present exactly when mode is Diff and absent exactly when mode is Full.\n"
+  - name: FileHistoryEntry
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), one step at which a generated path changed. `seq` (wire `seq`) is the global ordinal of the committing event, the store's gen number. `change` (wire `change`) is the upstream change kind: added, removed, or modified. `path` (wire `path`) echoes the queried generated path. `old_hash` (wire `oldHash`, optional) is present for a modified or removed step; `new_hash` (wire `newHash`, optional) is present for a modified or added step.\n"
+  - name: PromptDiff
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), the prompt-side diff between one event's before and after states. `legacy_partial` (wire `legacyPartial`) is true exactly when a state side is the `unknown` sentinel, in which case `changes` is empty; false when both sides were concrete or absent and the diff was computed. `changes` (wire `changes`) holds the upstream changed blocks in emission order.\n"
+  - name: DriftBaseline
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), the exact head-anchored baseline the reconcile consumer diffs against, with no patch replay. `generated_tree` (wire `generatedTree`) is the head generated tree root hash for the target; `tree` (wire `tree`) is that tree object itself, resolved and validated.\n"
+  - name: StateView
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), the resolved view of one arbitrary state for one target. `legacy_partial` (wire `legacyPartial`) is true exactly when the state is the `unknown` sentinel, in which case every other field is empty or absent. `prompt_blob` (wire `promptBlob`, optional) is the resolved module-state's prompt blob name, absent when the state is absent or partial. `prompt` (wire `prompt`) is the prompt body read from that blob's bytes as UTF-8, never re-encoded; the empty string when the state is absent or partial. `generated_tree` (wire `generatedTree`, optional) is the requested target's generated tree root name, absent when the state is absent or partial or the state carries no such target. `tree_objects` (wire `treeObjects`) maps object name to tree for that root and every subtree reachable through its directory entries; empty when there is no root. Two views' `tree_objects` merge for a caller-side tree diff, so no consumer reimplements the walk.\n"
+  - name: EventNode
+    description: "Public struct (Debug, Clone, PartialEq, Eq, Serialize, Deserialize, unknown fields denied), one node of a module's event graph. `event` (wire `event`) is the event itself. `materialized` (wire `materialized`) is true when both before and after states are concrete or absent, false for a legacy node whose either side is the `unknown` sentinel. `state_before` (wire `stateBefore`, optional) and `state_after` (wire `stateAfter`, optional) carry the concrete state names when known, absent when that side is absent or the sentinel.\n"
+functions:
+  - name: classify
+    signature: "classify(provider: &ObjectProvider, module: string, target: string, observed: &Observed) -> Result<Classification, ReduceError>"
+    behavior: "Loads the HEAD snapshot head-referent (missing or corrupt HEAD is an error) and applies one total pinned precedence, returning at the first match, which must not be reordered. (1) No HEAD, or module absent from the head root, or the head module-state carries no entry for target -> NeverGenerated. (2) Root entry event head is the genesis sentinel -> CurrentStateOnly, decided by the sentinel value with no event fetched. (3) Head event payload is a gen or a derivation whose outcome is interrupted -> Interrupted. (4) Head event payload is a move -> Moved. (5) Head event payload is a reword -> Reworded. (6) Observed prompt blob is not exactly the head state's prompt blob (absent or different) -> PromptStale. (7) Observed generated tree is not exactly the target's generated tree -> Drifted. (8) The target has no attribution -> Unattributed. (9) Otherwise Clean. Rules three through five read the recorded nature of HEAD and outrank the working comparison because a reworded, moved, or interrupted HEAD changes what the baseline means. Exact over legacy history: it depends only on HEAD, which migration seeds fully.\n"
+  - name: prompt_bytes_at_head
+    signature: "prompt_bytes_at_head(provider: &ObjectProvider, module: string) -> Result<Option<bytes>, ReduceError>"
+    behavior: "Loads HEAD; absent HEAD or a module absent from its root yields absent. Otherwise loads the module's head module-state, then its prompt blob as a blob object, and yields the payload bytes exactly, never re-encoded. Replaces the retired prompts-at-gen store; byte-exact and exact over legacy because HEAD always names a concrete prompt blob. Head-referent reads, so a missing or corrupt object is an error.\n"
+  - name: bundle_since
+    signature: "bundle_since(provider: &ObjectProvider, module: string, target: string, baseline: Option<&StateRef>) -> Result<BundleQuery, ReduceError>"
+    behavior: "Absent baseline (a first-ever gen) yields mode Full with no bundle. A baseline of the `unknown` sentinel yields UnsupportedForLegacy, short-circuit before any provider read. For a concrete baseline state name: load HEAD; a module absent from the head root is a first gen, so mode Full with no bundle. Otherwise resolve both the baseline module-state (head-referent: named but absent is MissingObject) and the head module-state, and from each, for the given target, resolve concrete values: the validated block index, the prompt string read from the prompt blob's bytes as UTF-8, the attribution (loaded and validated when present, else an empty attribution for that module and target), and the generated tree root. Build one tree object map by loading each of the two roots and every subtree reachable through directory entries under its own name. Compute the prompt changes upstream, then assemble the bundle upstream from the module, those changes, both indexes, both attributions, both roots as present, and the map; yield mode Diff with that bundle. Never reimplements alignment, ownership, or bundle assembly. When the baseline equals HEAD the prompt diff is empty and the trees identical, so the bundle is the empty no-op bundle.\n"
+  - name: file_history
+    signature: "file_history(provider: &ObjectProvider, module: string, target: string, path: string) -> Result<Vec<FileHistoryEntry>, ReduceError>"
+    behavior: "Walks the module's linear event chain from its head event backward through first parents, never the snapshot spine, because after migration every recorded gen survives on the module chain while the spine may hold only the head snapshot. For each event, resolve its after state to the target's generated tree root as the new side and its before state to that same target's root as the old side, by the same resolution `state_view` performs: a concrete state name loads and validates the module-state and takes the target's root; an absent side contributes no root; an `unknown` side likewise contributes no root, so a legacy step degrades to an added or removed appearance rather than erroring. Load each present root and its subtrees into the object map, diff the trees upstream, and for every returned change whose path equals the queried path emit an entry carrying the event's ordinal as seq, the projected change kind and hashes (added sets only the new hash, removed only the old, modified both), and the path. Entries come head-first, most recent first. The head event is head-referent (corrupt or absent is an error); an absent ancestor terminates the walk at the genesis boundary; a genesis-sentinel event head means an empty chain and so an empty history.\n"
+  - name: event_by_ordinal
+    signature: "event_by_ordinal(provider: &ObjectProvider, ordinal: u64) -> Result<Option<Event>, ReduceError>"
+    behavior: "Ordinal zero yields absent (ordinals start at one). Absent HEAD yields absent. Otherwise, for each module named in the head snapshot's root, walk that module's event chain from its head event backward through first parents and yield the first event whose ordinal equals the query. A root entry whose event head is the genesis sentinel is skipped without any load: it names no event, can never match, and never raises MissingObject. Each walked chain's head event is head-referent (corrupt or absent is an error); an absent ancestor terminates that chain gracefully. No matching chain yields absent. Ordinals are globally unique across the chains that partition all recorded events, so at most one event matches. Never a snapshot-spine walk and never a body scan of unrelated objects.\n"
+  - name: prompt_diff_of
+    signature: "prompt_diff_of(provider: &ObjectProvider, event: &Event) -> Result<PromptDiff, ReduceError>"
+    behavior: "If either the event's before or after state is the `unknown` sentinel, yield legacy partial true with no changes: the reducer never fabricates a materialized diff over an unknown state. Otherwise resolve each side from its concrete state name (an absent before state is an empty prior, so an added-from-nothing event diffs against an empty block index and empty prompt), loading and validating each block index and reading each prompt blob's bytes as a string, and yield legacy partial false with the upstream prompt changes. The event's module is not needed to diff its prompt sides.\n"
+  - name: drift_baseline
+    signature: "drift_baseline(provider: &ObjectProvider, module: string, target: string) -> Result<DriftBaseline, ReduceError>"
+    behavior: "Loads HEAD; a module absent from its root, or a head module-state with no entry for target, is MissingObject carrying the missing module-state name, because a drift check without a baseline is a loud failure and never silent success. Otherwise resolves the target's generated tree root, loads and validates that tree, and yields the root hash and the tree. Exact and head-anchored, the exact blobs to diff against, with no patch replay.\n"
+  - name: tree_at
+    signature: "tree_at(provider: &ObjectProvider, module: string, target: string) -> Result<Option<Tree>, ReduceError>"
+    behavior: "Loads HEAD; absent HEAD, a module absent from its root, or a head module-state with no entry for target yields absent. Otherwise resolves the target's generated tree root, loads and validates that tree, and yields it. The head generated tree, exact at head.\n"
+  - name: state_view
+    signature: "state_view(provider: &ObjectProvider, state: Option<&StateRef>, target: string) -> Result<StateView, ReduceError>"
+    behavior: "The public completion of the state resolution `bundle_since` performs internally, so no consumer hand-walks module-states. An `unknown` sentinel state yields legacy partial true with no prompt blob, empty prompt, no generated tree, and an empty tree object map, without reading any object. An absent state yields legacy partial false with the same empty view, the empty prior an added-from-nothing side diffs against. A concrete state name is resolved head-referent: load and validate that module-state (named but absent is MissingObject, corrupt is CorruptObject through the trusted gate, never a silent empty view); set the prompt blob name and read that blob's bytes as the UTF-8 prompt body; if the state carries the requested target, set the generated tree root and build the tree object map from that root and every subtree reachable through directory entries under their own names; if not, leave the root absent and the map empty. Exact over concrete and absent states, explicitly partial over the sentinel; adds no new spine walk.\n"
+  - name: move_records
+    signature: "move_records(provider: &ObjectProvider, module: string) -> Result<Vec<Event>, ReduceError>"
+    behavior: "Walks the module's linear event chain from its head event backward through first parents and collects, head-first, every event whose payload is a move. Absent HEAD, a module absent from the head root, or a genesis-sentinel event head yields an empty list. The head event is head-referent; an absent ancestor terminates the walk at the genesis boundary. A chain with no move yields an empty list.\n"
+  - name: reword_chain
+    signature: "reword_chain(provider: &ObjectProvider, module: string) -> Result<Vec<Event>, ReduceError>"
+    behavior: "Walks the module's linear event chain from its head event backward through first parents and collects, head-first, every event whose payload is a reword. Absent HEAD, a module absent from the head root, or a genesis-sentinel event head yields an empty list. The head event is head-referent; an absent ancestor terminates the walk at the genesis boundary. Rewords are post-migration only, so a legacy chain contributes none; exact over post-migration events.\n"
+  - name: event_graph
+    signature: "event_graph(provider: &ObjectProvider, module: string) -> Result<Vec<EventNode>, ReduceError>"
+    behavior: "Absent HEAD, a module absent from the head root, or a genesis-sentinel event head yields an empty list: a current-state-only module has no event to graph. Otherwise walks the module's event chain from its head event backward through first parents, head-first, and builds one node per event whose before and after state names are the concrete names when concrete and absent when the sentinel or absent, and whose materialized flag is false when either side is the sentinel and true otherwise. A legacy node still carries its payload and classification inside its own event with materialized states unavailable, the partial legacy capability its consumers read. The head event is head-referent; an absent ancestor terminates the walk at the genesis boundary.\n"
+tests:
+  - name: classification token clean
+    given: the Clean variant serialized through JSON
+    expect: exactly the string `"clean"`
+  - name: classification token never-generated
+    given: the NeverGenerated variant serialized through JSON
+    expect: exactly the string `"never-generated"`
+  - name: classification token prompt-stale
+    given: the PromptStale variant serialized through JSON
+    expect: exactly the string `"prompt-stale"`
+  - name: classification token drifted
+    given: the Drifted variant serialized through JSON
+    expect: exactly the string `"drifted"`
+  - name: classification token unattributed
+    given: the Unattributed variant serialized through JSON
+    expect: exactly the string `"unattributed"`
+  - name: classification token reworded
+    given: the Reworded variant serialized through JSON
+    expect: exactly the string `"reworded"`
+  - name: classification token interrupted
+    given: the Interrupted variant serialized through JSON
+    expect: exactly the string `"interrupted"`
+  - name: classification token moved
+    given: the Moved variant serialized through JSON
+    expect: exactly the string `"moved"`
+  - name: classification token current-state-only
+    given: the CurrentStateOnly variant serialized through JSON
+    expect: exactly the string `"current-state-only"`
+  - name: classify clean
+    given: the RS_CLEAN fixture with its matching observation, module greeting, target rust
+    expect: Clean
+  - name: classify never-generated for an absent module
+    given: the RS_CLEAN fixture, a module name the head snapshot's root does not contain, target rust, and the RS_CLEAN matching observation
+    expect: NeverGenerated
+  - name: classify never-generated for an absent target
+    given: the RS_CLEAN fixture, module greeting, the target `typescript` which the head module-state's targets map does not contain, and the RS_CLEAN matching observation
+    expect: NeverGenerated
+  - name: classify prompt-stale
+    given: the RS_CLEAN fixture with the prompt_mismatch observation, which mutates only the prompt blob to a different well-formed hash
+    expect: PromptStale
+  - name: classify drifted
+    given: the RS_CLEAN fixture with the tree_mismatch observation, which mutates only the generated tree to a different well-formed hash
+    expect: Drifted
+  - name: classify unattributed
+    given: the RS_UNATTRIB fixture (target rust with no attribution) and its matching observation
+    expect: Unattributed
+  - name: classify reworded
+    given: the RS_REWORD fixture (head event is a reword whose parent is the gen event) and a matching observation
+    expect: Reworded
+  - name: classify interrupted
+    given: the RS_INTERRUPTED fixture (head event is a gen with outcome interrupted whose before and after states are equal) and a matching observation
+    expect: Interrupted
+  - name: classify moved
+    given: the RS_MOVED fixture (head event is a move whose parent is the gen event) and a matching observation
+    expect: Moved
+  - name: classify exact over legacy history
+    given: the RS_LEGACY fixture, whose head is a concrete gen with outcome ok whose parent is a legacy event carrying unknown for both states, with a matching observation
+    expect: Clean, proving a legacy event in the chain does not taint an exact head classification
+  - name: classify current-state-only
+    given: the RS_CURRENT_ONLY fixture, whose root entry event head is the all-zeros genesis sentinel, with the RS_CLEAN matching observation
+    expect: CurrentStateOnly, never weakened to NeverGenerated
+  - name: event_graph over a current-state-only store
+    given: the RS_CURRENT_ONLY fixture and module greeting
+    expect: an empty node list, proving the module event-chain walk returns the empty chain at the genesis boundary rather than raising MissingObject
+  - name: event_by_ordinal over a current-state-only store
+    given: the RS_CURRENT_ONLY fixture and ordinal one
+    expect: absent, proving the historyless root is skipped and never loaded
+  - name: classify over a nonzero absent event head
+    given: the RS_CLEAN_MISSING_EVENT fixture, whose sole mutation is the head event object removed while the root entry still names it by its real nonzero name, with the RS_CLEAN matching observation
+    expect: MissingObject
+  - name: event_graph over a nonzero absent event head
+    given: the RS_CLEAN_MISSING_EVENT fixture and module greeting
+    expect: MissingObject
+  - name: event_by_ordinal over a nonzero absent event head
+    given: the RS_CLEAN_MISSING_EVENT fixture and ordinal one
+    expect: MissingObject
+  - name: prompt bytes at head
+    given: the RS_CLEAN fixture and module greeting
+    expect: exactly the bytes `The greeting module.\n`, the whole literal including its trailing newline, never a prefix and never a recomputed hash
+  - name: bundle_since assembles the no-op bundle
+    given: the RS_BUNDLE fixture and that fixture's present baseline state, which RS_BUNDLE builds equal to head
+    expect: mode diff, and the bundle blob name of the returned bundle equals exactly `6dc9ca1a0fe393bbed56cce83d42aadded789fac58c3f5ef22d2c13bf25d1bdc`
+  - name: bundle_since full mode with no baseline
+    given: the RS_BUNDLE fixture and an absent baseline
+    expect: mode full, and the BundleQuery value serialized to canonical JSON equals exactly `{"mode":"full"}` plus one trailing newline
+  - name: bundle_since unsupported across a legacy baseline
+    given: the RS_BUNDLE fixture and a baseline of the unknown sentinel
+    expect: UnsupportedForLegacy
+  - name: file_history reports a changed path
+    given: the RS_HISTORY fixture (two snapshots and a two-event chain, greeting.rs at a different blob hash in each state) and path greeting.rs
+    expect: two entries head-first, the first entry's change modified and its path greeting.rs
+  - name: file_history over an unchanged path
+    given: the RS_HISTORY fixture and path missing.rs
+    expect: an empty vector
+  - name: event_by_ordinal finds an event
+    given: the RS_CLEAN fixture and ordinal one
+    expect: an event whose ordinal is 1 and whose payload is the gen variant
+  - name: event_by_ordinal finds nothing
+    given: the RS_CLEAN fixture and ordinal two
+    expect: absent
+  - name: prompt_diff_of over concrete states
+    given: the RS_DIFF fixture, whose head event's before state is a baseline module-state with an older prompt and whose after state is the head module-state with a new prompt, and that head event
+    expect: legacy partial false, and changes equal element for element and in order to the upstream prompt diff over the same old and new indexes and prompts the fixture built
+  - name: prompt_diff_of over a legacy event
+    given: the RS_LEGACY fixture's legacy event, carrying unknown for both states
+    expect: legacy partial true and empty changes
+  - name: drift_baseline at head
+    given: the RS_CLEAN fixture, module greeting, target rust
+    expect: the returned generated tree equals the head target's generated tree root the fixture built, and the returned tree equals that same validated tree value
+  - name: tree_at present
+    given: the RS_CLEAN fixture, module greeting, target rust
+    expect: a tree whose single entry name is greeting.rs
+  - name: tree_at absent
+    given: the RS_CLEAN fixture, a module name the head snapshot's root does not contain, target rust
+    expect: absent
+  - name: state_view over the present head state
+    given: the RS_CLEAN fixture, the head event's after state (obtained from the fixture's own head event or root entry, never transcribed), target rust
+    expect: legacy partial false, prompt exactly `The greeting module.\n`, generated tree equal to the head target's generated tree root the fixture built, and the single tree_objects entry at that root naming greeting.rs
+  - name: state_view over an absent state
+    given: the RS_CLEAN fixture, an absent state, target rust
+    expect: legacy partial false, empty prompt, absent prompt blob, absent generated tree, empty tree objects
+  - name: state_view over the unknown sentinel
+    given: the RS_CLEAN fixture, the unknown state sentinel, target rust
+    expect: legacy partial true, empty prompt, absent prompt blob, absent generated tree, empty tree objects, proving the sentinel short-circuits before any provider read
+  - name: state_view over a present state with an absent target
+    given: the RS_CLEAN fixture, the head state, target typescript which the head module-state's targets map does not contain
+    expect: prompt still exactly `The greeting module.\n`, a present prompt blob, absent generated tree, empty tree objects
+  - name: state_view over a missing state object
+    given: the RS_CLEAN_MISSING_STATE fixture, the head state name now absent from the index, target rust
+    expect: MissingObject, never a silent empty StateView
+  - name: move_records collects a move
+    given: the RS_MOVED fixture and module greeting
+    expect: one collected event whose payload is the move variant
+  - name: move_records over a chain with no move
+    given: a fixture whose chain carries no move event
+    expect: an empty vector
+  - name: reword_chain collects a reword
+    given: the RS_REWORD fixture and module greeting
+    expect: one collected event whose payload is the reword variant
+  - name: reword_chain over a chain with no reword
+    given: a fixture whose chain carries no reword event
+    expect: an empty vector
+  - name: event_graph over a concrete chain
+    given: the RS_CLEAN fixture and module greeting
+    expect: one node whose materialized is true
+  - name: event_graph over a legacy chain
+    given: the RS_LEGACY fixture and module greeting
+    expect: two nodes, the head node materialized true and the legacy node materialized false
+  - name: event node round-trip
+    given: one EventNode serialized and recovered through JSON
+    expect: the recovered node equals the original verbatim
+  - name: classify over a missing module-state object
+    given: the RS_CLEAN_MISSING_STATE fixture, whose sole mutation from RS_CLEAN is the absent head module-state object, with the RS_CLEAN matching observation
+    expect: MissingObject, never CorruptObject and never UnsupportedForLegacy
+  - name: classify over a corrupt head snapshot
+    given: the RS_CLEAN_CORRUPT_HEAD fixture, whose sole mutation from RS_CLEAN is HEAD naming bytes that do not verify, with the RS_CLEAN matching observation
+    expect: CorruptObject, never MissingObject and never UnsupportedForLegacy
+  - name: display of a corrupt-object error
+    given: a CorruptObject error carrying `abc` rendered as a string
+    expect: exactly `corrupt store object abc`
+  - name: display of a missing-object error
+    given: a MissingObject error carrying `abc` rendered as a string
+    expect: exactly `missing store object abc`
+  - name: display of an unsupported-for-legacy error
+    given: the UnsupportedForLegacy error rendered as a string
+    expect: exactly `query unsupported across a legacy state boundary`

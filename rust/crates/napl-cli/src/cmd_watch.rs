@@ -37,6 +37,7 @@ pub fn run(root: &Path, args: &WatchArgs) -> CliResult<i32> {
                 force: false,
                 full: false,
                 module: scope,
+                model: None,
             },
         )
         .map_err(|error| error.0)

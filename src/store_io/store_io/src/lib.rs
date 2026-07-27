@@ -1,0 +1,1015 @@
+//! Store I/O: the on-disk object store, publication, HEAD, markers, and recovery.
+//!
+//! The shell of the NAPL content-addressed store: the layer that turns the pure
+//! object model and the pure transaction decision core into real bytes on a real
+//! filesystem. It does the syscalls; it never decides policy the decision core
+//! owns.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use store_reduce::ObjectProvider;
+use store_txn_core::{
+    AcquireDecision, AcquireObservation, AttemptOutcome, InstallStep, Liveness, LockState,
+    PathClass, ReleaseDecision, StealDecision,
+};
+
+#[cfg(test)]
+mod tests;
+
+const OBJECTS_DIR: &str = "objects";
+const MARKERS_DIR: &str = "markers";
+const ATTEMPTS_DIR: &str = "attempts";
+const LOCKS_DIR: &str = "locks";
+const TMP_DIR: &str = "tmp";
+const HEAD_FILE: &str = "HEAD";
+const INSTALLED_FILE: &str = "INSTALLED";
+const HEAD_LOCK: &str = "HEAD";
+const INSTALL_LOCK: &str = "install";
+const JANITOR_LOCK: &str = "janitor";
+const STOLEN_SUFFIX: &str = ".stolen";
+
+/// Why a store I/O operation failed.
+#[derive(Debug)]
+pub enum StoreIoError {
+    /// An underlying filesystem error, carrying a human-readable context string.
+    Io(String),
+    /// An already-present object whose bytes fail to verify against the expected
+    /// name, carrying the offending object name. Publication never degrades a
+    /// mismatch into a silent replacement.
+    Integrity(String),
+    /// A compare-and-set whose expected prior HEAD does not match the current
+    /// HEAD. The HEAD is left unchanged.
+    HeadConflict {
+        /// The prior HEAD the caller demanded.
+        expected: Option<String>,
+        /// The HEAD actually found.
+        found: Option<String>,
+    },
+    /// A marker file whose bytes fail to parse into the decision core's type,
+    /// carrying the marker's key. Recovery never silently drops a marker it
+    /// cannot parse.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for StoreIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreIoError::Io(context) => write!(f, "store filesystem error: {context}"),
+            StoreIoError::Integrity(name) => {
+                write!(f, "store object failed its integrity check: {name}")
+            }
+            StoreIoError::HeadConflict { expected, found } => write!(
+                f,
+                "head compare-and-set conflict: expected {}, found {}",
+                expected.as_deref().unwrap_or("none"),
+                found.as_deref().unwrap_or("none")
+            ),
+            StoreIoError::Corrupt(key) => write!(f, "corrupt store marker: {key}"),
+        }
+    }
+}
+
+/// A held lock: the store root, the lock's name, and the owner token that
+/// releases it.
+#[derive(Debug)]
+pub struct LockGuard {
+    root: PathBuf,
+    name: String,
+    token: String,
+}
+
+/// One attempt marker the store holds, paired with the facts the commit layer
+/// above this shell decides its disposition on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfacedAttempt {
+    /// The token the marker is keyed by, the stem of `attempts/<owner token>.json`.
+    pub owner_token: String,
+    /// The parsed marker record, read back through the core's canonical type.
+    pub marker: store_txn_core::AttemptMarker,
+    /// The owner-liveness verdict, `false` only for a `Dead` verdict or an absent
+    /// owner lock.
+    pub owner_live: bool,
+}
+
+/// A disk-backed implementation of the reducer's read trait over one store root.
+pub struct DiskProvider {
+    root: PathBuf,
+}
+
+impl DiskProvider {
+    /// Record a store root without performing any I/O.
+    pub fn open(root: &Path) -> DiskProvider {
+        DiskProvider {
+            root: root.to_path_buf(),
+        }
+    }
+}
+
+impl ObjectProvider for DiskProvider {
+    fn object_bytes(&self, hash: &str) -> Option<Vec<u8>> {
+        fs::read(object_path(&self.root, hash)).ok()
+    }
+
+    fn head_snapshot_hash(&self) -> Option<String> {
+        read_line_file(&self.root.join(HEAD_FILE)).ok().flatten()
+    }
+}
+
+/// Publish an object exactly once and return its name. An already-present object
+/// is verified rather than replaced: matching bytes are an idempotent success and
+/// mismatched bytes are a loud `Integrity` failure.
+pub fn publish_object(
+    root: &Path,
+    kind: store_hash::ObjectKind,
+    payload: &[u8],
+    owner_token: &str,
+) -> Result<String, StoreIoError> {
+    let bytes = store_hash::envelope_bytes(kind, payload);
+    let name = store_hash::object_name(kind, payload);
+
+    let tmp_dir = root.join(TMP_DIR);
+    create_dir_all(&tmp_dir)?;
+    let staged = tmp_dir.join(format!("{owner_token}.object"));
+    write_and_sync(&staged, &bytes)?;
+
+    let fanout = root.join(OBJECTS_DIR).join(&name[..2]);
+    create_dir_all(&fanout)?;
+    let target = fanout.join(&name[2..]);
+
+    match fs::hard_link(&staged, &target) {
+        Ok(()) => {
+            sync_dir(&fanout)?;
+            remove_file(&staged)?;
+            Ok(name)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = fs::read(&target).map_err(|error| io(&target, error))?;
+            match store_hash::verify_object(&name, &existing) {
+                Ok(_) => {
+                    remove_file(&staged)?;
+                    Ok(name)
+                }
+                Err(_) => {
+                    remove_file(&staged)?;
+                    Err(StoreIoError::Integrity(name))
+                }
+            }
+        }
+        Err(error) => Err(io(&target, error)),
+    }
+}
+
+/// The current snapshot hash with its trailing newline trimmed, or `None` when
+/// HEAD is absent.
+pub fn read_head(root: &Path) -> Result<Option<String>, StoreIoError> {
+    read_line_file(&root.join(HEAD_FILE))
+}
+
+/// Write the snapshot hash plus one trailing newline over HEAD through a temp
+/// file, a file fsync, an atomic rename, and a directory fsync.
+pub fn write_head(root: &Path, snapshot: &str) -> Result<(), StoreIoError> {
+    write_line_file(&root.join(HEAD_FILE), snapshot)
+}
+
+/// Move HEAD forward only from an expected prior value, holding
+/// `locks/HEAD.lock` across the whole read-compare-write. A mismatch returns
+/// `HeadConflict` carrying both values and performs no write at all.
+pub fn compare_and_set_head(
+    root: &Path,
+    expected: Option<&str>,
+    next: &str,
+) -> Result<(), StoreIoError> {
+    compare_and_set_head_observed(root, expected, next, &mut |_| {})
+}
+
+/// `compare_and_set_head` with one added seam: `on_locked` is called exactly
+/// once with the store root while `locks/HEAD.lock` is still held, on both the
+/// success and the conflict paths.
+pub fn compare_and_set_head_observed(
+    root: &Path,
+    expected: Option<&str>,
+    next: &str,
+    on_locked: &mut dyn FnMut(&Path),
+) -> Result<(), StoreIoError> {
+    let lock = acquire_lock(root, HEAD_LOCK, "", &always_alive)?;
+    let outcome = compare_and_set_locked(root, expected, next, on_locked);
+    release_lock(lock)?;
+    outcome
+}
+
+/// Take the lock named `name`, whose file is `locks/<name>.lock`, by exclusive
+/// atomic creation. A live or foreign-host holder is refused; a dead-local or
+/// malformed holder is stolen aside under the janitor lock.
+pub fn acquire_lock(
+    root: &Path,
+    name: &str,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<LockGuard, StoreIoError> {
+    let dir = root.join(LOCKS_DIR);
+    create_dir_all(&dir)?;
+    let path = lock_path(root, name);
+    let guard = LockGuard {
+        root: root.to_path_buf(),
+        name: name.to_string(),
+        token: lock_token(name),
+    };
+    let record = store_txn_core::LockFile {
+        host: this_host.to_string(),
+        pid: u64::from(std::process::id()),
+        purpose: name.to_string(),
+        start_time: 0,
+        token: guard.token.clone(),
+    };
+    let bytes = store_txn_core::canonical_lock(&record);
+
+    match write_new(&path, &bytes) {
+        Ok(()) => {
+            sync_dir(&dir)?;
+            return Ok(guard);
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(io(&path, error));
+        }
+        Err(_) => {}
+    }
+
+    let observed = observe_lock(&path, this_host, is_alive)?;
+    if store_txn_core::acquire_decision(observed) != AcquireDecision::ContendStaleEligible {
+        return Err(lock_held(&path));
+    }
+    if name == JANITOR_LOCK {
+        return Err(lock_held(&path));
+    }
+
+    let janitor_lock = acquire_lock(root, JANITOR_LOCK, this_host, is_alive)?;
+    let outcome = steal_lock(&path, &bytes, this_host, is_alive);
+    release_lock(janitor_lock)?;
+    outcome?;
+    Ok(guard)
+}
+
+/// Release a held lock: the guard's owner token is checked through
+/// `store_txn_core::release_decision` before `locks/<name>.lock` is removed.
+pub fn release_lock(guard: LockGuard) -> Result<(), StoreIoError> {
+    let path = lock_path(&guard.root, &guard.name);
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(());
+    };
+    let held = match store_txn_core::parse_lock(&bytes) {
+        LockState::Parsed(lock) => lock.token,
+        LockState::MalformedStaleEligible => String::new(),
+    };
+    if store_txn_core::release_decision(&held, &guard.token) == ReleaseDecision::Released {
+        remove_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Publish a commit marker's canonical bytes at `markers/<snapshot>.json`
+/// no-replace: identical bytes are an idempotent success and differing bytes are
+/// a loud `Integrity` failure naming the marker's snapshot.
+pub fn write_commit_marker(
+    root: &Path,
+    marker: &store_txn_core::CommitMarker,
+) -> Result<(), StoreIoError> {
+    let bytes = store_txn_core::canonical_commit_marker(marker);
+
+    let tmp_dir = root.join(TMP_DIR);
+    create_dir_all(&tmp_dir)?;
+    let staged = tmp_dir.join(format!("{}.marker", marker.snapshot));
+    write_and_sync(&staged, &bytes)?;
+
+    let dir = root.join(MARKERS_DIR);
+    create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", marker.snapshot));
+
+    match fs::hard_link(&staged, &path) {
+        Ok(()) => {
+            sync_dir(&dir)?;
+            remove_file(&staged)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = fs::read(&path).map_err(|error| io(&path, error))?;
+            remove_file(&staged)?;
+            if existing == bytes {
+                Ok(())
+            } else {
+                Err(StoreIoError::Integrity(marker.snapshot.clone()))
+            }
+        }
+        Err(error) => Err(io(&path, error)),
+    }
+}
+
+/// Write an attempt marker's canonical bytes to `attempts/<owner token>.json`
+/// through a temp write, a file fsync, a replacing atomic rename, and a
+/// directory fsync.
+pub fn write_attempt_marker(
+    root: &Path,
+    owner_token: &str,
+    marker: &store_txn_core::AttemptMarker,
+) -> Result<(), StoreIoError> {
+    let dir = root.join(ATTEMPTS_DIR);
+    create_dir_all(&dir)?;
+    let path = dir.join(format!("{owner_token}.json"));
+    atomic_write(&path, &store_txn_core::canonical_attempt_marker(marker))
+}
+
+/// Read the commit marker keyed by `snapshot`, or `None` when it is absent. A
+/// marker whose bytes do not parse is a loud `Corrupt` failure.
+pub fn read_commit_marker(
+    root: &Path,
+    snapshot: &str,
+) -> Result<Option<store_txn_core::CommitMarker>, StoreIoError> {
+    let path = root.join(MARKERS_DIR).join(format!("{snapshot}.json"));
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(None);
+    };
+    store_txn_core::parse_commit_marker(&bytes)
+        .map(Some)
+        .map_err(|_| StoreIoError::Corrupt(snapshot.to_string()))
+}
+
+/// Read the attempt marker keyed by `owner_token`, or `None` when it is absent.
+/// A marker whose bytes do not parse is a loud `Corrupt` failure.
+pub fn read_attempt_marker(
+    root: &Path,
+    owner_token: &str,
+) -> Result<Option<store_txn_core::AttemptMarker>, StoreIoError> {
+    let path = root.join(ATTEMPTS_DIR).join(format!("{owner_token}.json"));
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(None);
+    };
+    store_txn_core::parse_attempt_marker(&bytes)
+        .map(Some)
+        .map_err(|_| StoreIoError::Corrupt(owner_token.to_string()))
+}
+
+/// Enumerate the attempt markers under `attempts/` in ascending owner-token
+/// order, pairing each parsed marker with its owner's liveness verdict. The pass
+/// reads only: it deletes no marker, writes no marker, and moves no HEAD.
+pub fn surface_attempt_markers(
+    root: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<Vec<SurfacedAttempt>, StoreIoError> {
+    let mut surfaced = Vec::new();
+    for owner_token in entry_keys(&root.join(ATTEMPTS_DIR), ".json")? {
+        let Some(marker) = read_attempt_marker(root, &owner_token)? else {
+            continue;
+        };
+        let owner_live = owner_live(root, &owner_token, this_host, is_alive)?;
+        surfaced.push(SurfacedAttempt {
+            owner_token,
+            marker,
+            owner_live,
+        });
+    }
+    Ok(surfaced)
+}
+
+/// Remove the attempt marker at `attempts/<owner token>.json`. The delete is
+/// atomic and idempotent: an already absent marker is a success.
+pub fn delete_attempt_marker(root: &Path, owner_token: &str) -> Result<(), StoreIoError> {
+    remove_file(&root.join(ATTEMPTS_DIR).join(format!("{owner_token}.json")))
+}
+
+/// Remove the commit marker at `markers/<snapshot>.json`. The delete is atomic
+/// and idempotent: an already absent marker is a success. It never moves HEAD,
+/// never touches the `INSTALLED` stamp, and never collects an object.
+pub fn delete_commit_marker(root: &Path, snapshot: &str) -> Result<(), StoreIoError> {
+    remove_file(&root.join(MARKERS_DIR).join(format!("{snapshot}.json")))
+}
+
+/// Materialize HEAD into the live tree behind a durable stamp, looping when HEAD
+/// moves past the snapshot being installed. The stamp is written last, so it
+/// never certifies files that are not durably in place.
+pub fn install_to_head(root: &Path, live_tree: &Path) -> Result<(), StoreIoError> {
+    loop {
+        let Some(target) = read_head(root)? else {
+            return Ok(());
+        };
+        let installed = read_line_file(&root.join(INSTALLED_FILE))?;
+        if installed.as_deref() != Some(target.as_str()) {
+            let provider = DiskProvider::open(root);
+            let changes = snapshot_changes(&provider, installed.as_deref(), Some(&target))?;
+            let steps = store_txn_core::plan_install_steps(&changes);
+            preflight_payloads(&provider, &steps)?;
+            for step in &steps {
+                apply_step(&provider, live_tree, step)?;
+            }
+            write_line_file(&root.join(INSTALLED_FILE), &target)?;
+        }
+        if read_head(root)?.as_deref() == Some(target.as_str()) {
+            return Ok(());
+        }
+    }
+}
+
+/// The startup recovery pass: under the install lock, drive the pure decision
+/// core over every attempt and commit marker the store holds.
+pub fn recover(
+    root: &Path,
+    live_tree: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<(), StoreIoError> {
+    let lock = acquire_lock(root, INSTALL_LOCK, this_host, is_alive)?;
+    let outcome = recover_locked(root, live_tree, this_host, is_alive);
+    release_lock(lock)?;
+    outcome
+}
+
+/// Collect dead-writer litter: the `tmp/` staging scratch, dead-owner attempt
+/// markers once their interrupted events are recorded, and dead non-ancestor
+/// commit markers, judging every owner through the same pure liveness decision
+/// recovery uses.
+pub fn janitor(
+    root: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<(), StoreIoError> {
+    let lock = acquire_lock(root, JANITOR_LOCK, this_host, is_alive)?;
+    let outcome = janitor_locked(root, this_host, is_alive);
+    release_lock(lock)?;
+    outcome
+}
+
+/// Materialize an object's payload into a staging tree by copying its bytes into
+/// a new file, never by hardlinking the store object into a writable tree, and
+/// return the staged path.
+pub fn stage_object_payload(
+    root: &Path,
+    staging: &Path,
+    name: &str,
+) -> Result<PathBuf, StoreIoError> {
+    let path = object_path(root, name);
+    let bytes = fs::read(&path).map_err(|error| io(&path, error))?;
+    let verified = store_hash::verify_object(name, &bytes)
+        .map_err(|_| StoreIoError::Integrity(name.to_string()))?;
+    create_dir_all(staging)?;
+    let staged = staging.join(name);
+    write_and_sync(&staged, &verified.payload)?;
+    Ok(staged)
+}
+
+fn compare_and_set_locked(
+    root: &Path,
+    expected: Option<&str>,
+    next: &str,
+    on_locked: &mut dyn FnMut(&Path),
+) -> Result<(), StoreIoError> {
+    let found = read_head(root)?;
+    if found.as_deref() != expected {
+        on_locked(root);
+        return Err(StoreIoError::HeadConflict {
+            expected: expected.map(str::to_string),
+            found,
+        });
+    }
+    write_head(root, next)?;
+    on_locked(root);
+    Ok(())
+}
+
+fn recover_locked(
+    root: &Path,
+    live_tree: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<(), StoreIoError> {
+    let provider = DiskProvider::open(root);
+    let head = read_head(root)?;
+    for snapshot in entry_keys(&root.join(MARKERS_DIR), ".json")? {
+        let Some(marker) = read_commit_marker(root, &snapshot)? else {
+            continue;
+        };
+        let ancestor = match head.as_deref() {
+            Some(head) => is_ancestor_or_equal(&provider, head, &marker.snapshot),
+            None => false,
+        };
+        let live = owner_live(root, &marker.owner, this_host, is_alive)?;
+        let path = root.join(MARKERS_DIR).join(format!("{snapshot}.json"));
+        match store_txn_core::classify_marker(ancestor, live) {
+            store_txn_core::MarkerDisposition::RollForwardDelete => {
+                install_to_head(root, live_tree)?;
+                remove_file(&path)?;
+            }
+            store_txn_core::MarkerDisposition::LeavePreHeadWindow => {}
+            store_txn_core::MarkerDisposition::DeleteAndCollect => remove_file(&path)?,
+        }
+    }
+    Ok(())
+}
+
+fn janitor_locked(
+    root: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<(), StoreIoError> {
+    clear_dir(&root.join(TMP_DIR))?;
+
+    for owner in entry_keys(&root.join(ATTEMPTS_DIR), ".json")? {
+        let Some(marker) = read_attempt_marker(root, &owner)? else {
+            continue;
+        };
+        if owner_live(root, &owner, this_host, is_alive)? {
+            continue;
+        }
+        if store_txn_core::attempt_disposition(marker.state, false)
+            != AttemptOutcome::EmitInterrupted
+        {
+            remove_file(&root.join(ATTEMPTS_DIR).join(format!("{owner}.json")))?;
+        }
+    }
+
+    let provider = DiskProvider::open(root);
+    let head = read_head(root)?;
+    for snapshot in entry_keys(&root.join(MARKERS_DIR), ".json")? {
+        let Some(marker) = read_commit_marker(root, &snapshot)? else {
+            continue;
+        };
+        let ancestor = match head.as_deref() {
+            Some(head) => is_ancestor_or_equal(&provider, head, &marker.snapshot),
+            None => false,
+        };
+        let live = owner_live(root, &marker.owner, this_host, is_alive)?;
+        if store_txn_core::classify_marker(ancestor, live)
+            == store_txn_core::MarkerDisposition::DeleteAndCollect
+        {
+            remove_file(&root.join(MARKERS_DIR).join(format!("{snapshot}.json")))?;
+        }
+    }
+    Ok(())
+}
+
+fn owner_live(
+    root: &Path,
+    owner: &str,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<bool, StoreIoError> {
+    let path = lock_path(root, owner);
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(false);
+    };
+    match store_txn_core::parse_lock(&bytes) {
+        LockState::Parsed(lock) => {
+            let liveness =
+                store_txn_core::liveness_decision(&lock.host, this_host, is_alive(lock.pid));
+            Ok(liveness != Liveness::Dead)
+        }
+        LockState::MalformedStaleEligible => Ok(true),
+    }
+}
+
+fn observe_lock(
+    path: &Path,
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<AcquireObservation, StoreIoError> {
+    let Some(bytes) = read_optional(path)? else {
+        return Ok(AcquireObservation::Absent);
+    };
+    Ok(match store_txn_core::parse_lock(&bytes) {
+        LockState::Parsed(lock) => {
+            match store_txn_core::liveness_decision(&lock.host, this_host, is_alive(lock.pid)) {
+                Liveness::Live => AcquireObservation::HeldLive,
+                Liveness::Dead => AcquireObservation::HeldDead,
+                Liveness::ForeignHost => AcquireObservation::HeldForeignHost,
+            }
+        }
+        LockState::MalformedStaleEligible => AcquireObservation::HeldMalformed,
+    })
+}
+
+fn observed_liveness(observed: &AcquireObservation) -> Liveness {
+    match observed {
+        AcquireObservation::HeldLive => Liveness::Live,
+        AcquireObservation::HeldForeignHost => Liveness::ForeignHost,
+        AcquireObservation::Absent
+        | AcquireObservation::HeldDead
+        | AcquireObservation::HeldMalformed => Liveness::Dead,
+    }
+}
+
+fn steal_lock(
+    path: &Path,
+    bytes: &[u8],
+    this_host: &str,
+    is_alive: &dyn Fn(u64) -> bool,
+) -> Result<(), StoreIoError> {
+    let observed = observe_lock(path, this_host, is_alive)?;
+    if store_txn_core::steal_decision(observed_liveness(&observed), true) != StealDecision::Steal {
+        return Err(lock_held(path));
+    }
+    let aside = path.with_file_name(format!(
+        "{}{STOLEN_SUFFIX}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("lock")
+    ));
+    fs::rename(path, &aside).map_err(|error| io(path, error))?;
+    write_new(path, bytes).map_err(|error| io(path, error))?;
+    sync_parent(path)
+}
+
+fn lock_path(root: &Path, name: &str) -> PathBuf {
+    root.join(LOCKS_DIR).join(format!("{name}.lock"))
+}
+
+fn lock_held(path: &Path) -> StoreIoError {
+    StoreIoError::Io(format!("lock held: {}", path.display()))
+}
+
+fn lock_token(name: &str) -> String {
+    format!("{name}-{}", std::process::id())
+}
+
+fn always_alive(_pid: u64) -> bool {
+    true
+}
+
+fn is_ancestor_or_equal(provider: &DiskProvider, head: &str, candidate: &str) -> bool {
+    let floor = load_snapshot(provider, candidate).map(|snapshot| snapshot.seq);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    queue.push_back(head.to_string());
+    while let Some(name) = queue.pop_front() {
+        if name == candidate {
+            return true;
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(snapshot) = load_snapshot(provider, &name) else {
+            continue;
+        };
+        if floor.is_some_and(|floor| snapshot.seq <= floor) {
+            continue;
+        }
+        for parent in snapshot.parents {
+            queue.push_back(parent);
+        }
+    }
+    false
+}
+
+fn load_snapshot(provider: &DiskProvider, name: &str) -> Option<store_objects::Snapshot> {
+    let bytes = provider.object_bytes(name)?;
+    let verified = store_hash::verify_object(name, &bytes).ok()?;
+    if verified.kind != store_hash::ObjectKind::Snapshot {
+        return None;
+    }
+    let value = serde_json::from_slice(&verified.payload).ok()?;
+    store_objects::validate_snapshot(value).ok()
+}
+
+fn verified_payload(
+    provider: &DiskProvider,
+    name: &str,
+    kind: store_hash::ObjectKind,
+) -> Result<Vec<u8>, StoreIoError> {
+    let bytes = provider
+        .object_bytes(name)
+        .ok_or_else(|| StoreIoError::Integrity(name.to_string()))?;
+    let verified = store_hash::verify_object(name, &bytes)
+        .map_err(|_| StoreIoError::Integrity(name.to_string()))?;
+    if verified.kind != kind {
+        return Err(StoreIoError::Integrity(name.to_string()));
+    }
+    Ok(verified.payload)
+}
+
+fn require_snapshot(
+    provider: &DiskProvider,
+    name: &str,
+) -> Result<store_objects::Snapshot, StoreIoError> {
+    let payload = verified_payload(provider, name, store_hash::ObjectKind::Snapshot)?;
+    let value =
+        serde_json::from_slice(&payload).map_err(|_| StoreIoError::Integrity(name.to_string()))?;
+    store_objects::validate_snapshot(value).map_err(|_| StoreIoError::Integrity(name.to_string()))
+}
+
+fn snapshot_trees(
+    provider: &DiskProvider,
+    snapshot: Option<&str>,
+) -> Result<BTreeMap<(String, String), String>, StoreIoError> {
+    let mut roots = BTreeMap::new();
+    let Some(name) = snapshot else {
+        return Ok(roots);
+    };
+    let snapshot = require_snapshot(provider, name)?;
+    for (module, entry) in &snapshot.root {
+        let payload = verified_payload(
+            provider,
+            &entry.module_state,
+            store_hash::ObjectKind::ModuleState,
+        )?;
+        let value = serde_json::from_slice(&payload)
+            .map_err(|_| StoreIoError::Integrity(entry.module_state.clone()))?;
+        let state = store_objects::validate_module_state(value)
+            .map_err(|_| StoreIoError::Integrity(entry.module_state.clone()))?;
+        for (target, artifacts) in &state.targets {
+            roots.insert(
+                (module.clone(), target.clone()),
+                artifacts.generated_tree.clone(),
+            );
+        }
+    }
+    Ok(roots)
+}
+
+fn collect_trees(
+    provider: &DiskProvider,
+    name: &str,
+    objects: &mut BTreeMap<String, store_tree::Tree>,
+) -> Result<(), StoreIoError> {
+    if objects.contains_key(name) {
+        return Ok(());
+    }
+    let payload = verified_payload(provider, name, store_hash::ObjectKind::Tree)?;
+    let value =
+        serde_json::from_slice(&payload).map_err(|_| StoreIoError::Integrity(name.to_string()))?;
+    let tree =
+        store_tree::validate_tree(value).map_err(|_| StoreIoError::Integrity(name.to_string()))?;
+    objects.insert(name.to_string(), tree.clone());
+    for entry in &tree.entries {
+        if entry.kind == store_tree::EntryKind::Dir {
+            collect_trees(provider, &entry.hash, objects)?;
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_changes(
+    provider: &DiskProvider,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<Vec<store_tree::TreeChange>, StoreIoError> {
+    let old_roots = snapshot_trees(provider, old)?;
+    let new_roots = snapshot_trees(provider, new)?;
+
+    let mut objects = BTreeMap::new();
+    for name in old_roots.values().chain(new_roots.values()) {
+        collect_trees(provider, name, &mut objects)?;
+    }
+
+    let keys: BTreeSet<&(String, String)> = old_roots.keys().chain(new_roots.keys()).collect();
+    let mut changes = Vec::new();
+    for key in keys {
+        let diff = store_tree::diff_trees(
+            old_roots.get(key).map(String::as_str),
+            new_roots.get(key).map(String::as_str),
+            &objects,
+        )
+        .map_err(|_| StoreIoError::Integrity(key.0.clone()))?;
+        for change in diff {
+            changes.push(prefix_change(&key.0, change));
+        }
+    }
+    Ok(changes)
+}
+
+fn prefix_change(module: &str, change: store_tree::TreeChange) -> store_tree::TreeChange {
+    match change {
+        store_tree::TreeChange::Added { path, hash, mode } => store_tree::TreeChange::Added {
+            path: format!("{module}/{path}"),
+            hash,
+            mode,
+        },
+        store_tree::TreeChange::Removed { path, hash, mode } => store_tree::TreeChange::Removed {
+            path: format!("{module}/{path}"),
+            hash,
+            mode,
+        },
+        store_tree::TreeChange::Modified {
+            path,
+            old_hash,
+            old_mode,
+            new_hash,
+            new_mode,
+        } => store_tree::TreeChange::Modified {
+            path: format!("{module}/{path}"),
+            old_hash,
+            old_mode,
+            new_hash,
+            new_mode,
+        },
+    }
+}
+
+fn preflight_payloads(provider: &DiskProvider, steps: &[InstallStep]) -> Result<(), StoreIoError> {
+    for step in steps {
+        let InstallStep::WriteFile { path, hash, .. } = step else {
+            continue;
+        };
+        if store_txn_core::classify_path(path) == PathClass::BuildLocalEphemera {
+            continue;
+        }
+        let bytes = provider
+            .object_bytes(hash)
+            .ok_or_else(|| StoreIoError::Integrity(hash.to_string()))?;
+        let verified = store_hash::verify_object(hash, &bytes)
+            .map_err(|_| StoreIoError::Integrity(hash.to_string()))?;
+        if verified.kind != store_hash::ObjectKind::Blob {
+            return Err(StoreIoError::Integrity(hash.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn apply_step(
+    provider: &DiskProvider,
+    live_tree: &Path,
+    step: &InstallStep,
+) -> Result<(), StoreIoError> {
+    let path = step_path(step);
+    if store_txn_core::classify_path(path) == PathClass::BuildLocalEphemera {
+        return Ok(());
+    }
+    let target = live_tree.join(path);
+    match step {
+        InstallStep::WriteFile { hash, mode, .. } => {
+            install_payload(provider, &target, hash)?;
+            set_mode(&target, *mode)
+        }
+        InstallStep::WriteView { hash, .. } => install_payload(provider, &target, hash),
+        InstallStep::SetMode { mode, .. } => set_mode(&target, *mode),
+        InstallStep::DeleteFile { .. } => {
+            remove_file(&target)?;
+            sync_parent(&target)
+        }
+    }
+}
+
+fn install_payload(provider: &DiskProvider, target: &Path, hash: &str) -> Result<(), StoreIoError> {
+    let bytes = provider
+        .object_bytes(hash)
+        .ok_or_else(|| StoreIoError::Integrity(hash.to_string()))?;
+    let verified = store_hash::verify_object(hash, &bytes)
+        .map_err(|_| StoreIoError::Integrity(hash.to_string()))?;
+    let parent = parent_of(target);
+    create_dir_all(&parent)?;
+    let staged = parent.join(format!(
+        ".{}.staged",
+        target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("entry")
+    ));
+    write_and_sync(&staged, &verified.payload)?;
+    fs::rename(&staged, target).map_err(|error| io(target, error))?;
+    sync_dir(&parent)
+}
+
+fn set_mode(target: &Path, mode: u32) -> Result<(), StoreIoError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let permissions = fs::Permissions::from_mode(mode & 0o7777);
+    fs::set_permissions(target, permissions).map_err(|error| io(target, error))?;
+    let file = fs::File::open(target).map_err(|error| io(target, error))?;
+    file.sync_all().map_err(|error| io(target, error))
+}
+
+fn step_path(step: &InstallStep) -> &str {
+    match step {
+        InstallStep::WriteFile { path, .. }
+        | InstallStep::WriteView { path, .. }
+        | InstallStep::SetMode { path, .. }
+        | InstallStep::DeleteFile { path } => path,
+    }
+}
+
+fn object_path(root: &Path, hash: &str) -> PathBuf {
+    if hash.len() < 3 {
+        return root.join(OBJECTS_DIR).join(hash);
+    }
+    root.join(OBJECTS_DIR).join(&hash[..2]).join(&hash[2..])
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, StoreIoError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(path, error)),
+    }
+}
+
+fn read_line_file(path: &Path) -> Result<Option<String>, StoreIoError> {
+    let Some(bytes) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(Some(text))
+}
+
+fn write_line_file(path: &Path, value: &str) -> Result<(), StoreIoError> {
+    atomic_write(path, format!("{value}\n").as_bytes())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreIoError> {
+    let parent = parent_of(path);
+    create_dir_all(&parent)?;
+    let staged = parent.join(format!(
+        ".{}.staged",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("entry")
+    ));
+    write_and_sync(&staged, bytes)?;
+    fs::rename(&staged, path).map_err(|error| io(path, error))?;
+    sync_dir(&parent)
+}
+
+fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), StoreIoError> {
+    create_dir_all(&parent_of(path))?;
+    let mut file = fs::File::create(path).map_err(|error| io(path, error))?;
+    file.write_all(bytes).map_err(|error| io(path, error))?;
+    file.sync_all().map_err(|error| io(path, error))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn parent_of(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).to_path_buf()
+}
+
+fn create_dir_all(path: &Path) -> Result<(), StoreIoError> {
+    fs::create_dir_all(path).map_err(|error| io(path, error))
+}
+
+fn remove_file(path: &Path) -> Result<(), StoreIoError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io(path, error)),
+    }
+}
+
+fn clear_dir(path: &Path) -> Result<(), StoreIoError> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io(path, error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| io(path, error))?;
+        let target = entry.path();
+        let removed = if target.is_dir() {
+            fs::remove_dir_all(&target)
+        } else {
+            fs::remove_file(&target)
+        };
+        removed.map_err(|error| io(&target, error))?;
+    }
+    sync_dir(path)
+}
+
+fn entry_keys(dir: &Path, suffix: &str) -> Result<Vec<String>, StoreIoError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io(dir, error)),
+    };
+    let mut keys = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| io(dir, error))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(key) = name.strip_suffix(suffix) {
+            keys.push(key.to_string());
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+fn sync_parent(path: &Path) -> Result<(), StoreIoError> {
+    sync_dir(&parent_of(path))
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreIoError> {
+    let dir = fs::File::open(path).map_err(|error| io(path, error))?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(error) => Err(io(path, error)),
+    }
+}
+
+fn io(path: &Path, error: std::io::Error) -> StoreIoError {
+    StoreIoError::Io(format!("{}: {error}", path.display()))
+}

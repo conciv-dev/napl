@@ -5,6 +5,7 @@
 mod clock;
 mod cmd_blame;
 mod cmd_build;
+mod cmd_cost;
 mod cmd_gen;
 mod cmd_reconcile;
 mod cmd_status;
@@ -45,6 +46,8 @@ enum Command {
         /// Scope the run to a single module by name.
         #[arg(short = 'm', long)]
         module: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Git-blame-style line history for a generated file.
     Blame {
@@ -92,6 +95,14 @@ enum Command {
     },
     /// Start the language server over stdio (used by editor extensions).
     Lsp,
+    Cost {
+        #[arg(long, default_value = "text")]
+        format: String,
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        #[arg(long)]
+        pin_rot: bool,
+    },
 }
 
 fn main() {
@@ -116,6 +127,7 @@ fn real_main() -> i32 {
             force,
             full,
             module,
+            model,
         } => cmd_gen::run(
             &root,
             &cmd_gen::GenArgs {
@@ -123,6 +135,7 @@ fn real_main() -> i32 {
                 force,
                 full,
                 module: module.as_deref(),
+                model: model.as_deref(),
             },
         ),
         Command::Blame {
@@ -165,6 +178,18 @@ fn real_main() -> i32 {
         Command::Lsp => napl_lsp::run()
             .map(|()| 0)
             .map_err(|error| error::CliError::new(error.to_string())),
+        Command::Cost {
+            format,
+            top,
+            pin_rot,
+        } => cmd_cost::run(
+            &root,
+            &cmd_cost::CostArgs {
+                format: &format,
+                top,
+                pin_rot,
+            },
+        ),
     };
 
     match result {

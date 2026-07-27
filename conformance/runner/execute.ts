@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyTemplate, normalizePaths } from './template.ts';
-import type { Scenario } from './types.ts';
+import type { PreludeStep, Scenario } from './types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
@@ -62,6 +62,80 @@ function writeSetup(workdir: string, setup: Record<string, string> | undefined, 
   }
 }
 
+function writeFilesInto(base: string, files: Record<string, string>, cwd: string, runnerPid: number): void {
+  for (const [rel, rawContent] of Object.entries(files)) {
+    const abs = join(base, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    if (existsSync(abs)) chmodSync(abs, 0o644);
+    writeFileSync(abs, applyTemplate(rawContent, { cwd, runnerPid }), 'utf8');
+  }
+}
+
+function buildEnv(
+  realWork: string,
+  runnerPid: number,
+  scriptPath: string,
+  statePath: string,
+  captureDir: string,
+  testExit: number,
+  testOutput: string,
+  extra: Record<string, string> | undefined,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${FAKE_BIN}${delimiter}${process.env.PATH ?? ''}`,
+    NAPL_FIXED_NOW: DEFAULT_NOW,
+    NAPL_FAKE_CLAUDE_SCRIPT: scriptPath,
+    NAPL_FAKE_CLAUDE_STATE: statePath,
+    NAPL_FAKE_CLAUDE_CAPTURE: captureDir,
+    NAPL_FAKE_TEST_EXIT: String(testExit),
+    NAPL_FAKE_TEST_OUTPUT: testOutput,
+    ...(extra ?? {}),
+  };
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    env[key] = applyTemplate(value, { cwd: realWork, runnerPid });
+  }
+  return env;
+}
+
+function naplCommand(): string {
+  const override = process.env.NAPL_BIN;
+  return override !== undefined && override !== '' ? override : RUST_BIN;
+}
+
+function runPrelude(realWork: string, harness: string, prelude: PreludeStep[], runnerPid: number): void {
+  const command = naplCommand();
+  prelude.forEach((step, index) => {
+    if (step.files !== undefined) writeFilesInto(realWork, step.files, realWork, runnerPid);
+    for (const rel of step.remove ?? []) {
+      rmSync(join(realWork, rel), { recursive: true, force: true });
+    }
+    for (const [from, to] of Object.entries(step.move ?? {})) {
+      const dest = join(realWork, to);
+      mkdirSync(dirname(dest), { recursive: true });
+      renameSync(join(realWork, from), dest);
+    }
+    if (step.run !== undefined) {
+      const scriptPath = join(harness, `prelude-${index}-script.json`);
+      writeFileSync(scriptPath, JSON.stringify(step.script ?? {}), 'utf8');
+      const statePath = join(harness, `prelude-${index}-state.json`);
+      const captureDir = join(harness, `prelude-${index}-capture`);
+      mkdirSync(captureDir, { recursive: true });
+      const env = buildEnv(
+        realWork,
+        runnerPid,
+        scriptPath,
+        statePath,
+        captureDir,
+        step.testExit ?? 0,
+        step.testOutput ?? '',
+        step.env,
+      );
+      spawnSync(command, step.run, { cwd: realWork, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    }
+  });
+}
+
 function octalMode(abs: string): string {
   return (statSync(abs).mode & 0o777).toString(8).padStart(4, '0');
 }
@@ -90,29 +164,26 @@ export function executeScenario(scenario: Scenario, options: ExecuteOptions = {}
   try {
     writeSetup(realWork, scenario.setup, realWork, runnerPid);
 
+    if (scenario.prelude !== undefined) runPrelude(realWork, harness, scenario.prelude, runnerPid);
+
     const scriptPath = join(harness, 'script.json');
     writeFileSync(scriptPath, JSON.stringify(scenario.script ?? {}), 'utf8');
     const statePath = join(harness, 'state.json');
     const captureDir = join(harness, 'capture');
     mkdirSync(captureDir, { recursive: true });
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: `${FAKE_BIN}${delimiter}${process.env.PATH ?? ''}`,
-      NAPL_FIXED_NOW: DEFAULT_NOW,
-      NAPL_FAKE_CLAUDE_SCRIPT: scriptPath,
-      NAPL_FAKE_CLAUDE_STATE: statePath,
-      NAPL_FAKE_CLAUDE_CAPTURE: captureDir,
-      NAPL_FAKE_TEST_EXIT: String(scenario.testExit ?? 0),
-      NAPL_FAKE_TEST_OUTPUT: scenario.testOutput ?? '',
-      ...(scenario.env ?? {}),
-    };
-    for (const [key, value] of Object.entries(scenario.env ?? {})) {
-      env[key] = applyTemplate(value, { cwd: realWork, runnerPid });
-    }
+    const env = buildEnv(
+      realWork,
+      runnerPid,
+      scriptPath,
+      statePath,
+      captureDir,
+      scenario.testExit ?? 0,
+      scenario.testOutput ?? '',
+      scenario.env,
+    );
 
-    const override = process.env.NAPL_BIN;
-    const command = override !== undefined && override !== '' ? override : RUST_BIN;
+    const command = naplCommand();
     const proc = spawnSync(command, scenario.run, {
       cwd: realWork,
       env,

@@ -323,6 +323,15 @@ fn posix_rel(base: &Path, path: &Path) -> String {
     rel_to(base, path).replace(MAIN_SEPARATOR, "/")
 }
 
+/// Whether `path` belongs to the module's own crate directory under the target.
+fn module_owned(run: &GenRun, member_dir: &str, path: &Path) -> bool {
+    if !run.adapter.workspace_layout {
+        return true;
+    }
+    let rel = posix_rel(&run.target_dir, path);
+    rel == member_dir || rel.starts_with(&format!("{member_dir}/"))
+}
+
 /// Parse a YAML document into a `serde_json::Value`.
 fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
     let value: serde_yaml::Value = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
@@ -1394,6 +1403,7 @@ fn select_mode<P: ObjectProvider>(
     provider: &P,
     head: &HeadState,
     module: &str,
+    member_dir: &str,
     body: &str,
     deps: Vec<DepSummary>,
     out: &mut dyn FnMut(&str),
@@ -1404,7 +1414,9 @@ fn select_mode<P: ObjectProvider>(
         .and_then(|state| state.targets.get(run.target));
     let owned_files: Vec<String> = head_leaves(provider, head, run.target)?
         .into_iter()
-        .map(|(path, _)| posix_rel(run.root, &run.target_dir.join(path)))
+        .map(|(path, _)| run.target_dir.join(path))
+        .filter(|absolute| module_owned(run, member_dir, absolute))
+        .map(|absolute| posix_rel(run.root, &absolute))
         .collect();
 
     let prior_prompt = prior_prompt_at_head(provider, module)?;
@@ -1952,6 +1964,19 @@ fn changed_paths(
     changed
 }
 
+/// The changed set restricted to the module's own crate directory.
+fn owned_changed_paths(
+    run: &GenRun,
+    member_dir: &str,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Vec<String> {
+    changed_paths(before, after)
+        .into_iter()
+        .filter(|path| module_owned(run, member_dir, Path::new(path)))
+        .collect()
+}
+
 /// Detect drift against the committed store, module by module.
 fn detect_store_drift<P: ObjectProvider>(
     provider: &P,
@@ -2166,7 +2191,7 @@ fn generate_prompt<P: ObjectProvider>(
 
     refresh_workspace_manifest(&run.adapter, &run.target_dir, Some(&member_dir))?;
 
-    let choice = select_mode(run, provider, &head, &module, &body, deps, out)?;
+    let choice = select_mode(run, provider, &head, &module, &member_dir, &body, deps, out)?;
     for file in &choice.unlock {
         let absolute = run.root.join(file);
         if absolute.exists() {
@@ -2225,7 +2250,7 @@ fn generate_prompt<P: ObjectProvider>(
     let mut agent_output = attempt.output;
 
     let mut after = snapshot_hashes(&run.target_dir, &run.filter)?;
-    let mut changed = changed_paths(&before, &after);
+    let mut changed = owned_changed_paths(run, &member_dir, &before, &after);
 
     if prompt_changed && changed.is_empty() {
         let mut base_task = build_task(&run.adapter, &frontmatter, &body, &choice.plan, None);
@@ -2235,7 +2260,7 @@ fn generate_prompt<P: ObjectProvider>(
         let (output, tests_passed) =
             change_required_retry(run, &base_task, &model, &mut usage)?;
         after = snapshot_hashes(&run.target_dir, &run.filter)?;
-        changed = changed_paths(&before, &after);
+        changed = owned_changed_paths(run, &member_dir, &before, &after);
 
         if !changed.is_empty() && !tests_passed {
             return Err(format!(
@@ -2253,7 +2278,11 @@ fn generate_prompt<P: ObjectProvider>(
         .map(|absolute| rel_to(run.root, Path::new(absolute)))
         .collect();
     for (tree_path, _) in head_leaves(provider, &head, run.target)? {
-        let rel = posix_rel(run.root, &run.target_dir.join(tree_path));
+        let absolute = run.target_dir.join(tree_path);
+        if !module_owned(run, &member_dir, &absolute) {
+            continue;
+        }
+        let rel = posix_rel(run.root, &absolute);
         if run.root.join(&rel).exists() && !rels.contains(&rel) {
             rels.push(rel);
         }
@@ -2264,7 +2293,11 @@ fn generate_prompt<P: ObjectProvider>(
         .and_then(|prompt| prompt.targets.get(run.target))
     {
         for file in &record.files {
-            if run.root.join(file).exists() && !rels.contains(file) {
+            let absolute = run.root.join(file);
+            if module_owned(run, &member_dir, &absolute)
+                && absolute.exists()
+                && !rels.contains(file)
+            {
                 rels.push(file.clone());
             }
         }
@@ -4556,5 +4589,75 @@ mod tests {
             landed_name
         );
         assert!(!install_lock.exists(), "the install lock is released");
+    }
+
+    const GREETING_PROMPT: &str = "greeting.napl";
+    const GREETING_CODE: &str = "pub fn hello() -> u32 {\n    1\n}\n";
+    const SIBLING_JUNK: &str = "pub fn junk() -> u32 {\n    0\n}\n";
+    const GREETING_ATTRIBUTION_YAML: &str = "```yaml\n- promptLines: [1, 1]\n  file: \"greeting/src/lib.rs\"\n  lines: [1, 1]\n  note: \"the greeting\"\n```";
+
+    fn greeting_completer(system: &str, _user: &str) -> Result<String, String> {
+        if system.starts_with(IR_DERIVATION_SYSTEM) {
+            Ok(IR_YAML.to_string())
+        } else if system.starts_with(ATTRIBUTION_SYSTEM) {
+            Ok(GREETING_ATTRIBUTION_YAML.to_string())
+        } else {
+            Ok(EMPTY_ML_YAML.to_string())
+        }
+    }
+
+    fn tests_pass_while_siblings_churn(_: &str, _: &[String], cwd: &Path) -> RunOutput {
+        write_writable(&cwd.join("farewell/src/lib.rs"), SIBLING_JUNK);
+        write_writable(&cwd.join("salutation/src/lib.rs"), SIBLING_JUNK);
+        RunOutput {
+            code: 0,
+            output: String::new(),
+        }
+    }
+
+    #[test]
+    fn fx_own_crate_only_commits_a_tree_of_the_modules_own_crate_directory() {
+        let tmp = TmpRoot::new("fx-own-crate-only");
+        tmp.write(
+            GREETING_PROMPT,
+            "---\nmodule: greeting\ntargets: [rust]\n---\n\nSay hello.\n",
+        );
+        tmp.write(
+            &format!("{TARGET_DIR}/farewell/src/lib.rs"),
+            "pub fn stale() -> u32 {\n    9\n}\n",
+        );
+        tmp.write(
+            &format!("{TARGET_DIR}/salutation/src/lib.rs"),
+            "pub fn stale() -> u32 {\n    8\n}\n",
+        );
+
+        let agent = agent_writing(vec![("greeting/src/lib.rs", GREETING_CODE.to_string())]);
+        let (result, lines) = run_gen(
+            &tmp.path,
+            false,
+            false,
+            None,
+            &agent,
+            &greeting_completer,
+            &tests_pass_while_siblings_churn,
+        );
+        assert_eq!(result, Ok(0), "lines: {lines:#?}");
+
+        let paths = resolve_paths(&tmp.path);
+        let provider = store_io::DiskProvider::open(&paths.store_root);
+        let head = read_head_state(&provider, "greeting").expect("head state");
+        let leaves = head_leaves(&provider, &head, "rust").expect("generated tree");
+
+        assert!(!leaves.is_empty(), "the committed tree names files");
+        for (path, _) in &leaves {
+            assert!(
+                path.starts_with("greeting/"),
+                "tree path is module-owned: {path}"
+            );
+            assert!(
+                !path.starts_with("farewell/") && !path.starts_with("salutation/"),
+                "no sibling crate path is committed: {path}"
+            );
+        }
     }
 }

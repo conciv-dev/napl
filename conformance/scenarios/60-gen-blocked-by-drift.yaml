@@ -1,10 +1,12 @@
 name: gen-blocked-by-drift
 description: >
-  A locked, attributed file was hand-edited so it no longer matches its recorded
-  hash. napl gen (unforced) hard-blocks BEFORE running any agent: it prints the
-  guided drift report — the drifted module and file, a reconstructed
-  recorded-baseline -> current diff (replayed from the journal), and the three
-  verbatim resolution commands — and exits non-zero.
+  A genuine prior gen (prelude, real store) locks the generated file. A hand edit
+  drifts it from the recorded blob. napl gen (unforced) hard-blocks BEFORE running
+  any agent: it prints the guided drift report — the drifted module and file, a
+  reconstructed recorded-baseline -> current diff (from the head-recorded blob),
+  and the three verbatim resolution commands — and exits non-zero. Store-era
+  grounding: cmd_gen_io uses driftBaseline against HEAD to render the diff without
+  patch replay, then refuses to run the agent while drift is unresolved.
 setup:
   .napl/lock.json: |
     {
@@ -19,46 +21,44 @@ setup:
     tests: []
     ---
     Greet a person by name.
-  .napl/src/typescript/greet.ts: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"
-  .napl/journal.jsonl: |
-    {"gen":1,"timestamp":"2026-07-23T00:00:00.000Z","module":"greeting","target":"typescript","promptHash":"a89eecb1f31e12e98001c16dfa96c74cc9edfc11e24a4abcd54cfb2258c5d3e3","promptDiff":"","mode":"full","files":[{"path":".napl/src/typescript/greet.ts","patch":"@@ -0,0 +1,1 @@\n+export const greet = (name: string): string => `Hello, ${name}!`;","hashBefore":null,"hashAfter":"ba0fff9dc431972a2488987562dbf68bc99b9c991a3cdc7506f64eff6a703545"}]}
-  .napl/map.json: |
-    {
-      "version": 2,
-      "prompts": {
-        "greeting": {
-          "module": "greeting",
-          "promptHash": "a89eecb1f31e12e98001c16dfa96c74cc9edfc11e24a4abcd54cfb2258c5d3e3",
-          "declaredTargets": [
-            "typescript"
-          ],
-          "targets": {
-            "typescript": {
-              "promptHashAtGen": "a89eecb1f31e12e98001c16dfa96c74cc9edfc11e24a4abcd54cfb2258c5d3e3",
-              "files": [
-                ".napl/src/typescript/greet.ts"
-              ]
-            }
-          }
-        }
-      },
-      "files": {
-        ".napl/src/typescript/greet.ts": {
-          "target": "typescript",
-          "hash": "ba0fff9dc431972a2488987562dbf68bc99b9c991a3cdc7506f64eff6a703545",
-          "prompts": [
-            "greeting"
-          ]
-        }
-      }
-    }
+prelude:
+  - run: [gen, typescript]
+    script:
+      agent:
+        - files:
+            greeting/greet.ts: "export const greet = (name: string): string => `Hello, ${name}!`;\n"
+          output: "implemented the greeting module"
+      ir:
+        - |
+          ```yaml
+          module: greeting
+          deps: []
+          types: []
+          functions: []
+          tests: []
+          ```
+      attribution:
+        - |
+          ```yaml
+          - promptLines: [1, 1]
+            file: greeting/greet.ts
+            lines: [1, 1]
+            note: "builds the greeting string"
+          ```
+      ml:
+        - |
+          ```yaml
+          []
+          ```
+  - files:
+      .napl/src/typescript/greeting/greet.ts: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"
 run: [gen, typescript]
 expect:
   exitCode: 1
   stdoutContains:
     - "drift detected"
     - "module greeting (typescript)"
-    - ".napl/src/typescript/greet.ts (edited by hand)"
+    - ".napl/src/typescript/greeting/greet.ts (edited by hand)"
     - "recorded baseline -> current:"
     - "-export const greet = (name: string): string => `Hello, ${name}!`;"
     - "+export const greet = (name: string): string => `HELLO, ${name}!`;"
@@ -68,5 +68,5 @@ expect:
   stderrContains:
     - "gen blocked"
   files:
-    .napl/src/typescript/greet.ts:
+    .napl/src/typescript/greeting/greet.ts:
       content: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"

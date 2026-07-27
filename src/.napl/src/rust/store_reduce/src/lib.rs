@@ -130,7 +130,8 @@ pub struct BundleQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileHistoryEntry {
-    /// The sequence number of the snapshot at which the change was committed.
+    /// The global ordinal of the event that committed the change, the store's
+    /// gen number for that step.
     #[serde(rename = "seq")]
     pub seq: u64,
     #[serde(rename = "change")]
@@ -298,16 +299,6 @@ fn load_prompt<P: ObjectProvider>(provider: &P, name: &str) -> Result<String, Re
     String::from_utf8(payload).map_err(|_| ReduceError::CorruptObject(name.to_string()))
 }
 
-fn ancestor_snapshot<P: ObjectProvider>(
-    provider: &P,
-    name: &str,
-) -> Result<Option<store_objects::Snapshot>, ReduceError> {
-    if provider.object_bytes(name).is_none() {
-        return Ok(None);
-    }
-    load_snapshot(provider, name).map(Some)
-}
-
 fn ancestor_event<P: ObjectProvider>(
     provider: &P,
     name: &str,
@@ -361,17 +352,16 @@ fn collect_tree_objects<P: ObjectProvider>(
     Ok(())
 }
 
-fn snapshot_tree_root<P: ObjectProvider>(
+fn state_tree_root<P: ObjectProvider>(
     provider: &P,
-    snapshot: &store_objects::Snapshot,
-    module: &str,
+    state: Option<&store_objects::StateRef>,
     target: &str,
 ) -> Result<Option<String>, ReduceError> {
-    let Some(entry) = snapshot.root.get(module) else {
+    let Some(store_objects::StateRef::State(name)) = state else {
         return Ok(None);
     };
-    let state = load_module_state(provider, &entry.module_state)?;
-    Ok(state
+    let resolved = load_module_state(provider, name)?;
+    Ok(resolved
         .targets
         .get(target)
         .map(|artifacts| artifacts.generated_tree.clone()))
@@ -608,20 +598,10 @@ pub fn file_history<P: ObjectProvider>(
     target: &str,
     path: &str,
 ) -> Result<Vec<FileHistoryEntry>, ReduceError> {
-    let Some(mut current) = head_snapshot(provider)? else {
-        return Ok(Vec::new());
-    };
     let mut entries = Vec::new();
-    loop {
-        let parent = match current.parents.first() {
-            Some(name) => ancestor_snapshot(provider, name)?,
-            None => None,
-        };
-        let new_root = snapshot_tree_root(provider, &current, module, target)?;
-        let old_root = match &parent {
-            Some(found) => snapshot_tree_root(provider, found, module, target)?,
-            None => None,
-        };
+    for event in module_event_chain(provider, module)? {
+        let old_root = state_tree_root(provider, event.state_before.as_ref(), target)?;
+        let new_root = state_tree_root(provider, event.state_after.as_ref(), target)?;
 
         let mut objects = BTreeMap::new();
         collect_tree_objects(provider, old_root.as_deref(), &mut objects)?;
@@ -632,14 +612,9 @@ pub fn file_history<P: ObjectProvider>(
             })?;
 
         for change in &changes {
-            if let Some(entry) = project_change(change, current.seq, path) {
+            if let Some(entry) = project_change(change, event.ordinal, path) {
                 entries.push(entry);
             }
-        }
-
-        match parent {
-            Some(found) => current = found,
-            None => break,
         }
     }
     Ok(entries)
@@ -685,8 +660,8 @@ fn project_change(
     }
 }
 
-/// The event committed at the given global ordinal, or `None` when no snapshot
-/// on the retained spine committed it.
+/// The event at the given global ordinal, found by walking the module event
+/// chains, or `None` when no retained chain carries it.
 pub fn event_by_ordinal<P: ObjectProvider>(
     provider: &P,
     ordinal: u64,
@@ -694,29 +669,14 @@ pub fn event_by_ordinal<P: ObjectProvider>(
     if ordinal == 0 {
         return Ok(None);
     }
-    let Some(mut current) = head_snapshot(provider)? else {
+    let Some(snapshot) = head_snapshot(provider)? else {
         return Ok(None);
     };
-    if ordinal > current.seq {
-        return Ok(None);
-    }
-    while current.seq != ordinal {
-        let parent = match current.parents.first() {
-            Some(name) => ancestor_snapshot(provider, name)?,
-            None => None,
-        };
-        match parent {
-            Some(found) => current = found,
-            None => return Ok(None),
-        }
-    }
-    for entry in current.root.values() {
-        if is_genesis_sentinel(&entry.event_head) {
-            continue;
-        }
-        let event = load_event(provider, &entry.event_head)?;
-        if event.ordinal == ordinal {
-            return Ok(Some(event));
+    for module in snapshot.root.keys() {
+        for event in module_event_chain(provider, module)? {
+            if event.ordinal == ordinal {
+                return Ok(Some(event));
+            }
         }
     }
     Ok(None)

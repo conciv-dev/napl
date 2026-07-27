@@ -1,0 +1,25 @@
+napl-store blob v1 2455
+module: store_io
+target: rust
+entries:
+  - promptLines:
+      - 205
+      - 218
+    kind: ambiguity
+    message: acquire_lock has no owner-token parameter, yet LockGuard/LockFile need one for ownership checks
+    reasoning: "Prompt says LockGuard carries \"the lock name and owner token\" and release_lock checks ownership via store_txn_core::release_decision, but the public acquire_lock signature (root, name, this_host, is_alive) never takes a caller-supplied owner token. The agent invented a token by deriving it from the lock name itself (a `lock_token(name)` helper), rather than from any caller identity. Prompt should either add an owner_token parameter to acquire_lock or explicitly say the token is derived from the lock name.\n"
+    suggestion: Expose acquire_lock(root, name, owner_token, this_host, is_alive) -> ... and specify LockFile's token field is the caller-supplied owner_token.
+  - promptLines:
+      - 174
+      - 191
+    kind: assumption
+    message: compare_and_set_head/_observed have no this_host/is_alive params but must acquire locks/HEAD.lock
+    reasoning: "acquire_lock requires this_host and an is_alive probe to judge a held lock's liveness, but compare_and_set_head's public signature only takes (root, expected, next). The agent assumed an empty-string host (\"\") and an always-alive probe for the internal HEAD lock acquisition, meaning a stale HEAD lock left by a dead writer on this same host can never be stolen through this path. Prompt doesn't say what identity/liveness policy the HEAD critical section should use when it isn't given one.\n"
+    suggestion: State explicitly what this_host/is_alive compare_and_set_head should use internally for locks/HEAD.lock, or add them as parameters.
+  - promptLines:
+      - 195
+      - 198
+    kind: assumption
+    message: LockFile's process start time has no available source, so it was hardcoded to 0
+    reasoning: "The canonical LockFile carries \"pid, process start time, host, and purpose\" but the prompt gives no way to obtain \"process start time\" from std Rust, and no sibling crate API for it either. The agent stubbed start_time as the literal 0 in every lock write, which likely defeats any future stale-lock check that might key off start time. Worth flagging since it silently degrades a documented field to a constant.\n"
+    suggestion: Clarify how process start time should be obtained (or say it may be a placeholder/unused field for this module).

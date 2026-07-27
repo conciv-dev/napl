@@ -224,6 +224,8 @@ mod tests {
     const ENGINE: &str = "napl-test";
     const ABSENT_PARENT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     const SAMPLE_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const FILE_MODE: u32 = 0o100644;
+    const DIR_MODE: u32 = 0o040000;
 
     struct MapProvider {
         objects: BTreeMap<String, Vec<u8>>,
@@ -278,24 +280,66 @@ mod tests {
         }
     }
 
+    enum FixtureNode {
+        File(String),
+        Dir(BTreeMap<String, FixtureNode>),
+    }
+
+    fn insert_node(dir: &mut BTreeMap<String, FixtureNode>, components: &[&str], blob: String) {
+        match components {
+            [name] => {
+                dir.insert((*name).to_string(), FixtureNode::File(blob));
+            }
+            [name, rest @ ..] => {
+                let child = dir
+                    .entry((*name).to_string())
+                    .or_insert_with(|| FixtureNode::Dir(BTreeMap::new()));
+                if let FixtureNode::Dir(inner) = child {
+                    insert_node(inner, rest, blob);
+                }
+            }
+            [] => {}
+        }
+    }
+
+    fn publish_tree(builder: &mut Builder, dir: &BTreeMap<String, FixtureNode>) -> String {
+        let mut entries = Vec::new();
+        for (name, node) in dir {
+            let entry = match node {
+                FixtureNode::File(hash) => serde_json::json!({
+                    "name": name,
+                    "kind": "file",
+                    "hash": hash,
+                    "mode": FILE_MODE,
+                }),
+                FixtureNode::Dir(inner) => {
+                    let subtree = publish_tree(builder, inner);
+                    serde_json::json!({
+                        "name": name,
+                        "kind": "dir",
+                        "hash": subtree,
+                        "mode": DIR_MODE,
+                    })
+                }
+            };
+            entries.push(entry);
+        }
+        builder.publish_json(
+            store_hash::ObjectKind::Tree,
+            &serde_json::json!({ "entries": entries }),
+        )
+    }
+
     fn build_state(builder: &mut Builder, files: &[(&str, &str)]) -> String {
         let prompt_blob = builder.publish_blob(PROMPT.as_bytes());
         let block_index = builder.publish_blob(b"block index\n");
-        let tree_files: Vec<store_tree::TreeFile> = files
-            .iter()
-            .map(|(path, body)| store_tree::TreeFile {
-                path: (*path).to_string(),
-                hash: builder.publish_blob(body.as_bytes()),
-                mode: store_tree::FILE_MODE,
-            })
-            .collect();
-        let built = store_tree::build_tree(&tree_files).expect("the fixture tree builds");
-        for tree in built.objects.values() {
-            builder.publish_json(
-                store_hash::ObjectKind::Tree,
-                &serde_json::to_value(tree).expect("a tree serializes"),
-            );
+        let mut root_dir: BTreeMap<String, FixtureNode> = BTreeMap::new();
+        for (path, body) in files {
+            let blob = builder.publish_blob(body.as_bytes());
+            let components: Vec<&str> = path.split('/').collect();
+            insert_node(&mut root_dir, &components, blob);
         }
+        let root = publish_tree(builder, &root_dir);
         let state = store_objects::ModuleState {
             prompt_blob,
             block_index,
@@ -304,7 +348,7 @@ mod tests {
             targets: BTreeMap::from([(
                 TARGET.to_string(),
                 store_objects::TargetArtifacts {
-                    generated_tree: built.root,
+                    generated_tree: root,
                     attribution: None,
                 },
             )]),
@@ -315,13 +359,14 @@ mod tests {
 
     fn publish_event(
         builder: &mut Builder,
+        parents: Vec<String>,
         ordinal: u64,
         timestamp: &str,
         state_before: Option<StateRef>,
         state_after: StateRef,
     ) -> String {
         let event = store_objects::Event {
-            parents: Vec::new(),
+            parents,
             module: MODULE.to_string(),
             target: Some(TARGET.to_string()),
             ordinal,
@@ -370,9 +415,17 @@ mod tests {
         let mut builder = builder();
         let first = build_state(&mut builder, &[(TREE_PATH, V1)]);
         let second = build_state(&mut builder, &[(TREE_PATH, V2)]);
-        let first_event = publish_event(&mut builder, 1, TS1, None, StateRef::State(first.clone()));
+        let first_event = publish_event(
+            &mut builder,
+            Vec::new(),
+            1,
+            TS1,
+            None,
+            StateRef::State(first.clone()),
+        );
         let second_event = publish_event(
             &mut builder,
+            vec![first_event.clone()],
             2,
             TS2,
             Some(StateRef::State(first.clone())),

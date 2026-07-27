@@ -30,6 +30,7 @@ export function loadScenario(path: string): Scenario {
     name: data.name,
     description: data.description,
     setup: (data.setup as Record<string, string>) ?? undefined,
+    prelude: (data.prelude as Scenario['prelude']) ?? undefined,
     env: (data.env as Record<string, string>) ?? undefined,
     run,
     testExit: typeof data.testExit === 'number' ? data.testExit : undefined,

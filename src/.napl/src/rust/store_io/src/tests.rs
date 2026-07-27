@@ -1085,3 +1085,47 @@ fn deleting_an_absent_commit_marker_is_an_idempotent_success() {
         .join(format!("{MARKERS_DIR}/{ONES_NAME}.json"))
         .exists());
 }
+
+#[test]
+fn an_io_error_renders_its_display_line() {
+    assert_eq!(
+        StoreIoError::Io("disk full".to_string()).to_string(),
+        "store filesystem error: disk full"
+    );
+}
+
+#[test]
+fn an_integrity_error_renders_its_display_line() {
+    assert_eq!(
+        StoreIoError::Integrity("abc".to_string()).to_string(),
+        "store object failed its integrity check: abc"
+    );
+}
+
+#[test]
+fn a_corrupt_error_renders_its_display_line() {
+    assert_eq!(
+        StoreIoError::Corrupt("tok-aaaa".to_string()).to_string(),
+        "corrupt store marker: tok-aaaa"
+    );
+}
+
+#[test]
+fn a_head_conflict_error_renders_its_display_line() {
+    assert_eq!(
+        StoreIoError::HeadConflict {
+            expected: Some("aaa".to_string()),
+            found: Some("bbb".to_string()),
+        }
+        .to_string(),
+        "head compare-and-set conflict: expected aaa, found bbb"
+    );
+    assert_eq!(
+        StoreIoError::HeadConflict {
+            expected: None,
+            found: None,
+        }
+        .to_string(),
+        "head compare-and-set conflict: expected none, found none"
+    );
+}

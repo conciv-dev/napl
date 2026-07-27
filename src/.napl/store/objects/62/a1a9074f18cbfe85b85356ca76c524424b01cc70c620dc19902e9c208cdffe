@@ -1,0 +1,67 @@
+napl-store blob v1 9056
+module: cmd_blame_io
+deps:
+  - paths_core
+  - store_io
+  - store_reduce
+  - store_objects
+  - store_hash
+  - text_diff
+  - blame
+  - blame_render
+types:
+  - name: BlameArgs
+    description: "Argument bundle for napl blame: an optional generated file path (relative or absolute), an optional 1-based line filter, an optional gen ordinal to summarize instead of blaming a file, and a verbose flag that also prints the prompt edit that caused each line."
+functions:
+  - name: run
+    signature: "run(root: Path, args: &BlameArgs, resolve_owner: Fn(&str) -> Result<Option<(String, String)>, String>, render_gen: Fn(u64) -> Result<Option<BlameGenRender>, String>, render_prompt_diff: Fn(u64) -> Result<String, String>) -> Result<i32, String>"
+    behavior: "Resolves project paths from root and opens a read-only store provider. Determines whether the store holds recorded history by querying the event at ordinal 1: on a query error returns Err(display string); when no event exists at ordinal 1 (no HEAD, or a current-state-only store with only the genesis sentinel), prints 'napl blame: no gen journal found — run `napl gen` to start recording line history.' and returns Ok(1). If args.gen is Some(gen), renders that gen via render_gen(gen as u64); when a render exists prints its text and returns its exit_code, otherwise falls back to a not-found gen render, prints its text, and returns its exit_code. If args.file is None, prints 'napl blame: provide a generated file path, or --gen <n>.' and returns Ok(1). Otherwise normalizes the file argument to a workspace-relative path, resolves its owning (module, target) via resolve_owner; when resolution is None or the assembled history for the owned path is empty, prints 'napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?' and returns Ok(1). If the resolved absolute path does not exist on disk, prints 'napl blame: file not found on disk: {rel_path}' and returns Ok(1). Reads the file's contents (I/O failure returned as its display string as Err), blames it against the assembled store history, and selects rows matching args.line if set, else all rows; if args.line is set and no rows match, prints 'napl blame: line {line} is out of range for {rel_path} ({count} line(s)).' and returns Ok(1). Otherwise prints each selected row's formatted blame line in order; when verbose is set and a row's gen has not yet been explained in this run, prints a four-space-indented 'why (gen #{gen}): {why_line}' line derived from that gen's prompt diff, tracking already-explained gens so each gen's reason prints at most once. Returns Ok(0) on completion. All store/reduce errors and blob verification errors are surfaced via their Display string, never Debug formatting. Never writes to the store."
+  - name: assemble_history (private helper, contract-relevant)
+    signature: "assemble_history(provider: &impl ObjectProvider, module: &str, target: &str, tree_path: &str, render_prompt_diff: Fn(u64) -> Result<String, String>) -> Result<Vec<BlameSourceEntry>, String>"
+    behavior: Queries file_history(provider, module, target, tree_path) for a target-relative tree path (head-first change entries). For each change entry, resolves old_content and new_content by fetching the blob named by old_hash/new_hash (empty string when the hash is absent) via provider.object_bytes, verifying the bytes with store_hash::verify_object, confirming the object kind is Blob, and reading the payload as UTF-8; any missing object, verification failure, non-blob kind, or non-UTF-8 payload is a store read failure returned as its message. Builds a BlameSourceEntry per change entry with gen = seq narrowed to i64, patch = text_diff::unified_diff(old_content, new_content), timestamp and module taken verbatim from event_by_ordinal(seq) when an event is committed at that ordinal (empty strings otherwise), and prompt_diff = render_prompt_diff(seq). Returns the entries reordered oldest-first (ascending gen), the reverse of file_history's head-first order. Any reducer error is returned as its Display string.
+tests:
+  - name: no_history_no_head_prints_guard_and_returns_1
+    given: A store provider with no HEAD snapshot at all (empty provider), run invoked with any BlameArgs
+    expect: "Prints exactly 'napl blame: no gen journal found — run `napl gen` to start recording line history.' and returns Ok(1)"
+  - name: no_history_current_state_only_prints_guard_and_returns_1
+    given: A store provider whose only module carries the genesis sentinel event head (current-state-only store, no committed gens), so event_by_ordinal(1) is Ok(None)
+    expect: "Prints exactly 'napl blame: no gen journal found — run `napl gen` to start recording line history.' and returns Ok(1)"
+  - name: history_present_passes_guard
+    given: A store provider with at least one committed event at ordinal 1
+    expect: The no-history guard does not trigger; execution proceeds to the gen/file branch
+  - name: gen_summary_found_prints_text_and_exit_code
+    given: args.gen = Some(2) and render_gen(2) returns Ok(Some(BlameGenRender { text, exit_code }))
+    expect: Prints text on its own line and returns Ok(exit_code)
+  - name: gen_summary_missing_falls_back_to_not_found_render
+    given: args.gen = Some(n) and render_gen(n) returns Ok(None)
+    expect: Prints the not-found gen summary text produced for ordinal n and returns its exit_code
+  - name: missing_file_arg_prints_usage_and_returns_1
+    given: args.file is None and args.gen is None, with recorded history present in the store
+    expect: "Prints exactly 'napl blame: provide a generated file path, or --gen <n>.' and returns Ok(1)"
+  - name: unowned_file_prints_no_history_diagnostic
+    given: args.file is Some(path) and resolve_owner(rel_path) returns Ok(None)
+    expect: "Prints 'napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?' with rel_path substituted, and returns Ok(1)"
+  - name: owned_file_with_empty_history_prints_no_history_diagnostic
+    given: resolve_owner returns Ok(Some((module, target))) but the assembled store history for the owned path is empty
+    expect: "Prints 'napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?' with rel_path substituted, and returns Ok(1)"
+  - name: file_missing_on_disk_prints_not_found_diagnostic
+    given: resolve_owner succeeds and history is non-empty, but root joined with rel_path does not exist on disk
+    expect: "Prints 'napl blame: file not found on disk: {rel_path}' with rel_path substituted, and returns Ok(1)"
+  - name: line_out_of_range_prints_range_diagnostic
+    given: args.line = Some(line) where no blamed row has that line number, against a file with count total blamed lines
+    expect: "Prints 'napl blame: line {line} is out of range for {rel_path} ({count} line(s)).' with line, rel_path, and count substituted, and returns Ok(1)"
+  - name: successful_blame_prints_rows_and_returns_0
+    given: A file owned by a module/target with non-empty store history, present on disk, args.line = None, args.verbose = false
+    expect: Prints format_blame_row(row) for every blamed line in order and returns Ok(0), with no 'why' lines printed
+  - name: verbose_prints_why_line_once_per_gen
+    given: Multiple blamed lines share the same gen, args.verbose = true
+    expect: "For the first row of each gen, prints a four-space-indented 'why (gen #{gen}): {why_line}' line derived from render_prompt_diff(gen); subsequent rows sharing that gen do not repeat the why line"
+  - name: line_filter_restricts_output_to_matching_row
+    given: args.line = Some(line) matching exactly one blamed line
+    expect: Only that row's formatted blame line (and its why line if verbose and not yet explained) is printed, and Ok(0) is returned
+  - name: assembly_reconstruction_two_gen_history_ordering_and_fields
+    given: An in-memory ObjectProvider fixture built from store_objects/store_tree/store_hash builders with one generated path changed across two gens on the module's linear event chain (second event's state_before/state_after chained to the first event)
+    expect: assemble_history returns one BlameSourceEntry per change entry, each entry's patch equals text_diff::unified_diff(old_content, new_content) computed from the same before/after blob contents the fixture published, each entry's timestamp and module equal the values the event at that seq records, each entry's gen equals its seq, and the vector is ordered oldest-first (ascending gen), the reverse of file_history's head-first order
+  - name: tree_path_namespace_strip_is_load_bearing
+    given: A workspace-relative file path of the form .napl/src/{target}/{tree_path} against the same two-gen fixture
+    expect: Assembling history with the target-relative tree path (prefix stripped) yields a non-empty history for the generated file, while assembling with the un-stripped workspace-relative path yields an empty history, proving the two path forms are distinct and only the target-relative form drives file_history

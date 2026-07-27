@@ -18,6 +18,9 @@ tests:
   - name: a stale install lock owned by a dead writer is stolen under the real liveness probe and the install proceeds
     given: { fixture: FX_INSTALL_STALE_STEAL }
     expect: { landed_ordinal: 7, head_seq: 7, installed_equals_head: true, install_lock_absent: true }
+  - name: a gen whose workspace holds dirty sibling crate dirs commits a tree containing only its own crate
+    given: { fixture: FX_OWN_CRATE_ONLY }
+    expect: { tree_paths_all_module_owned: true, sibling_paths_absent: true }
 ---
 # The `napl gen <target>` command over the content-addressed store
 
@@ -476,7 +479,21 @@ For each discovered prompt file, in order:
     Keep the successful attempt's agent output.
 
 12. Take an after snapshot with `snapshot_hashes`. Compute the changed set as the sorted
-    absolute paths whose after hash differs from the before hash (changed or newly present).
+    absolute paths whose after hash differs from the before hash (changed or newly present) and
+    that are module-owned. A path is module-owned by this rule: when the adapter's
+    `workspace_layout` is true, the module's own crate directory is the member directory (the
+    declared crate name when the prompt declares a crate, else the module name) directly under
+    the target directory, and a path is module-owned exactly when its target-relative posix path
+    (rendered by `rel_to` from the target directory, platform separators replaced by forward
+    slashes) equals that member directory or begins with the member directory followed by a `/`;
+    when `workspace_layout` is false the target is not crate-partitioned and every path under the
+    target directory is module-owned. This ownership test is the single gate applied wherever a
+    path could enter this module's changed set, attributed set, generated tree, or incremental
+    owned files. A sibling crate directory, meaning any member directory other than this
+    module's, is never module-owned: no path under one ever enters this module's changed set or
+    generated tree, in full mode or in incremental mode, regardless of whether it is dirty, stale,
+    or untracked in the workspace at gen time. A module's generated tree names only module-topped
+    paths, so a gen speaks only for the crate directory it owns.
 
 13. When the prompt changed and the changed set is empty, retry once for change: build the base
     task from the task plan (below) with no failure, appending the crate note when present,
@@ -496,10 +513,15 @@ For each discovered prompt file, in order:
 
 14. The no-op case holds when the prompt changed and the changed set is (still) empty.
 
-15. Assemble the attributed set. Start with the changed set's paths, each rendered relative to
-    `root` by `rel_to`. Then, for this module's target record in the map cache, if present, add
-    each of its recorded files that still exists on disk (join with `root`) and is not already
-    present. Sort and dedup the list. From it, build two parallel collections, keeping only
+15. Assemble the attributed set. Start with the changed set's paths (already restricted to
+    module-owned paths by step 12), each rendered relative to `root` by `rel_to`. Then carry over
+    files that must persist across a gen that did not rewrite them: for this module's target
+    record in the map cache when present, and for the module's committed head generated tree when
+    it names files, add each recorded or head-named file that still exists on disk (join with
+    `root`), is module-owned by the step-12 rule, and is not already present. A recorded or
+    head-named file that is not module-owned is dropped rather than re-adopted, so a re-gen heals a
+    previously contaminated record or head tree by never carrying a sibling crate's file back into
+    this module's tree. Sort and dedup the list. From it, build two parallel collections, keeping only
     entries whose absolute path (join with `root`) exists: an attributed record carrying the
     absolute path as a string and the target-relative posix path (rendered by `rel_to` from the
     target directory, with platform separators replaced by forward slashes); and a file input
@@ -653,7 +675,11 @@ the baseline: read it as described under "Reading the committed HEAD state of a 
   `unknown` state that cannot be diffed) fall back to full mode. In every full case, yield the
   full task plan; in the incremental case, yield the incremental task plan built from the bundle.
 
-Its owned files are the module's committed target record's files. Decide whether an incremental
+Its owned files are the module's committed target record's files, restricted to the module-owned
+paths defined in step 12 of the per-prompt loop: a sibling crate's file that a prior contaminated
+record still names is dropped, so incremental mode's owned-region computation speaks only for this
+module's own crate directory and a re-gen heals a contaminated record rather than perpetuating it.
+Decide whether an incremental
 gen is possible with `can_incremental(full, the module is present at HEAD, the record's
 `unattributed` state, the prior committed prompt is present)` exactly as before, but reading
 presence and prior prompt from the committed head state rather than the map. When incremental is
@@ -1266,6 +1292,20 @@ by the fixture. The nested competing
   injection seam this module does not carry; the observable contract of the identity threading and the
   steal is pinned here and by FX_INSTALL_STALE_STEAL, and the live-holder wait-then-converge behavior is
   exercised by the real two-process proof rather than a unit fixture.
+- **FX_OWN_CRATE_ONLY**: a fresh workspace on a `workspace_layout` target whose target directory holds
+  the module `greeting`'s own crate directory `greeting/` and, alongside it, two sibling crate
+  directories `farewell/` and `salutation/` each seeded with a junk source file (`farewell/src/lib.rs`
+  and `salutation/src/lib.rs`) that no prompt in the run owns, standing in for dependent or in-flight
+  crate directories left dirty, stale, or untracked in the workspace by another lane at gen time. A full
+  gen of `greeting` runs against a store with no prior `greeting` state, its injected `run_agent`
+  writing exactly `greeting/src/lib.rs`, its test command reporting success, and its attribution
+  deriving over that one file. After the commit, the module state's `rust` `generatedTree`, read back
+  through the disk provider, names only paths under `greeting/` (the module's own crate directory): every
+  tree path's target-relative form begins with `greeting/`, and no path under `farewell/` or
+  `salutation/` appears anywhere in the tree, even though both sibling directories were present and dirty
+  in the workspace throughout the gen. The case asserts that every committed tree path is module-owned
+  and that no sibling-crate path is present, proving a module's generated tree is built only from its own
+  crate directory regardless of workspace litter.
 
 ## Test and code discipline
 
@@ -1317,7 +1357,13 @@ fixture's real `this_host` and `is_alive`, and asserts the returned ordinal is 7
 proving the install lock was acquired under the real identity, the stale holder was stolen by the real
 liveness probe rather than waited on, and the install ran and released; a test that hands the install
 lock an empty host or an always-live probe would wait or fail instead of stealing and does not discharge
-this case.
+this case. FX_OWN_CRATE_ONLY is its own dedicated test: it seeds the two sibling crate directories its
+fixture names, runs the full gen of `greeting`, reads the committed `rust` generatedTree back through
+the provider, and asserts every tree path's target-relative form begins with `greeting/` and that no
+`farewell/` or `salutation/` path appears in the tree; a test that omits the sibling litter, or that
+only checks the tree is non-empty without asserting the absence of sibling paths, does not discharge
+this case and fails. It proves the module-owned gate of step 12 scopes the tree to the module's own
+crate directory regardless of dirty workspace siblings.
 
 Closing mandate on one-to-one case fidelity. Every case in the frontmatter test suite above, without
 exception, is realized by exactly one dedicated test that builds that case's own store or store state and asserts that case's own pinned observable, neither narrower nor

@@ -27,6 +27,7 @@ pub struct GenArgs<'a> {
     pub full: bool,
     /// Scope to a single module.
     pub module: Option<&'a str>,
+    pub model: Option<&'a str>,
 }
 
 /// Run gen: resolve the backend and agent engine, build the agent and LLM seams,
@@ -41,6 +42,7 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
     }
     require_claude()?;
     let model = lock.model.clone();
+    let check_model = schemas_lock::resolve_check_model(&lock);
     let engine = resolve_engine(&napl_core::schemas::resolve_agent_config(&lock));
     require_engine(&engine)?;
     let engine_name = engine_id(&engine);
@@ -52,8 +54,9 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
             .map(|(run, usage)| (run.output, usage))
             .map_err(|error| error.0)
     };
-    let complete =
-        |system: &str, user: &str| llm_complete(&model, system, user).map_err(|error| error.0);
+    let complete = |system: &str, user: &str| {
+        llm_complete(&check_model, system, user).map_err(|error| error.0)
+    };
 
     cmd_gen_io::run(
         root,
@@ -63,7 +66,7 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
         args.module,
         &batch_id,
         engine_name,
-        None,
+        args.model,
         &model,
         &host,
         &run_agent,

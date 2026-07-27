@@ -54,6 +54,24 @@ pub enum StoreIoError {
     Corrupt(String),
 }
 
+impl std::fmt::Display for StoreIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreIoError::Io(context) => write!(f, "store filesystem error: {context}"),
+            StoreIoError::Integrity(name) => {
+                write!(f, "store object failed its integrity check: {name}")
+            }
+            StoreIoError::HeadConflict { expected, found } => write!(
+                f,
+                "head compare-and-set conflict: expected {}, found {}",
+                expected.as_deref().unwrap_or("none"),
+                found.as_deref().unwrap_or("none")
+            ),
+            StoreIoError::Corrupt(key) => write!(f, "corrupt store marker: {key}"),
+        }
+    }
+}
+
 /// A held lock: the store root, the lock's name, and the owner token that
 /// releases it.
 #[derive(Debug)]

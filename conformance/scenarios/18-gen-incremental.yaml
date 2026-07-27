@@ -1,9 +1,11 @@
 name: gen-incremental
 description: >
-  With a prior successful gen (prompt body + attribution on disk) and a changed
-  prompt, gen takes the diff-scoped incremental path: the agent task it receives
-  carries the prompt diff and the affected owned regions, and the journal records
-  mode "incremental".
+  With a prior successful gen (prelude, real store) and a changed prompt, gen takes
+  the diff-scoped incremental path: the agent task it receives carries the prompt
+  diff and the affected owned regions, the source file is regenerated and re-locked,
+  and the store records a new gen event in mode "incremental". Store-era grounding:
+  cmd_gen_io detects the prompt blob changed, computes bundleSince against HEAD, and
+  renders the diff plus owned regions into the agent task.
 setup:
   .napl/lock.json: |
     {
@@ -17,52 +19,49 @@ setup:
     targets: [typescript]
     tests: []
     ---
-    Greet a person by name, loudly.
-  .napl/src/typescript/greet.ts: "export const greet = (name: string): string => `Hello, ${name}!`;\n"
-  .napl/prompts-at-gen/greeting.md: |
     Greet a person by name.
-  .napl/attribution/greeting.yaml: |
-    module: greeting
-    target: typescript
-    entries:
-      - promptLines: [1, 1]
-        file: greet.ts
-        lines: [1, 1]
-        note: builds the greeting string
-  .napl/map.json: |
-    {
-      "version": 2,
-      "prompts": {
-        "greeting": {
-          "module": "greeting",
-          "promptHash": "a89eecb1f31e12e98001c16dfa96c74cc9edfc11e24a4abcd54cfb2258c5d3e3",
-          "declaredTargets": [
-            "typescript"
-          ],
-          "targets": {
-            "typescript": {
-              "promptHashAtGen": "a89eecb1f31e12e98001c16dfa96c74cc9edfc11e24a4abcd54cfb2258c5d3e3",
-              "files": [
-                ".napl/src/typescript/greet.ts"
-              ]
-            }
-          }
-        }
-      },
-      "files": {
-        ".napl/src/typescript/greet.ts": {
-          "target": "typescript",
-          "hash": "ba0fff9dc431972a2488987562dbf68bc99b9c991a3cdc7506f64eff6a703545",
-          "prompts": [
-            "greeting"
-          ]
-        }
-      }
-    }
+prelude:
+  - run: [gen, typescript]
+    script:
+      agent:
+        - files:
+            greeting/greet.ts: "export const greet = (name: string): string => `Hello, ${name}!`;\n"
+          output: "implemented the greeting module"
+      ir:
+        - |
+          ```yaml
+          module: greeting
+          deps: []
+          types: []
+          functions: []
+          tests: []
+          ```
+      attribution:
+        - |
+          ```yaml
+          - promptLines: [1, 1]
+            file: greeting/greet.ts
+            lines: [1, 1]
+            note: "builds the greeting string"
+          ```
+      ml:
+        - |
+          ```yaml
+          []
+          ```
+  - files:
+      examples/greeting.napl: |
+        ---
+        module: greeting
+        deps: []
+        targets: [typescript]
+        tests: []
+        ---
+        Greet a person by name, loudly.
 script:
   agent:
     - files:
-        greet.ts: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"
+        greeting/greet.ts: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"
       output: "applied the loudness change"
   ir:
     - |
@@ -77,7 +76,7 @@ script:
     - |
       ```yaml
       - promptLines: [1, 1]
-        file: greet.ts
+        file: greeting/greet.ts
         lines: [1, 1]
         note: "builds the greeting string"
       ```
@@ -98,11 +97,8 @@ expect:
         - "INCREMENTAL update"
         - "-Greet a person by name."
         - "+Greet a person by name, loudly."
-        - "greet.ts lines 1-1"
+        - "greeting/greet.ts lines 1-1"
   files:
-    .napl/journal.jsonl:
-      contains:
-        - "\"mode\":\"incremental\""
-    .napl/src/typescript/greet.ts:
+    .napl/src/typescript/greeting/greet.ts:
       mode: "0444"
       content: "export const greet = (name: string): string => `HELLO, ${name}!`;\n"
