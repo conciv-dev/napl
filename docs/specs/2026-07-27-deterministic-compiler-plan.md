@@ -244,9 +244,10 @@ policy, or prompt-completion parser — across the CLI, the language server, the
 future MCP adapter, generated modules used by those surfaces, and semantic
 configuration. Moving an invocation into a helper binary or generated crate
 does not satisfy it. The language also executes no target toolchain: the only
-processes it runs are itself. The official harness is a separately bounded
-consumer of the public contracts; the language never imports it and never
-names it in its own control flow.
+processes it runs are itself. There is no official harness: any agent
+session or automation a user runs is a separately bounded consumer of the
+public contracts; the language never imports one and never names one in its
+own control flow.
 
 ## Mapping integrity, the enforced core
 
@@ -315,8 +316,9 @@ observes it. Anything requiring regeneration, judgment, an LLM, or
 reported-layer claims is proposal-only. Line removals are never auto-fixed.
 
 This amends the score-first gate order on issue #41: clippy-max, fallow, and
-per-step scoring remain the project's quality bar, relocated to the official
-harness's default policy; recorded, never enforced by the language.
+per-step scoring remain the project's quality bar, relocated to the
+documented workflow's recommended defaults, enforced by the user's own
+session; recorded, never enforced by the language.
 
 ## Determinism contract
 
@@ -492,9 +494,9 @@ difference. `napl notes add --to <transition>` attaches later receipts or
 observations to published history without touching semantic state — git
 notes semantics exactly.
 
-Gate results are never commit preconditions (P1). A harness that requires
-green gates enforces that before calling commit; the official harness does so
-by default.
+Gate results are never commit preconditions (P1). A user whose workflow
+requires green gates enforces that before calling commit; the documented
+workflow recommends it as the default.
 
 ## Packaging: one crate, shared aggregates
 
@@ -597,10 +599,10 @@ preset, custom agent command, provider tool lists, retry and scheduling
 configuration. Prompts lose the execution-model tier. Target configuration
 keeps deterministic output description only: placement, ownership, structural
 requirements, the surface grammar. Gate commands leave semantic configuration
-entirely; the official harness selects them via target toolchain adapters
+entirely; the user's session selects them, with the documented workflow
 inferring from the project's own tool configuration (Cargo.toml implies cargo
 test and clippy; tsconfig.json implies `tsc --noEmit` even under Vite, which
-does not typecheck; a vitest config implies `vitest run`), explicit harness
+does not typecheck; a vitest config implies `vitest run`), explicit user
 config overriding inference. Legacy configuration parses during the
 compatibility window; removed keys produce deterministic diagnostics and a
 canonical migration plan and never affect new artifacts.
@@ -649,14 +651,14 @@ read-only implementation (the browser store reader) passing it (gate 36).
 The same direction, applied to language support (maintainer motivation:
 support as many programming languages as possible). The audit: the core is
 target-blind everywhere except exactly three components, so a **target
-definition** is those three plus the harness-side adapter:
+definition** is those three plus the user-side toolchain adapter:
 
 | Component | Lives | Job |
 | --- | --- | --- |
 | surface extractor | language | parse committed output's public API |
 | surface grammar | language | constructs generated code may not use |
 | placement rules | language | layout, manifest derivation, conventions |
-| toolchain adapter | harness | gates, diagnostics normalization |
+| toolchain adapter | user side (documented workflow) | gates, diagnostics normalization |
 
 The extension contract is falsifiable, not a slogan: adding a language
 changes none of the named core interfaces (the shared extraction harness,
@@ -714,15 +716,21 @@ the go/java stress shapes; the java-style content-coupled naming case is
 handled by the declared-name contract rather than a new primitive.
 Field-level schema ships in S1.
 
-## The official harness (bounded scope, separate design)
+## No official harness (maintainer ruling, 2026-07-28)
 
-A separate product consuming only public contracts. Its design document —
-which must be approved before S6 begins — owns: target toolchain adapters and
-gate inference; witnessed execution (binding user-run commands to candidate
-hashes; scavenged output can never bind to exact bytes and stays reported);
-scheduling and width; retry policy; model selection; the require-green-gates
-default; score gates (clippy max, fallow) per the #41 relocation. Nothing in
-it may add requirements to the language.
+There is no harness product, official or otherwise. Users invoke the
+language directly from whatever agent session they already run (Claude Code,
+Codex, anything): the agent generates code, the user's session runs gates,
+and `napl commit` is called with a receipt. What the project ships instead
+is documentation: a generation-workflow document
+(docs/specs/2026-07-28-generation-workflow.md, approved before S6 since it
+replaces `gen`'s embedded loop) describing gate inference from the project's
+own tool configuration, witnessed execution (binding gate observations to
+candidate hashes; scavenged output can never bind to exact bytes and stays
+reported), receipt assembly, outcome handling, and the recommended defaults
+(require green gates before commit; the #41 score gates). Scheduling, width,
+retry policy, and model selection belong to the user's session. Nothing in
+the workflow document may add requirements to the language.
 
 ## CLI transition
 
@@ -749,7 +757,7 @@ invokes guarded transitions, with zero private logic.
 | `cost` | Keep; explicit receipt scope, pinned pricing. | domain |
 | `reconcile` | Agent call removed; drift evidence folds into `diff`/`status`. | — |
 | `watch` | Keep as compile-on-event convenience; never invokes an agent. | domain |
-| `test` | Moves to the official harness; results return as recorded observations. | — |
+| `test` | Leaves the language; users run their own toolchain; results return as recorded observations. | — |
 | `gc` | Add: stages sweeps outside locks; never blocks writers. | git |
 | `fsck` | Add: storage integrity (objects, causal graph), distinct from `lint` (mapping semantics). | git |
 | `lsp` | Keep; shared query layer; reads never mutate. | domain |
@@ -807,9 +815,10 @@ before the old path dies, the relayout owned by a dedicated slice.
   taxonomy; blame and cost across mixed history. S4's concurrency model is
   internal: the full contract is declared active only after S8's read audit
   passes (see the concurrency section).
-- **S5, official harness published and proven — the bootstrap gate.** The
-  harness (whose design doc is approved by now) generates real modules end
-  to end (compile → agent → commit) in this repository, including
+- **S5, the user-invoked workflow proven — the bootstrap gate.** An agent
+  session invoked by the user, following the documented generation workflow
+  (approved by now) and only the public contracts, generates real modules
+  end to end (compile → agent → commit) in this repository, including
   regenerating modules of the deterministic core itself: acceptance is that
   core regenerations pass all gates with recorded surfaces unchanged, and
   the compiler binary rebuilds from the result. The parallel proof re-runs
@@ -898,8 +907,9 @@ byte-identical except its declared sanctions.
     spawns no process other than itself.
 25. Surface-grammar violations (glob re-export, macro-generated public item)
     in a candidate are rejected at commit as `mapping-integrity` failures.
-26. S5 bootstrap acceptance: the harness regenerates modules of the
-    deterministic core through compile → agent → commit; all gates pass,
+26. S5 bootstrap acceptance: a user-invoked agent session regenerates
+    modules of the deterministic core through compile → agent → commit,
+    using only public contracts; all gates pass,
     recorded surfaces unchanged, and the compiler binary rebuilds from the
     result before `gen` is removed.
 27. S7 relayout acceptance: the 76-crate collapse preserves buildability,
@@ -987,8 +997,9 @@ and staged out-of-order ingestion.
   reported claims; line-level intent findings are proposal-only.
 - `lint --fix` commits its own deterministic mapping-safe fixes through the
   guarded path; everything else is proposals.
-- Gate commands, model configuration, scheduling, and score gates live in
-  the official harness; the store records their observations as evidence.
+- Gate commands, model configuration, scheduling, and score gates live
+  outside the language, in the user's own session under the documented
+  workflow defaults; the store records their observations as evidence.
 - `gen` is absent from the first deterministic release; config keys get one
   parse-only release; store readers live longest.
 - The parallelism invariant is permanent, with the lock audit and the
