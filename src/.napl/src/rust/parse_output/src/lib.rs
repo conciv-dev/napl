@@ -86,6 +86,20 @@ mod tests {
     }
 
     #[test]
+    fn fence_must_begin_a_line() {
+        // The indented "  ```" does not begin a line with three backticks, and the
+        // only line that does ("```") has no terminating newline, so there is no
+        // complete fenced block and the whole text is returned trimmed.
+        let text = "  ```\n[]\n```";
+        assert_eq!(extract_yaml(text), text.trim());
+    }
+
+    #[test]
+    fn empty_fenced_content_yields_empty_string() {
+        assert_eq!(extract_yaml("```\n\n```"), "");
+    }
+
+    #[test]
     fn empty_text_returns_empty_string() {
         assert_eq!(extract_yaml(""), "");
     }

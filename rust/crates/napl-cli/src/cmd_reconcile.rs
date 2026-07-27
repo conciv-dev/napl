@@ -14,7 +14,9 @@ use napl_core::targets::get_adapter;
 
 use crate::clock::now;
 use crate::error::{CliError, CliResult};
-use crate::process::{engine_id, require_engine, resolve_engine, run_coding_agent};
+use crate::process::{
+    engine_id, is_alive, require_engine, resolve_engine, run_coding_agent, this_host,
+};
 use crate::state::read_lock;
 use paths_core::{rel_to, resolve_paths};
 
@@ -40,6 +42,7 @@ pub fn run(root: &Path, args: &ReconcileArgs) -> CliResult<i32> {
     let engine = resolve_engine(&resolve_agent_config(&lock));
     require_engine(&engine)?;
     let engine_name = engine_id(&engine);
+    let host = this_host();
     let agent_tools = adapter.agent_tools.clone();
     let run_agent = |task: &str| -> Result<(), String> {
         run_coding_agent(&engine, task, root, &model, &agent_tools)
@@ -81,6 +84,8 @@ pub fn run(root: &Path, args: &ReconcileArgs) -> CliResult<i32> {
             &batch_id,
             engine_name,
             &now,
+            &host,
+            &is_alive,
             &cmd_gen_io::EventCommit::Reconcile {
                 module: commit.module.clone(),
                 target: commit.target.clone(),

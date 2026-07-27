@@ -12,7 +12,7 @@ use crate::clock;
 use crate::error::{CliError, CliResult};
 use crate::process::{
     engine_id, is_alive, llm_complete, require_claude, require_engine, resolve_engine,
-    run_coding_agent, this_host,
+    run_coding_agent_capturing, this_host,
 };
 use crate::state::read_lock;
 use paths_core::resolve_paths;
@@ -47,9 +47,9 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
     let host = this_host();
     let batch_id = format!("cli-{}-{}", std::process::id(), clock::now());
 
-    let run_agent = |task: &str, cwd: &Path, tools: &[String]| {
-        run_coding_agent(&engine, task, cwd, &model, tools)
-            .map(|run| run.output)
+    let run_agent = |task: &str, cwd: &Path, model: &str, tools: &[String]| {
+        run_coding_agent_capturing(&engine, task, cwd, model, tools)
+            .map(|(run, usage)| (run.output, usage))
             .map_err(|error| error.0)
     };
     let complete =
@@ -63,6 +63,8 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
         args.module,
         &batch_id,
         engine_name,
+        None,
+        &model,
         &host,
         &run_agent,
         &complete,

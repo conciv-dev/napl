@@ -2,84 +2,81 @@ module: cmd_gen_io
 target: rust
 entries:
   - promptLines:
-      - 44
-      - 47
-    kind: ambiguity
-    message: '"depend on no hand-written crate" contradicts the whole "Builds on other modules of this workspace" section and every named sibling crate.'
-    reasoning: "Lines 44-47 forbid any dependency beyond serde_yaml/serde_json and explicitly ban hand-written crates, yet the module is required to use store_hash, store_objects, store_reduce, store_txn_core, store_io, store_tree, store_blocks, store_diff, healing_io, targets, prompts, schemas_*, etc. — all hand-written sibling crates. The agent resolved this by treating the ban as \"no crate not implied by the prompt's declared deps\", and its fix round consisted of dropping two sibling crates (driftdetect_replay, text_diff) that were used but not declared, replacing them with a private load_blob_text helper and incremental::diff_body_lines. The rule as written is unsatisfiable literally.\n"
-    suggestion: "\"Depend only on the sibling crates named in this prompt's `deps:` frontmatter, plus serde_yaml and serde_json from crates.io. Add no other dependency.\"\n"
+      - 1319
+      - 1319
+    kind: note
+    message: Only a truncated 500-line prefix of the changed file was provided; the diff below line 500 was not reviewable.
+    reasoning: The change listing for cmd_gen_io/src/lib.rs stops mid-function at line 500 (`let name = &entry.module_state;`). The prompt describes a much larger contract (commit critical section, per-prompt loop, fixtures, test discipline), so most of the compiled output could not be checked against the prompt. Entries below are based on the visible prefix and the agent's final message only.
   - promptLines:
-      - 1226
-      - 1228
+      - 229
+      - 239
     kind: ambiguity
-    message: Prompt says "the two U+2014 characters" but pins three em-dash-bearing strings.
-    reasoning: 'Lines 53-56 and 1226-1228 both assert exactly two em dashes exist in the generated code, both in "pinned stdout lines". But three strings carry \u{2014}: the crate note (line 412), the change-required retry stdout line (line 443), and the deps-gate error message (line 666) — and the gate error is a returned Err string, not stdout. Assumed the count is descriptive, not normative, and kept all three escapes as pinned.
-'
-    suggestion: '"Use no em dashes anywhere in the generated code except the three U+2014 characters pinned above (the crate note, the change-required retry line, and the deps-gate error), each expressed as \u{2014}."
-'
+    message: Prompt pins only a per-module gen lock, but the code defines a whole-target lock constant `WHOLE_TARGET_LOCK = "gen"`.
+    reasoning: "Line 229-235 says the gen lock is keyed by the module name (`locks/<module>.lock`) and explicitly says this replaces the former process-wide `gen.lock`. The generated source still carries `const WHOLE_TARGET_LOCK: &str = \"gen\";` with a doc comment about a run that gens every module of a target. The prompt never describes a non-module-scoped run's lock name, so behavior for an unscoped (`module == None`) run was left open and the agent kept/introduced a `gen` lock for that case."
+    suggestion: "State explicitly what lock an unscoped run (module == None, gen every module of the target) acquires: either one `locks/<module>.lock` per module as it reaches it, or a single named lock (give the exact name)."
   - promptLines:
-      - 110
-      - 116
+      - 96
+      - 96
     kind: assumption
-    message: A fourth seam (the test-command runner) was injected despite "three injected seams".
-    reasoning: "The prompt declares exactly three injected seams and tells the attempt loop to call `run_command(...)` directly (line 628). The generated `Seams` struct carries a fourth field, `run_tests: &dyn Fn(&str, &[String], &Path) -> RunOutput`, presumably so the disk-backed fixtures can drive the loop without spawning subprocesses. This changes the effective run signature relative to line 196 unless the CLI shell wires it to `run_command`.\n"
-    suggestion: "State whether the test-command runner may be injected for testability, or require `run_command` to be called directly and the fixtures to avoid the attempt loop.\n"
+    message: "\"never calls the store's attempt-marker primitives\" was implemented by removing the imports and helpers entirely."
+    reasoning: The prompt forbids calling the attempt-marker primitives but does not say whether the types/imports may remain. The agent dropped `AttemptMarker`, `AttemptState`, `attempt_disposition`, `AttemptOutcome` from the imports and deleted `in_flight_marker`, `convert_attempt_markers`, `interrupted_*`, and `attempt_recorded`. This is a stronger removal than the literal wording requires but matches lines 894-902.
   - promptLines:
-      - 173
-      - 180
+      - 1176
+      - 1180
     kind: ambiguity
-    message: NO_BUNDLE and GENESIS are two names for the identical all-zeros value.
-    reasoning: "Both constants are defined as sixty-four `0` characters, so the generated code carries two byte-identical private constants. Kept both names because each has a distinct documented role (sentinel taskBundle vs genesis event-head/snapshot parent), but nothing distinguishes them at runtime and a reader will reasonably ask whether the duplication is intentional.\n"
-    suggestion: 'Say explicitly: "NO_BUNDLE and GENESIS share the same all-zeros value but are kept as separate named constants because their roles are unrelated."
-'
+    message: Fixture clock is pinned to 2026-07-25T00:00:00Z with no explanation of why that specific instant matters.
+    reasoning: Line 1177 fixes `now` to a literal timestamp and line 1180 pins `MS_SEED` to a specific 64-hex module-state hash. Neither is derived from anything else in the prompt, and no assertion described depends on the clock value (the FX_NO_CONVERSION assertions are HEAD-unchanged and no-interrupted-event). A careful reader cannot tell whether these literals are load-bearing (golden bytes) or arbitrary.
+    suggestion: Say whether the fixed clock and MS_SEED value are load-bearing for any asserted hash, or are merely arbitrary determinism anchors that a test may change freely.
   - promptLines:
-      - 367
-      - 379
+      - 1046
+      - 1048
+    kind: assumption
+    message: '"a short fixed interval" between install-lock retries was chosen as 20ms.'
+    reasoning: 'The prompt pins the retry count (fifty) but leaves the wait interval unspecified beyond "short fixed". The code uses `const INSTALL_LOCK_WAIT: Duration = Duration::from_millis(20);` (worst case ~1s total wait).'
+    suggestion: Pin the retry interval explicitly (e.g. "wait twenty milliseconds between attempts"), or state that the interval is unconstrained.
+  - promptLines:
+      - 183
+      - 189
     kind: ambiguity
-    message: "`store_reduce::classify` and its `observed` argument are never listed in the store_reduce API enumeration."
-    reasoning: "Lines 79-83 enumerate the reducer's surface (prompt_bytes_at_head, bundle_since, drift_baseline, tree_at) and say this module reads the store only through those. Step 2 of the per-prompt loop then calls `store_reduce::classify(&provider, module, target, &observed)` with an `observed` carrying \"the working prompt hash and the working generated-tree hash\" — neither the function nor the `Observed` shape is described. Assumed the sibling crate's real signature governs, and built the working generated-tree hash by rebuilding a tree over the paths HEAD names (`observed_tree`), returning `None` when any named file is gone.\n"
-    suggestion: Add `classify` with `Classification` and `Observed` to the store_reduce bullet, and pin how the working generated-tree hash is computed when a HEAD-named file is missing.
+    message: NO_BUNDLE and GENESIS are defined as the identical all-zeros 64-char string but named as two separate constants.
+    reasoning: Lines 183 and 186 both define a sixty-four-`0` sentinel, and the prompt names them separately (`NO_BUNDLE`, `GENESIS`) without saying whether they are intentionally the same value or coincidentally so. The code emits two constants with byte-identical values, which reads as duplication a reviewer would question. It is unclear whether a future divergence is anticipated.
+    suggestion: State whether NO_BUNDLE and GENESIS are deliberately the same all-zeros name (and must stay so), or are independent sentinels that merely happen to coincide today.
   - promptLines:
-      - 321
-      - 338
-    kind: ambiguity
-    message: Healing is delegated to `healing_io`, a hand-written sibling crate the dependency rule forbids.
-    reasoning: "`healing_io::detect_moved_files`, `PlannedMove`, and `MoveCommit` are required by name, while line 834 separately forbids importing the reconcile shell crate for the mirrored `Reconcile` variant. The asymmetry (import healing_io, do not import cmd_reconcile_io) is unexplained; assumed it is deliberate because the reconcile side is bridged by a CLI-built closure and the healing side is not.\n"
-    suggestion: State the rule once — which shell crates may be imported directly and which are reached only through CLI-built closures — rather than deciding per section.
-  - promptLines:
-      - 414
-      - 418
-    kind: ambiguity
-    message: '"the two leading characters are a real blank line then a blank line (two newlines)" is self-contradictory.'
-    reasoning: 'Two characters cannot be "a blank line then a blank line"; the intent is clearly the two leading `\n` characters of the crate note. Assumed the crate note begins with exactly two newline characters (one blank line separating it from the preceding task text).
-'
-    suggestion: '"the crate note begins with exactly two newline characters (`\n\n`)"'
-  - promptLines:
-      - 1079
-      - 1103
+      - 986
+      - 991
     kind: note
-    message: Fixture hashes and envelope byte-lengths are unverifiable literals sourced from an external script.
-    reasoning: 'Every pinned object name and `napl-store event v1 <len>\n` envelope prefix is declared to be "the exact value the reference computation `phase-c-amendment-ref.py` pins", but that script is not in the workspace and cannot be consulted. The tests assert these literals verbatim as instructed; if any literal is stale, the failure will surface as an opaque hash mismatch rather than a logic bug.
-'
-    suggestion: Note where `phase-c-amendment-ref.py` lives, or state that a literal mismatch means the pin is stale and should be reported rather than silently recomputed.
+    message: Event `provenance` is pinned to `None` while the attribution still carries a `generatedBy` block built from the same usage list.
+    reasoning: Lines 986-991 forbid setting `store_objects::Provenance` on the event because `usage` is the cost channel, yet lines 571-599 require building a full `GeneratedBy` provenance summary from that same usage list into the attribution YAML. The two rules are not contradictory but they do duplicate the same aggregate in two places, which the prompt itself calls out as "a future consolidation may fold the two". Worth surfacing as intentional duplication.
   - promptLines:
-      - 1160
-      - 1167
+      - 1111
+      - 1121
     kind: ambiguity
-    message: '"The frontmatter test suite" names the fixture list under "Fixtures the tests pin", not YAML frontmatter.'
-    reasoning: '"Frontmatter" is used elsewhere in this prompt for prompt-file YAML frontmatter (parse_frontmatter, FrontmatterError, the deps:/targets: fields). Lines 1160-1220 reuse the word for the enumerated kind-mapping and FX_* cases, which have nothing to do with YAML frontmatter. Read it as "the case suite enumerated above" and wrote one dedicated test per enumerated case.
-'
-    suggestion: Rename to "the pinned case suite" or "the fixture suite" throughout lines 1160-1220.
+    message: The printed line still literally says `journal:` even though the journal is retired.
+    reasoning: "Lines 12-14 state there is no journal at all, but the pinned stdout line is `journal: gen #{gen} recorded ({count} file patch(es)) -> {path}` with the path pointing at `.napl/store`. The prompt justifies this as byte-compat with pre-store goldens, but the resulting line is self-contradictory to any reader of the output and is exactly the kind of stale token a careful engineer would flag."
+    suggestion: If the `journal:` prefix must be preserved for goldens, say so once and note the planned rename; otherwise change the prefix to `store:` here rather than at C5.
   - promptLines:
-      - 949
-      - 965
-    kind: note
-    message: The commit line still prints the literal `journal:` prefix after the journal is retired.
-    reasoning: 'Section "Recording the commit" preserves `journal: gen #{gen} recorded ...` verbatim while the whole revision removes the journal. This is explicitly pinned as intentional (byte-identical stdout except the `.napl/store` suffix), so it was implemented as written, but it is a permanent misnomer in user-visible output and worth an eventual golden update.
-'
+      - 149
+      - 149
+    kind: assumption
+    message: The liveness probe takes a `u64` pid with no stated meaning; treated as an opaque owner pid.
+    reasoning: "`is_alive: &dyn Fn(u64) -> bool` never says what the `u64` is (pid? owner id? epoch?). The code threads it straight through to `store_io::acquire_lock`/`recover` without interpreting it, which is the only safe reading."
   - promptLines:
-      - 1
-      - 1229
+      - 1233
+      - 1247
     kind: note
-    message: The reported diff is truncated at lib.rs:500 and omits Cargo.toml; the final message describes a fix round, not the full compile.
-    reasoning: Only the first ~500 lines of `cmd_gen_io/src/lib.rs` were supplied, and the agent's summary references changes at lib.rs:1804 and to `cmd_gen_io/Cargo.toml` that are outside the shown range. Coverage claims (53 tests passing, all FX_* conversion cases, both gate tests) therefore rest on the agent's reported `cargo test` run rather than on the visible diff.
+    message: FX_INSTALL_STALE_STEAL deliberately leaves the live-owner wait-then-give-up path unpinned by any fixture.
+    reasoning: Lines 1242-1247 explicitly decline to test the bounded-wait exhaustion path, citing the no-threads rule and the absence of a clock injection seam. That means the fifty-attempt retry bound and the 20ms interval are entirely untested by this module's suite; the only coverage is a claimed "real two-process proof" outside this crate.
+  - promptLines:
+      - 915
+      - 921
+    kind: assumption
+    message: "`Reconcile` variant needs `store_objects::ReconcileFields`, imported even though the prompt's type list at lines 69-75 omits it."
+    reasoning: Lines 69-75 enumerate the `store_objects` types this module uses and do not list `ReconcileFields`, but line 921 requires a `Reconcile` variant whose event payload must be built. The code imports `ReconcileFields` anyway. Same gap for `Classification`/`Observed` (line 391 requires `store_reduce::classify` with an `observed` value, but `store_reduce`'s listed surface at lines 79-83 omits `classify`, `Classification`, and `Observed`).
+    suggestion: Extend the `store_objects` and `store_reduce` API lists to include every type actually required by the protocol (`ReconcileFields`, `classify`, `Classification`, `Observed`), or state that the lists are illustrative rather than exhaustive.
+  - promptLines:
+      - 1149
+      - 1149
+    kind: note
+    message: The path-dep manifest line contains unescaped braces that collide with Rust format-string syntax.
+    reasoning: Line 1149 pins the literal `{dep} = { path = "../{dep}" }`. In a Rust `format!` the inner literal braces must be doubled (`{{`/`}}`), which the prompt never mentions. An implementer reading it literally would produce a compile error or, worse, silently wrong output; the prompt should flag the escaping.
+    suggestion: Note that the literal braces around `path = "../{dep}"` are output bytes and must be written as `{{ path = "../{dep}" }}` in a Rust format string.

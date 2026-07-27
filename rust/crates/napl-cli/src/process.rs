@@ -118,6 +118,28 @@ fn require_program(program: &str, message: &str) -> CliResult<()> {
     }
 }
 
+/// Run the coding agent through the resolved engine, yielding both the captured
+/// output and the usage the engine reported for the run. The contract is
+/// uniform: the agent runs in `cwd`, receives the task text, edits files, and
+/// exits 0.
+pub fn run_coding_agent_capturing(
+    engine: &AgentEngine,
+    task: &str,
+    cwd: &Path,
+    model: &str,
+    allowed_tools: &[String],
+) -> CliResult<(RunOutput, process_run::UsageRecord)> {
+    match engine {
+        AgentEngine::Claude => {
+            process_run::run_agent(task, cwd, model, allowed_tools).map_err(CliError::new)
+        }
+        AgentEngine::Codex => process_run::run_codex(task, cwd, model).map_err(CliError::new),
+        AgentEngine::Custom { command } => {
+            process_run::run_custom(task, cwd, command).map_err(CliError::new)
+        }
+    }
+}
+
 /// Run the coding agent through the resolved engine. The contract is uniform:
 /// the agent runs in `cwd`, receives the task text, edits files, and exits 0.
 pub fn run_coding_agent(

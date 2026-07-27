@@ -74,6 +74,8 @@ pub fn run(root: &Path) -> CliResult<i32> {
             &batch_id,
             engine_name,
             &clock::now,
+            &host,
+            &is_alive,
             &cmd_gen_io::EventCommit::Move {
                 module: commit.module.clone(),
                 target: commit.target.clone(),
