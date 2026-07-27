@@ -1,5 +1,5 @@
 ---
-module: compiler_core
+module: napl
 deps: []
 targets: [rust]
 tests:
@@ -21,12 +21,12 @@ tests:
   - name: a leaf edit absorbed by an unchanged intermediate surface leaves higher dependents' inputKeys unchanged
     given: { workspace: fixture_chain_three, edit: private_body_change_in_leaf }
     expect: { changed_input_keys: [], unchanged_input_keys: [middle, top] }
+  - name: the ported store hashes objects exactly as the original store crates did
+    given: { vectors: ported_store_hash_test_corpus }
+    expect: { all_pass_unmodified: true }
   - name: identical payload under two object kinds gets two different names
     given: { payload: "X", kind_a: blob, kind_b: snapshot }
     expect: { equal: false }
-  - name: object names are 64 lowercase hex characters
-    given: { kind: blob, payload: "anything" }
-    expect: { length: 64, lowercaseHex: true }
   - name: canonical json sorts keys and is byte-stable
     given: { value: "{\"b\":1,\"a\":2}", encodings: 2 }
     expect: { bytes_equal: true, sorted_keys: true }
@@ -69,7 +69,7 @@ tests:
   - name: history nodes are causal hashes over content plus sorted parents
     given: { workspace: fixture_two_modules, commits: 2 }
     expect: { event_id_components: [content_hash, sorted_parent_ids], ordinal_in_identity: false, timestamp_in_identity: false }
-  - name: the binary spawns no process and names no provider
+  - name: the binaries spawn no process and name no provider
     given: { crate_source: self }
     expect: { spawns_processes: false, provider_identifiers: [] }
   - name: a crash between staged materialization and pointer swap leaves a deterministic recovery plan
@@ -77,7 +77,7 @@ tests:
     expect: { store_readable: true, recovery_plan_deterministic: true, semantic_state_unchanged: true }
   - name: tampering a staged blob after ingestion never mixes into the install
     given: { workspace: fixture_two_modules, candidate: valid_for_consumer, tamper: candidate_file_after_ingest }
-    expect: { outcome_in: [installed_from_immutable_blobs, store_integrity] , mixed_content: false }
+    expect: { outcome_in: [installed_from_immutable_blobs, store_integrity], mixed_content: false }
   - name: blame over a whole-file regeneration coarsens to the transition, line ancestry survives accepted patches
     given: { workspace: fixture_two_modules, history: [patch_commit, full_rewrite_commit] }
     expect: { patched_lines_trace_to_patch: true, rewritten_region_blames_transition: true }
@@ -112,38 +112,63 @@ tests:
     given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched }
     expect: { diff_nonempty: true, canonical_patch: true, byte_stable: true }
 ---
-# The NAPL deterministic compiler, one crate
+# NAPL: the deterministic compiler
 
-This module is the complete deterministic compiler described by
-docs/specs/2026-07-27-deterministic-compiler-plan.md rev 4, built as a single
-self-contained crate. Read that spec as the governing contract; where this
-prompt compresses it, the spec's definition wins. It replaces nothing yet: it
-is additive, owns its own store directory format, and never touches the
-legacy `.napl` state.
+This prompt describes the entire NAPL toolchain, rebuilt as one small Cargo
+workspace of exactly three crates. It replaces the legacy 76-crate
+implementation completely; git history holds the original. The governing
+contract is docs/specs/2026-07-27-deterministic-compiler-plan.md rev 4; where
+this prompt compresses it, the spec's definition wins.
 
-## Where this code lives
+## Layout: three crates, clear separation
 
-The working directory is a Cargo workspace whose root manifest is written and
-owned by the toolchain, leave it alone. Create this module as its own member
-crate in a subdirectory named `compiler_core/`: `compiler_core/Cargo.toml`
-(package name `compiler_core`) with `compiler_core/src/lib.rs` and a binary
-target `dc` at `compiler_core/src/main.rs`. Organize the implementation into
-as many internal `mod` files under `compiler_core/src/` as clarity needs; the
-crate boundary is the unit, not the file. Touch nothing outside
-`compiler_core/`. Ensure `cargo test` passes from the workspace root before
-finishing. Dependencies: `serde_json`, `sha2`, `tree-sitter`,
-`tree-sitter-rust`, `tree-sitter-typescript`, and nothing that talks to a
-network, spawns a process, or reads clocks.
+A new Cargo workspace at the repository root (`Cargo.toml` listing exactly
+these members; it must not include or conflict with the legacy `src/` and
+`rust/` workspaces, which still exist while this is built and are deleted
+immediately after):
 
-## The two principles, enforced in the type system where possible
+1. **`napl-store/`** (lib): the content-addressed store, PORTED, not
+   rewritten, from the proven legacy crates `src/store/*` (store_hash,
+   store_tree, store_blocks, store_objects, store_txn_core, store_reduce,
+   and the durable install/lock/recovery parts of store_io). Same envelope
+   format (`napl-store <kind> v1 <len>\n<payload>`, SHA-256 names, canonical
+   JSON payloads), same object kinds, same on-disk layout under
+   `.napl/store/` (objects fanout, HEAD compare-and-swap under a pointer
+   lock, module-keyed locks, dead-holder steal), same behavior. Move the
+   code and its existing unit tests into this crate as internal modules,
+   adapting only paths, visibility, and module wiring. New object kinds
+   needed by the compiler (`transition`, `receipt`, `surface`, `target-def`)
+   are added under the same envelope discipline, additive, never changing
+   the bytes or names of the existing six kinds. The ported test corpus must
+   pass unmodified in its assertions.
+2. **`napl-core/`** (lib): the pure compiler. Parsing `.napl` files (YAML
+   frontmatter: module, deps, targets, tests; markdown body), discovery and
+   dependency graph, canonical path grammar, the identity vocabulary,
+   per-module artifact slices, wave planning, tree-sitter surface extraction
+   for Rust and TypeScript targets, the surface grammar, placement rules and
+   shared-manifest derivation, receipt verification logic, the commit
+   decision table as pure functions, blame line-ancestry replay, lint
+   diagnosis, cost calculation, evidence validation. No filesystem writes,
+   no locks, no clocks, no environment reads: everything enters as
+   arguments and leaves as values.
+3. **`napl-cli/`** (bin `napl`): every command, each a thin composition of
+   napl-core derivations and napl-store reads plus the one guarded write
+   path. No private logic in the binary beyond argument parsing and
+   formatting.
 
-P1 ownership: the compiler owns `.napl` sources, the derived layer, its
+Nothing else. No fourth crate unless the three-way split is impossible, and
+then explain why in the report before adding it.
+
+## The two principles
+
+P1 ownership: the toolchain owns `.napl` source, the derived layer, the
 store, and the mappings between them; every owned fact is provable from
-content alone. Everything else (invoking models, writing generated code,
-building, testing target code) is outside: this crate contains no LLM
-invocation, no provider identifier, no model selection, no completion
-parsing, no process execution, no clock reads, no randomness in any semantic
-path. The only ambient inputs are the workspace bytes it is pointed at.
+content alone. It contains no LLM invocation, no provider identifier, no
+model selection, no completion parsing, no process execution (the only
+process is `napl` itself), no clock reads in any semantic path, no
+randomness in any semantic path. Generation happens outside: the user's
+agent session reads `napl compile` output, writes candidate code, and calls
+`napl commit`.
 
 P2 footprint scoping: every operation declares a read set (content
 identities consumed), a semantic write set (owned records changed), and its
@@ -155,46 +180,27 @@ exactly once from the winning merged head inside commit and rebase.
 
 ## Identity
 
-Expose `pub const CONTRACT_VERSION: u32 = 1`. Content addressing follows the
-proven envelope discipline: every object is framed
-`dc-store <kind> v1 <len>\n<payload>` and named by the SHA-256 of the
-envelope; JSON payloads are canonical (sorted keys, no insignificant
-whitespace, one trailing newline, minimal number encoding). Kinds: `blob`,
-`tree`, `module-state`, `event`, `snapshot`, `transition`, `receipt`,
-`surface`, `target-def`. Per-kind domain separation comes from the kind
-token inside the hashed envelope. Semantic identifiers are content hashes,
-never a timestamp, pid, hostname, random value, ordinal, model, or provider.
-
-Per module and target: `surfaceHash` (hash of the recorded public surface),
-`inputKey` (hash of the canonical closure manifest over normalized source
-hash, direct dependencies' surfaceHashes, placement facts, entry-point
-version, target name plus target-definition hash, CONTRACT_VERSION),
-`baseStateKey` (the module's committed owned-output state hash),
-`sliceHash` (hash of the module's canonical compile slice). Whole-compile
-`artifactHash` includes scope and serves determinism tests only, never a
-commit precondition. Event identity is `H(content hash + sorted parent
-hashes)`. Timestamps and usage live only in provenance records that link to
-semantic objects by hash; they never enter a semantic hash.
-
-## Source model
-
-`.napl` files are YAML frontmatter (`module`, `deps`, `targets`, `tests`)
-plus a markdown body. Discovery walks the source root; canonical paths are
-workspace-relative under a portable grammar; candidates whose paths collide
-after normalization are rejected; discovery order never affects output
-bytes (sort everything). `deps:` frontmatter is the dependency graph. Roots
-and placement come from the store's target definitions; the built-in rust
-target places each module as a workspace member crate `<module>/` owning
-exactly `<module>/Cargo.toml` and `<module>/src/**`, and derives the shared
-workspace member list as a projection of the committed member set.
+Expose `pub const CONTRACT_VERSION: u32 = 1` in napl-core. Per module and
+target: `surfaceHash` (hash of the recorded public surface), `inputKey`
+(hash of the canonical closure manifest over normalized source hash, direct
+dependencies' surfaceHashes, placement facts, entry-point version, target
+name plus target-definition hash, CONTRACT_VERSION), `baseStateKey` (the
+module's committed owned-output state hash), `sliceHash` (hash of the
+module's canonical compile slice). Whole-compile `artifactHash` includes
+scope and serves determinism tests only, never a commit precondition. Event
+identity is `H(content hash + sorted parent hashes)`; ordinals and
+timestamps are display metadata, never identity. Semantic identifiers are
+content hashes, never a timestamp, pid, hostname, random value, model, or
+provider. Telemetry lives in provenance records linking to semantic objects
+by hash.
 
 ## compile
 
-`dc compile <target> [--module <name>]` is a pure derivation: parse the
+`napl compile <target> [--module <name>]` is a pure derivation: parse the
 graph, compute per-module slices for the changed frontier, emit
-dependency-ordered waves. The artifact is canonical JSON on stdout, never
-persisted. Per module the slice carries: normalized source body and hash,
-direct dependency surfaces and surfaceHashes, placement and allowed-output
+dependency-ordered waves as canonical JSON on stdout. Never persisted. Per
+module the slice carries: normalized source body and hash, direct
+dependency surfaces and surfaceHashes, placement and allowed-output
 constraints including the surface grammar, the owned-output base and
 baseStateKey, inputKey, sliceHash, wave position, receipt requirements. It
 contains no provider, model, prompt assembly, credentials, timestamps,
@@ -210,33 +216,30 @@ grammar makes extraction sound by construction and violations reject as
 declarations at statically visible paths, no glob re-exports, no
 macro-generated `pub` items; a named `pub use` is allowed and is recorded
 as the unresolved written binding, never a resolved signature. For
-TypeScript: explicit named exports only, no `export *`, no inferred public
-return types in surface positions. Extraction is syntactic, deterministic,
-and loud on malformed input (a file-global parse error rejects the
-candidate). Re-extraction from committed output must reproduce the recorded
-surface byte-identically.
+TypeScript: explicit named exports only, no `export *`. Extraction is
+syntactic, deterministic, and loud on malformed input. Re-extraction from
+committed output must reproduce the recorded surface byte-identically.
 
 ## commit
 
-`dc commit --receipt <file> --candidate <dir>` is the one guarded
+`napl commit --receipt <file> --candidate <dir>` is the one guarded
 transaction. Pipeline: ingest candidate bytes into immutable content
 addressed blobs first (reject links, devices, duplicate normalized paths,
 absolute or parent-escaping paths, oversized entries or totals; all later
 steps read ingested blobs, never the candidate directory); verify the
 receipt (recompute sliceHash, inputKey, baseStateKey at the receipt's
-recorded bases and reject mismatches; enforce evidence size bounds);
-extract and record the surface; derive the complete transition (three-part
-footprint, member-set delta, shared projections recomputed from the merged
-head); stage all materialization outside any lock; then one bounded
-critical section under a pointer lock performing only the footprint
-recheck against the current head and the pointer and directory swaps,
-bounded by the transition's file count, never hashing content inside the
-lock.
+recorded bases, reject mismatches, enforce evidence bounds); extract and
+record the surface; derive the complete transition (three-part footprint,
+member-set delta, shared projections recomputed from the merged head);
+stage all materialization outside any lock; then one bounded critical
+section under the pointer lock performing only the footprint recheck and
+the pointer and directory swaps, bounded by the transition's file count,
+never hashing content inside the lock.
 
 The decision table, judged per arriving transition against the current
-head: inputKey and baseStateKey reproduce with head unmoved installs; head
-moved with identities reproducing and footprints disjoint rebases then
-installs (projections re-derived, never reused); inputKey failure returns
+head: identities reproduce with head unmoved installs; head moved with
+identities reproducing and footprints disjoint rebases then installs
+(projections re-derived, never reused); inputKey failure returns
 `stale-input`; baseStateKey failure returns `base-output-changed`; semantic
 write overlap returns `write-conflict`; lock contention returns
 `lock-contended`. Terminal outcomes, never retried unchanged:
@@ -244,63 +247,40 @@ write overlap returns `write-conflict`; lock contention returns
 `resource-limit`, `unsupported-version`, `store-integrity`, `io-error`.
 Every outcome is a canonical machine-readable JSON payload naming whether
 blobs or provenance were published; no outcome publishes semantic state
-partially. Success reports the transition identity, new head, recorded
-surfaceHash, and installed paths. Exit codes: 0 success, 10 through 13 for
-the four returned concurrency outcomes in table order, 20 through 26 for
-the seven terminal outcomes in the order above.
-
-Receipts carry `receiptVersion`, the per-module identities generated
-against, base workspace and store snapshot hashes, the candidate tree hash,
-the output manifest, then optional reported fields (producer identity,
-usage, gate observations, notes). The compiler independently recomputes
-everything derivable and rejects on mismatch; a receipt can never redirect
-ownership or expand a write set. Absent telemetry is `unavailable`, never
-zero, and never part of transition identity. `dc notes add --to
+partially. Exit codes: 0 success, 10 through 13 for the four returned
+concurrency outcomes in table order, 20 through 26 for the seven terminal
+outcomes in the order above. Receipts carry `receiptVersion`, the
+per-module identities generated against, base snapshot hashes, the
+candidate tree hash, the output manifest, then optional reported fields;
+the compiler recomputes everything derivable and rejects on mismatch;
+absent telemetry is `unavailable`, never zero. `napl notes add --to
 <transition>` attaches later provenance without touching semantic state.
 
-## Store and reads
+## The rest of the porcelain
 
-The store lives under `.dc/` at the workspace root: `objects/` (fanout by
-first two hex chars), `HEAD` (current snapshot pointer, compare-and-swap
-under `locks/HEAD.lock`), per-module locks under `locks/`. Locks are
-module-keyed or pointer-keyed only, no global locks; a dead holder is
-stolen by the rename-aside protocol. Reads (`dc status`, `dc log
-[--module]`, `dc show <object>`, `dc cat-file <hash>`) are lock-free,
-snapshot-consistent, and never mutate: same snapshot in, same bytes out,
-on a read-only filesystem. History reads walk causal events; a display
-ordinal may be computed for presentation but never stored in identity.
-
-## The rest of the porcelain, same crate
-
-`dc diff` renders drift between committed outputs and the working tree as a
-canonical byte-stable patch. `dc blame <path>` reports derived ancestry:
-surviving lines trace through accepted patches by canonical replay; when a
-transition rewrote a whole file the rewritten region blames that transition
-(coarsening is honest, never fabricated line attribution). `dc lint` owns
-the diagnostics the mapping proves: unreachable modules under an explicit
-`roots` declaration in semantic configuration (refuse the analysis when
-roots are absent), unconsumed surface entries (diagnosis only), module
-staleness. Findings are proposals with cascade previews; `dc lint --fix`
-applies only complete deterministic mapping-safe edits over owned content
-(the canonical example: dropping a declared dependency no generated content
-references) through the ordinary guarded commit path, and never removes
-lines. `dc cost` is a pure calculation over an explicit receipt set and a
-pinned pricing-table version stored as a provenance object; unknown models
-or absent usage produce unknown, never zero. `dc gc` stages unreachable
-object sweeps outside any lock and swaps pointers inside the bounded
-section, never blocking writers and never deleting anything reachable from
-a named head. `dc fsck` checks storage integrity: envelope hashes, kind
-validity, causal parent links. `dc restore` inspects persisted transition
-evidence and applies deterministic repair plans (unambiguous moves install,
-ambiguity blocks); process liveness and wall time never decide recovery.
+`napl status` observational classification, zero mutation. `napl log`
+per-module or store-wide history. `napl show <object>` inspect one object.
+`napl diff` drift between committed outputs and working tree as a canonical
+byte-stable patch. `napl blame <path>` derived ancestry: surviving lines
+trace through accepted patches by canonical replay; rewritten regions blame
+the rewriting transition, honestly coarse. `napl lint` unreachable modules
+under an explicit `roots` declaration (refuse the analysis when roots are
+absent), unconsumed surface entries (diagnosis only), module staleness;
+findings are proposals with cascade previews; `napl lint --fix` applies
+only complete deterministic mapping-safe edits through the guarded commit
+path and never removes lines. `napl cost` pure calculation over an explicit
+receipt set and a pinned pricing-table provenance object; unknown is
+unknown, never zero. `napl gc` stages sweeps outside locks, swaps pointers
+inside the bounded section, never blocks writers, never deletes anything
+reachable from a named head. `napl fsck` envelope hashes, kind validity,
+causal parent links. `napl restore` deterministic repair plans from
+persisted evidence; unambiguous moves install, ambiguity blocks; liveness
+and wall time never decide recovery. `napl cat-file <hash>` raw plumbing.
 Crash safety: every persisted application step leaves markers such that
-recovery derives a deterministic plan from content alone.
-
-Evidence validators are an internal registry keyed by media type, one
-validator for the Claude CLI JSON envelope shipped first; outcomes are
-`validated`, `unsupported`, `invalid`, `validator-error`, and invalid
-evidence stays visible as failed, never relabeled unsupported. Evidence
-bounds (per-item size, per-receipt total, nesting depth, decoded size) are
+recovery derives a deterministic plan from content alone. Evidence
+validators are a registry keyed by media type (Claude CLI JSON envelope
+ships first); outcomes `validated`, `unsupported`, `invalid`,
+`validator-error`; invalid stays visible as failed. Evidence bounds are
 compiled-in constants; exceeding any is `resource-limit` before anything
 publishes.
 
@@ -309,9 +289,9 @@ publishes.
 Every collection canonically ordered; every input explicit and content
 identified; serialization byte-pinned; ambient environment excluded
 (locale, timezone, machine identity, CPU count, enumeration order); reads
-do not write; a state transition names its base and fails on mismatch per
-the decision table rather than recalculating. Compiling the same workspace
+never write; a state transition names its base and fails on mismatch per
+the decision table rather than recalculating. Same workspace compiled
 twice, from different absolute paths, under different discovery orders,
-locales, and timezones must produce byte-identical artifacts, and the test
-suite proves it with the vectors above plus proptest-free deterministic
-fixtures you construct in `compiler_core/tests/`.
+locales, and timezones produces byte-identical artifacts. The test suite
+proves the vectors in the frontmatter with deterministic fixtures
+constructed in each crate's `tests/`.
