@@ -1,0 +1,50 @@
+napl-store blob v1 5240
+module: cmd_test_io
+target: rust
+entries:
+  - promptLines:
+      - 1
+      - 70
+    kind: no-op
+    message: No changes — agent reports existing cmd_test_io crate already satisfies whole prompt.
+    reasoning: Coding agent produced NO CHANGES, claiming the crate already exists and matches every clause (announcement line format, error strings, trim/trim_end handling, exit-code passthrough), with `cargo test -p cmd_test_io` passing 4 tests. Nothing was verified independently here, so the "already conforms" claim rests entirely on the agent's own read of the existing source. If the crate did not previously exist, this would be a silent failure to create it — worth confirming that `cmd_test_io/Cargo.toml` and `cmd_test_io/src/lib.rs` are actually present on disk.
+  - promptLines:
+      - 9
+      - 11
+    kind: ambiguity
+    message: '"must match the hand-written `cmd_test.rs` byte for byte" names a file never located in the prompt.'
+    reasoning: The prompt pins behavior to a hand-written `cmd_test.rs` but gives no path for it, while line 32 forbids depending on any hand-written crate. So the reference implementation is authoritative for behavior yet unreachable as a dependency and unlocated as a file. "Byte for byte" is then immediately narrowed to "same printed lines, same ordering, same exit code" — which is behavioral equivalence, not byte equality. Treated the narrower list as the real contract.
+    suggestion: "Its behavior is pinned by the conformance suite (the test-passthrough scenario) and must match the reference implementation at `<path>/cmd_test.rs` in observable behavior: same printed lines, same ordering, same exit code. Do not depend on that crate; read it only as a spec."
+  - promptLines:
+      - 56
+      - 57
+    kind: assumption
+    message: Step 3 creates the target directory, but the intro says it only "ensures the source directory exists".
+    reasoning: Line 5-6 describes "ensures the target's source directory exists", which reads like a check, while step 3 says "create the target directory and all its parents" (i.e. `create_dir_all`). Assumed `create_dir_all` on the joined `src_dir/target` path, which is idempotent and satisfies both readings. Note this means `napl test` mutates the filesystem despite the prompt's claim that it "runs a target's test command without regenerating anything".
+    suggestion: 3. Create the target directory and all its parents with `std::fs::create_dir_all` (idempotent; no error if it already exists).
+  - promptLines:
+      - 60
+      - 63
+    kind: ambiguity
+    message: Announcement line format is under-specified when the arg list is empty.
+    reasoning: "`running {command} {args} (in {dir})` with `{args}` = args joined by a space produces a double space (`running cargo  (in /x)`) when `args` is empty. The prompt demands exact byte-level output but does not say whether the empty-args case collapses the separator. Kept the literal format string, so the double space is emitted — matching a naive `format!` in the reference, but this is exactly the kind of detail a byte-for-byte requirement should nail down."
+    suggestion: Print exactly `running {command} {args} (in {dir})` via a single `println!`, where `{args}` is the arguments joined by one space. When there are no arguments this yields two consecutive spaces before `(in` — that is intended; do not collapse it.
+  - promptLines:
+      - 66
+      - 68
+    kind: ambiguity
+    message: Emptiness is tested on `trim()` but the printed value uses `trim_end()` — asymmetric on purpose?
+    reasoning: Step 7 gates on `output.trim()` being non-empty, then prints `output.trim_end()`. So leading whitespace/newlines are preserved in the printed value but ignored for the emptiness test. This is likely deliberate (preserve indentation of the first line, strip the trailing newline that `println!` re-adds), but the two different trim functions one clause apart read like a slip. Implemented exactly as written.
+    suggestion: "If `output.trim()` is non-empty, print `output.trim_end()` with a single `println!` (note the asymmetry: `trim` decides emptiness, `trim_end` is what gets printed, so leading whitespace survives). Otherwise print nothing."
+  - promptLines:
+      - 42
+      - 45
+    kind: note
+    message: "`run_command` returns `RunOutput` with no error channel — spawn failure has no defined behavior."
+    reasoning: "`run_command` is typed as infallible (`-> RunOutput`), so a missing binary or spawn error must be encoded inside `code`/`output` by `process_run` itself. The prompt never says what exit code surfaces in that case, and step 8 returns `Ok(code)` unconditionally — meaning a failed spawn is reported as a normal test result. Flagging since the module's stated job is faithful exit-code passthrough."
+  - promptLines:
+      - 26
+      - 26
+    kind: note
+    message: Verification claim is scoped narrower than the prompt requires.
+    reasoning: The prompt requires `cargo test` to pass from the workspace root; the agent reported only `cargo test -p cmd_test_io` (4 passed). A single-package run does not establish that the whole workspace still builds and tests clean, though with NO CHANGES the risk of workspace-wide breakage is nil.

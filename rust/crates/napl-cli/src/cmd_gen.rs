@@ -1,6 +1,6 @@
 //! `napl gen <target>`: resolve the backend/engine and clock seams, then hand off
 //! to the NAPL-generated `cmd_gen_io` crate that owns the whole orchestration (the
-//! agent loop, test gate, lock, journal, and IR + attribution + machine-layer
+//! agent loop, test gate, lock, store transaction, and IR + attribution + machine-layer
 //! derivation). This shell resolves the agent engine over the lock's schema config,
 //! builds the agent-run and LLM-completion closures the generated shell injects, and
 //! maps its error string to `CliError`. The unit corpus below rides along as the
@@ -10,11 +10,12 @@ use std::path::Path;
 
 use crate::clock;
 use crate::error::{CliError, CliResult};
-use paths_core::resolve_paths;
 use crate::process::{
-    llm_complete, require_claude, require_engine, resolve_engine, run_coding_agent,
+    engine_id, is_alive, llm_complete, require_claude, require_engine, resolve_engine,
+    run_coding_agent, this_host,
 };
 use crate::state::read_lock;
+use paths_core::resolve_paths;
 
 /// Arguments for the gen command.
 pub struct GenArgs<'a> {
@@ -42,6 +43,9 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
     let model = lock.model.clone();
     let engine = resolve_engine(&napl_core::schemas::resolve_agent_config(&lock));
     require_engine(&engine)?;
+    let engine_name = engine_id(&engine);
+    let host = this_host();
+    let batch_id = format!("cli-{}-{}", std::process::id(), clock::now());
 
     let run_agent = |task: &str, cwd: &Path, tools: &[String]| {
         run_coding_agent(&engine, task, cwd, &model, tools)
@@ -57,9 +61,13 @@ pub fn run(root: &Path, args: &GenArgs) -> CliResult<i32> {
         args.force,
         args.full,
         args.module,
+        &batch_id,
+        engine_name,
+        &host,
         &run_agent,
         &complete,
         &clock::now,
+        &is_alive,
     )
     .map_err(CliError::new)
 }
@@ -82,8 +90,6 @@ mod tests {
         }
     }
 
-    // --- gen_classify: is_source_file ---
-
     #[test]
     fn is_source_file_accepts_known_extensions_and_rejects_config_and_others() {
         assert!(is_source_file("src/lib.rs"));
@@ -97,8 +103,6 @@ mod tests {
         assert!(!is_source_file("noext"));
     }
 
-    // --- gen_classify: first_meaningful_line ---
-
     #[test]
     fn first_meaningful_line_strips_headings_and_caps_length() {
         assert_eq!(first_meaningful_line("# Title\n\nBody line"), "Title");
@@ -110,16 +114,12 @@ mod tests {
         assert_eq!(first_meaningful_line(&long).chars().count(), 120);
     }
 
-    // --- gen_classify: split_body_lines ---
-
     #[test]
     fn split_body_lines_splits_and_strips_cr() {
         assert_eq!(split_body_lines("a\r\nb\nc"), vec!["a", "b", "c"]);
         assert_eq!(split_body_lines(""), vec![""]);
         assert_eq!(split_body_lines("x\r\n"), vec!["x", ""]);
     }
-
-    // --- gen_prompt_diff: compute_prompt_diff ---
 
     #[test]
     fn compute_prompt_diff_empty_when_no_prior_or_unchanged() {
@@ -135,13 +135,12 @@ mod tests {
         );
     }
 
-    // --- gen_attribution_check: assert_attribution_sane ---
-
     fn attribution(entries: Vec<AttributionEntry>) -> Attribution {
         Attribution {
             module: "m".to_string(),
             target: "rust".to_string(),
             entries,
+            generated_by: None,
         }
     }
 
@@ -173,8 +172,6 @@ mod tests {
             Err("attribution entry references file \"b.ts\" which is outside the attributed file set".to_string())
         );
     }
-
-    // --- gen_mode: can_incremental + message renderers ---
 
     #[test]
     fn can_incremental_requires_record_hash_not_full_not_unattributed() {

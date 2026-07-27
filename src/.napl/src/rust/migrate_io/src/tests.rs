@@ -127,7 +127,7 @@ fn root_proceed(root: &std::path::Path) {
         )
         .as_bytes(),
     );
-    write_at(root, ".napl/prompts-at-gen/greeting.md", PROMPT_GREETING);
+    write_at(root, "greeting.napl", PROMPT_GREETING);
     write_at(root, ".napl/src/rust/greeting.rs", GENERATED_GREETING);
     write_at(root, ".napl/mapl/greeting.mapl", MAPL_GREETING);
     write_at(
@@ -147,7 +147,7 @@ fn root_current_only(root: &std::path::Path) {
         )
         .as_bytes(),
     );
-    write_at(root, ".napl/prompts-at-gen/greeting.md", PROMPT_GREETING);
+    write_at(root, "greeting.napl", PROMPT_GREETING);
     write_at(root, ".napl/src/rust/greeting.rs", GENERATED_GREETING);
     write_at(root, ".napl/mapl/greeting.mapl", MAPL_GREETING);
     write_at(
@@ -155,6 +155,12 @@ fn root_current_only(root: &std::path::Path) {
         ".napl/attribution/greeting.yaml",
         ATTRIBUTION_GREETING,
     );
+}
+
+fn prompt_paths_greeting() -> BTreeMap<String, String> {
+    let mut mapping = BTreeMap::new();
+    mapping.insert("greeting".to_string(), "greeting.napl".to_string());
+    mapping
 }
 
 fn sanctioned_current_only() -> migrate_core::AuditResult {
@@ -178,6 +184,14 @@ fn sanctioned_proceed() -> migrate_core::AuditResult {
         chains,
         current_state_only: Vec::new(),
     }
+}
+
+fn envelope_payload(object: &[u8]) -> Vec<u8> {
+    let split = object
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .expect("the envelope carries a header line");
+    object[split + 1..].to_vec()
 }
 
 fn regular_files(dir: &std::path::Path, prefix: &str, found: &mut Vec<String>) {
@@ -396,8 +410,14 @@ fn mig_dirty_refuses_and_writes_nothing() {
         current_state_only: Vec::new(),
     };
 
-    let outcome =
-        run_migrate(dir.path(), dest.path(), true, &sanctioned).expect("the dirty run completes");
+    let outcome = run_migrate(
+        dir.path(),
+        dest.path(),
+        true,
+        &sanctioned,
+        &BTreeMap::new(),
+    )
+    .expect("the dirty run completes");
     assert_eq!(outcome, MigrateOutcome::RefusedDirty);
     assert!(!dest.path().join("HEAD").exists());
     assert!(!dest.path().join("objects").exists());
@@ -434,8 +454,14 @@ fn mig_abort_reports_the_offending_keys_and_writes_nothing() {
         current_state_only: Vec::new(),
     };
 
-    let outcome =
-        run_migrate(dir.path(), dest.path(), false, &sanctioned).expect("the abort run completes");
+    let outcome = run_migrate(
+        dir.path(),
+        dest.path(),
+        false,
+        &sanctioned,
+        &BTreeMap::new(),
+    )
+    .expect("the abort run completes");
     assert_eq!(outcome, MigrateOutcome::Aborted(vec!["c.rs".to_string()]));
     assert!(!dest.path().join("HEAD").exists());
     assert!(!dest.path().join("objects").exists());
@@ -448,8 +474,14 @@ fn mig_proceed_migrates_the_clean_single_module_root() {
     root_proceed(dir.path());
     let sanctioned = sanctioned_proceed();
 
-    let outcome = run_migrate(dir.path(), dest.path(), false, &sanctioned)
-        .expect("the proceeding run completes");
+    let outcome = run_migrate(
+        dir.path(),
+        dest.path(),
+        false,
+        &sanctioned,
+        &prompt_paths_greeting(),
+    )
+    .expect("the proceeding run completes");
     let MigrateOutcome::Migrated { head, .. } = &outcome else {
         panic!("the clean root migrates, got {outcome:?}");
     };
@@ -465,6 +497,27 @@ fn mig_proceed_migrates_the_clean_single_module_root() {
         object_path(PROMPT_BLOB_NAME),
         "objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f"
     );
+
+    let snapshot =
+        std::fs::read(dest.path().join(object_path(head))).expect("the head snapshot is written");
+    let payload: serde_json::Value = serde_json::from_slice(&envelope_payload(&snapshot))
+        .expect("the snapshot payload is json");
+    let module_state_name = payload["root"]["greeting"]["moduleState"]
+        .as_str()
+        .expect("the root entry names a module state object");
+    let module_state_object = std::fs::read(dest.path().join(object_path(module_state_name)))
+        .expect("the module state object is written");
+    let state: store_objects::ModuleState =
+        serde_json::from_slice(&envelope_payload(&module_state_object))
+            .expect("the module state payload is a module state");
+
+    let expected = store_tree::build_tree(&[store_tree::TreeFile {
+        path: "greeting.rs".to_string(),
+        hash: GENERATED_BLOB_NAME.to_string(),
+        mode: store_tree::FILE_MODE,
+    }])
+    .expect("the tree-relative tree builds");
+    assert_eq!(state.targets["rust"].generated_tree, expected.root);
 }
 
 #[test]
@@ -533,8 +586,14 @@ fn mig_opt_unreadable_surfaces_the_io_error() {
     std::fs::remove_file(&mapl).expect("the mapl fixture is removable");
     std::os::unix::fs::symlink("greeting.mapl", &mapl).expect("the symlink loop is creatable");
 
-    let error = run_migrate(dir.path(), dest.path(), false, &sanctioned_proceed())
-        .expect_err("the unreadable optional artifact is an error");
+    let error = run_migrate(
+        dir.path(),
+        dest.path(),
+        false,
+        &sanctioned_proceed(),
+        &prompt_paths_greeting(),
+    )
+    .expect_err("the unreadable optional artifact is an error");
     assert!(matches!(error, MigrateIoError::Io(_)));
 }
 
@@ -563,8 +622,14 @@ fn mig_current_only_reaches_the_head_through_the_genesis_parent() {
         )
     );
 
-    let outcome = run_migrate(dir.path(), dest.path(), false, &sanctioned_current_only())
-        .expect("the current-state-only root migrates");
+    let outcome = run_migrate(
+        dir.path(),
+        dest.path(),
+        false,
+        &sanctioned_current_only(),
+        &prompt_paths_greeting(),
+    )
+    .expect("the current-state-only root migrates");
     assert!(matches!(outcome, MigrateOutcome::Migrated { .. }));
 
     let head_file = std::fs::read_to_string(dest.path().join("HEAD")).expect("HEAD is written");
@@ -597,8 +662,14 @@ fn mig_current_only_downstream_is_consumable_by_the_reducer() {
     let dest = tempfile::tempdir().expect("a temporary dest");
     root_current_only(dir.path());
 
-    let outcome = run_migrate(dir.path(), dest.path(), false, &sanctioned_current_only())
-        .expect("the current-state-only root migrates");
+    let outcome = run_migrate(
+        dir.path(),
+        dest.path(),
+        false,
+        &sanctioned_current_only(),
+        &prompt_paths_greeting(),
+    )
+    .expect("the current-state-only root migrates");
     assert!(matches!(outcome, MigrateOutcome::Migrated { .. }));
 
     let provider = store_io::DiskProvider::open(dest.path());

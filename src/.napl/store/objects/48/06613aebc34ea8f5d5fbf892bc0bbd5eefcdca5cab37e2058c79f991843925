@@ -1,0 +1,55 @@
+napl-store blob v1 6585
+module: snapshot_io
+deps:
+  - hash
+  - snapshot_filter
+  - store_hash
+  - store_tree
+types: []
+functions:
+  - name: snapshot_hashes
+    signature: "(dir: Path, filter: SnapshotFilter) -> Result<Map<String, String>, String>"
+    behavior: Recursively walks dir under the exclusion filter and returns a path-sorted map from each surviving file's absolute path (lossy UTF-8) to the content hash of its text content, computed by hash::content_hash. A directory that cannot be read is treated as empty and contributes nothing, which is not an error; an unreadable root therefore yields an empty map. A failure to read a directory entry, query its file type, or read a surviving file's contents is returned as Err carrying the bare I/O error message. Directories whose name the filter excludes are not descended into; files the filter excludes are skipped, where the at_root flag is true only for entries directly in dir.
+  - name: snapshot_contents
+    signature: "(dir: Path, filter: SnapshotFilter) -> Result<Map<String, String>, String>"
+    behavior: Same walk and same error, exclusion, and unreadable-directory semantics as snapshot_hashes, but records each surviving file's raw text content instead of its hash, keyed by absolute path in a path-sorted map.
+  - name: observe_generated_tree
+    signature: "(dir: Path, filter: SnapshotFilter) -> Result<Option<String>, String>"
+    behavior: "Walks dir under the same exclusion and walk semantics as the snapshot functions, collecting one tree-file entry per surviving file: path is the file's dir-relative, slash-joined path with no leading slash and no platform separator; hash is store_hash::object_name over ObjectKind::Blob and the file's raw on-disk bytes (never a lossy re-encode, never hash::content_hash); mode is store_tree::EXEC_MODE when the on-disk owner-executable permission bit is set and store_tree::FILE_MODE otherwise (non-Unix platforms always report FILE_MODE). If no file survives (dir absent, unreadable, or every file excluded), returns Ok(None); it never returns the empty tree's name. Otherwise delegates to store_tree::build_tree over the collected entries and returns Ok(Some(built.root)). A build_tree failure is returned as Err carrying the error's Debug rendering; I/O failures on entry read, file-type query, file-byte read, or metadata read are returned as Err carrying the bare I/O error message. Builds, publishes, and hashes nothing itself beyond delegating to store_hash and store_tree. Observing an unchanged directory twice yields the same name."
+tests:
+  - name: excluded_dirs_files_and_suffixes_are_omitted
+    given: A directory holding keep.ts, AGENTS.md, types.d.ts, and node_modules/dep.js; a filter excluding the node_modules directory, the AGENTS.md file, and the .d.ts suffix; snapshot_hashes over that directory.
+    expect: The snapshot's key list is exactly the absolute path of keep.ts, and its value equals hash::content_hash of that file's content.
+  - name: root_only_exclusions_keep_nested_namesakes
+    given: A directory holding a root Cargo.toml, member/Cargo.toml, and member/lib.rs; a filter with Cargo.toml as a root-only excluded file; snapshot_hashes over that directory.
+    expect: The snapshot's keys are exactly member/Cargo.toml and member/lib.rs; the root Cargo.toml is absent.
+  - name: content_snapshot_records_raw_content
+    given: A directory holding a.txt with "alpha" and nested/b.txt with "beta"; an empty filter; snapshot_contents over that directory.
+    expect: The entry for a.txt is "alpha" and the entry for nested/b.txt is "beta", raw content rather than hashes.
+  - name: unreadable_root_yields_no_entries
+    given: A path that does not exist; an empty filter; snapshot_hashes and snapshot_contents over that path.
+    expect: Both return Ok with an empty map rather than an error.
+  - name: flat_generated_directory_names_the_built_tree
+    given: A directory holding two regular files lib.rs and mod.rs with known bytes; an empty filter; observe_generated_tree over that directory.
+    expect: The result is Some equal, as a whole name, to the root of store_tree::build_tree over the two tree-file inputs at those relative paths with store_hash::object_name blob names and FILE_MODE.
+  - name: nested_generated_directory_resolves_through_the_built_nested_tree
+    given: A directory holding a root Cargo.toml and a nested src/lib.rs; an empty filter; observe_generated_tree over that directory.
+    expect: The result is Some equal to the root of store_tree::build_tree over the tree-file inputs at the flat and slash-joined nested relative paths with FILE_MODE, proving the observed path space is dir-relative and slash-joined.
+  - name: observer_honors_the_exclusion_filter
+    given: A directory holding keep.ts, types.d.ts, and node_modules/dep.js; a filter excluding the node_modules directory and the .d.ts suffix; observe_generated_tree over that directory.
+    expect: The result is Some equal to the root of store_tree::build_tree over only the surviving keep.ts entry, so excluded files contribute no entry and do not change the name.
+  - name: absent_directory_observes_none
+    given: observe_generated_tree over a path that does not exist, with an empty filter.
+    expect: Ok(None), not the empty tree's name.
+  - name: directory_with_every_file_excluded_observes_none
+    given: An existing directory holding only types.d.ts; a filter excluding the .d.ts suffix; observe_generated_tree over that directory.
+    expect: Ok(None), not the empty tree's name.
+  - name: executable_file_observes_the_exec_mode_tree
+    given: Unix families only. A directory holding one file run.sh whose on-disk owner-executable bit is set; an empty filter; observe_generated_tree over that directory.
+    expect: The result is Some equal to the root of store_tree::build_tree with that file at store_tree::EXEC_MODE.
+  - name: non_executable_file_observes_the_file_mode_tree
+    given: Unix families only. A sibling directory holding the same-named file run.sh with the owner-executable bit clear; an empty filter; observe_generated_tree over that directory.
+    expect: The result is Some equal to the root of store_tree::build_tree with that file at store_tree::FILE_MODE, distinct from the exec-mode name.
+  - name: unchanged_directory_observes_the_same_name_twice
+    given: A directory holding a.rs, nested/b.rs, and nested/c.rs; an empty filter; observe_generated_tree called twice over the same unchanged directory.
+    expect: The first result is Some and the second equals the first, proving the walk is deterministic and order-independent.

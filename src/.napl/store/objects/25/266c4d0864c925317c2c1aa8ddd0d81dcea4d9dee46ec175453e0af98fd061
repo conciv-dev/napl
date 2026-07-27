@@ -1,0 +1,58 @@
+napl-store blob v1 4199
+module: discovery_core
+deps:
+  - schemas_frontmatter
+types: []
+functions:
+  - name: declared_crate
+    signature: "declared_crate(raw: string) -> optional<string>"
+    behavior: "Parses the prompt's frontmatter from raw text and returns the declared member crate name. Returns absent when the frontmatter fails to parse (including when a required `module` key is missing) or when no `crate` key is present. Pure: no filesystem or environment access.\n"
+  - name: find_duplicate_module
+    signature: "find_duplicate_module(files: list<(raw_contents: string, relative_path: string)>) -> optional<string>"
+    behavior: "Walks the pairs in the given discovery order, parsing each prompt's frontmatter. Entries whose frontmatter fails to parse are skipped entirely and reserve no module name. The first relative path seen for each module name is recorded. On the first module name encountered a second time, returns the message \"duplicate module '{module}' is declared by two prompts: {existing} and {new}. Copied a prompt? Rename the module in the copy.\" where {existing} is the first recorded path and {new} is the current path, and stops walking (later duplicates are never reported). Returns absent when no module repeats, including for empty input.\n"
+  - name: module_paths_from
+    signature: "module_paths_from(files: list<(raw_contents: string, relative_path: string)>) -> ordered_map<string, string>"
+    behavior: "Builds the derived module -> relative_path index by parsing each prompt's frontmatter and inserting module -> relative_path, skipping entries whose frontmatter fails to parse. Keys are ordered by module name. If the same module appears more than once (a case the caller is expected to have rejected via find_duplicate_module), the later entry overwrites the earlier. Empty input yields an empty index.\n"
+tests:
+  - name: declared_crate_returns_the_crate_key
+    given: "raw frontmatter with module: alpha and crate: shared"
+    expect: returns "shared"
+  - name: declared_crate_is_none_when_key_absent
+    given: "raw frontmatter with module: alpha and no crate key"
+    expect: returns absent
+  - name: declared_crate_is_none_when_frontmatter_unparseable
+    given: raw text "no frontmatter here"
+    expect: returns absent
+  - name: declared_crate_is_none_when_module_missing
+    given: "frontmatter with crate: shared but no module key (fails to parse)"
+    expect: returns absent
+  - name: no_duplicate_returns_none
+    given: three prompts declaring alpha, beta, gamma at a.napl, b.napl, c.napl
+    expect: returns absent
+  - name: duplicate_reports_first_and_second_path
+    given: prompts alpha at src/a.napl, beta at src/b.napl, alpha at copy/a.napl
+    expect: "returns \"duplicate module 'alpha' is declared by two prompts: src/a.napl and copy/a.napl. Copied a prompt? Rename the module in the copy.\""
+  - name: duplicate_stops_at_first_repeat
+    given: prompts alpha at first.napl, beta at b1.napl, alpha at second.napl, beta at b2.napl
+    expect: returns a message naming module alpha with paths first.napl and second.napl; the later beta repeat is never reported
+  - name: unparseable_prompts_are_skipped_not_matched
+    given: two unparseable entries at x.napl and y.napl followed by alpha at a.napl
+    expect: returns absent — unparseable entries do not collide as a shared empty module
+  - name: unparseable_does_not_reserve_a_module_name
+    given: alpha at a.napl, unparseable at bad.napl, alpha at dup.napl
+    expect: returns a message naming paths a.napl and dup.napl
+  - name: empty_input_has_no_duplicate
+    given: empty file list
+    expect: returns absent
+  - name: builds_module_to_path_index
+    given: alpha at a.napl and beta at b.napl
+    expect: index of size 2 mapping alpha -> a.napl and beta -> b.napl
+  - name: later_entry_overwrites_earlier_for_same_module
+    given: alpha at old.napl followed by alpha at new.napl
+    expect: index of size 1 mapping alpha -> new.napl
+  - name: unparseable_prompts_are_omitted_from_index
+    given: alpha at a.napl and unparseable content at bad.napl
+    expect: index of size 1 mapping alpha -> a.napl
+  - name: empty_input_yields_empty_index
+    given: empty file list
+    expect: empty index

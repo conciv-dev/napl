@@ -12,8 +12,11 @@ and holds the single-writer gen lock file. Every function shells out to a real
 binary or touches the real filesystem, so it is an **I/O shell**, not a pure
 module, it declares no given/expect corpus. Its behavior is pinned end-to-end by
 the conformance suite (which puts deterministic stub binaries on `PATH`) and by
-its own lock-file round-trip tests. It depends on nothing but the Rust standard
-library.
+its own lock-file round-trip tests. Beyond the Rust standard library it depends
+only on `serde`, `serde_derive`, and `serde_json`, which it uses to derive the
+usage-capture record below and to parse the coding agent's JSON result envelope; it
+adds no other external dependency and no sibling-crate dependency, so its `deps:`
+frontmatter stays empty.
 
 The error-carrying functions return `Result<T, String>` where the `String` is the
 exact human-facing message; the CLI shell that wraps this module maps that string
@@ -37,7 +40,8 @@ owned by the toolchain, leave it alone. Create this module as its own member
 crate in a subdirectory named `process_run/`: `process_run/Cargo.toml` (package
 name `process_run`) and `process_run/src/lib.rs`. Touch nothing outside
 `process_run/`. Ensure `cargo test` passes from the workspace root before
-finishing. Add no external dependencies, the standard library is sufficient.
+finishing. Beyond `serde` (with the derive feature) and `serde_json`, add no
+external dependencies; add no sibling-crate dependency at all.
 
 The generated Rust carries zero ordinary code comments: no `//` line comments and
 no `/* */` block comments anywhere, in runtime code or tests. The code must be
@@ -51,6 +55,83 @@ comment.
 A public struct with two public fields: `output: String` (the captured process
 text) and `code: i32` (the process exit code). It is the uniform result of
 running the coding agent or a command.
+
+## `UsageRecord`
+
+A public struct capturing what one model invocation reported about its own token
+usage, cost, and timing, so a caller can record it instead of discarding it. It
+derives `Debug`, `Clone`, `PartialEq`, `Eq`, `serde::Serialize`, and
+`serde::Deserialize`. It is the raw per-invocation capture only: the attempt index
+and the eventual gate outcome are NOT known here and are stamped on by the caller
+that drives the attempt loop, never by this module. Public fields:
+
+- `engine: String`: the coarse engine identifier that produced this record, set by
+  the function that built it, `claude` for the coding agent and the completion,
+  `codex` for the codex engine, `custom` for a custom agent command.
+- `requested_model: String`: the model string this invocation was asked to run, the
+  value passed in as the `model` argument; the empty string when the invocation
+  takes no model (a custom command).
+- `resolved_model: String`: the exact model id the engine reported actually running,
+  read from the result envelope described below; the empty string when the engine
+  reported none or the envelope could not be parsed.
+- `input_tokens: u64`, `output_tokens: u64`, `cache_write_tokens: u64`,
+  `cache_read_tokens: u64`: the four token counts the engine reported, each `0` when
+  the engine reported no envelope.
+- `cost_usd: Option<String>`: the cost the engine reported for this invocation, as a
+  decimal string in US dollars, `None` when the engine reported none. It is a
+  decimal string, never a floating-point number, so a downstream record's bytes stay
+  stable; it is produced by reading the reported cost as a JSON number and taking
+  that number's own string form, which introduces no display noise beyond what the
+  engine reported.
+- `duration_ms: u64`: the wall-clock milliseconds the engine reported for this
+  invocation, `0` when none was reported.
+- `num_turns: u32`: the number of model turns the engine reported, `0` when none was
+  reported.
+
+A record whose engine reported no parseable envelope carries the empty
+`resolved_model`, all-zero token counts, `None` cost, and zero timing: an honest
+"ran but reported nothing" record, never a fabricated one.
+
+## The coding-agent JSON result envelope
+
+The `claude` CLI, run with `--output-format json`, prints a single JSON object to
+stdout describing the run. This module reads only the fields it needs and ignores
+every other key, so unknown or added envelope keys never break parsing. The pinned
+field spellings, verified against the installed CLI, are:
+
+- top level: `result` (the agent's final text output, a string), `total_cost_usd`
+  (a JSON number), `duration_ms` (a JSON number), `num_turns` (a JSON number).
+- a nested `usage` object with `input_tokens`, `output_tokens`,
+  `cache_creation_input_tokens`, and `cache_read_input_tokens`, each a JSON number.
+- a nested `modelUsage` object keyed by model id; the resolved model id is that
+  object's single key, or, when an entry carries a `canonicalModel` string, that
+  string. When `modelUsage` is absent or empty the resolved model id is the empty
+  string.
+
+Map these into a `UsageRecord`: `input_tokens` from `usage.input_tokens`,
+`output_tokens` from `usage.output_tokens`, `cache_write_tokens` from
+`usage.cache_creation_input_tokens`, `cache_read_tokens` from
+`usage.cache_read_input_tokens`, `duration_ms` from top-level `duration_ms`,
+`num_turns` from top-level `num_turns`, `cost_usd` from top-level `total_cost_usd`
+read as a JSON number and rendered as its string form (`None` when the key is
+absent), and `resolved_model` from `modelUsage` as above. A missing numeric field
+becomes `0`; a missing `usage` object makes all four token counts `0`. The agent's
+text output for the caller's `RunOutput` is the envelope's `result` string.
+
+Provide one internal helper that takes the captured stdout string plus the engine
+name and requested model and returns `Option<(String, UsageRecord)>`: `Some` of the
+`result` text and the fully populated record when the stdout parses as a JSON object
+carrying this envelope, and `None` when the stdout does not parse as a JSON object
+(for example a deterministic test stub that prints plain text, or any non-JSON
+output). Each caller uses the `Some` result directly and, on `None`, falls back to
+its own pre-existing stdout/stderr combine rule for the output text paired with a
+reported-nothing `UsageRecord` (empty `resolved_model`, zero counts, `None` cost,
+zero timing) for that caller's engine and requested model. This fallback keeps every
+non-JSON caller, including the conformance stub binaries, byte-for-byte unchanged
+while a real `claude` run yields a fully populated record. A reported-nothing
+`UsageRecord` for a given engine and requested model is built by one small shared
+constructor so the four all-zero fields are never spelled by hand at each call
+site.
 
 ## `run_command(command, args, cwd)`
 
@@ -73,31 +154,49 @@ check that a required CLI is installed.
 ## `run_agent(task, cwd, model, allowed_tools)`
 
 `run_agent(task: &str, cwd: &std::path::Path, model: &str, allowed_tools:
-&[String]) -> Result<RunOutput, String>`: run the `claude` CLI as a coding agent.
-Spawn `claude` in `cwd` with stdin, stdout and stderr piped, write `task` to its
-stdin, and wait for it to finish. The arguments are, in order: `-p`,
-`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`,
-`--permission-mode`, `acceptEdits`, `--allowedTools`, then every entry of
-`allowed_tools` appended in order. Capture stdout and stderr as lossy UTF-8. The
-`output` is stdout when the trimmed stderr is empty, otherwise `{stdout}\n{stderr}`
-(stdout, a newline, then stderr). The `code` is the exit code or `1` if none. If
-the process cannot be spawned, return the error string `failed to spawn the
-"claude" agent: {e}` where `{e}` is the spawn error's display.
+&[String]) -> Result<(RunOutput, UsageRecord), String>`: run the `claude` CLI as a
+coding agent and return both its result and the usage it reported. Spawn `claude` in
+`cwd` with stdin, stdout and stderr piped, write `task` to its stdin, and wait for
+it to finish. The arguments are, in order: `-p`, `--output-format`, `json`,
+`--model`, `{model}`, `--no-session-persistence`, `--permission-mode`,
+`acceptEdits`, `--allowedTools`, then every entry of `allowed_tools` appended in
+order. The one difference from the prior contract is `json` in place of `text` as
+the `--output-format` value, so the run reports its usage envelope. Capture stdout
+and stderr as lossy UTF-8. Feed the captured stdout to the envelope helper with
+engine `claude` and the requested `model`:
+
+- On `Some((result_text, usage))`, the `output` is `result_text` and the returned
+  `UsageRecord` is `usage`.
+- On `None` (the stdout was not a JSON envelope, as with a plain-text stub), the
+  `output` is the pre-existing combine, stdout when the trimmed stderr is empty
+  otherwise `{stdout}\n{stderr}` (stdout, a newline, then stderr), and the returned
+  `UsageRecord` is the reported-nothing record for engine `claude` and the requested
+  `model`.
+
+In both cases the `code` is the exit code or `1` if none. If the process cannot be
+spawned, return the error string `failed to spawn the "claude" agent: {e}` where
+`{e}` is the spawn error's display (no usage record accompanies a spawn failure,
+because the error variant carries none).
 
 ## `run_codex(task, cwd, model)`
 
-`run_codex(task: &str, cwd: &std::path::Path, model: &str) -> Result<RunOutput,
-String>`: run the `codex` CLI in headless mode. Spawn `codex` in `cwd` with the
-three streams piped, write `task` to stdin, wait, and capture as above. The
-arguments are, in order: `exec`, `--full-auto`, `--model`, `{model}`. The
-`output`/`code` are combined exactly as in `run_agent` (stdout alone when trimmed
-stderr is empty, else `{stdout}\n{stderr}`; code or `1`). On spawn failure return
-`failed to spawn the "codex" agent: {e}`.
+`run_codex(task: &str, cwd: &std::path::Path, model: &str) -> Result<(RunOutput,
+UsageRecord), String>`: run the `codex` CLI in headless mode. Spawn `codex` in `cwd`
+with the three streams piped, write `task` to stdin, wait, and capture as above. The
+arguments are, in order: `exec`, `--full-auto`, `--model`, `{model}`. The codex
+engine surfaces no usage envelope this module reads, so the `output` and `code` are
+combined exactly as before (stdout alone when trimmed stderr is empty, else
+`{stdout}\n{stderr}`; code or `1`) and the returned `UsageRecord` is the
+reported-nothing record for engine `codex` and the requested `model`. On spawn
+failure return `failed to spawn the "codex" agent: {e}`.
 
 ## `run_custom(task, cwd, command)`
 
 `run_custom(task: &str, cwd: &std::path::Path, command: &[String]) ->
-Result<RunOutput, String>`: run a user-supplied agent command template. If
+Result<(RunOutput, UsageRecord), String>`: run a user-supplied agent command
+template. A custom command surfaces no usage envelope this module reads, so on
+success it pairs its `RunOutput` with the reported-nothing `UsageRecord` for engine
+`custom` and an empty requested model. If
 `command` is empty, return the error string `the custom agent command is empty`.
 Otherwise write `task` to a fresh temporary file named
 `napl-agent-task-{pid}-{nanos}.txt` in the system temp directory, where `{pid}` is
@@ -116,26 +215,38 @@ is the first substituted argument.
 
 ## `llm_complete(model, system, user)`
 
-`llm_complete(model: &str, system: &str, user: &str) -> Result<String, String>`:
-run the `claude` CLI as a one-shot completion. The arguments are, in order: `-p`,
-`--output-format`, `text`, `--model`, `{model}`, `--no-session-persistence`; and
-then, **only if** the trimmed `system` prompt is non-empty, `--system-prompt`
-followed by `{system}`. Spawn `claude` with no working-directory override, stdin,
-stdout and stderr piped, write `user` to stdin, and wait. Capture stdout and
-stderr as lossy UTF-8. If the process cannot be spawned, return `failed to spawn
-the "claude" CLI: {e}`. If the exit code is non-zero, return `the "claude" CLI
-exited with code {code}: {detail}` where `{detail}` is the trimmed stderr, or the
-literal `the claude CLI produced no stderr output` when the trimmed stderr is
-empty. If the exit code is zero but the trimmed stdout is empty, return `the
-"claude" CLI returned an empty response`. Otherwise return the raw (untrimmed)
-stdout.
+`llm_complete(model: &str, system: &str, user: &str) -> Result<(String,
+UsageRecord), String>`: run the `claude` CLI as a one-shot completion and return
+both the completion text and the usage it reported. The arguments are, in order:
+`-p`, `--output-format`, `json`, `--model`, `{model}`, `--no-session-persistence`;
+and then, **only if** the trimmed `system` prompt is non-empty, `--system-prompt`
+followed by `{system}`. The one difference from the prior contract is `json` in
+place of `text` as the `--output-format` value, so the completion reports its usage
+envelope. Spawn `claude` with no working-directory override, stdin, stdout and
+stderr piped, write `user` to stdin, and wait. Capture stdout and stderr as lossy
+UTF-8. If the process cannot be spawned, return `failed to spawn the "claude" CLI:
+{e}`. If the exit code is non-zero, return `the "claude" CLI exited with code
+{code}: {detail}` where `{detail}` is the trimmed stderr, or the literal `the claude
+CLI produced no stderr output` when the trimmed stderr is empty. On a zero exit
+code, feed the captured stdout to the envelope helper with engine `claude` and the
+requested `model`:
+
+- On `Some((result_text, usage))`, the completion text is `result_text`; if its
+  trimmed form is empty, return `the "claude" CLI returned an empty response`,
+  otherwise return `(result_text, usage)`.
+- On `None` (the stdout was not a JSON envelope, as with a plain-text stub), the
+  completion text is the raw (untrimmed) stdout; if the trimmed stdout is empty,
+  return `the "claude" CLI returned an empty response`, otherwise return the raw
+  stdout paired with the reported-nothing `UsageRecord` for engine `claude` and the
+  requested `model`.
 
 So this completion path can be tested against a chosen child without a live
 `claude` on `PATH`, `llm_complete` builds the `claude` command described above and
 then hands that already-built `std::process::Command` to an internal helper that
 performs the rest: it spawns the command with stdin, stdout and stderr piped,
 writes `user` to the child's stdin, waits, and applies the spawn-failure,
-non-zero-exit, empty-response, and raw-stdout rules just described. The stdin write
+non-zero-exit, envelope-parsing, empty-response, and raw-stdout-fallback rules just
+described, returning `(String, UsageRecord)` on success. The stdin write
 lives inside that helper, and a broken-pipe write failure there returns the same
 `failed to spawn the "claude" CLI: {e}` message, never swallowed, exactly as a
 spawn failure does. `llm_complete` delegates to this helper and returns its result

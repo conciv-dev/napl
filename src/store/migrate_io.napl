@@ -243,7 +243,8 @@ are present in the real map and are ignored, never a parse failure. The `prompts
 key is retained in `prompt_path` exactly as written and is never interpreted as a
 path: the live ledger keys each `prompts` entry by the bare module name (so the key
 equals the entry's `module`), and this module accepts that verbatim, resolving the
-prompt source by module name rather than by this key.
+prompt source through the module's injected path rather than by this key, see the
+prompt-source rule below.
 
 Every relative path this module reads is map-controlled or map-derived: the map's
 `prompts` keys, its `files` paths, and the `.napl` artifact paths built from module
@@ -286,21 +287,38 @@ as absent and drop it from the seed. An io error is an error, not an absence.
 
 ## The prompt-source rule
 
-A module's prompt source for seeding is addressed by module name, not by the map's
-`prompts` key. The prior prompt body is snapshotted on disk at `.napl/prompts-at-gen/
-<module>.md`, one file per module named by the module, and that snapshot is the exact
-frontmatter-stripped body the migrated store's prompt blob is content-addressed over,
-the same body-only shape a prompt document has. The migration therefore reads a
-module's prompt bytes from `root` joined with `.napl/prompts-at-gen/<module>.md`
-through the contained reader, never from the map's `prompts` key. The live ledger
-keys each `prompts` entry by the bare module name and keeps the authored prompt source
-outside `.napl`, so the key is not a readable path and the authored source is not
-addressable from the map alone; the module-named body snapshot is, and it is contained
-under `root`, resolvable with no directory walk and no discovery dependency. This rule
-is uniform: every seeded module, including a current-state-only module, reads its
-prompt body from its own `.napl/prompts-at-gen/<module>.md`, and a module whose body
-snapshot is absent or unreadable surfaces the same `MigrateIoError::Io` any required
-read does, never a silent skip.
+The migrated store's prompt blob for a module is content-addressed over that module's
+authored full `.napl` source file bytes, frontmatter included, the exact bytes the
+status classifier hashes when it reads `root` joined with that module's prompt path.
+This identity is the whole point: a module's head-recorded prompt blob and the blob the
+status classifier later observes are the same hash of the same full-file bytes, so a
+frontmatter edit registers as a prompt change and a migrated head never reads as
+spuriously prompt-stale against its own source. A body-only hash would carry a different
+value than the classifier observes and break that identity.
+
+The authored full `.napl` is the single prompt source that feeds both the prompt blob
+and the block index, exactly the one source a generation reads: the generator
+content-addresses the prompt blob over the authored full bytes and segments the block
+index over those same bytes, so a migrated module-state is byte-identical to a freshly
+generated one, with one segmentation semantic everywhere and no migrate-only variant.
+
+The authored source is not addressable from the map alone. The live ledger keys each
+`prompts` entry by the bare module name, and the map's `files` object records only
+generated files, so neither the map's `prompts` key nor its `files` map names the
+authored `.napl` path. That path is therefore an injected value, handed to `run_migrate`
+as a module-name-to-path mapping exactly as the dirty-tree signal and the sanctioned
+baseline are injected, never read from a clock, a live `git` invocation, a directory
+walk, or a discovery pass. For each seeded module the migration reads that module's
+authored full `.napl` bytes from `root` joined with its injected path through the
+contained reader, and derives both the prompt blob and the block index from those bytes.
+
+This rule is uniform: every seeded module, including a current-state-only module,
+content-addresses its prompt blob and segments its block index over its own authored
+full `.napl`, and a module whose injected authored source is absent or unreadable
+surfaces the same `MigrateIoError::Io` any required read does, never a silent skip. The
+body snapshot at `.napl/prompts-at-gen/<module>.md` plays no part in seeding: the
+migration derives both the prompt blob and the block index from the authored full
+`.napl` and reads no body snapshot for a seed.
 
 ## The audit command
 
@@ -379,7 +397,9 @@ store).
 
 Expose `seed_module_state(prompt_bytes: &[u8], mapl_bytes: Option<&[u8]>, ir_bytes:
 Option<&[u8]>, target: &str, generated: &[GeneratedFile], attribution_bytes:
-Option<&[u8]>) -> SeededModule`. It composes the frozen builders, never reimplementing
+Option<&[u8]>) -> SeededModule`. The `prompt_bytes` are the module's authored full
+`.napl` source bytes; both the prompt blob and the block index are derived from them, a
+single prompt source feeding both. It composes the frozen builders, never reimplementing
 any of them, and assembles both the module-state and its component objects:
 
 - The prompt blob: its envelope is `store_hash::envelope_bytes(ObjectKind::Blob,
@@ -446,11 +466,15 @@ Expose a public enum `MigrateOutcome` (deriving `Debug`, `Clone`, `PartialEq`,
   than the sanctioned baseline, carrying the offending keys in ascending byte order.
 
 Expose `run_migrate(root: &std::path::Path, dest: &std::path::Path, dirty: bool,
-sanctioned: &migrate_core::AuditResult) -> Result<MigrateOutcome, MigrateIoError>`.
-The `dirty` flag and the `sanctioned` baseline are injected values, never read from a
-clock or a live `git` invocation, so the whole command is deterministic and
-tempdir-testable. It proceeds in this order, writing nothing to `dest` unless it
-reaches the materialize step:
+sanctioned: &migrate_core::AuditResult, prompt_paths: &std::collections::BTreeMap<String,
+String>) -> Result<MigrateOutcome, MigrateIoError>`. The `dirty` flag, the `sanctioned`
+baseline, and the `prompt_paths` mapping are injected values, never read from a clock, a
+live `git` invocation, or a directory walk, so the whole command is deterministic and
+tempdir-testable. The `prompt_paths` mapping carries each module's authored full `.napl`
+source path relative to `root`, the module name mapped to its authored prompt path; it
+is the sole source of the authored bytes both the prompt blob and the block index are
+derived from, since that path is not recoverable from the map. It proceeds in this
+order, writing nothing to `dest` unless it reaches the materialize step:
 
 - Read `journal.jsonl` and `map.json` from `root`, parse the map through `parse_map`,
   parse the journal through `migrate_core::parse_journal`, and audit it through
@@ -463,20 +487,31 @@ reaches the materialize step:
 - Compute `migrate_core::compare_to_sanctioned(&current_audit, sanctioned)`. If it is
   `MigrateDecision::Abort(keys)`, return `Ok(MigrateOutcome::Aborted(keys))` without
   writing any file: a live ledger worse than the sanctioned report aborts.
-- Otherwise seed each module. For every `ModuleView` in the map, read its prompt bytes
-  from `root` joined with `.napl/prompts-at-gen/<module>.md` through `read_bytes_at`,
-  where `<module>` is the `ModuleView`'s `module` name (the prompt-source rule above);
-  read its mapl bytes from `root` joined with `.napl/mapl/<module>.mapl` through
+- Otherwise seed each module. For every `ModuleView` in the map, read its authored full
+  `.napl` source bytes from `root` joined with that module's path in `prompt_paths`
+  through `read_bytes_at`, the single prompt source both the prompt blob and the block
+  index are derived from (the prompt-source rule above), refusing with
+  `MigrateIoError::Io` a module the mapping does not carry rather than silently skipping
+  it; read its mapl bytes from `root` joined with
+  `.napl/mapl/<module>.mapl` through
   `read_optional_at` (an absent file is `None`, an unreadable file is an `Io` error);
   read its ir bytes from `root` joined with `.napl/ir/<module>.yaml` through
   `read_optional_at`; read its attribution bytes from `root` joined with
   `.napl/attribution/<module>.yaml` through `read_optional_at`. For the
   module's one target and its file list, read each generated file's bytes from `root`
-  joined with that file's path and build a `GeneratedFile` whose `path` is the file
-  path exactly as the map records it, whose `bytes` are the file's content, and whose
-  `mode` is `store_tree::FILE_MODE`. Generated file paths are carried into the tree
-  verbatim from the map, the faithful identity mapping, so the tree mirrors the
-  recorded paths and no path convention is invented. Call `seed_module_state` and
+  joined with that file's full map-recorded path (the byte read is always
+  root-relative), and build a `GeneratedFile` whose `bytes` are that content, whose
+  `mode` is `store_tree::FILE_MODE`, and whose `path` is the map-recorded path with its
+  leading `.napl/src/<target>/` prefix stripped, where `<target>` is the module's target
+  name. The strip makes `GeneratedFile.path` tree-relative as that field's contract
+  requires and byte-identical to the module-topped, target-root-relative path a
+  generation commits, so the seeded generated tree equals the store's generated tree and
+  the reducer's exact-tree-equality classification never reads the migrated module as
+  drifted. A map path that does not begin with the expected `.napl/src/<target>/` prefix
+  for its target is a migration error surfaced as `MigrateIoError::Io` carrying a short
+  message naming the offending path, never a silent verbatim pass-through; the message
+  bytes are not pinned. Only the tree path is stripped, the byte read keeps the full
+  root-relative path. Call `seed_module_state` with the authored source bytes and
   collect its `SeededModule`.
 - Assemble the seeds map (module name to the seeded `store_objects::ModuleState`),
   call `migrate_core::build_staged_store(&journal, &current_audit, &seeds,
@@ -581,7 +616,9 @@ and `HEAD` holding
 
 The seed fixture `SEED_GREETING` calls `seed_module_state` with `prompt_bytes` the
 bytes `# Greeting`, newline, newline, `Say hello to the world.`, newline (the
-thirty-five-byte prompt); `mapl_bytes` the `Some` of the bytes `module: greeting`,
+thirty-five-byte prompt, frontmatter-free, so both the prompt blob and the block index
+are derived from these exact bytes and every hash the case pins below is unchanged);
+`mapl_bytes` the `Some` of the bytes `module: greeting`,
 newline; `ir_bytes` `None`; `target` `rust`; `generated` one `GeneratedFile` with
 `path` `greeting.rs`, `bytes` the bytes
 `pub fn greet() -> &'static str { "hi" }`, newline, and `mode` `store_tree::FILE_MODE`;
@@ -602,7 +639,10 @@ blob `f47d3959...`, and the generated file blob `e642c6c1...`), the block-index 
 name, and every tree object name in the build's `objects`, and it does not contain the
 module-state object itself.
 
-The migrate fixtures are temporary roots with a `dest` directory. `MIG_DIRTY` is any
+The migrate fixtures are temporary roots with a `dest` directory. Each is run through
+`run_migrate` with an injected `prompt_paths` mapping alongside the `dirty` flag and the
+`sanctioned` baseline; the `MIG_DIRTY` and `MIG_ABORT` paths short-circuit before seeding
+and never read the mapping, so their mapping may be empty. `MIG_DIRTY` is any
 valid root (a minimal `journal.jsonl` and `map.json`) run with `dirty` `true` and any
 `sanctioned` baseline, returning `MigrateOutcome::RefusedDirty` and leaving `dest`
 with no `HEAD` file and no `objects` directory. `MIG_ABORT` is a root whose one
@@ -620,18 +660,31 @@ a `map.json` in the live shape whose `prompts` object keys the bare module name
 `greeting` (the key equal to the entry's `module`) to module `greeting` with target
 `rust` carrying a `promptHashAtGen` string and listing the one file
 `.napl/src/rust/greeting.rs`, and whose `files` object gives that path the current
-hash `A64` alongside its own `target` and `prompts` fields, a prompt body file at
-`.napl/prompts-at-gen/greeting.md` whose bytes are the same thirty-five-byte prompt
-as `SEED_GREETING`, the generated file at `.napl/src/rust/greeting.rs`, a mapl at
-`.napl/mapl/greeting.mapl`, and an attribution at `.napl/attribution/greeting.yaml`
-(no ir file). The `promptHashAtGen` and per-file `prompts` fields are ignored by
-`parse_map`, and the prompt body is read by module name from
-`.napl/prompts-at-gen/greeting.md`, never from the `prompts` key. Run with `dirty`
-`false` and a `sanctioned` baseline equal to the current audit (so the comparison
-proceeds), the outcome is `MigrateOutcome::Migrated`, the written `HEAD` file holds
-the outcome's `head` followed by one newline, and the store contains the seeded prompt
-blob object `45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f` at its
-sharded path
+hash `A64` alongside its own `target` and `prompts` fields, an authored prompt source
+file at `greeting.napl` holding the same thirty-five-byte prompt as `SEED_GREETING`
+(frontmatter-free, so the seeded prompt blob is unchanged), the generated file at
+`.napl/src/rust/greeting.rs` holding the same bytes as `SEED_GREETING`'s generated file
+(`pub fn greet() -> &'static str { "hi" }`, newline, so its blob name is
+`e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`), a mapl at
+`.napl/mapl/greeting.mapl`, and an attribution at `.napl/attribution/greeting.yaml` (no
+ir file). The `promptHashAtGen` and per-file `prompts` fields are ignored by
+`parse_map`; the module's prompt blob and its block index are both derived from the
+authored `greeting.napl` bytes read through the injected `prompt_paths`, never from the
+`prompts` key, and the seeding reads no `.napl/prompts-at-gen` body. The one generated
+file path the map records is `.napl/src/rust/greeting.rs`, root-relative under the
+`.napl/src/rust/` prefix; the migration reads its bytes from that full path but strips
+the prefix when it builds the tree, so the seeded generated tree is built from the
+tree-relative path `greeting.rs`, module-topped, never the `.napl/src/rust/`-topped map
+path. Run with `dirty` `false`, a `sanctioned` baseline equal to the current audit (so
+the comparison proceeds), and a `prompt_paths` mapping of `greeting` to `greeting.napl`,
+the outcome is `MigrateOutcome::Migrated`, the written `HEAD` file holds the outcome's
+`head` followed by one newline, the migrated `greeting` module-state's `rust` target
+`generated_tree` equals the `root` of `store_tree::build_tree` over the one
+`store_tree::TreeFile` with `path` the tree-relative `greeting.rs`, `hash`
+`e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`, and `mode`
+`store_tree::FILE_MODE`, proving the `.napl/src/rust/` prefix was stripped from the tree
+path, and the store contains the seeded prompt blob object
+`45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f` at its sharded path
 `objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`.
 
 The containment fixtures probe the reader guard against a temporary root holding a
@@ -659,11 +712,13 @@ is zero: no temporary sidecar and no partial ref survives the atomic materialize
 `MIG_OPT_UNREADABLE` is the clean single-module `MIG_PROCEED` root with one alteration:
 the optional mapl artifact at `.napl/mapl/greeting.mapl` is not a readable file but a
 symlink loop (a symlink whose target resolves back to itself), so probing its existence
-raises a metadata io error rather than a clean present-or-absent answer. Run with
-`dirty` `false` and the equal sanctioned baseline, `run_migrate` returns
-`Err(MigrateIoError::Io(_))`, proving the unreadable optional artifact surfaces as an io
-error and is never silently seeded as an absent `None`. The test asserts only the `Io`
-variant, not the message bytes.
+raises a metadata io error rather than a clean present-or-absent answer. Its authored
+`greeting.napl` source and its `prompt_paths` mapping of `greeting` to `greeting.napl`
+are the same as `MIG_PROCEED`, so the authored source read succeeds and the run reaches
+the unreadable mapl. Run with `dirty` `false`, the equal sanctioned baseline, and that
+mapping, `run_migrate` returns `Err(MigrateIoError::Io(_))`, proving
+the unreadable optional artifact surfaces as an io error and is never silently seeded as
+an absent `None`. The test asserts only the `Io` variant, not the message bytes.
 
 `MIG_CURRENT_ONLY` is a clean root whose one module `greeting` is current-state-only:
 its `journal.jsonl` is empty (the module's legacy events are gone, the emptied-mapl
@@ -671,18 +726,21 @@ scar), yet its current working files survive. Its `map.json` is in the live shap
 `prompts` object keys the bare module name `greeting` to module `greeting` with target
 `rust` listing the one file `.napl/src/rust/greeting.rs`, and its `files` object gives
 that path the current hash `A64`; the working tree carries the same thirty-five-byte
-prompt as `SEED_GREETING` at `.napl/prompts-at-gen/greeting.md`, the generated file at
+prompt as `SEED_GREETING` as its authored source at `greeting.napl` (frontmatter-free,
+so the seeded prompt blob is unchanged), the generated file at
 `.napl/src/rust/greeting.rs`, a mapl at `.napl/mapl/greeting.mapl`, and an attribution
-at `.napl/attribution/greeting.yaml` (no ir file). The journal names no path chain and no corrupt line, but `greeting` is
+at `.napl/attribution/greeting.yaml` (no ir file), and it is migrated with a
+`prompt_paths` mapping of `greeting` to `greeting.napl`. The journal names no path chain and no corrupt line, but `greeting` is
 declared in the map inventory and named by no journal entry, so the audit is NOT clean:
 it surfaces `greeting` as a distinct current-state-only scar. `run_audit` over this root
 returns exactly
 `napl migrate audit v1\nentries 0\ncorrupt-lines 0\nchains 0\nexact 0\nmissing-prefix 0\ninconsistent-before 0\ninconsistent-after 0\nunreconstructable 0\n\ncurrent-state-only greeting\nverdict anomalies\n`,
 the report carrying the distinct `current-state-only greeting` line and `verdict
 anomalies`, never a clean verdict. The migration still proceeds because the scar is not a
-drift the abort gate measures: run with `dirty` `false` and a `sanctioned` baseline equal
+drift the abort gate measures: run with `dirty` `false`, a `sanctioned` baseline equal
 to the current audit (so the abort comparison, which ignores `current_state_only`, finds
-nothing worse), the outcome is `MigrateOutcome::Migrated`. The test asserts three things,
+nothing worse), and the `greeting` to `greeting.napl` `prompt_paths` mapping, the outcome
+is `MigrateOutcome::Migrated`. The test asserts three things,
 each in the same test: first, that `run_audit` returns the pinned scar report above,
 byte for byte, proving the audit surfaces the scar rather than laundering it; second,
 that the outcome is `Migrated`; and third, that the module is reachable from the written
@@ -814,13 +872,23 @@ written. The `MIG_ABORT` test runs `run_migrate` with `dirty` `false` and the
 `MigrateOutcome::Aborted(vec!["c.rs".to_string()])`, its offending vector verbatim and
 in sorted order, and that `dest` was left untouched; it never asserts only that the
 outcome is an abort while ignoring its keys. The `MIG_PROCEED` test runs `run_migrate`
-on the clean single-module root with `dirty` `false` and the equal sanctioned
-baseline, asserts the outcome is `MigrateOutcome::Migrated`, reads the written `HEAD`
-file and asserts its bytes equal the outcome's `head` followed by one newline (a
-self-consistency the materialize step guarantees), and asserts the store holds the
-seeded prompt blob object `45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`
-at `objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`, a
-concrete pinned object proving the seed reached disk.
+on the clean single-module root with `dirty` `false`, the equal sanctioned baseline, and
+the `greeting` to `greeting.napl` `prompt_paths` mapping, asserts the outcome is
+`MigrateOutcome::Migrated`, reads the written `HEAD` file and asserts its bytes equal the
+outcome's `head` followed by one newline (a self-consistency the materialize step
+guarantees), and asserts the store holds the seeded prompt blob object
+`45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f` at
+`objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`, a
+concrete pinned object proving the seed reached disk over the authored source. It also
+proves the generated tree is module-topped rather than `.napl`-topped: it reads the
+migrated `HEAD` snapshot, follows its `root` `greeting` entry's `moduleState` to that
+object under `dest/objects`, parses the module-state, and asserts the `rust` target's
+`generated_tree` equals the `root` of `store_tree::build_tree` over the one
+`store_tree::TreeFile` with `path` the tree-relative `greeting.rs`, `hash`
+`e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`, and `mode`
+`store_tree::FILE_MODE`, so the `.napl/src/rust/` prefix was stripped from the tree path
+while the file bytes were read from the full `.napl/src/rust/greeting.rs`; it never
+accepts a tree built from the root-relative map path.
 
 The named-substitution prohibitions for this module's confusable tokens are strict.
 Never write `promptBlob` where a case pins `blockIndex`, nor `generatedTree` where a

@@ -4,8 +4,11 @@
 //! LLM client, runs the target's test command, probes that a program exists on
 //! `PATH`, and holds the single-writer gen lock file. Every function shells out
 //! to a real binary or touches the real filesystem, so it is an I/O shell, not a
-//! pure module. It depends on nothing but the Rust standard library.
+//! pure module. Beyond the Rust standard library it depends only on `serde` and
+//! `serde_json`, used to derive the usage-capture record and to parse the coding
+//! agent's JSON result envelope.
 
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +21,114 @@ pub struct RunOutput {
     pub output: String,
     /// The process exit code.
     pub code: i32,
+}
+
+/// What one model invocation reported about its own token usage, cost, and
+/// timing. It is the raw per-invocation capture only: the attempt index and the
+/// eventual gate outcome are stamped on by the caller that drives the attempt
+/// loop, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRecord {
+    /// The coarse engine identifier that produced this record.
+    pub engine: String,
+    /// The model string this invocation was asked to run.
+    pub requested_model: String,
+    /// The exact model id the engine reported actually running.
+    pub resolved_model: String,
+    /// The input tokens the engine reported.
+    pub input_tokens: u64,
+    /// The output tokens the engine reported.
+    pub output_tokens: u64,
+    /// The cache-write tokens the engine reported.
+    pub cache_write_tokens: u64,
+    /// The cache-read tokens the engine reported.
+    pub cache_read_tokens: u64,
+    /// The cost the engine reported, as a decimal string in US dollars.
+    pub cost_usd: Option<String>,
+    /// The wall-clock milliseconds the engine reported.
+    pub duration_ms: u64,
+    /// The number of model turns the engine reported.
+    pub num_turns: u32,
+}
+
+/// The honest "ran but reported nothing" record for an engine and a requested
+/// model: empty resolved model, zero counts, no cost, zero timing.
+fn reported_nothing(engine: &str, requested_model: &str) -> UsageRecord {
+    UsageRecord {
+        engine: engine.to_string(),
+        requested_model: requested_model.to_string(),
+        resolved_model: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+        duration_ms: 0,
+        num_turns: 0,
+    }
+}
+
+/// The model id `modelUsage` reports: an entry's `canonicalModel` string when it
+/// carries one, otherwise the entry's key, and the empty string when the object
+/// is absent or empty.
+fn resolved_model_of(envelope: &serde_json::Value) -> String {
+    let Some(usage) = envelope.get("modelUsage").and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    let Some((key, entry)) = usage.iter().next() else {
+        return String::new();
+    };
+    entry
+        .get("canonicalModel")
+        .and_then(|v| v.as_str())
+        .unwrap_or(key)
+        .to_string()
+}
+
+fn number_at(value: &serde_json::Value, path: &[&str]) -> u64 {
+    let mut cursor = value;
+    for key in path {
+        match cursor.get(key) {
+            Some(next) => cursor = next,
+            None => return 0,
+        }
+    }
+    cursor.as_u64().unwrap_or(0)
+}
+
+/// Read the coding agent's JSON result envelope from captured stdout: `Some` of
+/// the `result` text and the fully populated record when the stdout parses as a
+/// JSON object, `None` for any non-JSON output.
+fn parse_envelope(
+    stdout: &str,
+    engine: &str,
+    requested_model: &str,
+) -> Option<(String, UsageRecord)> {
+    let envelope: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    if !envelope.is_object() {
+        return None;
+    }
+    let text = envelope
+        .get("result")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let record = UsageRecord {
+        engine: engine.to_string(),
+        requested_model: requested_model.to_string(),
+        resolved_model: resolved_model_of(&envelope),
+        input_tokens: number_at(&envelope, &["usage", "input_tokens"]),
+        output_tokens: number_at(&envelope, &["usage", "output_tokens"]),
+        cache_write_tokens: number_at(&envelope, &["usage", "cache_creation_input_tokens"]),
+        cache_read_tokens: number_at(&envelope, &["usage", "cache_read_input_tokens"]),
+        cost_usd: envelope
+            .get("total_cost_usd")
+            .filter(|v| v.is_number())
+            .map(|v| v.to_string()),
+        duration_ms: number_at(&envelope, &["duration_ms"]),
+        num_turns: u32::try_from(number_at(&envelope, &["num_turns"])).unwrap_or(0),
+    };
+    Some((text, record))
 }
 
 /// Merge the two captured streams the way the agent runners do: stdout alone
@@ -70,8 +181,8 @@ pub fn program_available(program: &str) -> bool {
 }
 
 /// Spawn `command` with the three streams piped, write `task` to its stdin, wait
-/// for it to finish, and merge the captured streams.
-fn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {
+/// for it to finish, and capture stdout, stderr and the exit code.
+fn run_piped(mut command: Command, task: &str) -> std::io::Result<(String, String, i32)> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -81,28 +192,27 @@ fn run_piped(mut command: Command, task: &str) -> std::io::Result<RunOutput> {
         stdin.write_all(task.as_bytes())?;
     }
     let out = child.wait_with_output()?;
-    Ok(RunOutput {
-        output: merge_streams(
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
-        code: out.status.code().unwrap_or(1),
-    })
+    Ok((
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.code().unwrap_or(1),
+    ))
 }
 
-/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin.
+/// Run the `claude` CLI as a coding agent in `cwd`, feeding `task` on stdin, and
+/// return both its result and the usage it reported.
 pub fn run_agent(
     task: &str,
     cwd: &Path,
     model: &str,
     allowed_tools: &[String],
-) -> Result<RunOutput, String> {
+) -> Result<(RunOutput, UsageRecord), String> {
     let mut command = Command::new("claude");
     command
         .args([
             "-p",
             "--output-format",
-            "text",
+            "json",
             "--model",
             model,
             "--no-session-persistence",
@@ -112,21 +222,43 @@ pub fn run_agent(
         ])
         .args(allowed_tools)
         .current_dir(cwd);
-    run_piped(command, task).map_err(|e| format!("failed to spawn the \"claude\" agent: {e}"))
+    let (stdout, stderr, code) = run_piped(command, task)
+        .map_err(|e| format!("failed to spawn the \"claude\" agent: {e}"))?;
+    let (output, usage) = match parse_envelope(&stdout, "claude", model) {
+        Some(parsed) => parsed,
+        None => (
+            merge_streams(&stdout, &stderr),
+            reported_nothing("claude", model),
+        ),
+    };
+    Ok((RunOutput { output, code }, usage))
 }
 
-/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin.
-pub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<RunOutput, String> {
+/// Run the `codex` CLI in headless mode in `cwd`, feeding `task` on stdin. The
+/// codex engine surfaces no usage envelope this module reads.
+pub fn run_codex(task: &str, cwd: &Path, model: &str) -> Result<(RunOutput, UsageRecord), String> {
     let mut command = Command::new("codex");
     command
         .args(["exec", "--full-auto", "--model", model])
         .current_dir(cwd);
-    run_piped(command, task).map_err(|e| format!("failed to spawn the \"codex\" agent: {e}"))
+    let (stdout, stderr, code) = run_piped(command, task)
+        .map_err(|e| format!("failed to spawn the \"codex\" agent: {e}"))?;
+    Ok((
+        RunOutput {
+            output: merge_streams(&stdout, &stderr),
+            code,
+        },
+        reported_nothing("codex", model),
+    ))
 }
 
 /// Run a user-supplied agent command template. `{task}` is replaced with the
 /// path of a temporary file holding `task`, and `{dir}` with `cwd`.
-pub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutput, String> {
+pub fn run_custom(
+    task: &str,
+    cwd: &Path,
+    command: &[String],
+) -> Result<(RunOutput, UsageRecord), String> {
     let Some((program_template, arg_templates)) = command.split_first() else {
         return Err("the custom agent command is empty".to_string());
     };
@@ -145,7 +277,10 @@ pub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutpu
 
     let task_path = task_file.to_string_lossy().to_string();
     let dir_path = cwd.to_string_lossy().to_string();
-    let substitute = |arg: &String| arg.replace("{task}", &task_path).replace("{dir}", &dir_path);
+    let substitute = |arg: &String| {
+        arg.replace("{task}", &task_path)
+            .replace("{dir}", &dir_path)
+    };
     let program = substitute(program_template);
     let args: Vec<String> = arg_templates.iter().map(substitute).collect();
 
@@ -159,26 +294,34 @@ pub fn run_custom(task: &str, cwd: &Path, command: &[String]) -> Result<RunOutpu
     let _ = fs::remove_file(&task_file);
 
     match spawned {
-        Ok(out) => Ok(RunOutput {
-            output: merge_streams(
-                &String::from_utf8_lossy(&out.stdout),
-                &String::from_utf8_lossy(&out.stderr),
-            ),
-            code: out.status.code().unwrap_or(1),
-        }),
+        Ok(out) => Ok((
+            RunOutput {
+                output: merge_streams(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                ),
+                code: out.status.code().unwrap_or(1),
+            },
+            reported_nothing("custom", ""),
+        )),
         Err(error) => Err(format!(
             "failed to spawn the custom agent \"{program}\": {error}"
         )),
     }
 }
 
-/// Run the `claude` CLI as a one-shot completion and return its raw stdout.
-pub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, String> {
+/// Run the `claude` CLI as a one-shot completion and return both the completion
+/// text and the usage it reported.
+pub fn llm_complete(
+    model: &str,
+    system: &str,
+    user: &str,
+) -> Result<(String, UsageRecord), String> {
     let mut command = Command::new("claude");
     command.args([
         "-p",
         "--output-format",
-        "text",
+        "json",
         "--model",
         model,
         "--no-session-persistence",
@@ -186,12 +329,16 @@ pub fn llm_complete(model: &str, system: &str, user: &str) -> Result<String, Str
     if !system.trim().is_empty() {
         command.args(["--system-prompt", system]);
     }
-    complete_with(command, user)
+    complete_with(command, user, model)
 }
 
 /// Spawn an already-built `claude` completion command with the three streams
 /// piped, feed `user` to its stdin, and apply the completion result rules.
-fn complete_with(mut command: Command, user: &str) -> Result<String, String> {
+fn complete_with(
+    mut command: Command,
+    user: &str,
+    model: &str,
+) -> Result<(String, UsageRecord), String> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -221,10 +368,14 @@ fn complete_with(mut command: Command, user: &str) -> Result<String, String> {
             "the \"claude\" CLI exited with code {code}: {detail}"
         ));
     }
-    if stdout.trim().is_empty() {
+    let (text, usage) = match parse_envelope(&stdout, "claude", model) {
+        Some(parsed) => parsed,
+        None => (stdout, reported_nothing("claude", model)),
+    };
+    if text.trim().is_empty() {
         return Err("the \"claude\" CLI returned an empty response".to_string());
     }
-    Ok(stdout)
+    Ok((text, usage))
 }
 
 /// A held gen lock: the CLI's single-writer guard.
@@ -387,11 +538,13 @@ mod tests {
     fn run_custom_substitutes_the_task_file_and_the_directory() {
         let dir = temp_dir("custom-subst");
 
-        let run = run_custom("the task body", &dir, &argv(&["cat", "{task}"])).expect("ran");
+        let (run, usage) =
+            run_custom("the task body", &dir, &argv(&["cat", "{task}"])).expect("ran");
         assert_eq!(run.output, "the task body");
         assert_eq!(run.code, 0);
+        assert_eq!(usage, reported_nothing("custom", ""));
 
-        let run = run_custom("ignored", &dir, &argv(&["printf", "%s", "{dir}"])).expect("ran");
+        let (run, _) = run_custom("ignored", &dir, &argv(&["printf", "%s", "{dir}"])).expect("ran");
         assert_eq!(run.output, dir.to_string_lossy());
     }
 
@@ -407,6 +560,52 @@ mod tests {
             error.starts_with("failed to spawn the custom agent \"napl-no-such-program\": "),
             "unexpected message: {error}"
         );
+    }
+
+    #[test]
+    fn parses_the_coding_agent_result_envelope() {
+        let stdout = r#"{
+            "result": "the answer",
+            "total_cost_usd": 0.0123,
+            "duration_ms": 4200,
+            "num_turns": 3,
+            "unknown_key": {"ignored": true},
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 22,
+                "cache_creation_input_tokens": 33,
+                "cache_read_input_tokens": 44
+            },
+            "modelUsage": {"claude-opus-5": {"canonicalModel": "claude-opus-5-20260101"}}
+        }"#;
+
+        let (text, usage) = parse_envelope(stdout, "claude", "opus").expect("an envelope");
+        assert_eq!(text, "the answer");
+        assert_eq!(
+            usage,
+            UsageRecord {
+                engine: "claude".to_string(),
+                requested_model: "opus".to_string(),
+                resolved_model: "claude-opus-5-20260101".to_string(),
+                input_tokens: 11,
+                output_tokens: 22,
+                cache_write_tokens: 33,
+                cache_read_tokens: 44,
+                cost_usd: Some("0.0123".to_string()),
+                duration_ms: 4200,
+                num_turns: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn a_plain_text_stub_carries_no_envelope() {
+        assert!(parse_envelope("just text\n", "claude", "opus").is_none());
+
+        let (text, usage) =
+            parse_envelope("{\"modelUsage\": {}}", "claude", "opus").expect("an envelope");
+        assert_eq!(text, "");
+        assert_eq!(usage, reported_nothing("claude", "opus"));
     }
 
     #[test]
@@ -512,7 +711,7 @@ mod tests {
         let user = "x".repeat(4 * 1024 * 1024);
 
         assert!(
-            complete_with(command, &user).is_err(),
+            complete_with(command, &user, "a-model").is_err(),
             "a broken stdin pipe on the completion path must surface as an error"
         );
     }

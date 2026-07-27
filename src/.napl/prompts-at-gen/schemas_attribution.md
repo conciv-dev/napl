@@ -44,6 +44,46 @@ Expose these public types:
   - `module: String`.
   - `target: String`.
   - `entries: Vec<AttributionEntry>` defaulting to empty when absent.
+  - `generated_by: Option<GeneratedBy>` whose JSON key is **`generatedBy`**
+    (camelCase), defaulting to `None` when absent. It is the provenance of the
+    **current** artifact only: the last successful gen that produced this
+    attribution, a single fixed-size block overwritten on each gen. It carries no
+    array and no history; the store event graph, not this document, holds the
+    per-gen history. A reader tolerates its absence (an attribution written before
+    this feature, or one whose gen captured no usage) and never fabricates it.
+- `GeneratedBy`: the current artifact's model provenance, deserializable,
+  comparable, cloneable, with public fields (every one a plain scalar, no nested
+  arrays, so the block stays fixed-size):
+  - `requested_model: String`, JSON key **`requestedModel`**. The model string the
+    gen asked for after precedence resolution (the alias or id passed to the
+    engine), for example `sonnet`.
+  - `resolved_model: String`, JSON key **`resolvedModel`**. The exact model id the
+    engine reported running, for example `claude-sonnet-4-5`; the empty string
+    when the engine reported none.
+  - `source: String`, JSON key **`source`**. Which layer supplied the requested
+    model: one of `cli-flag`, `frontmatter`, or `lock`.
+  - `engine: String`, JSON key **`engine`**. The coarse engine identifier, for
+    example `claude`.
+  - `attempts: u32`, JSON key **`attempts`**. The number of coding-agent attempts
+    this gen ran, burned attempts included.
+  - `input_tokens: u64`, JSON key **`inputTokens`**; `output_tokens: u64`, JSON
+    key **`outputTokens`**; `cache_read_tokens: u64`, JSON key
+    **`cacheReadTokens`**; `cache_write_tokens: u64`, JSON key
+    **`cacheWriteTokens`**. The four token totals summed across every attempt of
+    this gen.
+  - `cost_usd: String`, JSON key **`costUsd`**. The total cost across every attempt
+    as a decimal string in US dollars, exactly as the engine reported it (never a
+    float, so the document bytes stay stable); the string `0` when no cost was
+    reported.
+  - `duration_ms: u64`, JSON key **`durationMs`**. The total wall-clock
+    milliseconds summed across every attempt.
+  - `num_turns: u32`, JSON key **`numTurns`**. The total model turns summed across
+    every attempt.
+  - `timestamp: String`, JSON key **`timestamp`**. When this gen was recorded.
+
+This block holds ONLY the fields that answer "what generated this, what did it
+cost, how hard was it". It deliberately carries no session id, no service tier,
+and no raw engine-envelope passthrough.
 
 ## Validation
 
@@ -51,7 +91,10 @@ Expose these public types:
   deserialize the JSON value into an `Attribution`, then validate it. `module`
   must not be empty, `target` must not be empty, and every entry's `file` must
   not be empty. A structurally malformed value (for example a line range that is
-  not an integer, such as `1.5`) is a deserialization error. An entry missing
+  not an integer, such as `1.5`) is a deserialization error. A present
+  `generatedBy` block deserializes into the `GeneratedBy` type and round-trips
+  unchanged; it adds no new semantic check of its own and its absence is never an
+  error. An entry missing
   its `file`, or with an empty `file`, is rejected. Rejection is an error, not a
   panic.
 - `parse_attribution_entries(value: serde_json::Value) -> Result<Vec<AttributionEntry>, _>`:

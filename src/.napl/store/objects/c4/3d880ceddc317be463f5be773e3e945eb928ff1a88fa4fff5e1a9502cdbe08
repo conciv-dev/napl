@@ -1,0 +1,253 @@
+napl-store blob v1 22068
+module: store_txn_core
+deps:
+  - store_hash
+  - store_tree
+  - serde
+  - serde_json
+types:
+  - name: TxnCoreError
+    description: Error of a strict record parse. Exactly one variant, Malformed(String), carrying a human-readable context string. Returned when a record's JSON is invalid, carries an unknown field, or carries an unknown wire token. Comparable by value (Debug, Clone, PartialEq, Eq).
+  - name: LockFile
+    description: "Lock file record with exactly the fields host (string), pid (unsigned integer), purpose (string), start_time (unsigned integer, wire name startTime), and token (string). Strict: unknown fields are rejected. Canonical bytes are the canonical JSON of its serialized value."
+  - name: AttemptState
+    description: 'String-valued state of an attempt with exactly two variants: InFlight (wire token "inFlight") and Completed (wire token "completed"). Any other token is rejected.'
+  - name: AttemptMarker
+    description: "Attempt marker record with exactly the fields attempt_id (string, wire name attemptId), diagnostics (list of diagnostic blob hash strings, possibly empty), module (string), operation (string), state (AttemptState), and target (optional string, key omitted entirely when absent). Strict: unknown fields are rejected."
+  - name: InstallStep
+    description: 'One ordered install step, a tagged union discriminated by a field named op, with exactly four variants: WriteFile{path, hash, mode} (tag "writeFile"), WriteView{path, hash} (tag "writeView", no mode), SetMode {path, mode} (tag "setMode"), and DeleteFile{path} (tag "deleteFile"). Serialized as a single object carrying its op token and exactly its own fields; canonical form sorts keys, so a writeFile orders keys hash, mode, op, path. Parsing is strict: an unknown sibling key of the chosen variant is rejected, and any op token outside the four is rejected.'
+  - name: CommitMarker
+    description: "Commit marker record with exactly the fields domain (string, the module whose domain the transaction owns), owner (string, the owner token), snapshot (string, the snapshot hash the marker is keyed by), and steps (ordered list of InstallStep). Strict: unknown fields are rejected."
+  - name: MarkerDisposition
+    description: "What recovery does with a commit marker. Exactly three variants: RollForwardDelete (install to current HEAD, then delete the marker), LeavePreHeadWindow (a live owner is inside its deliberate pre-HEAD window), and DeleteAndCollect (the commit never landed; delete the marker and let the janitor collect its objects)."
+  - name: AttemptOutcome
+    description: "What recovery does with an attempt marker. Exactly three variants: EmitInterrupted (record an event with outcome interrupted), SkipDuplicate (an event already carries this attempt id, record nothing), and NoEventCompleted (a completed record names a finished operation, record nothing)."
+  - name: LockState
+    description: "Result of reading a lock file's bytes. Exactly two variants: Parsed(LockFile) and MalformedStaleEligible. A malformed lock is treated as held and stale-eligible, never parsed into partial fields and never releasable by token."
+  - name: AcquireObservation
+    description: "The pre-create observation the shell injects for an exclusive-creation acquisition. Exactly five variants: Absent (no lock file exists), HeldLive (exists, parses, owner live on this host), HeldForeignHost (exists, parses, owner on a foreign host, never judged dead here), HeldDead (exists, parses, owner dead on this host), and HeldMalformed (exists but fails to parse, never trusted)."
+  - name: AcquireDecision
+    description: "Outcome of an exclusive-creation acquisition attempt. Exactly three variants: Acquired, AlreadyHeld, and ContendStaleEligible."
+  - name: ReleaseDecision
+    description: "Whether a token-checked release is honored. Exactly two variants: Released and Denied."
+  - name: Liveness
+    description: "Liveness verdict on a lock's owner. Exactly three variants: Live, Dead, and ForeignHost. ForeignHost means the owner is on another machine and is never judged dead nor stolen here."
+  - name: StealDecision
+    description: "Whether a lock may be renamed aside. Exactly three variants: Steal, Refuse, and NeedJanitorLock."
+  - name: PathClass
+    description: "Authority class of a path. Exactly three variants: DomainOwned (a module's crate file or per-module derivation document), SnapshotWideDerived (the map.json cache or the workspace root Cargo.toml manifest), and BuildLocalEphemera (never installed)."
+functions:
+  - name: parse_commit_marker
+    signature: "(bytes: byte sequence) -> Result<CommitMarker, TxnCoreError>"
+    behavior: Strictly parses the bytes as a commit marker. Yields the CommitMarker on success. Yields TxnCoreError::Malformed when the JSON is invalid, carries an unknown top-level field, or contains a step with an unknown field or an unknown op token. Pure; performs no I/O.
+  - name: parse_attempt_marker
+    signature: "(bytes: byte sequence) -> Result<AttemptMarker, TxnCoreError>"
+    behavior: Strictly parses the bytes as an attempt marker. Yields TxnCoreError::Malformed on invalid JSON, an unknown field, or an unknown state wire token. A missing target key parses as absent. Pure.
+  - name: parse_install_step
+    signature: "(bytes: byte sequence) -> Result<InstallStep, TxnCoreError>"
+    behavior: Strictly parses the bytes as a single install step by reading the op tag, accepting exactly the fields that variant defines and no others, and rejecting any op token outside writeFile, writeView, setMode, and deleteFile. Yields TxnCoreError::Malformed otherwise. Pure.
+  - name: canonical_commit_marker
+    signature: "(m: CommitMarker) -> byte sequence"
+    behavior: "Returns the record's canonical bytes: the canonical JSON of its serialized value (sorted keys, compact, one trailing newline), delegating to store_hash canonical JSON and never re-deriving the encoding. Output is byte-for-byte accepted back by parse_commit_marker. Sole sanctioned source of a commit marker's bytes for every consumer."
+  - name: canonical_attempt_marker
+    signature: "(m: AttemptMarker) -> byte sequence"
+    behavior: Returns the attempt marker's canonical bytes via store_hash canonical JSON, sorted keys, compact, one trailing newline, with the target key omitted entirely when absent. Round-trips through parse_attempt_marker. Sole sanctioned source of an attempt marker's bytes.
+  - name: canonical_lock
+    signature: "(l: LockFile) -> byte sequence"
+    behavior: Returns the lock file's canonical bytes via store_hash canonical JSON, sorted keys, compact, one trailing newline. Round-trips through parse_lock, which yields LockState::Parsed of an equal lock. Sole sanctioned source of a lock file's bytes.
+  - name: classify_marker
+    signature: "(is_ancestor_or_equal: boolean, owner_live: boolean) -> MarkerDisposition"
+    behavior: Total function of two booleans. is_ancestor_or_equal true yields RollForwardDelete regardless of owner_live. Otherwise owner_live true yields LeavePreHeadWindow and owner_live false yields DeleteAndCollect.
+  - name: attempt_disposition
+    signature: "(state: AttemptState, event_exists: boolean) -> AttemptOutcome"
+    behavior: Total function. Completed yields NoEventCompleted regardless of event_exists. InFlight with event_exists false yields EmitInterrupted; InFlight with event_exists true yields SkipDuplicate, so a crash between the event commit and the marker delete never fabricates a duplicate.
+  - name: acquire_decision
+    signature: "(observed: AcquireObservation) -> AcquireDecision"
+    behavior: Total function of the injected pre-create observation only; consults no filesystem. Absent yields Acquired. HeldLive and HeldForeignHost each yield AlreadyHeld. HeldDead and HeldMalformed each yield ContendStaleEligible, sending the caller into the rename-aside steal protocol under the janitor lock rather than acquiring directly.
+  - name: parse_lock
+    signature: "(bytes: byte sequence) -> LockState"
+    behavior: Never errors. Yields LockState::Parsed of the lock file when the bytes parse strictly; yields LockState::MalformedStaleEligible on any failure, including invalid JSON, a missing required field, or an unknown field. A malformed lock is never parsed into partial fields and never treated as releasable by token.
+  - name: release_decision
+    signature: "(held_token: string, release_token: string) -> ReleaseDecision"
+    behavior: Yields Released exactly when release_token equals held_token; any other token yields Denied.
+  - name: liveness_decision
+    signature: "(lock_host: string, observer_host: string, probe_alive: boolean) -> Liveness"
+    behavior: Yields ForeignHost whenever lock_host differs from observer_host, regardless of probe_alive, since a process on another machine is never judged dead here. On the same host, probe_alive true yields Live and false yields Dead. Performs no process probing itself.
+  - name: steal_decision
+    signature: "(liveness: Liveness, janitor_held: boolean) -> StealDecision"
+    behavior: Dead with janitor_held true yields Steal (rename the lock aside). Dead with janitor_held false yields NeedJanitorLock. Live and ForeignHost each yield Refuse regardless of janitor_held.
+  - name: plan_install_steps
+    signature: "(diff: sequence of store_tree.TreeChange) -> sequence of InstallStep"
+    behavior: "Turns a generated-tree diff into the complete ordered install plan, one step or none per change and never two. Routing: an Added path, or a Modified path whose content hash changed, becomes WriteFile(path, new hash, new mode) when DomainOwned and WriteView(path, new hash) when SnapshotWideDerived; a Modified path with unchanged hash but changed mode becomes SetMode(path, new mode) when DomainOwned and contributes nothing when SnapshotWideDerived; a Removed path that is not BuildLocalEphemera becomes DeleteFile(path); any BuildLocalEphemera path contributes no step whether added, modified, or removed. Output order is all WriteFile steps sorted by path, then all WriteView sorted by path, then all SetMode sorted by path, then all DeleteFile sorted by path, so domain content is durable before its views, views before permission changes, and every write before any deletion. Stamp-last by construction: the durable installed stamp is never an install step. An empty diff yields an empty plan."
+  - name: classify_path
+    signature: "(path: string) -> PathClass"
+    behavior: "Total over every input string, with fixed precedence. First BuildLocalEphemera: a path under a target/ directory, a Cargo.lock, or anything under tmp/. Then SnapshotWideDerived: exactly the map.json cache and the workspace root manifest Cargo.toml. Every other path is DomainOwned. No input is unclassified."
+tests:
+  - name: canonical bytes of LOCK
+    given: LockFile host "host-a", pid 4321, purpose "domain:greeting", start_time 1000, token "tok-aaaa", serialized through canonical JSON
+    expect: exactly {"host":"host-a","pid":4321,"purpose":"domain:greeting","startTime":1000,"token":"tok-aaaa"} plus one newline
+  - name: canonical bytes of ATT_INFLIGHT
+    given: AttemptMarker attempt id "att-0001", empty diagnostics, module "greeting", operation "agent-run", state InFlight, target "rust"
+    expect: exactly {"attemptId":"att-0001","diagnostics":[],"module":"greeting","operation":"agent-run","state":"inFlight","target":"rust"} plus one newline
+  - name: canonical bytes of ATT_DONE
+    given: AttemptMarker attempt id "att-0001", diagnostics holding the single hash DIAG (sixty-four 3), module "greeting", operation "agent-run", state Completed, target "rust"
+    expect: exactly {"attemptId":"att-0001","diagnostics":["3333...3333"],"module":"greeting","operation":"agent-run","state":"completed","target":"rust"} plus one newline, with the state token completed and never inFlight
+  - name: canonical bytes of ATT_NOTARGET
+    given: AttemptMarker attempt id "att-0002", empty diagnostics, module "greeting", operation "derivation:mapl", state InFlight, no target
+    expect: exactly {"attemptId":"att-0002","diagnostics":[],"module":"greeting","operation":"derivation:mapl","state":"inFlight"} plus one newline; the target key is absent, asserted by exact literal comparison
+  - name: canonical bytes of COMMIT
+    given: CommitMarker domain "greeting", owner "tok-aaaa", snapshot SNAP (sixty-four 1), one WriteFile step of path "greeting/src/lib.rs", hash FILEHASH (sixty-four 2), mode 33188
+    expect: exactly {"domain":"greeting","owner":"tok-aaaa","snapshot":"1111...","steps":[{"hash":"2222...","mode":33188,"op":"writeFile","path":"greeting/src/lib.rs"}]} plus one newline, proving the nested step keys sort hash, mode, op, path
+  - name: canonical bytes of STEP_WRITE
+    given: WriteFile step of path "greeting/src/lib.rs", hash FILEHASH, mode 33188
+    expect: exactly {"hash":"2222...","mode":33188,"op":"writeFile","path":"greeting/src/lib.rs"} plus one newline
+  - name: canonical bytes of STEP_VIEW
+    given: WriteView step of path "map.json", hash VIEWHASH (sixty-four 4)
+    expect: exactly {"hash":"4444...","op":"writeView","path":"map.json"} plus one newline; no mode key, asserted by exact literal comparison
+  - name: canonical bytes of STEP_SETMODE
+    given: SetMode step of path "greeting/src/lib.rs", mode 33261
+    expect: exactly {"mode":33261,"op":"setMode","path":"greeting/src/lib.rs"} plus one newline
+  - name: canonical bytes of STEP_DELETE
+    given: DeleteFile step of path "greeting/src/old.rs"
+    expect: exactly {"op":"deleteFile","path":"greeting/src/old.rs"} plus one newline
+  - name: canonical_lock function case
+    given: canonical_lock applied to the LOCK record
+    expect: the full LOCK canonical byte literal verbatim; optionally parse_lock of the result yields Parsed of an equal lock
+  - name: canonical_attempt_marker function case
+    given: canonical_attempt_marker applied to the ATT_INFLIGHT record
+    expect: the full ATT_INFLIGHT canonical byte literal verbatim; optionally parse_attempt_marker of the result yields Ok of an equal record
+  - name: canonical_commit_marker function case
+    given: canonical_commit_marker applied to the COMMIT record
+    expect: the full COMMIT canonical byte literal verbatim; optionally parse_commit_marker of the result yields Ok of an equal record
+  - name: LOCK round-trip
+    given: LOCK serialized to canonical bytes and parsed back through the strict lock deserialize
+    expect: the recovered LockFile equals the original verbatim, not a mere acceptance check
+  - name: ATT_INFLIGHT round-trip
+    given: ATT_INFLIGHT serialized to canonical bytes and parsed back
+    expect: the recovered AttemptMarker equals the original verbatim
+  - name: COMMIT round-trip
+    given: COMMIT serialized to canonical bytes and parsed back
+    expect: the recovered CommitMarker equals the original verbatim, steps included
+  - name: marker ancestor with live owner
+    given: classify_marker(is_ancestor_or_equal true, owner_live true)
+    expect: RollForwardDelete, proving owner liveness is irrelevant when ancestor
+  - name: marker ancestor with dead owner
+    given: classify_marker(is_ancestor_or_equal true, owner_live false)
+    expect: RollForwardDelete
+  - name: marker non-ancestor with live owner
+    given: classify_marker(is_ancestor_or_equal false, owner_live true)
+    expect: LeavePreHeadWindow
+  - name: marker non-ancestor with dead owner
+    given: classify_marker(is_ancestor_or_equal false, owner_live false)
+    expect: DeleteAndCollect
+  - name: attempt in-flight without event
+    given: attempt_disposition(InFlight, event_exists false)
+    expect: EmitInterrupted
+  - name: attempt in-flight with event
+    given: attempt_disposition(InFlight, event_exists true)
+    expect: SkipDuplicate
+  - name: attempt completed without event
+    given: attempt_disposition(Completed, event_exists false)
+    expect: NoEventCompleted
+  - name: attempt completed with event
+    given: attempt_disposition(Completed, event_exists true)
+    expect: NoEventCompleted
+  - name: parse well-formed lock
+    given: parse_lock applied to the LOCK canonical bytes
+    expect: LockState::Parsed carrying the equal LockFile
+  - name: parse garbage lock
+    given: parse_lock applied to LOCK_GARBAGE, the bytes "not a lock at all", which is not valid JSON
+    expect: LockState::MalformedStaleEligible
+  - name: parse lock with extra key
+    given: 'parse_lock applied to LOCK_EXTRA, the LOCK canonical JSON with an extra top-level key "bogus": 1'
+    expect: LockState::MalformedStaleEligible, since unknown fields are denied
+  - name: release with matching token
+    given: release_decision(held_token, release_token) with the two tokens equal
+    expect: Released
+  - name: release with differing token
+    given: release_decision(held_token, release_token) with differing tokens
+    expect: Denied
+  - name: liveness same host live probe
+    given: liveness_decision(lock_host, observer_host equal, probe_alive true)
+    expect: Live
+  - name: liveness same host dead probe
+    given: liveness_decision(lock_host, observer_host equal, probe_alive false)
+    expect: Dead
+  - name: liveness foreign host with live probe
+    given: liveness_decision(lock_host, differing observer_host, probe_alive true)
+    expect: ForeignHost, proving the host gate overrides the probe
+  - name: liveness foreign host with dead probe
+    given: liveness_decision(lock_host, differing observer_host, probe_alive false)
+    expect: ForeignHost
+  - name: steal dead with janitor lock
+    given: steal_decision(Dead, janitor_held true)
+    expect: Steal
+  - name: steal dead without janitor lock
+    given: steal_decision(Dead, janitor_held false)
+    expect: NeedJanitorLock
+  - name: steal live with janitor lock
+    given: steal_decision(Live, janitor_held true)
+    expect: Refuse
+  - name: steal foreign host with janitor lock
+    given: steal_decision(ForeignHost, janitor_held true)
+    expect: Refuse
+  - name: acquire over absent lock
+    given: acquire_decision(Absent)
+    expect: Acquired
+  - name: acquire losing race to live owner
+    given: acquire_decision(HeldLive)
+    expect: AlreadyHeld
+  - name: acquire contending foreign-host owner
+    given: acquire_decision(HeldForeignHost)
+    expect: AlreadyHeld, not discharged by the HeldLive case
+  - name: acquire contending dead same-host owner
+    given: acquire_decision(HeldDead)
+    expect: ContendStaleEligible
+  - name: acquire contending malformed lock
+    given: acquire_decision(HeldMalformed)
+    expect: ContendStaleEligible, not discharged by the HeldDead case
+  - name: classify crate file
+    given: classify_path("greeting/src/lib.rs")
+    expect: DomainOwned
+  - name: classify derivation document
+    given: classify_path("derivations/greeting/mapl.yaml") and no other domain-owned path
+    expect: DomainOwned
+  - name: classify map cache
+    given: classify_path("map.json")
+    expect: SnapshotWideDerived
+  - name: classify workspace manifest
+    given: classify_path("Cargo.toml")
+    expect: SnapshotWideDerived
+  - name: classify target entry
+    given: classify_path("target/debug/build") and no other ephemeral path
+    expect: BuildLocalEphemera
+  - name: classify staging lockfile
+    given: classify_path("Cargo.lock")
+    expect: BuildLocalEphemera
+  - name: classify unmatched path totality
+    given: classify_path("greeting/notes.txt") and no other unclassified path
+    expect: DomainOwned, proving the function is total over every input string
+  - name: PLAN_MIXED
+    given: 'plan_install_steps over three changes in input order: Modified "greeting/src/lib.rs" from OLDHASH mode 33188 to FILEHASH mode 33188, Removed "greeting/src/old.rs", Added "greeting/src/new.rs" hash NEWHASH mode 33188'
+    expect: 'exactly three steps in order: WriteFile "greeting/src/lib.rs" (FILEHASH, 33188), WriteFile "greeting/src/new.rs" (NEWHASH, 33188), DeleteFile "greeting/src/old.rs"; full element-for-element equality, not a length or membership check'
+  - name: PLAN_EMPTY
+    given: plan_install_steps over an empty diff
+    expect: an empty step vector
+  - name: PLAN_FULL
+    given: 'plan_install_steps over eight unsorted changes: Removed "target/debug/junk.o", Modified "map.json" OLDHASH/33188 to VIEWHASH/33188, Removed "greeting/src/old.rs", Added "greeting/src/new.rs" NEWHASH/33188, Modified "greeting/src/perm.rs" FILEHASH/33188 to FILEHASH/33261, Modified "greeting/src/lib.rs" OLDHASH/33188 to FILEHASH/33188, Modified "Cargo.toml" OLDHASH/33188 to VIEWHASH/33188, Removed "greeting/src/gone.rs"'
+    expect: 'exactly seven steps in order: WriteFile "greeting/src/lib.rs" (FILEHASH, 33188), WriteFile "greeting/src/new.rs" (NEWHASH, 33188), WriteView "Cargo.toml" (VIEWHASH), WriteView "map.json" (VIEWHASH), SetMode "greeting/src/perm.rs" (33261), DeleteFile "greeting/src/gone.rs", DeleteFile "greeting/src/old.rs"; the target/debug/junk.o change contributes no step'
+  - name: reject commit marker unknown top-level field
+    given: 'the COMMIT canonical JSON with "bogus": 1 added at the object top level, passed to parse_commit_marker'
+    expect: TxnCoreError::Malformed, asserted as that variant and not a mere is_err check
+  - name: reject install step unknown field
+    given: 'the COMMIT canonical JSON with "bogus": 1 added inside its single step object, parsed as a commit marker'
+    expect: TxnCoreError::Malformed, proving the hand-written strict deserialize of the internally tagged step
+  - name: reject attempt marker unknown field
+    given: 'the ATT_INFLIGHT canonical JSON with "bogus": 1 added at the top level, passed to parse_attempt_marker'
+    expect: TxnCoreError::Malformed
+  - name: reject install step unknown op token
+    given: the STEP_WRITE canonical JSON with its op set to exactly "frobnicate", passed to parse_install_step
+    expect: TxnCoreError::Malformed
+  - name: reject attempt marker unknown state token
+    given: the ATT_INFLIGHT canonical JSON with its state set to exactly "bogus", passed to parse_attempt_marker
+    expect: TxnCoreError::Malformed

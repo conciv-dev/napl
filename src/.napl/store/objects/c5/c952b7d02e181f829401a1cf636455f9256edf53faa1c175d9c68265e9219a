@@ -1,0 +1,19 @@
+napl-store blob v1 3284
+module: cmd_watch_io
+deps:
+  - watch_filter
+  - extensions
+  - paths_core
+  - schemas_frontmatter
+  - state_io
+types:
+  - name: WatchPoll
+    description: "The outcome of waiting for the next batch of filesystem events. Exactly three cases: Event carrying a list of changed paths (possibly including non-prompt files), Idle meaning the wait timed out with no event and waiting should continue, and Closed meaning the event source is gone and watching should stop."
+functions:
+  - name: run_once
+    signature: "run_once(root: Path, target: string, module: string | none, run_gen: (string | none) -> Result<int, string>) -> Result<int, string>"
+    behavior: 'Deterministic single-pass mode. Prints exactly one line to standard output: "watch   {target} (once) — running gen for pending changes". Then returns the result of run_gen(module) unchanged: both the Ok exit code and the Err bare error string pass straight through. root is unused beyond being the project root the injected dispatch already closes over. The only error surfaced is the one the injected gen dispatch returns.'
+  - name: run_loop
+    signature: "run_loop(root: Path, target: string, module: string | none, debounce_ms: uint, run_gen: (string | none) -> Result<int, string>, poll_event: (uint) -> WatchPoll, running: () -> bool) -> Result<int, string>"
+    behavior: 'The real watch loop, in this order. (1) Resolves prompt aliases via load_prompt_aliases on the lock path from resolve_paths(root). (2) Prints exactly one line: "watch   {target} — watching prompt files (debounce {debounce_ms}ms). Press Ctrl-C to stop." (3) While running() is true, waits with a fixed 200ms responsiveness poll, poll_event(200). Idle means continue to the next iteration; Closed ends the loop; Event(paths) begins a burst: an ordered deduplicated set of changed paths is created and filled from the batch, then debounce waits with poll_event(debounce_ms) keep collecting while the outcome is Event, stopping when running() becomes false or on any non-Event outcome. An empty changed set skips gen; otherwise gen runs for the changed paths. (4) After the loop ends, prints exactly one line "watch stopped." and returns Ok(0) — the loop itself never fails. Collecting a batch: each path that is_ignored under root is skipped; otherwise its lossy string name is tested with is_prompt_file honoring the resolved aliases, and matching paths are inserted into the changed set. Running gen for the changed set: for each path in sorted order, prints "change  {rel}" (two spaces after change) where rel is the path rendered relative to root in posix form, then reads and parses the file, recording the declared frontmatter module into an ordered module set; a read or parse failure is ignored (the path is still reported but contributes no module). When a module scope is given, only the module equal to that scope is retained. If the module set is empty, gen is not run. Otherwise run_gen(Some(module)) is called once per module in order; an Err prints exactly one line to standard error, "napl: {error}", an Ok exit code is ignored, and either way the remaining modules still run. Output is byte-for-byte pinned by the conformance suite (the watch-once scenario): same lines, same order, same spacing, same exit code.'
+tests: []

@@ -392,6 +392,7 @@ mod tests {
             targets: Vec::new(),
             tests: Vec::new(),
             crate_name: None,
+            model: None,
         }
     }
 

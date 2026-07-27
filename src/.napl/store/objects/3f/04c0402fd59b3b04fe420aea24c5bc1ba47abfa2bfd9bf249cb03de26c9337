@@ -1,0 +1,36 @@
+napl-store blob v1 6186
+module: cmd_blame_io
+deps:
+  - paths_core
+  - store_io
+  - store_reduce
+  - store_objects
+  - store_hash
+  - text_diff
+  - blame
+  - blame_render
+types:
+  - name: BlameArgs
+    description: "Arguments of `napl blame`, borrowing the file path. Fields: `file` (optional generated file path, relative or absolute), `line` (optional 1-based line to restrict output to), `gen` (optional gen ordinal; when present prints that gen's summary instead of blaming a file), `verbose` (boolean; also show the prompt edit that caused each line).\n"
+functions:
+  - name: run
+    signature: "run(root: Path, args: &BlameArgs, resolve_owner: &Fn(path: string) -> Result<Option<(module: string, target: string)>, string>, render_gen: &Fn(ordinal: u64) -> Result<Option<BlameGenRender>, string>, render_prompt_diff: &Fn(ordinal: u64) -> Result<string, string>) -> Result<i32, string>\n"
+    behavior: "I/O shell. Resolves project paths from `root` via paths_core and opens a read-only store provider at the store root; never writes the store. Errors are bare Display strings (store query message, blob verify message, or io error to_string), never Debug and never prefixed. All `napl blame:` diagnostics are printed to stdout and paired with an exit code, not returned as Err. Steps, in order: (1) History guard: query the committed event at ordinal 1. Ok(None) (no HEAD, or current-state-only store whose HEAD carries only the genesis sentinel event head) prints \"napl blame: no gen journal found — run `napl gen` to start recording line history.\" and returns Ok(1); a reduce error returns its Display string as Err. (2) If `gen` is Some, call render_gen(gen as u64); Some(render) prints render.text on its own line and returns Ok(render.exit_code); None uses the blame_render-owned not-found gen summary, printing its text and returning its exit code. (3) If `file` is None, print \"napl blame: provide a generated file path, or --gen <n>.\" and return Ok(1). (4) Normalize the file argument: absolute paths used as-is, relative joined onto `root`, then rendered relative to `root` in posix form. Resolve the owner of that relative path. When no owner, or when the assembled store history is empty, print \"napl blame: no journal history for {rel_path} — is it a generated file under .napl/src/?\" and return Ok(1). (5) Join `root` with rel_path; if the file does not exist on disk, print \"napl blame: file not found on disk: {rel_path}\" and return Ok(1). (6) Read the file (io error's display returned as Err) and blame it with blame::blame_file over the assembled history. (7) Select rows: `line` Some keeps only the blamed line with that 1-based number, else all rows. When `line` is Some and no row matches, print \"napl blame: line {line} is out of range for {rel_path} ({count} line(s)).\" with the total blamed line count and return Ok(1). (8) Print each selected row via blame_render::format_blame_row on its own line. When `verbose` and the row's gen has not yet been explained, record the gen, obtain render_prompt_diff(row.gen as u64), and print \"    why (gen #{gen}): {why_line}\" (four leading spaces) with blame_render::why_line of that diff. (9) Return Ok(0). History assembly (private, provider/module/target/tree-path/render_prompt_diff): the tree path is the workspace-relative path with the leading `.napl/src/{target}/` prefix stripped; the workspace-relative path is retained for the disk read and every diagnostic. file_history returns change entries head-first; the assembled vector is oldest-first (ascending gen). Each entry becomes a five-field BlameSourceEntry: `gen` = seq narrowed to i64; `patch` = text_diff::unified_diff(old_content, new_content) where each content is the blob payload named by old_hash/new_hash (empty string when absent), fetched as envelope bytes, verified via store_hash::verify_object, required to be of Blob kind, and decoded as UTF-8 — a missing object, failed verification, or non-blob kind is a store read failure returned as its message; `timestamp` and `module` come verbatim from the event committed at that ordinal, empty strings when no event exists; `prompt_diff` = render_prompt_diff(seq), empty when none.\n"
+tests:
+  - name: a_store_without_head_reports_no_history_and_exits_one
+    given: An in-memory provider with no HEAD snapshot, and args naming a generated file.
+    expect: 'Prints exactly "napl blame: no gen journal found — run `napl gen` to start recording line history." as the only line and returns Ok(1).
+'
+  - name: a_current_state_only_store_reports_no_history_and_exits_one
+    given: "A provider whose HEAD snapshot carries one module state whose event head is the genesis sentinel, so the event at ordinal 1 is absent.\n"
+    expect: The same guard line as the only output and Ok(1).
+  - name: a_store_with_a_committed_first_event_passes_the_guard
+    given: A two-gen provider with a committed event at ordinal 1 and args with no file.
+    expect: 'Guard does not fire; prints "napl blame: provide a generated file path, or --gen <n>." and returns Ok(1).
+'
+  - name: history assembly over a two-snapshot fixture
+    given: "An in-memory provider built from the real store_objects, store_tree, and store_hash builders, publishing two snapshots in which one generated tree path changed across two gens, driven through the private assembly helper.\n"
+    expect: "One BlameSourceEntry per file_history change entry; each patch equals text_diff::unified_diff over the same before and after blob contents the fixture published (not a transcribed string); each timestamp and module equal the values recorded by the event at that seq; each gen equals its seq; and the vector is ordered oldest-first (ascending gen), the reverse of file_history's head-first order.\n"
+  - name: target-relative tree path drives file_history
+    given: "A workspace-relative path of the form `.napl/src/{target}/{tree_path}` for a generated file the fixture records, with the target-relative tree path derived by stripping the `.napl/src/{target}/` prefix.\n"
+    expect: History assembled with the target-relative tree path is non-empty, while the same query with the un-stripped workspace-relative path returns an empty history.

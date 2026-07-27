@@ -1038,6 +1038,7 @@ mod store_tests {
                 task_bundle,
                 diagnostics: Vec::new(),
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: None,
         };

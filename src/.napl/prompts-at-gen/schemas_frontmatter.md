@@ -30,6 +30,17 @@ All derive `serde::Deserialize` where noted and support equality comparison:
   is `crate`). It defaults to `None` when the `crate` key is absent. `crate` is a
   **known** optional key of the frontmatter block: when present its value is a
   string captured into `crate_name`; when absent `crate_name` is `None`.
+  - one **optional** field for the declared execution-model tier. That optional
+    field is a public field named `model` of type `Option<String>`, deserialized
+    from the YAML key **`model`**. It defaults to `None` when the `model` key is
+    absent. `model` is a **known** optional key of the frontmatter block: when
+    present its value is a string captured into `model` verbatim (a model alias
+    such as `sonnet`, `opus`, or `haiku`, or a full model id); when absent `model`
+    is `None`. This module only captures the string, it neither validates the
+    alias against any known set nor resolves precedence against other model
+    sources; that resolution belongs to the gen orchestrator that reads this
+    field. An empty string is captured verbatim as `Some("")` and is not an error
+    here.
 - `ParsedPrompt` with two public fields: `frontmatter` (a `Frontmatter`) and
   `body` (a `String`).
 
@@ -94,3 +105,6 @@ success or an error on failure. It:
 - `---\nmodule: alpha\ncrate: shared\n---\nBody.\n` parses to `module` = `alpha`
   and `crate_name` = `Some("shared")`. `---\nmodule: solo\n---\nBody here.\n`
   parses with `crate_name` = `None` (the `crate` key is absent).
+- `---\nmodule: alpha\nmodel: sonnet\n---\nBody.\n` parses to `module` = `alpha`
+  and `model` = `Some("sonnet")`. `---\nmodule: solo\n---\nBody here.\n` parses
+  with `model` = `None` (the `model` key is absent).

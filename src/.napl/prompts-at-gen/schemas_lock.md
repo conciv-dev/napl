@@ -41,13 +41,21 @@ Expose these public types, deriving the serde traits noted:
   error.
 - `HlLock`: the lock document itself, with a public `model: String`; a
   `backend: Backend` that defaults to claude-cli when the key is absent; an
-  optional `prompt_aliases: Option<Vec<String>>` whose JSON key is
-  **`promptAliases`** (camelCase), omitted when absent; and an optional
-  `agent: Option<AgentConfig>` omitted when absent.
+  optional `check_model: Option<String>` whose JSON key is **`checkModel`**
+  (camelCase), omitted from serialized output and defaulting to `None` when the
+  key is absent; an optional `prompt_aliases: Option<Vec<String>>` whose JSON key
+  is **`promptAliases`** (camelCase), omitted when absent; and an optional
+  `agent: Option<AgentConfig>` omitted when absent. The `check_model` field is the
+  model the drift-check and comparison completions run on, split off from the
+  coding-agent `model` so the two tiers can differ; it is a model alias or full
+  model id string, exactly like `model`.
 
 Expose these public constants and defaults:
 
 - `DEFAULT_MODEL: &str` equal to `"claude-sonnet-5"`.
+- `DEFAULT_CHECK_MODEL: &str` equal to `"sonnet"`. This is the model the
+  drift-check and comparison completions fall back to when the lock names no
+  `checkModel`.
 - `DEFAULT_BACKEND: Backend` equal to the claude-cli variant.
 - `DEFAULT_AGENT_PRESET: AgentPreset` equal to the claude variant.
 - `default_agent_config() -> AgentConfig`: the claude preset with no command.
@@ -60,6 +68,8 @@ JSON, unknown backend spelling, unknown preset, unknown agent field, wrong
 types) are errors, not panics. After a structural parse, enforce:
 
 - `model` must not be empty, an empty model string is a validation error.
+- If `checkModel` is present, it must not be empty; an empty check-model string is
+  a validation error.
 - If `promptAliases` is present, every alias must be valid (see below).
 - If `agent` is present, it must be valid (see below).
 
@@ -95,3 +105,7 @@ Expose two resolvers:
   calling the `extensions` module's `default_prompt_aliases()`.
 - `resolve_agent_config(lock: &HlLock) -> AgentConfig`: the lock's `agent`
   override if present, otherwise `default_agent_config()` (the claude preset).
+- `resolve_check_model(lock: &HlLock) -> String`: the lock's `check_model`
+  override if present, otherwise `DEFAULT_CHECK_MODEL`. This is the model the gen
+  orchestrator's drift-check and comparison completions run on, resolved in one
+  place so the fallback lives beside the other resolvers.

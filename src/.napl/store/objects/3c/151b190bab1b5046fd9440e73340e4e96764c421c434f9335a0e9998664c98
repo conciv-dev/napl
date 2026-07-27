@@ -1,0 +1,67 @@
+napl-store blob v1 6877
+module: driftdetect_replay
+deps:
+  - store_reduce
+  - store_tree
+  - store_hash
+  - store_objects
+  - schemas_journal
+  - text_diff
+  - serde_json
+types: []
+functions:
+  - name: baseline_file_content
+    signature: "baseline_file_content<P: ObjectProvider>(provider: &P, module: string, target: string, path: string) -> Result<Option<string>, store_reduce::ReduceError>"
+    behavior: "Resolves the baseline content of one generated file as the exact blob the head generated tree names at `path`. Pure relative to the provider: no filesystem, clock, or randomness; no journal read and no patch application. Preconditions: `path` is a slash-separated path relative to the target's generated-tree root (the same path space store_tree reports), never resolved against the working-tree root; hash names are plain strings and are not re-validated here. Postconditions: loads the head generated tree root only via store_reduce::tree_at; Ok(None) when tree_at yields Ok(None) (no HEAD, module absent from head root, or target absent from head module-state); an error from tree_at propagates unchanged. Splits `path` on '/'; an empty path or any empty component yields Ok(None). For every component but the last, matches an entry of the current level with that name and kind Dir; no match yields Ok(None); otherwise the subtree is loaded through the trusted read gate demanding kind Tree, its payload parsed as JSON and validated via store_tree::validate_tree, and becomes the new level. For the last component, matches an entry with that name and kind File; no match yields Ok(None); otherwise the blob is loaded through the gate demanding kind Blob and its verified payload decoded as UTF-8 and returned as Ok(Some(content)) verbatim, never re-encoded or lossily decoded. The trusted read gate: provider.object_bytes(name) returning none is ReduceError::MissingObject(name); a store_hash::verify_object failure is ReduceError::CorruptObject(name); a verified kind differing from the demanded kind is CorruptObject(name); a subtree payload that fails JSON parse or validate_tree is CorruptObject(name); a blob payload that is not valid UTF-8 is CorruptObject(name). Exactly these two ReduceError variants are raised; a corrupt or absent object below an already-resolved head tree is a loud failure, never an empty or lossy answer. A current-state-only module (root entry event_head equal to the all-zeros genesis sentinel) resolves its baseline from the head tree exactly as a historied module does and never degrades to None.\n"
+  - name: reconstruct_file_content
+    signature: "reconstruct_file_content(entries: list<schemas_journal::JournalEntry>, file_path: string) -> Option<string>"
+    behavior: "Preserved journal-era baseline: rebuilds a file's baseline by replaying its recorded unified-diff patches in ascending gen order. Reads no store and no content-addressed object; pure relative to the entries handed in: no filesystem, clock, or randomness. Preconditions: entries are borrowed and must not be mutated; arrival order is not assumed sorted, so a borrowed view is ordered by ascending gen. Postconditions: content starts as none; for each entry in gen order, if that entry's files contain one whose path equals file_path, its patch is parsed into hunks and applied to the content so far (empty string when none yet), the result becoming the new content. Returns the accumulated content, or None when no entry ever named file_path. Retires in the delete-only retirement slice, leaving baseline_file_content as the single baseline API.\n"
+tests:
+  - name: flat baseline is the head tree blob
+    given: RB_CLEAN head store; module "greeting", target "rust", path "greeting.rs"
+    expect: Ok(Some("pub fn greet() {}\n")) asserted as the whole literal including trailing newline
+  - name: nested baseline is the leaf blob through the subtree
+    given: RB_NESTED head store; module "greeting", target "rust", path "src/lib.rs"
+    expect: Ok(Some("pub fn lib() {}\n")) asserted as the whole literal including trailing newline
+  - name: absent path has no baseline
+    given: RB_CLEAN; path "missing.rs"
+    expect: Ok(None)
+  - name: parent component that is not a directory has no baseline
+    given: RB_NESTED; path "greeting.rs/inner.rs", whose first component names no directory entry
+    expect: Ok(None)
+  - name: absent module has no baseline
+    given: RB_CLEAN; a module name the head root does not contain, target "rust", path "greeting.rs"
+    expect: Ok(None)
+  - name: absent target has no baseline
+    given: RB_CLEAN; module "greeting" with target "typescript", absent from the head module-state's targets map; path "greeting.rs"
+    expect: Ok(None)
+  - name: no head has no baseline
+    given: RB_NO_HEAD, an empty store with no HEAD; module "greeting", target "rust", path "greeting.rs"
+    expect: Ok(None)
+  - name: current-state-only baseline is the head tree blob
+    given: RB_CURRENT_ONLY, identical module-state to RB_CLEAN but whose root entry's event_head is the all-zeros genesis sentinel, never published; path "greeting.rs"
+    expect: Ok(Some("pub fn greet() {}\n")), byte-identical to the RB_CLEAN flat case and never None
+  - name: missing subtree is a missing object
+    given: RB_MISSING_SUBTREE, RB_NESTED with the src directory entry's subtree object omitted while the root tree still names it; path "src/lib.rs"
+    expect: Err(ReduceError::MissingObject) naming that subtree's hash
+  - name: missing blob is a missing object
+    given: RB_MISSING_BLOB, RB_CLEAN with the greeting.rs file entry's blob omitted while the tree still names it; path "greeting.rs"
+    expect: Err(ReduceError::MissingObject) naming that blob's hash
+  - name: corrupt blob is a corrupt object
+    given: RB_CORRUPT_BLOB, RB_CLEAN with a different blob's envelope filed under the greeting.rs blob name; path "greeting.rs"
+    expect: Err(ReduceError::CorruptObject) naming that blob's hash
+  - name: replays two patches in gen order
+    given: a journal whose two entries for "a.rs" first insert "line one" then append "line two"
+    expect: reconstruct_file_content returns Some("line one\nline two")
+  - name: returns none for untouched path
+    given: a journal whose entries never name the queried path
+    expect: reconstruct_file_content returns None
+  - name: sorts out-of-order entries without mutating input (supplemental)
+    given: the same two entries supplied in descending gen order
+    expect: Some("line one\nline two") and the caller's entries unchanged
+  - name: ignores files from other entries with different paths (supplemental)
+    given: one entry carrying files for both "a.rs" and "b.rs"
+    expect: each path reconstructs only its own content
+  - name: three entries apply in ascending gen order (supplemental)
+    given: three entries for one path supplied out of gen order
+    expect: content accumulated in ascending gen order

@@ -1,0 +1,115 @@
+napl-store blob v1 15168
+module: cmd_gen_io
+deps:
+  - body_lines
+  - discovery_core
+  - drift
+  - extensions
+  - gen_attribution_check
+  - gen_classify
+  - gen_mode
+  - guard
+  - hash
+  - incremental
+  - parse_output
+  - paths_core
+  - paths_walk
+  - process_run
+  - prompts
+  - schemas_attribution
+  - schemas_frontmatter
+  - schemas_ir
+  - schemas_map
+  - schemas_ml
+  - snapshot_filter
+  - snapshot_io
+  - state_io
+  - store_blocks
+  - store_diff
+  - store_hash
+  - store_io
+  - store_objects
+  - store_reduce
+  - store_tree
+  - store_txn_core
+  - targets
+  - yaml
+  - healing_io
+types:
+  - name: GenArtifacts
+    description: "The state artifacts an advancing gen commit publishes: the raw prompt bytes that become the prompt blob, the block index segmented from the prompt, the generated tree keyed by target-directory-relative paths, the payload bytes of every generated file the tree names, an optional attribution document (absent when the target is unattributed), optional machine-layer and IR document bytes, and the task-bundle blob bytes.\n"
+  - name: GenCommit
+    description: "Commit inputs for a code-generation event: the module, the target, the optional state artifacts (present for an advancing Ok gen, absent for a non-advancing Failed or Interrupted gen), the selected gen mode, the gen outcome, the attempt count, the accumulated diagnostics list, and the attempt id the event records.\n"
+  - name: DerivationCommit
+    description: "Commit inputs for an IR, machine-layer, or attribution derivation event: the module, an optional target, the derivation name, the derivation outcome, the attempt count, an error string (empty when none), the diagnostics list, and the attempt id.\n"
+  - name: AuditCommit
+    description: "Commit inputs for an audit no-op event: the module, the target, the noop flag (true for an empty code-side change), and the attempt id.\n"
+  - name: EventCommit
+    description: "What one commit records, as a closed set of variants: Gen(GenCommit) for a code-generation event, Derivation(DerivationCommit) for a derivation event, Audit(AuditCommit) for an audit no-op event, Move{module, target, healed_tree, context} for a relocation heal (exactly the healing_io MoveCommit fields), and Reconcile{module, target, prompt_file, accepted_files, drift_summary, amended_prompt} for a drift reconcile (mirroring the reconcile shell's fields without importing that crate). Debug- and Clone-comparable.\n"
+functions:
+  - name: run
+    signature: "run(root: path, target: string, force: bool, full: bool, module: optional string, batch_id: string, engine: string, this_host: string, run_agent: fn(task: string, cwd: path, tools: list<string>) -> Result<string, string>, complete: fn(system: string, user: string) -> Result<string, string>, now: fn() -> string, is_alive: fn(pid: u64) -> bool) -> Result<i32, string>\n"
+    behavior: "Orchestrates the gen command over the content-addressed store. Resolves paths from root, acquires the gen lock (propagating its error unchanged), runs startup recovery (store recover then the attempt-marker to interrupted-event conversion pass), then runs the locked body capturing its result without returning early, then releases the lock. Only after release, any recovery or body error is returned as the bare message string; otherwise prints exactly one line \"generated {generated}, skipped {skipped}\" and returns Ok(0). The locked body, in order: resolves the target adapter and creates the target directory; writes the guard files; refreshes the workspace manifest with no current module; builds the attribution snapshot filter from the adapter's four exclusion lists; opens one disk object provider over the store root and reads the map cache as a derived read-through cache (never authority); loads prompt aliases and discovers prompt files; builds (raw, rel) pairs skipping unreadable files and fails on a duplicate module with that exact message; builds the dependency summaries keyed by root-relative prompt path; computes the crate assignment; heals moved files by committing one store move event per detected relocation; when force is false detects drift against the committed store's head-anchored baselines and, when non-empty, prints the drift report then returns the pinned \"gen blocked: ...\" message; then runs the per-prompt loop and returns the generated and skipped module-name lists. No end-of-body authority map write occurs; map.json is reinstalled as a snapshot-wide derived view by each commit's install. Per prompt: parses frontmatter (converting failures to the pinned frontmatter messages), skips files whose targets exclude target or whose module is outside the requested scope, classifies committed status through the reducer and skips Clean-and-not-forced modules with the \"skip    {module} ({target}) up to date\" line, otherwise prints \"gen     {module} ({target})\", refreshes any declared crate's toolchain-owned files and the workspace manifest, selects the gen mode (incremental from a reducer bundle when possible, else full) printing the pinned mode line, unlocks the mode's unlock list, snapshots the target directory before and after, runs the bounded attempt loop with the test-command gate and the undeclared-sibling-dependency deps gate, performs the change-required retry when the prompt changed but nothing was edited, assembles the attributed set, derives the IR (best-effort, two attempts), derives the attribution (required, MAX_ATTEMPTS attempts) or records the module unattributed and commits a non-advancing failed gen before failing, derives the machine layer (failure captured, not propagated), enforces the no-op when the prompt changed with no edits, locks the attributed files read-only, records the attribution and writes the attribution and machine-layer documents, and commits the gen (an audit no-op event when there were no source files, otherwise an advancing gen event), printing the pinned attributed, attribution, and machine-layer lines in that order. Errors are bare messages: store, lock, map, and attribution failures return the operation's own string; I/O failures return the error's display; generator failures (drift blocked, code generation failed, attribution failed, no-op check failed, undeclared dependency) return their pinned strings unwrapped. The clock, the coding-agent run, and the derivation completion are only ever reached through the injected seams; the engine identity, host, liveness probe, and batch id are inputs, never resolved or minted here.\n"
+  - name: commit_event
+    signature: "commit_event<P: ObjectProvider>(store_root: path, live_tree: path, provider: P, batch_id: string, engine: string, now: fn() -> string, commit: EventCommit) -> Result<u64, string>\n"
+    behavior: "The single commit critical section every accepted gen, non-advancing failed gen, audit no-op, reconcile, and move heal runs through, and the public seam the healing and reconcile shells discharge via CLI-built closures. In order: publishes only the content objects the new state names (prompt blob, block index, generated tree and subtrees, attribution, mapl and ir blobs, task bundle) each through the store's publish primitive under batch_id as owner token, using only the owning module's builders, validators, and canonical serialization; builds, validates, and publishes the new module state (unchanged, republished or skipped, for a non-advancing commit); determines stateBefore as the module's committed module-state at HEAD (absent when unborn) and stateAfter as the new state for an advancing Ok gen or equal to stateBefore for any non-advancing event; allocates the ordinal as the HEAD snapshot's seq plus one, or one when there is no HEAD; builds, validates, and publishes the event with parents = the module's committed head event (empty when unborn or GENESIS), the allocated ordinal, now() as timestamp, the given engine, the recorded attemptId, provenance explicitly absent, and the kind-specific payload; builds, validates, and publishes the new snapshot whose parents are the prior HEAD (or [GENESIS]), whose seq is the allocated ordinal, and whose root updates this module's entry; writes the no-replace commit marker with install steps planned from the tree diff before moving HEAD; compare-and-sets HEAD (a head conflict is a loud error returned as its context string); installs HEAD into the live tree behind the durable stamp, which also reinstalls the map.json view; then idempotently deletes the commit marker. Returns the allocated ordinal and prints the pinned \"journal: gen #{gen} recorded ({count} file patch(es)) -> {path}\" line where path is the store root rendered relative to root. Writes and removes no store file by hand, hashes and frames nothing itself, and never re-derives a canonical byte string a store module owns. Store and reducer errors surface as bare context strings.\n"
+tests:
+  - name: kind mapping selects a gen event for agent-run
+    given: the interrupted-event kind rule is handed the operation string "agent-run"
+    expect: "a gen event kind is selected, the marker's diagnostics are carried over verbatim, and no operation token is appended\n"
+  - name: kind mapping derives mapl from derivation:mapl
+    given: the kind rule is handed the operation string "derivation:mapl"
+    expect: 'a derivation event kind is selected whose derived derivation name is exactly "mapl", with no operation token appended
+'
+  - name: kind mapping derives ir from derivation:ir
+    given: the kind rule is handed the operation string "derivation:ir"
+    expect: 'a derivation event kind is selected whose derived derivation name is exactly "ir", with no operation token appended
+'
+  - name: kind mapping falls back to gen for an unknown operation
+    given: the kind rule is handed the operation string "vendor-sync"
+    expect: 'a gen event kind is selected and the verbatim operation string "vendor-sync" is preserved as a trailing diagnostics entry
+'
+  - name: FX_GEN publishes the pinned interrupted gen event envelope bytes
+    given: 'a fresh temporary store whose HEAD is a seq 5 snapshot mapping module "greeting" to a root entry naming MS_SEED as its module state and EV_HEAD as its event head, with the INSTALLED stamp equal to that HEAD, and a dead-owner in-flight attempt marker keyed att-0001 with operation "agent-run", target "rust", and diagnostics [DIAG], its owner lock at locks/att-0001.lock naming a pid the fixed probe reports dead on this_host; the fixed clock returns 2026-07-25T00:00:00Z, engine is "opus", and batch_id is a fixed owner token
+'
+    expect: 'the conversion pass publishes an interrupted gen event whose object bytes read back from the store are exactly "napl-store event v1 614\n" followed by its canonical bytes
+'
+  - name: FX_GEN publishes the pinned interrupted gen event object name
+    given: the FX_GEN store and dead-owner att-0001 agent-run marker above
+    expect: "the published event's object name equals 312cbc9d3dc92b2c95a5da425f2e24ec52c899e0b84b99bafe728d3db720c5ac, with ordinal 6, parents [EV_HEAD], stateBefore and stateAfter both MS_SEED, attemptId att-0001, taskBundle NO_BUNDLE, mode full, and attempts one\n"
+  - name: FX_GEN deletes the converted attempt marker
+    given: the FX_GEN store and dead-owner att-0001 agent-run marker above
+    expect: the attempt marker keyed att-0001 is deleted from the store after the commit
+  - name: FX_DERIV publishes the pinned interrupted derivation event envelope bytes
+    given: 'the seq 5 HEAD for module "greeting" as above and a dead-owner in-flight attempt marker keyed att-0002 with operation "derivation:mapl", no target, and diagnostics [DIAG]
+'
+    expect: "the published event's bytes are exactly \"napl-store event v1 542\\n\" followed by its canonical bytes, omitting target and omitting the singular diagnostic field while carrying only the plural diagnostics list\n"
+  - name: FX_DERIV publishes the pinned interrupted derivation event object name
+    given: the FX_DERIV store and dead-owner att-0002 derivation:mapl marker above
+    expect: "the published event's object name equals 2598591d08063a8ea399a9afddb9e70708b669fbc695c8015040545826af91e3, with derivation \"mapl\", outcome interrupted, attempts one, and an empty error\n"
+  - name: FX_COMPLETED records no event and cleans up
+    given: 'the seq 5 HEAD for module "greeting" as above and a dead-owner Completed attempt marker keyed att-0001 with operation "agent-run" and target "rust"
+'
+    expect: "the disposition is NoEventCompleted, no event is published, and the attempt marker is deleted\n"
+  - name: FX_IDEMPOTENT records no second event and cleans up
+    given: 'a committed store whose HEAD is a seq 6 snapshot parented on the seq 5 base snapshot, whose "greeting" root entry names MS_SEED as its module state and the already-published FX_GEN interrupted gen event (312cbc9d3dc92b2c95a5da425f2e24ec52c899e0b84b99bafe728d3db720c5ac, carrying attemptId att-0001) as its event head, with the INSTALLED stamp equal to that HEAD, plus a dead-owner in-flight agent-run marker keyed att-0001
+'
+    expect: "the attempt-id walk over the committed event chain finds att-0001 already recorded, the disposition is SkipDuplicate, no second event is published, and the marker is deleted\n"
+  - name: FX_LIVE leaves a live owner's marker intact
+    given: "the seq 5 HEAD for module \"greeting\" as above and an in-flight agent-run marker keyed att-0001 whose owner lock names a pid the probe reports alive on this_host, so the surfaced record's owner_live is true\n"
+    expect: no event is published and the attempt marker is left in place
+  - name: FX_UNBORN publishes the pinned unborn interrupted gen event envelope bytes
+    given: 'a store whose HEAD is a seq 5 snapshot whose root contains other modules but not "newmod", and a dead-owner in-flight marker keyed att-0009 with operation "agent-run", module "newmod", target "rust", and empty diagnostics
+'
+    expect: "the published event's bytes are exactly \"napl-store event v1 302\\n\" followed by its canonical bytes, omitting stateBefore, stateAfter, and diagnostics, with an empty parents list\n"
+  - name: FX_UNBORN publishes the pinned unborn interrupted gen event object name
+    given: the FX_UNBORN store and dead-owner att-0009 marker above
+    expect: "the published event's object name equals 40e99bde4fcd4162aaaa3988a050cfb857d85e39fec1576ceecebef5d9c68dee\n"
+  - name: FX_FALLBACK publishes the pinned fallback gen event envelope bytes
+    given: 'the seq 5 HEAD for module "greeting" as above and a dead-owner in-flight marker keyed att-0007 whose operation is the literal "vendor-sync", with target "rust" and diagnostics [DIAG]
+'
+    expect: 'a gen event is selected and its bytes are exactly "napl-store event v1 628\n" followed by its canonical bytes, whose diagnostics list is DIAG followed by the verbatim trailing entry "vendor-sync", neither dropped nor reordered
+'
+  - name: FX_FALLBACK publishes the pinned fallback gen event object name
+    given: the FX_FALLBACK store and dead-owner att-0007 vendor-sync marker above
+    expect: the published event's object name equals c3c53a9cfd3602d850a4c1362c90e654b91168ab7e7b1da56db3af57fedd38e2

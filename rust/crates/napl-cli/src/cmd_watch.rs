@@ -42,7 +42,8 @@ pub fn run(root: &Path, args: &WatchArgs) -> CliResult<i32> {
         .map_err(|error| error.0)
     };
     if args.once {
-        return cmd_watch_io::run_once(root, args.target, args.module, &run_gen).map_err(CliError::new);
+        return cmd_watch_io::run_once(root, args.target, args.module, &run_gen)
+            .map_err(CliError::new);
     }
     run_loop(root, args, &run_gen)
 }

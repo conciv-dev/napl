@@ -3,9 +3,11 @@
 //! TypeScript CLI's behavior.
 
 mod clock;
+mod cmd_blame;
 mod cmd_build;
 mod cmd_gen;
 mod cmd_reconcile;
+mod cmd_status;
 mod cmd_watch;
 mod error;
 mod process;
@@ -128,16 +130,15 @@ fn real_main() -> i32 {
             line,
             gen,
             verbose,
-        } => cmd_blame_io::run(
+        } => cmd_blame::run(
             &root,
-            &cmd_blame_io::BlameArgs {
+            &cmd_blame::BlameArgs {
                 file: file.as_deref(),
                 line,
                 gen,
                 verbose,
             },
-        )
-        .map_err(error::CliError::new),
+        ),
         Command::Reconcile { target, module } => cmd_reconcile::run(
             &root,
             &cmd_reconcile::ReconcileArgs {
@@ -159,7 +160,7 @@ fn real_main() -> i32 {
                 once,
             },
         ),
-        Command::Status => cmd_status_io::run(&root, &clock::now).map_err(error::CliError::new),
+        Command::Status => cmd_status::run(&root),
         Command::Test { target } => cmd_test_io::run(&root, &target).map_err(error::CliError::new),
         Command::Lsp => napl_lsp::run()
             .map(|()| 0)
@@ -177,38 +178,8 @@ fn real_main() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use blame_render::{format_blame_row, mode_str, render_blame_gen, why_line};
+    use blame_render::{format_blame_row, why_line};
     use napl_core::blame::BlameLine;
-    use napl_core::schemas::{JournalEntry, JournalFile, JournalMode};
-
-    fn entry(gen: i64, module: &str, prompt_diff: &str, files: Vec<JournalFile>) -> JournalEntry {
-        JournalEntry {
-            gen,
-            timestamp: "2026-07-24T00:00:00.000Z".to_string(),
-            module: module.to_string(),
-            target: "typescript".to_string(),
-            prompt_hash: "hp".to_string(),
-            prompt_diff: prompt_diff.to_string(),
-            mode: JournalMode::Full,
-            files,
-        }
-    }
-
-    fn journal_file(path: &str) -> JournalFile {
-        JournalFile {
-            path: path.to_string(),
-            patch: String::new(),
-            hash_before: None,
-            hash_after: "h".to_string(),
-        }
-    }
-
-    #[test]
-    fn mode_str_maps_every_variant() {
-        assert_eq!(mode_str(JournalMode::Full), "full");
-        assert_eq!(mode_str(JournalMode::Incremental), "incremental");
-        assert_eq!(mode_str(JournalMode::Reconcile), "reconcile");
-    }
 
     #[test]
     fn format_blame_row_is_two_space_separated() {
@@ -234,40 +205,5 @@ mod tests {
     fn why_line_reports_the_first_added_prompt_line() {
         let diff = "@@ -1,1 +1,2 @@\n context\n+the new behavior line\n";
         assert_eq!(why_line(diff), "the new behavior line");
-    }
-
-    #[test]
-    fn render_blame_gen_not_found_exits_one() {
-        let render = render_blame_gen(&[entry(1, "greeting", "", vec![])], 9);
-        assert_eq!(render.text, "napl blame: no journal entry for gen #9");
-        assert_eq!(render.exit_code, 1);
-    }
-
-    #[test]
-    fn render_blame_gen_initial_generation_no_files() {
-        let render = render_blame_gen(&[entry(1, "greeting", "", vec![])], 1);
-        assert_eq!(
-            render.text,
-            "gen #1  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\n\nprompt edit:\n  initial generation\n\nfiles touched:\n  (none)"
-        );
-        assert_eq!(render.exit_code, 0);
-    }
-
-    #[test]
-    fn render_blame_gen_indents_prompt_diff_and_lists_files() {
-        let render = render_blame_gen(
-            &[entry(
-                2,
-                "greeting",
-                "@@ -1,1 +1,2 @@\n context\n+added behavior\n",
-                vec![journal_file("src/greeting.ts")],
-            )],
-            2,
-        );
-        assert_eq!(
-            render.text,
-            "gen #2  2026-07-24T00:00:00.000Z  greeting (typescript)  mode: full\n\nprompt edit:\n  @@ -1,1 +1,2 @@\n   context\n  +added behavior\n  \n\nfiles touched:\n  src/greeting.ts"
-        );
-        assert_eq!(render.exit_code, 0);
     }
 }

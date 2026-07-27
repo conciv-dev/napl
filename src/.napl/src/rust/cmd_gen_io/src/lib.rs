@@ -731,6 +731,7 @@ fn commit_payload(
                 .unwrap_or_else(|| NO_BUNDLE.to_string()),
             diagnostics: gen.diagnostics.clone(),
             provenance: None,
+            usage: Vec::new(),
         })),
         EventCommit::Derivation(derivation) => Ok(EventPayload::Derivation(DerivationFields {
             derivation: derivation.derivation.clone(),
@@ -1588,6 +1589,7 @@ fn derive_attribution(
                             module: module.to_string(),
                             target: run.target.to_string(),
                             entries,
+                            generated_by: None,
                         };
                         assert_attribution_sane(&attribution, labels)?;
                         Ok(attribution)
@@ -2754,6 +2756,7 @@ mod tests {
                 task_bundle: "4".repeat(64),
                 diagnostics: Vec::new(),
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: None,
         };
@@ -2894,6 +2897,7 @@ mod tests {
                 task_bundle: NO_BUNDLE.to_string(),
                 diagnostics: vec![DIAG.to_string()],
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: Some("att-0001".to_string()),
         }
@@ -2939,6 +2943,7 @@ mod tests {
                 task_bundle: NO_BUNDLE.to_string(),
                 diagnostics: Vec::new(),
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: Some("att-0009".to_string()),
         }
@@ -2953,6 +2958,7 @@ mod tests {
                 task_bundle: NO_BUNDLE.to_string(),
                 diagnostics: vec![DIAG.to_string(), "vendor-sync".to_string()],
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: Some("att-0007".to_string()),
             ..fx_gen_event()
@@ -3790,6 +3796,7 @@ mod tests {
                     lines: LineRange::new(1, 1),
                     note: "n".to_string(),
                 }],
+                generated_by: None,
             }),
         );
 

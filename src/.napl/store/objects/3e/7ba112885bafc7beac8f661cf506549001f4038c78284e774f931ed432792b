@@ -1,0 +1,469 @@
+napl-store blob v1 42596
+module: store_objects
+deps:
+  - store_hash
+  - serde
+  - serde_json
+types:
+  - name: StoreObjectError
+    description: 'Why a store object failed validation. Exactly seven forms: "Malformed" carrying the underlying deserialization message string; "EmptyModule" for an event whose module is empty; "InvalidOrdinal" for an event whose ordinal is less than 1; "MalformedHash" for a hash-typed field that is not sixty-four lowercase hex; "NonAdvancingOutcome" for a failed or interrupted step whose before and after states differ; "InvalidParentCount" for a snapshot whose parent count is not 1 or 2; "EmptyKey" for an empty key in a targets or root map. Comparable and cloneable.'
+  - name: ModuleState
+    description: "One module's authoritative state; strict object rejecting unknown fields. Fields: \"promptBlob\" (string, prompt blob hash, required), \"blockIndex\" (string, block-index object hash, required), \"mapl\" (optional string hash of the machine-layer document, omitted when absent), \"ir\" (optional string hash of the contract-level IR document, omitted when absent), \"targets\" (sorted map of target name to TargetArtifacts, always present, empty serializes as {}). Both mapl and ir sit at the module level, never per target, because the generator keys those documents by module name alone."
+  - name: TargetArtifacts
+    description: 'The artifacts generated for one target; strict object rejecting unknown fields. Fields: "generatedTree" (string, generated directory tree object hash, required), "attribution" (optional string hash of the attribution document, omitted when absent).'
+  - name: StateRef
+    description: "A step's state reference, with exactly two forms: \"State\" carrying a concrete module-state object name, and \"Unknown\", the distinguished unknown sentinel a migrated legacy step carries. Represented on the wire as a single JSON string, never an object: State(h) is the bare hash string h, Unknown is the exact literal string \"unknown\". Decoding the exact string \"unknown\" yields Unknown; any other string yields State carrying it verbatim. Unambiguous because a well-formed object name is sixty-four lowercase hex and can never be the word \"unknown\"."
+  - name: Event
+    description: "One provenance step for one module; strict object rejecting unknown fields. Fields: \"parents\" (list of prior event hashes on this module's single linear chain, always present, empty serializes as []), \"module\" (string), \"target\" (optional string, omitted when absent, present only where the step is target scoped), \"ordinal\" (unsigned 64-bit global gen number allocated at commit), \"timestamp\" (string), \"engine\" (string coarse engine identifier, may be empty on a migrated legacy event, never overloaded to carry the finer model id), \"stateBefore\" and \"stateAfter\" (optional StateRef each, omitted when absent, so absent, unknown, and concrete stay three distinct situations), \"payload\" (EventPayload), \"attemptId\" (optional opaque short token such as \"att-0001\", not a content hash, omitted when absent, exempt from the hash check)."
+  - name: EventPayload
+    description: "The kind discriminant and each kind's own fields, adjacently tagged with tag key \"kind\" and content key \"fields\", so it serializes as an object with exactly those two keys. Decoding is strict at the wrapper level: a payload object carrying any third sibling key beside \"kind\" and \"fields\" is a deserialization failure, and this strictness composes with each fields object's own unknown-field rejection. Eight variants with wire tokens: \"gen\" (GenFields), \"reword\" (RewordFields), \"reconcile\" (ReconcileFields), \"move\" (MoveFields), \"derivation\" (DerivationFields), \"audit\" (AuditFields), \"revert\" (RevertFields), \"legacy\" (LegacyFields). An unrecognized kind token is a failure."
+  - name: GenFields
+    description: "A generation step's payload; strict object rejecting unknown fields. Fields: \"mode\" (GenMode), \"outcome\" (GenOutcome), \"attempts\" (unsigned 32-bit), \"taskBundle\" (string, task bundle blob hash), \"diagnostics\" (list of free-form strings carried over from the attempt marker, defaulting to empty when absent and omitted when empty, deliberately exempt from the object-name check), \"provenance\" (optional Provenance, omitted when absent), \"usage\" (list of AttemptUsage, defaulting to empty when absent and omitted when empty). A gen carrying no diagnostics, provenance, or usage serializes byte-identically to the pre-amendment event."
+  - name: RewordFields
+    description: "A reword step's payload; strict object rejecting unknown fields. Fields: \"verdict\" (string), \"batchId\" (string), \"bundle\" (string, bundle blob hash)."
+  - name: ReconcileFields
+    description: "A reconcile step's payload; strict object rejecting unknown fields. Fields: \"driftSummary\" (string), \"amendmentBundle\" (string, amendment bundle blob hash)."
+  - name: MoveFields
+    description: "A location-heal step's payload; strict object rejecting unknown fields. One field: \"context\" (string, the location-heal context)."
+  - name: DerivationFields
+    description: "A derivation step's payload; strict object rejecting unknown fields. Fields: \"derivation\" (string naming which derivation, for example \"mapl\" or \"ir\"), \"outcome\" (DerivationOutcome), \"attempts\" (unsigned 32-bit), \"error\" (string, defaulting to empty when absent), \"diagnostic\" (optional string diagnostic blob hash on failure, omitted when absent, hash-checked), \"diagnostics\" (list of free-form strings, defaulting to empty and omitted when empty, exempt from the hash check, independent of and never replacing the singular \"diagnostic\"), \"provenance\" (optional Provenance, omitted when absent)."
+  - name: AuditFields
+    description: "An expected-no-op assertion's payload; strict object rejecting unknown fields. One field: \"noop\" (boolean, true when the code-side bundle was empty)."
+  - name: RevertFields
+    description: "A revert step's payload; strict object rejecting unknown fields. One field: \"reason\" (string, why the revert was made; the what is captured by the event's state fields)."
+  - name: LegacyFields
+    description: "A migrated journal entry's payload; strict object rejecting unknown fields. Fields: \"originalLine\" (string, hash of the blob holding the original journal line verbatim), \"classification\" (LegacyClassification)."
+  - name: Provenance
+    description: 'What a single model invocation ran and what we believed it cost at write time; strict object rejecting unknown fields. Optional on a gen or derivation step; its absence means the invocation predates the feature or the engine reported no usage, and a reader never fabricates its values. Fields: "model" (string, exact engine-reported model id, verbatim, never inferred from the coarse engine name), "tokens" (TokenUsage), "estimatedCostUsd" (optional decimal cost string in US dollars, never a floating-point number, omitted when absent, absent exactly when the model is not in the price table), "wallMs" (unsigned 64-bit wall-clock milliseconds of the invocation), "priceTableVersion" (unsigned 32-bit, always present, naming which table produced or failed to produce the cost). Carries no hash-typed field. Historical events are never re-priced.'
+  - name: TokenUsage
+    description: 'The reported token counts of one invocation; strict object rejecting unknown fields. Fields: "input" (unsigned 64-bit), "output" (unsigned 64-bit), "cacheRead" (optional unsigned 64-bit, present only when the engine reports it, omitted otherwise, never a fabricated zero), "cacheWrite" (optional unsigned 64-bit, same rule).'
+  - name: AttemptUsage
+    description: "One coding-agent attempt's reported usage, the immutable per-attempt record a gen event carries in its \"usage\" list, burned attempts included; strict object rejecting unknown fields, carrying no nested array and no hash-typed field. Fields: \"attempt\" (unsigned 32-bit, 1-based index within this gen), \"outcome\" (free-form short token such as \"ok\", \"tests-failed\", \"deps-gate\", \"agent-error\", recorded verbatim, not constrained to GenOutcome's tokens), \"requestedModel\" (string, after precedence resolution), \"resolvedModel\" (string, exact engine-reported model id or empty when none), \"source\" (string, one of \"cli-flag\", \"frontmatter\", \"lock\"), \"engine\" (string coarse engine identifier), \"tokens\" (TokenUsage), \"costUsd\" (optional decimal string in US dollars, never a float, omitted when absent), \"durationMs\" (unsigned 64-bit), \"numTurns\" (unsigned 32-bit)."
+  - name: GenMode
+    description: 'How a generation step was requested; serializes as a single JSON string pinned to its exact token. Variants: Full renders "full", Incremental renders "incremental", Force renders "force". Any other string is a deserialization failure.'
+  - name: GenOutcome
+    description: 'How a generation step ended; serializes as a single JSON string pinned to its exact token. Variants: Ok renders "ok", Failed renders "failed", Interrupted renders "interrupted". Any other string is a deserialization failure.'
+  - name: DerivationOutcome
+    description: 'How a derivation step ended; serializes as a single JSON string pinned to its exact token. Variants: Ok renders "ok", Retried renders "retried", Failed renders "failed", Interrupted renders "interrupted". Any other string is a deserialization failure.'
+  - name: LegacyClassification
+    description: 'How faithfully a migrated legacy entry could be reconstructed; serializes as a single JSON string pinned to its exact token. Variants: Exact renders "exact", MissingPrefix renders "missing-prefix", InconsistentBefore renders "inconsistent-before", InconsistentAfter renders "inconsistent-after", Unreconstructable renders "unreconstructable". Any other string is a deserialization failure.'
+  - name: Snapshot
+    description: 'A commit; strict object rejecting unknown fields. Fields: "parents" (list of parent hashes, one, or two at a merge, always present), "seq" (unsigned 64-bit sequence number equal to the committed ordinal), "root" (sorted map of module name to RootEntry, serialized in key order).'
+  - name: RootEntry
+    description: "One module's entry in a snapshot's root map; strict object rejecting unknown fields. Fields: \"moduleState\" (string, module-state object hash), \"eventHead\" (string, module's event-head object hash)."
+functions:
+  - name: validate_module_state
+    signature: "(value: JsonValue) -> Result<ModuleState, StoreObjectError>"
+    behavior: "Decodes the JSON value into a ModuleState, yielding Malformed carrying the underlying message on any deserialization failure (unknown field, missing required field, wrong JSON type). Then applies semantic checks and returns the first failure: promptBlob, blockIndex, a present mapl, a present ir, and for every target record its generatedTree and a present attribution must each be sixty-four lowercase hex, else MalformedHash; every key of targets must be non-empty, else EmptyKey. On success returns the decoded state unchanged."
+  - name: validate_event
+    signature: "(value: JsonValue) -> Result<Event, StoreObjectError>"
+    behavior: "Decodes the JSON value into an Event, yielding Malformed on any deserialization failure (unknown top-level field, unknown field inside the payload's fields, a third sibling key beside kind and fields in the payload wrapper, unknown field inside a provenance, tokens, or usage entry object, unknown kind token, unknown mode/outcome/classification token, wrong JSON type). Then applies semantic checks and returns the first failure: module must be non-empty else EmptyModule; ordinal must be at least 1 else InvalidOrdinal; every hash-typed reference must be sixty-four lowercase hex else MalformedHash, namely each parents entry, each concrete State among stateBefore and stateAfter (the Unknown sentinel and absence exempt), and the payload's taskBundle, bundle, amendmentBundle, a present diagnostic, and originalLine; the non-advancing outcome rule must hold else NonAdvancingOutcome. The event-level attemptId and every entry of a Gen or Derivation payload's plural diagnostics list are free-form and never hash-checked; Provenance and AttemptUsage carry no hash-typed field and contribute no hash check."
+  - name: validate_snapshot
+    signature: "(value: JsonValue) -> Result<Snapshot, StoreObjectError>"
+    behavior: "Decodes the JSON value into a Snapshot, yielding Malformed on any deserialization failure. Then applies semantic checks and returns the first failure: parents must have length 1 or 2 else InvalidParentCount; every parent hash and every root entry's moduleState and eventHead must be sixty-four lowercase hex else MalformedHash; every key of root must be non-empty else EmptyKey."
+  - name: estimate_cost
+    signature: "(model: string, tokens: TokenUsage) -> Optional<string>"
+    behavior: "Pure. Looks the model up in the pinned price table; returns nothing when the model is absent, so an unknown model gets no cost though its tokens are still recorded. Otherwise computes, in integer arithmetic wide enough not to overflow, billable_input = input + cache_read (0 when absent) + cache_write (0 when absent), then n = billable_input * input_micros + output * output_micros, folding cache-read and cache-write tokens into the input rate because version 1 carries no dedicated cache rate. The exact dollar cost is n divided by 1000000000000, always an exact terminating decimal. Renders it with no floating point: whole = n / 1000000000000 and frac = n % 1000000000000; when frac is zero the string is whole as a bare decimal integer with no point and no fractional digits; otherwise frac is rendered as exactly twelve left-zero-padded digits with trailing zeros stripped, and the string is whole, a period, then those remaining digits."
+  - name: provenance_from_usage
+    signature: "(model: string, tokens: TokenUsage, wall_ms: u64) -> Provenance"
+    behavior: Pure constructor the capture seam calls to build a provenance record in one place. Sets estimatedCostUsd to estimate_cost over the model and tokens, sets priceTableVersion to PRICE_TABLE_VERSION, and carries model, tokens, and wall_ms through unchanged. This is the only place the table version is stamped onto a record, so the version and the prices that produced a cost can never disagree.
+  - name: PRICE_TABLE_VERSION
+    signature: "constant: u32 = 1"
+    behavior: "The version of the pinned price table, bumped on any change to the table's contents or shape. A reader compares it against a provenance record's priceTableVersion to know which table produced a cost. Version 1 prices, in US dollars per million tokens stored as integer micro-dollars per million so all arithmetic is exact: claude-opus-4-8 input 15 output 75; claude-sonnet-4-5 input 3 output 15; claude-haiku-4-5 input 1 output 5. No separate cache rates in version 1. These are provenance estimates, not billing authority."
+  - name: module_state_object_name
+    signature: "(state: ModuleState) -> string"
+    behavior: Serializes the state to a JSON value and returns the object name of the module-state kind over the canonical-JSON bytes of that value, delegating canonical encoding, envelope framing, and hashing entirely to store_hash. Never reimplements any of the three. The framed envelope round-trips through store_hash's read verifier, which reports the module-state kind.
+  - name: event_object_name
+    signature: "(event: Event) -> string"
+    behavior: Serializes the event to a JSON value and returns the object name of the event kind over the canonical-JSON bytes of that value, delegating to store_hash. The framed envelope round-trips through store_hash's read verifier, which reports the event kind.
+  - name: snapshot_object_name
+    signature: "(snapshot: Snapshot) -> string"
+    behavior: Serializes the snapshot to a JSON value and returns the object name of the snapshot kind over the canonical-JSON bytes of that value, delegating to store_hash. The framed envelope round-trips through store_hash's read verifier, which reports the snapshot kind.
+tests:
+  - name: ms_min_canonical_bytes_are_pinned
+    given: "MS_MIN: promptBlob A, blockIndex B, no mapl, no ir, empty targets."
+    expect: Canonical bytes are exactly {"blockIndex":"<B>","promptBlob":"<A>","targets":{}} followed by one newline.
+  - name: ms_min_object_name_is_pinned
+    given: MS_MIN.
+    expect: Object name is ab63db013784f331f93f17786b8ea92f9a89736c44686ea112223ee03854dc94, asserting only that digest.
+  - name: ms_min_envelope_is_pinned
+    given: MS_MIN framed through the envelope encoder over its canonical payload.
+    expect: Envelope is napl-store module-state v1 175 plus newline followed by those canonical bytes.
+  - name: ms_min_omits_mapl_and_ir_keys
+    given: MS_MIN, whose mapl and ir are absent.
+    expect: Canonical bytes carry no mapl key and no ir key, asserting nothing else.
+  - name: ms_rich_canonical_bytes_are_pinned
+    given: "MS_RICH: promptBlob A, blockIndex B, mapl C, ir D, one target rust with generatedTree E and attribution F."
+    expect: Canonical bytes are exactly {"blockIndex":"<B>","ir":"<D>","mapl":"<C>","promptBlob":"<A>","targets":{"rust":{"attribution":"<F>","generatedTree":"<E>"}}} plus one newline.
+  - name: ms_rich_object_name_is_pinned
+    given: MS_RICH.
+    expect: Object name is 9dca13259e9b91d24853a8b187dd9b309b2e2bd2c614c2edec089da5ad2fa9af.
+  - name: ms_rich_round_trips
+    given: MS_RICH serialized then recovered through validate_module_state.
+    expect: The recovered state equals the original verbatim.
+  - name: module_state_verifier_round_trip
+    given: MS_MIN named through module_state_object_name and framed as an envelope.
+    expect: The read verifier returns success reporting the module-state kind.
+  - name: ev_gen_canonical_bytes_are_pinned
+    given: "EV_GEN: parents [H1], module greeting, target rust, ordinal 5, timestamp 2026-07-25T00:00:00Z, engine opus, stateBefore State(H2), stateAfter State(H3), Gen payload with mode full, outcome ok, attempts 1, taskBundle H4, no provenance."
+    expect: Canonical bytes are exactly the pinned literal.
+  - name: ev_gen_object_name_is_pinned
+    given: EV_GEN.
+    expect: Object name is dc807c63cc0b542fde0132415814a66183931ce2b7334662dc8fb3810948ae9f.
+  - name: ev_gen_envelope_is_pinned
+    given: EV_GEN framed through the envelope encoder.
+    expect: Envelope begins napl-store event v1 499 plus newline followed by its canonical bytes.
+  - name: event_verifier_round_trip
+    given: EV_GEN named, framed, and verified.
+    expect: The read verifier returns success reporting the event kind.
+  - name: ev_gen_round_trips
+    given: EV_GEN serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim.
+  - name: ev_legacy_canonical_bytes_are_pinned
+    given: "EV_LEGACY: parents [], module greeting, no target, ordinal 1, timestamp 2026-07-25T00:00:00Z, engine empty, stateBefore Unknown, stateAfter Unknown, Legacy payload with originalLine H5 and classification missing-prefix."
+    expect: Canonical bytes are the pinned literal with both state fields the literal string unknown.
+  - name: ev_legacy_object_name_is_pinned
+    given: EV_LEGACY.
+    expect: Object name is fba5e4f9532e4dd01d1f9571b46afafced354533db1730806acb703643fd05f4.
+  - name: ev_legacy_round_trips_preserving_both_unknown_sentinels
+    given: EV_LEGACY serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim, both unknown state sentinels preserved.
+  - name: ev_legacy_omits_the_absent_target_key
+    given: EV_LEGACY, whose target is absent.
+    expect: Canonical bytes carry no target key, asserting nothing else.
+  - name: snap_canonical_bytes_are_pinned
+    given: "SNAP: parents [H6], seq 5, one root entry greeting with moduleState H7 and eventHead H8."
+    expect: Canonical bytes are the pinned literal.
+  - name: snap_object_name_is_pinned
+    given: SNAP.
+    expect: Object name is cb82801a441f25b1a80aa310fe3d4b15c0c64cafff6b0be799c53d22649a1f64.
+  - name: snapshot_verifier_round_trip
+    given: SNAP named, framed, and verified.
+    expect: The read verifier returns success reporting the snapshot kind.
+  - name: two_parent_merge_snapshot_round_trips
+    given: A snapshot with parents [H6, H7], seq 6, and one root entry greeting, serialized then recovered through validate_snapshot.
+    expect: The recovered snapshot equals the original, both parents and the seq value 6 preserved; never SNAP's single parent or seq 5.
+  - name: gen_mode_full_wire_string
+    given: A gen payload with mode Full.
+    expect: The mode serializes as the exact string full.
+  - name: gen_mode_incremental_wire_string
+    given: A gen payload with mode Incremental.
+    expect: The mode serializes as the exact string incremental.
+  - name: gen_mode_force_wire_string
+    given: A gen payload with mode Force.
+    expect: The mode serializes as the exact string force.
+  - name: gen_outcome_ok_wire_string
+    given: A gen payload with outcome Ok.
+    expect: The outcome serializes as the exact string ok.
+  - name: gen_outcome_failed_wire_string
+    given: A gen payload with outcome Failed.
+    expect: The outcome serializes as the exact string failed.
+  - name: gen_outcome_interrupted_wire_string
+    given: A gen payload with outcome Interrupted.
+    expect: The outcome serializes as the exact string interrupted.
+  - name: derivation_outcome_ok_wire_string
+    given: A derivation payload with outcome Ok.
+    expect: The outcome serializes as the exact string ok.
+  - name: derivation_outcome_retried_wire_string
+    given: A derivation payload with outcome Retried.
+    expect: The outcome serializes as the exact string retried.
+  - name: derivation_outcome_failed_wire_string
+    given: A derivation payload with outcome Failed.
+    expect: The outcome serializes as the exact string failed.
+  - name: derivation_outcome_interrupted_wire_string
+    given: A derivation payload with outcome Interrupted.
+    expect: The outcome serializes as the exact string interrupted.
+  - name: legacy_classification_exact_wire_string
+    given: A legacy payload with classification Exact.
+    expect: The classification serializes as the exact string exact.
+  - name: legacy_classification_missing_prefix_wire_string
+    given: A legacy payload with classification MissingPrefix.
+    expect: The classification serializes as the exact string missing-prefix.
+  - name: legacy_classification_inconsistent_before_wire_string
+    given: A legacy payload with classification InconsistentBefore.
+    expect: The classification serializes as the exact string inconsistent-before.
+  - name: legacy_classification_inconsistent_after_wire_string
+    given: A legacy payload with classification InconsistentAfter.
+    expect: The classification serializes as the exact string inconsistent-after.
+  - name: legacy_classification_unreconstructable_wire_string
+    given: A legacy payload with classification Unreconstructable.
+    expect: The classification serializes as the exact string unreconstructable.
+  - name: payload_kind_token_gen
+    given: An event carrying a Gen payload with its own tag-case field values.
+    expect: The serialized payload's kind key is the exact token gen.
+  - name: payload_kind_token_reword
+    given: An event carrying a Reword payload with tag-case values verdict accepted and batchId batch-1.
+    expect: The serialized payload's kind key is the exact token reword.
+  - name: payload_kind_token_reconcile
+    given: An event carrying a Reconcile payload with tag-case value driftSummary one file drifted.
+    expect: The serialized payload's kind key is the exact token reconcile.
+  - name: payload_kind_token_move
+    given: An event carrying a Move payload with tag-case value context src/greeting.rs.
+    expect: The serialized payload's kind key is the exact token move.
+  - name: payload_kind_token_derivation
+    given: An event carrying a Derivation payload.
+    expect: The serialized payload's kind key is the exact token derivation.
+  - name: payload_kind_token_audit
+    given: An event carrying an Audit payload.
+    expect: The serialized payload's kind key is the exact token audit.
+  - name: payload_kind_token_revert
+    given: An event carrying a Revert payload with tag-case value reason bad gen.
+    expect: The serialized payload's kind key is the exact token revert.
+  - name: payload_kind_token_legacy
+    given: An event carrying a Legacy payload.
+    expect: The serialized payload's kind key is the exact token legacy.
+  - name: reword_event_round_trips
+    given: A reword event with verdict approved, batchId H1, and bundle H4, serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim.
+  - name: reconcile_event_round_trips
+    given: A reconcile event with driftSummary one file and amendmentBundle H4, serialized then recovered.
+    expect: The recovered event equals the original verbatim.
+  - name: move_event_round_trips
+    given: A move event with context relocated greeting.rs, serialized then recovered.
+    expect: The recovered event equals the original verbatim.
+  - name: audit_event_round_trips
+    given: An audit event with noop true, serialized then recovered.
+    expect: The recovered event equals the original verbatim.
+  - name: revert_event_round_trips
+    given: A revert event with reason superseded by newer gen, serialized then recovered.
+    expect: The recovered event equals the original verbatim.
+  - name: derivation_event_round_trips
+    given: A derivation event with derivation mapl, outcome ok, attempts 1, error empty, diagnostic absent, provenance absent, serialized then recovered.
+    expect: The recovered event equals the original verbatim.
+  - name: absent_versus_unknown_versus_known_state
+    given: "Three state situations built in one test: an absent state, an unknown state carrying the sentinel, and a known state carrying H2."
+    expect: The absent one is absent, the unknown one is the sentinel, the known one carries H2, and all three are pairwise distinct.
+  - name: failed_gen_with_equal_states_is_accepted
+    given: A gen event with outcome failed whose stateBefore and stateAfter are the same concrete state.
+    expect: validate_event returns the event.
+  - name: failed_gen_with_both_states_absent_is_accepted
+    given: A gen event with outcome failed whose stateBefore and stateAfter are both absent.
+    expect: validate_event returns the event.
+  - name: ok_gen_may_advance
+    given: A gen event with outcome ok whose stateBefore and stateAfter differ.
+    expect: validate_event returns the event.
+  - name: retried_derivation_may_advance
+    given: A derivation event with outcome retried whose stateBefore and stateAfter differ.
+    expect: validate_event returns the event.
+  - name: failed_gen_with_mismatched_states_is_rejected
+    given: A gen event with outcome failed whose stateBefore and stateAfter differ.
+    expect: NonAdvancingOutcome.
+  - name: interrupted_gen_with_mismatched_states_is_rejected
+    given: A gen event with outcome interrupted whose stateBefore and stateAfter differ.
+    expect: NonAdvancingOutcome.
+  - name: failed_derivation_with_mismatched_states_is_rejected
+    given: A derivation event with outcome failed whose stateBefore and stateAfter differ.
+    expect: NonAdvancingOutcome.
+  - name: interrupted_derivation_with_mismatched_states_is_rejected
+    given: A derivation event with outcome interrupted whose stateBefore and stateAfter differ.
+    expect: NonAdvancingOutcome.
+  - name: unknown_module_state_field_is_malformed
+    given: MS_MIN's JSON with the key bogus and integer value 1 inserted at the top level.
+    expect: Malformed.
+  - name: missing_prompt_blob_is_malformed
+    given: MS_MIN's JSON with promptBlob removed.
+    expect: Malformed.
+  - name: missing_block_index_is_malformed
+    given: MS_MIN's JSON with blockIndex removed.
+    expect: Malformed.
+  - name: wrong_typed_targets_is_malformed
+    given: MS_MIN's JSON with targets set to the empty JSON array [].
+    expect: Malformed.
+  - name: unknown_target_artifacts_field_is_malformed
+    given: "MS_RICH's JSON with \"bogus\": 1 inserted inside its rust target record."
+    expect: Malformed.
+  - name: unknown_top_level_event_field_is_malformed
+    given: "EV_GEN's JSON with \"bogus\": 1 inserted at the top level."
+    expect: Malformed.
+  - name: unknown_payload_fields_field_is_malformed
+    given: "EV_GEN's JSON with \"bogus\": 1 inserted inside the payload's fields object."
+    expect: Malformed.
+  - name: unknown_payload_wrapper_sibling_key_is_malformed
+    given: "EV_GEN's JSON with \"bogus\": 1 inserted in the payload object beside kind and fields."
+    expect: Malformed, exercising the wrapper's own strictness.
+  - name: unknown_kind_token_is_malformed
+    given: EV_GEN's JSON with payload.kind set to the exact token frobnicate.
+    expect: Malformed.
+  - name: wrong_typed_ordinal_is_malformed
+    given: EV_GEN's JSON with ordinal set to the JSON string "5".
+    expect: Malformed.
+  - name: ordinal_past_u64_range_is_malformed
+    given: EV_GEN's JSON with ordinal set to 18446744073709551616.
+    expect: Malformed.
+  - name: largest_u64_ordinal_is_accepted
+    given: EV_GEN's JSON with ordinal set to 18446744073709551615.
+    expect: validate_event accepts it.
+  - name: attempts_past_u32_range_is_malformed
+    given: EV_GEN's JSON with the gen payload's attempts set to 4294967296.
+    expect: Malformed.
+  - name: largest_u32_attempts_is_accepted
+    given: EV_GEN's JSON with the gen payload's attempts set to 4294967295.
+    expect: validate_event accepts it.
+  - name: seq_past_u64_range_is_malformed
+    given: SNAP's JSON with seq set to 18446744073709551616.
+    expect: Malformed.
+  - name: largest_u64_seq_is_accepted
+    given: SNAP's JSON with seq set to 18446744073709551615.
+    expect: validate_snapshot accepts it.
+  - name: unknown_gen_mode_token_is_malformed
+    given: EV_GEN's JSON with the gen payload's mode set to the exact token bogus.
+    expect: Malformed.
+  - name: unknown_gen_outcome_token_is_malformed
+    given: EV_GEN's JSON with the gen payload's outcome set to the exact token bogus.
+    expect: Malformed.
+  - name: unknown_derivation_outcome_token_is_malformed
+    given: A derivation event's JSON with its outcome set to the exact token bogus.
+    expect: Malformed.
+  - name: unknown_legacy_classification_token_is_malformed
+    given: EV_LEGACY's JSON with its classification set to the exact token bogus.
+    expect: Malformed.
+  - name: unknown_snapshot_top_level_field_is_malformed
+    given: "SNAP's JSON with \"bogus\": 1 inserted at the top level."
+    expect: Malformed; distinct from the root-entry case.
+  - name: unknown_root_entry_field_is_malformed
+    given: "SNAP's JSON with \"bogus\": 1 inserted inside its one root entry."
+    expect: Malformed; distinct from the top-level case.
+  - name: malformed_prompt_blob_hash_is_rejected
+    given: MS_MIN's JSON with promptBlob set to a string that is not sixty-four lowercase hex.
+    expect: MalformedHash.
+  - name: malformed_parent_hash_is_rejected
+    given: EV_GEN's JSON with a parents entry that is not sixty-four lowercase hex.
+    expect: MalformedHash.
+  - name: malformed_state_hash_is_rejected
+    given: EV_GEN's JSON with stateBefore set to a concrete state string that is not sixty-four lowercase hex.
+    expect: MalformedHash.
+  - name: malformed_task_bundle_hash_is_rejected
+    given: EV_GEN's JSON with taskBundle set to a string that is not sixty-four lowercase hex.
+    expect: MalformedHash.
+  - name: malformed_snapshot_parent_hash_is_rejected
+    given: SNAP's JSON with its parent set to a string that is not sixty-four lowercase hex.
+    expect: MalformedHash.
+  - name: empty_module_is_rejected
+    given: EV_GEN's JSON with module set to the empty string.
+    expect: EmptyModule.
+  - name: zero_ordinal_is_rejected
+    given: EV_GEN's JSON with ordinal set to 0.
+    expect: InvalidOrdinal.
+  - name: empty_target_key_is_rejected
+    given: MS_RICH's JSON with its one target key rust renamed to the empty string.
+    expect: EmptyKey.
+  - name: empty_root_key_is_rejected
+    given: SNAP's JSON with its one root key greeting renamed to the empty string.
+    expect: EmptyKey.
+  - name: three_parent_snapshot_is_rejected
+    given: SNAP's JSON with parents set to exactly the three distinct hashes [H6, H7, H8].
+    expect: InvalidParentCount.
+  - name: ev_gen_int_canonical_bytes_are_pinned
+    given: "EV_GEN_INT: attemptId att-0001, parents [H1], module greeting, target rust, ordinal 5, engine opus, stateBefore and stateAfter both State(H2), Gen payload with mode full, outcome interrupted, attempts 1, taskBundle H4, diagnostics [H3]."
+    expect: Canonical bytes are the pinned literal, attemptId sorting to the front of the event object and diagnostics sorting between attempts and mode inside the gen fields.
+  - name: ev_gen_int_object_name_is_pinned
+    given: EV_GEN_INT.
+    expect: Object name is 17f796f1f623dc65d2f596336befb1e062c619ca1d6f87aa3e76245c5e37420e.
+  - name: ev_gen_int_envelope_is_pinned
+    given: EV_GEN_INT framed through the envelope encoder.
+    expect: Envelope begins napl-store event v1 614 plus newline followed by its canonical bytes.
+  - name: ev_gen_int_round_trips
+    given: EV_GEN_INT serialized then recovered through validate_event.
+    expect: The recovered event equals the original with both attemptId and diagnostics preserved.
+  - name: ev_gen_omits_the_empty_diagnostics_key
+    given: EV_GEN, whose gen payload carries an empty diagnostics list.
+    expect: Canonical bytes carry no diagnostics key, asserting only that absence.
+  - name: ev_gen_omits_the_absent_attempt_id_key
+    given: EV_GEN, which carries no attemptId.
+    expect: Canonical bytes carry no attemptId key, asserting only that absence.
+  - name: ok_derivation_omits_the_empty_diagnostics_key
+    given: The ok derivation event with diagnostic absent and diagnostics empty.
+    expect: Canonical bytes carry no diagnostics key.
+  - name: deriv_both_canonical_bytes_are_pinned
+    given: "DERIV_BOTH: attemptId att-0002, parents [H1], module greeting, no target, ordinal 6, engine opus, both states State(H2), Derivation payload with derivation mapl, outcome interrupted, attempts 1, error empty, diagnostic H5, diagnostics [H6, H7]."
+    expect: Canonical bytes are the pinned literal carrying both the singular diagnostic and the plural diagnostics.
+  - name: deriv_both_object_name_is_pinned
+    given: DERIV_BOTH.
+    expect: Object name is 2ac016d8ff0d0cd4f01ab9b383989ca448665cfc9fe14299d0d08e61a93cf56b.
+  - name: deriv_both_round_trips
+    given: DERIV_BOTH serialized then recovered through validate_event.
+    expect: The recovered derivation carries diagnostic equal to H5 and diagnostics equal to [H6, H7] independently, neither collapsed into the other.
+  - name: ev_gen_oppres_canonical_bytes_are_pinned
+    given: "EV_GEN_OPPRES: attemptId att-0003, ordinal 7, both states State(H2), Gen payload with outcome interrupted, taskBundle H4, and diagnostics carrying the single literal non-hash token vendor-sync."
+    expect: Canonical bytes are the pinned literal carrying the verbatim vendor-sync token; the object name is d894b56fc66567fac5290b7ffda3ccddcad0295741a459de417510dc824ac474 and the envelope frame is napl-store event v1 561.
+  - name: ev_gen_oppres_is_accepted
+    given: EV_GEN_OPPRES, whose sole non-standard feature is the non-hash diagnostics entry.
+    expect: validate_event returns the event; the hash check never rejects the non-hash token, which survives the round trip unchanged.
+  - name: ev_gen_prov_canonical_bytes_are_pinned
+    given: "EV_GEN_PROV: EV_GEN with gen provenance model claude-opus-4-8, tokens input 1000 output 500 no cache, estimatedCostUsd 0.0525, wallMs 12345, priceTableVersion 1."
+    expect: Canonical bytes are the exact six-hundred-forty-two-byte literal, the provenance object's keys sorted estimatedCostUsd, model, priceTableVersion, tokens, wallMs, and the provenance key sorted between outcome and taskBundle.
+  - name: ev_gen_prov_object_name_is_pinned
+    given: EV_GEN_PROV.
+    expect: Object name is ba63bb11bc2e25378f533be8f8b5a019e12418f97c5050c068e28af75b391032, asserting only that.
+  - name: ev_gen_prov_envelope_is_pinned
+    given: EV_GEN_PROV framed through the envelope encoder.
+    expect: Envelope begins napl-store event v1 642 plus newline.
+  - name: ev_gen_prov_verifier_round_trip
+    given: EV_GEN_PROV named, framed, and verified.
+    expect: The read verifier returns success reporting the event kind.
+  - name: ev_gen_prov_round_trips
+    given: EV_GEN_PROV serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim, its Provenance and TokenUsage preserved field for field, never weakened into a mere acceptance.
+  - name: ev_gen_omits_the_absent_provenance_key
+    given: EV_GEN, whose provenance is absent.
+    expect: Canonical bytes carry no provenance key, asserting nothing else.
+  - name: ev_gen_prov_cache_canonical_bytes_are_pinned
+    given: "EV_GEN_PROV_CACHE: EV_GEN with provenance model claude-opus-4-8, tokens input 1000 output 500 cacheRead 2000 cacheWrite 100, estimatedCostUsd 0.084, wallMs 12345, priceTableVersion 1."
+    expect: Canonical bytes are the exact six-hundred-seventy-five-byte literal, the tokens object carrying cacheRead and cacheWrite ahead of input and output and the cost 0.084; its object name is e1588ae3e90973e666629e4ec3873ed095a41df9806b9e229b16471c9acad3be.
+  - name: ev_gen_prov_cache_round_trips
+    given: EV_GEN_PROV_CACHE serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim, its cacheRead and cacheWrite present values preserved.
+  - name: ev_gen_prov_unknown_canonical_bytes_are_pinned
+    given: "EV_GEN_PROV_UNKNOWN: EV_GEN with provenance model gpt-4o, tokens input 1000 output 500 no cache, no estimatedCostUsd, wallMs 12345, priceTableVersion 1."
+    expect: Canonical bytes are the exact six-hundred-five-byte literal carrying no estimatedCostUsd key.
+  - name: ev_gen_prov_unknown_object_name_is_pinned
+    given: EV_GEN_PROV_UNKNOWN.
+    expect: Object name is 6557d08b593fff22a1cbb29f5bdd7da893e42d87e42c3290043976668a00bbdf, asserting only that.
+  - name: ev_gen_prov_unknown_omits_the_estimated_cost_key
+    given: EV_GEN_PROV_UNKNOWN, whose model is not in the price table.
+    expect: Canonical bytes carry no estimatedCostUsd key, asserting nothing else.
+  - name: ev_gen_prov_unknown_round_trips
+    given: EV_GEN_PROV_UNKNOWN serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim, its absent estimatedCostUsd preserved.
+  - name: ev_deriv_prov_object_name_is_pinned
+    given: "EV_DERIV_PROV: parents [H1], module greeting, target rust, ordinal 6, engine opus, stateBefore State(H2), stateAfter State(H3), Derivation payload with derivation mapl, outcome ok, attempts 1, error empty, no diagnostic, provenance model claude-sonnet-4-5, tokens input 2000 output 800, estimatedCostUsd 0.018, wallMs 4096, priceTableVersion 1."
+    expect: Object name is d084c97dd4de38f5974f5f8dabfb63e060378b872d6e3483780209b115f95bce, asserting only that.
+  - name: ev_deriv_prov_round_trips
+    given: EV_DERIV_PROV serialized then recovered through validate_event.
+    expect: The recovered event equals the original verbatim, preserving the claude-sonnet-4-5 model and the 0.018 cost.
+  - name: estimate_cost_known_model
+    given: estimate_cost over claude-opus-4-8 with input 1000 and output 500.
+    expect: 0.0525.
+  - name: estimate_cost_zero_tokens_renders_bare_integer
+    given: estimate_cost over claude-opus-4-8 with input 0 and output 0.
+    expect: 0, exercising the empty-fractional branch.
+  - name: estimate_cost_whole_dollars_renders_bare_integer
+    given: estimate_cost over claude-sonnet-4-5 with input 1000000 and output 1000000.
+    expect: 18, a second distinct empty-fractional case with a nonzero whole part.
+  - name: estimate_cost_folds_cache_tokens_into_input_rate
+    given: estimate_cost over claude-opus-4-8 with input 1000, output 500, cacheRead 2000, and cacheWrite 100.
+    expect: 0.084, proving cache tokens are priced at the input rate.
+  - name: estimate_cost_unknown_model_returns_nothing
+    given: estimate_cost over gpt-4o with input 1000 and output 500.
+    expect: No cost.
+  - name: unknown_provenance_field_is_malformed
+    given: "EV_GEN_PROV's JSON with \"bogus\": 1 inserted inside its provenance object."
+    expect: Malformed, exercising Provenance's unknown-field rejection.
+  - name: unknown_token_usage_field_is_malformed
+    given: "EV_GEN_PROV's JSON with \"bogus\": 1 inserted inside its provenance's tokens object."
+    expect: Malformed, exercising TokenUsage's unknown-field rejection; distinct from the provenance-depth case.
+  - name: ev_gen_usage_round_trips
+    given: "EV_GEN_USAGE: EV_GEN with a two-entry usage list, the first a burned attempt (attempt 1, outcome tests-failed, requestedModel sonnet, resolvedModel claude-sonnet-4-5, source frontmatter, engine claude, tokens 1000/500 no cache, costUsd 0.0525, durationMs 12345, numTurns 2) and the second the winner (attempt 2, outcome ok, tokens 2000/800 cacheRead 4000 cacheWrite 200, costUsd 0.12, durationMs 20000, numTurns 3), provenance absent; serialized then recovered through validate_event."
+    expect: The recovered event equals the original verbatim.
+  - name: ev_gen_usage_verifier_round_trip
+    given: EV_GEN_USAGE named, framed, and verified.
+    expect: The read verifier returns success reporting the event kind.
+  - name: ev_gen_usage_canonical_bytes_carry_the_usage_key
+    given: EV_GEN_USAGE's canonical bytes compared against EV_GEN's.
+    expect: The usage key is present in EV_GEN_USAGE's bytes and absent from EV_GEN's, with each entry's keys sorted attempt, costUsd, durationMs, engine, numTurns, outcome, requestedModel, resolvedModel, source, tokens, and the usage key sorted last among the gen fields keys after taskBundle.
+  - name: unknown_usage_entry_field_is_malformed
+    given: "EV_GEN_USAGE's JSON with \"bogus\": 1 inserted inside one usage entry."
+    expect: Malformed.
+  - name: unknown_usage_entry_token_usage_field_is_malformed
+    given: "EV_GEN_USAGE's JSON with \"bogus\": 1 inserted inside a usage entry's nested tokens object."
+    expect: Malformed.

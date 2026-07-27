@@ -6,84 +6,69 @@ deps:
   - schemas_ml
 types:
   - name: Yaml
-    description: "A language-neutral YAML value tree with variants: Null; Bool holding a boolean; Int holding a 64-bit signed integer; Float holding a double; Str holding a string; Seq holding an ordered list of Yaml values; Map holding an ordered list of key-to-Yaml pairs whose key insertion order is preserved. Supports structural equality, cloning, and debug display."
+    description: "A language-neutral YAML value model with variants: Null; Bool carrying a boolean; Int carrying a 64-bit signed integer; Float carrying a double; Str carrying a string; Seq carrying an ordered list of Yaml values; Map carrying an ordered list of key/value pairs where keys are strings and insertion order is preserved. Supports structural equality, cloning, and debug display."
 functions:
   - name: to_yaml_document
-    signature: "(node: Yaml) -> String"
-    behavior: "Renders a whole document in block style and appends exactly one trailing newline. A non-empty map renders as block map entries at indent 0; an empty map renders as the inline text {}. A non-empty sequence renders as block items at indent 0; an empty sequence renders as the inline text []. Any scalar node renders as its single scalar line. Body lines are joined with newline before the trailing newline is appended. Block map emission at a given indent, per key-value pair in order, with the key rendered by the string-scalar rules: for a non-empty sequence or non-empty map value, emit a line of indent + key + colon, followed by that container rendered as a block at indent + 2; otherwise emit indent + key + colon + space + the value's inline scalar form, where an empty sequence is [], an empty map is {}, and anything else is its scalar rendering. Block sequence emission at a given indent, per item in order: a non-empty map item is rendered as a block at indent + 2 and its first line has its leading indent replaced so the line reads indent + dash + space + first line content, with remaining lines unchanged; a non-empty sequence item emits indent + dash alone followed by the inner sequence as a block at indent + 2; any other item emits indent + dash + space + its inline scalar form. Each nesting level adds two spaces of indentation."
+    signature: "(node: Yaml) -> string"
+    behavior: 'Renders a whole node as a block-style YAML document terminated by exactly one trailing newline. A non-empty map renders as block map entries at indent 0; an empty map renders as the single line "{}"; a non-empty sequence renders as block items at indent 0; an empty sequence renders as "[]"; any scalar renders as its single scalar line. Body lines are joined with newlines and one newline is appended. Block map emission at an indent: for a non-empty sequence value emit "{indent}{key}:" then the sequence block at indent + 2; for a non-empty map value emit "{indent}{key}:" then the map block at indent + 2; otherwise emit "{indent}{key}: {scalar}" where an empty sequence is "[]", an empty map is "{}". Block sequence emission at an indent: a non-empty map item is emitted as a map block at indent + 2 whose first line loses its leading indent and becomes "{indent}- {firstLine}" with remaining lines unchanged; a non-empty sequence item emits "{indent}-" then the inner sequence block at indent + 2; otherwise "{indent}- {scalar}". Keys are rendered by the string-scalar rules. Indentation is spaces, two per nesting level.'
+  - name: render_string_scalar
+    signature: "(s: string) -> string"
+    behavior: "Renders a string as a YAML scalar. The empty string becomes two double quotes. A plain-representable string is returned verbatim. Otherwise, if the string contains a double quote, contains no apostrophe, no newline and no control character, it is wrapped in single quotes with apostrophes doubled. Otherwise it is double-quoted with a single left-to-right escaping pass so no emitted escape is re-escaped: double quote to backslash-quote, backslash to double backslash, newline to backslash-n, tab to backslash-t, carriage return to backslash-r, any remaining control character (codepoint below 0x20, or 0x7f) to backslash-x plus two lowercase hex digits; all other characters pass through. The double-quoted branch is total and lossless: the emitted scalar always parses back to the exact input. Plain-representable requires all of: first and last characters not whitespace; no newline and no control character; first character not one of , [ ] { } # & * ! | > ' \" % @ or backtick; if the first character is -, ? or :, a second character exists and is not a space; the string does not contain colon-space, does not end with a colon, does not contain space-hash; and the string does not resolve as a non-string core-schema value. A string resolves as a non-string when it equals one of null, Null, NULL, ~, true, True, TRUE, false, False, FALSE, or parses as a core integer (after an optional single leading + or -: 0x plus one or more hex digits, or 0o plus one or more octal digits, or one or more decimal digits), or parses as a core float (after an optional single leading sign: .inf/.Inf/.INF, or the whole string .nan/.NaN/.NAN; otherwise the body split on e or E must have a mantissa containing exactly one dot with all-digit possibly-empty integer and fraction parts and at least one digit overall, and any exponent must be one or more digits after an optional sign)."
+  - name: render_scalar
+    signature: "(node: Yaml) -> string"
+    behavior: 'Renders a non-container node: Null as "null"; Bool as "true" or "false"; Int as its decimal form; Float as the platform double-to-string form; Str via the string-scalar rules. Precondition: the node is not a sequence or map.'
   - name: line_range
     signature: "(range: LineRange) -> Yaml"
-    behavior: "Returns a sequence of exactly two integer values: the range start followed by the range end, each widened from an unsigned 32-bit value to a 64-bit signed integer."
-  - name: attribution_to_yaml
-    signature: "(attribution: Attribution) -> String"
-    behavior: Renders an attribution document as a map with keys in order module (string), target (string), entries (sequence). Each entry is a map with keys in order promptLines (line_range of the entry prompt_lines), file (string), lines (line_range of the entry lines), note (string). Result is the block-style document text with a trailing newline. An empty entries list renders inline as [].
-  - name: ml_to_yaml
-    signature: "(ml: Ml) -> String"
-    behavior: "Renders a machine-layer document as a map with keys in order module, target, entries. Each entry is a map with keys in order promptLines (line_range of prompt_lines), kind (the kind rendered as ambiguity, assumption, note, or no-op), message, reasoning, and suggestion only when a suggestion is present. An empty entries list renders as entries: []. Result is the block-style document text with a trailing newline."
-  - name: ir_to_yaml
-    signature: "(ir: Ir) -> String"
-    behavior: Renders an IR document as a map with keys in order module (string), deps (sequence of strings), types (sequence of maps with keys name, description), functions (sequence of maps with keys name, signature, behavior), tests (sequence of maps with keys name, given, expect where given and expect are JSON values converted via json_to_yaml). Empty sequences render inline as []. Result is the block-style document text with a trailing newline.
+    behavior: Builds a two-item sequence of Int nodes holding the range's inclusive 1-based start and end.
   - name: json_to_yaml
     signature: "(value: JsonValue) -> Yaml"
-    behavior: "Converts a JSON value to the Yaml value model: JSON null becomes Null; boolean becomes Bool; a number exactly representable as a 64-bit signed integer becomes Int, otherwise Float of its double value; string becomes Str; array becomes Seq of recursively converted items; object becomes Map of recursively converted entries with key order preserved."
-  - name: render_string_scalar
-    signature: "(s: String) -> String"
-    behavior: "Internal scalar renderer defining the pinned byte-level output. The empty string renders as two double-quote characters. A plain-representable string renders verbatim without quoting. Otherwise, if the string contains a double quote, contains no apostrophe, no newline, and no control character, it renders single-quoted, wrapped in apostrophes with any apostrophe doubled. Otherwise it renders double-quoted: wrapped in double quotes with a single left-to-right escaping pass so no emitted escape is re-escaped, mapping double quote to backslash-quote, backslash to double backslash, newline to backslash-n, tab to backslash-t, carriage return to backslash-r, and every remaining control character (codepoint below 0x20, or 0x7f) to backslash-x plus two lowercase hex digits, with all other characters passing through unchanged. A non-empty string is plain-representable only when: its first and last characters are not whitespace; it contains no newline and no control character; its first character is none of the indicators comma, open bracket, close bracket, open brace, close brace, hash, ampersand, asterisk, exclamation, pipe, greater-than, apostrophe, double quote, percent, at, backtick; if its first character is dash, question mark, or colon then it has a second character that is not a space; it does not contain colon-space, does not end with a colon, and does not contain space-hash; and it does not resolve as a non-string core-schema value. A string resolves as a non-string when it is exactly one of null, Null, NULL, tilde, true, True, TRUE, false, False, FALSE, or parses as a core integer (after stripping one leading plus or minus: a 0x prefix with one or more hex digits, or a 0o prefix with one or more octal digits, or one or more decimal digits), or parses as a core float (after stripping one leading sign, the body is .inf/.Inf/.INF, or the whole string is .nan/.NaN/.NAN; otherwise the body splits on e or E into mantissa and optional exponent, the mantissa must contain exactly one dot with all-digit possibly-empty integer and fraction parts and at least one digit overall, and any exponent must be one or more digits after an optional sign). The double-quoted branch is total and lossless: arbitrary content including embedded double quotes, backticks, backslashes, literal backslash-n two-character sequences, real newlines, and control characters round-trips exactly through a YAML parser."
-  - name: render_scalar
-    signature: "(node: Yaml) -> String"
-    behavior: "Internal renderer for a non-container node: Null renders as null; Bool renders as true or false; Int renders in decimal form; Float renders in the platform double-to-string form; Str renders via the string scalar rules. Containers are not valid input."
+    behavior: "Converts a JSON value: null to Null; boolean to Bool; a number exactly representable as a 64-bit signed integer to Int, otherwise Float of its double value; string to Str; array to Seq of converted items; object to Map of converted entries preserving key order."
+  - name: attribution_to_yaml
+    signature: "(attribution: Attribution) -> string"
+    behavior: "Renders an attribution document as a map with keys in order: module (string), target (string), entries (sequence, each entry a map with promptLines = line_range of prompt_lines, file, lines = line_range of lines, note), and — only when generated_by is present — a final generatedBy key. When generated_by is absent the block is omitted entirely so output is byte-identical to the pre-provenance form. The generatedBy value is a map with keys in exactly this order, each a scalar: requestedModel, resolvedModel, source, engine (strings), attempts, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens (Ints), costUsd (a string node, so a numeric-looking value emits double-quoted and reads back as a string), durationMs, numTurns (Ints), timestamp (string). Result is a block-style document with a trailing newline."
+  - name: ml_to_yaml
+    signature: "(ml: Ml) -> string"
+    behavior: 'Renders a machine-layer document as a map with keys module, target, entries. Each entry is a map with keys in order: promptLines = line_range of prompt_lines, kind (Ambiguity to "ambiguity", Assumption to "assumption", Note to "note", NoOp to "no-op"), message, reasoning, and suggestion only when present. An empty entries list renders inline as "entries: []".'
+  - name: ir_to_yaml
+    signature: "(ir: Ir) -> string"
+    behavior: 'Renders an IR document as a map with keys in order: module (string), deps (sequence of strings), types (sequence of maps with name, description), functions (sequence of maps with name, signature, behavior), tests (sequence of maps with name, given, expect, where given and expect are JSON values converted by json_to_yaml). Empty sequences render inline as "[]".'
 tests:
   - name: empty_string_is_double_quoted_empty
     given: the empty string
-    expect: renders as two double-quote characters
+    expect: render_string_scalar returns two double-quote characters
   - name: plain_strings_stay_plain
-    given: each of the strings yes, on, Off, no, it's fine, colon:nospace, Returns the string Hello, name!
+    given: the strings yes, on, Off, no, it's fine, colon:nospace, Returns the string Hello, name!
     expect: each renders verbatim with no quoting
   - name: non_plain_strings_are_quoted
-    given: "each of the strings true, 123, null, ~, 1.5, 0x10, .inf, greet(name: string): string, a: b, has # hash, - dashlead, end colon:, #leadinghash, a leading-space string, a trailing-space string, and only ' apostrophe: with colon"
-    expect: each renders double-quoted with its content preserved between the double quotes
+    given: "the strings true, 123, null, ~, 1.5, 0x10, .inf, greet(name: string): string, a: b, has # hash, - dashlead, end colon:, #leadinghash, a leading-space string, a trailing-space string, and only ' apostrophe: with colon"
+    expect: each renders double-quoted with its content unchanged inside the quotes
   - name: double_quote_without_apostrophe_becomes_single_quoted
-    given: the string containing a double-quoted word followed by is vague, with no apostrophe, no newline, no control character
-    expect: renders single-quoted, wrapped in apostrophes with the double quotes left as-is
+    given: 'the string with an embedded double-quoted word and no apostrophe: "loudly" is vague'
+    expect: renders single-quoted as '"loudly" is vague'
   - name: double_quoted_escapes_special_characters
-    given: a string containing a newline, tab, carriage return and backslash; a string starting with a double quote and also containing an apostrophe; and a string containing a bell character and a delete character
-    expect: the first escapes newline, tab, carriage return and backslash within double quotes; the second falls to the double-quoted branch with each double quote escaped and the apostrophe untouched; the third escapes the control characters as backslash-x plus two lowercase hex digits
+    given: a string containing a newline, tab, carriage return and backslash; a string with embedded double quotes plus an apostrophe; and a string containing the control characters 0x07 and 0x7f
+    expect: the first escapes to backslash-n, backslash-t, backslash-r and a doubled backslash inside double quotes; the second falls to the double-quoted branch with each double quote escaped and the apostrophe untouched; the third escapes the control characters as backslash-x07 and backslash-x7f
   - name: round_trips_embedded_double_quote_case
-    given: 'the exact scalar: the text the mapl cites "error":"" here, then a real newline byte, then the text and drops nothing'
-    expect: the emitted value is exactly the double-quoted scalar with each interior double quote escaped as backslash-quote and the real newline escaped as backslash-n, and parsing the emitted scalar as the value of a one-key mapping document recovers the input string verbatim
+    given: "the exact scalar: the text 'the mapl cites \"error\":\"\" here', then a real newline byte, then 'and drops nothing'"
+    expect: render_string_scalar emits exactly "the mapl cites \"error\":\"\" here\nand drops nothing" (double-quoted, interior quotes escaped, newline as backslash-n), and parsing that emitted scalar as the value of a one-key YAML mapping document recovers the input string verbatim
   - name: round_trips_backtick_and_backslash_n_case
-    given: 'the exact scalar: the text SEG_PROTECTED is "Keep `a.b` literal. Fin.\n" where that backslash-n is a literal two-character sequence inside the quoted citation, then a real newline byte, then the text per its bytes'
-    expect: the emitted value is exactly the double-quoted scalar with interior double quotes escaped as backslash-quote, the literal backslash doubled, and the real newline escaped as backslash-n, and parsing the emitted scalar as the value of a one-key mapping document recovers the input string verbatim
+    given: "the exact scalar: the text 'SEG_PROTECTED is \"Keep `a.b` literal. Fin.\\n\"' where that backslash-n is a literal two-character sequence, then a real newline byte, then 'per its bytes'"
+    expect: render_string_scalar emits exactly "SEG_PROTECTED is \"Keep `a.b` literal. Fin.\\n\"\nper its bytes" (backticks pass through, the literal backslash is doubled, the real newline becomes backslash-n), and parsing the emitted scalar as a one-key mapping value recovers the input verbatim
   - name: round_trips_quotes_plus_backslashes_case
-    given: 'the exact scalar: the text BD_RICH path is "a\b" and hash "xyz" where that backslash-b is a literal two-character sequence, then a real newline byte, then the text stays escaped'
-    expect: the emitted value is exactly the double-quoted scalar with interior double quotes escaped as backslash-quote, the literal backslash doubled, and the real newline escaped as backslash-n, and parsing the emitted scalar as the value of a one-key mapping document recovers the input string verbatim
-  - name: non_string_scalars_render_directly
-    given: the values Null, Bool true, Bool false, Int -42, Float 1.5
-    expect: they render as null, true, false, -42, 1.5 respectively
-  - name: document_empty_map_and_seq_are_inline
-    given: an empty map document and an empty sequence document
-    expect: the empty map renders as {} plus a newline and the empty sequence renders as [] plus a newline
-  - name: document_scalar_root
-    given: a document whose root is the string hello, and a document whose root is the integer 7
-    expect: they render as hello plus a newline and 7 plus a newline
-  - name: document_flat_map
-    given: a map with key a mapped to string x and key b mapped to integer 3
-    expect: "renders as two block lines a: x and b: 3 with a trailing newline"
-  - name: document_nested_seq_of_maps
-    given: a map with key items mapped to a sequence of two single-key maps k=1 and k=2
-    expect: "renders items: on its own line, then each map as a dash item indented by two spaces, with a trailing newline"
-  - name: attribution_document_matches_pinned_bytes
-    given: an attribution with module greeting, target typescript, and one entry with promptLines 1 to 1, file greet.ts, lines 1 to 1, note builds the greeting string
-    expect: "the rendered document equals the pinned block-style bytes: module, target, then entries with the entry as a dash item whose promptLines and lines are nested two-item block sequences"
-  - name: ml_document_renders_kind_strings_and_optional_suggestion
-    given: a machine-layer document whose entries cover the kinds ambiguity, assumption, note and no-op, with and without a suggestion
-    expect: each entry emits promptLines, kind as the mapped kind string, message, reasoning, and suggestion only when present, in that order
-  - name: ml_document_empty_entries_inline
-    given: a machine-layer document with an empty entries list
-    expect: "renders entries: [] inline"
-  - name: ir_document_renders_all_sections
-    given: an IR with module, deps, types, functions and tests where given and expect are JSON values
-    expect: renders module, deps, types, functions, tests in order with empty sequences inline as [] and JSON values converted by the json_to_yaml rule
-  - name: json_to_yaml_converts_each_json_kind
-    given: JSON null, booleans, an integral number, a non-integral number, a string, an array, and an object
-    expect: they map to Null, Bool, Int, Float, Str, Seq of converted items, and Map of converted entries with key order preserved
+    given: "the exact scalar: the text 'BD_RICH path is \"a\\b\" and hash \"xyz\"' where that backslash-b is a literal two-character sequence, then a real newline byte, then 'stays escaped'"
+    expect: render_string_scalar emits the double-quoted form with each interior double quote escaped, the literal backslash doubled, and the real newline as backslash-n, and parsing the emitted scalar as a one-key mapping value recovers the input verbatim
+  - name: attribution_document_without_generated_by
+    given: an Attribution with module greeting, target typescript, one entry with promptLines [1,1], file greet.ts, lines [1,1], note builds the greeting string, and no generated_by
+    expect: "the exact document: module: greeting / target: typescript / entries: with one block item whose promptLines is a nested two-item sequence, file: greet.ts, lines a nested two-item sequence, note: builds the greeting string — and no generatedBy block, ending with a single trailing newline"
+  - name: attribution_document_with_generated_by
+    given: the same attribution plus generated_by with requestedModel sonnet, resolvedModel claude-sonnet-4-5, source frontmatter, engine claude, attempts 2, inputTokens 1000, outputTokens 500, cacheReadTokens 0, cacheWriteTokens 0, costUsd 0.0525, durationMs 12345, numTurns 2, timestamp 2026-07-27T00:00:00Z
+    expect: the same document additionally ends with a generatedBy block whose keys appear in the declared order, with costUsd emitted double-quoted as "0.0525" and timestamp emitted plain as 2026-07-27T00:00:00Z
+  - name: ml_document_rendering
+    given: an Ml with module, target, and entries covering each kind, with and without a suggestion; and an Ml with no entries
+    expect: "each entry renders promptLines, kind mapped to ambiguity/assumption/note/no-op, message, reasoning, and suggestion only when present; the empty-entries document renders entries: []"
+  - name: ir_document_rendering
+    given: an Ir with module, deps, types, functions and tests whose given/expect are JSON values, and an Ir with all lists empty
+    expect: keys render in order module, deps, types, functions, tests with JSON values converted structurally; empty sequences render inline as []
+  - name: empty_and_nested_container_documents
+    given: an empty map node, an empty sequence node, a scalar node, a sequence of sequences, and a map nested inside a sequence
+    expect: empty map renders {}, empty sequence renders [], a scalar renders as one line, a nested sequence item emits a bare dash then the inner block at indent + 2, and a map item folds its first line into the dash item

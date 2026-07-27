@@ -1,0 +1,59 @@
+napl-store blob v1 6560
+module: cmd_status_io
+deps:
+  - paths_core
+  - store_io
+  - store_reduce
+  - paths_walk
+  - discovery_core
+  - statusclass_io
+  - statusclass_render
+  - schemas_frontmatter
+types: []
+functions:
+  - name: run
+    signature: "run(root: Path, observe: (module: String, target: String) -> Result<Option<String>, String>, heal: () -> Result<u64, String>, recover: () -> Result<(), String>) -> Result<i32, String>"
+    behavior: "Runs `napl status` over the content-addressed store for the project at `root`, printing one status line per prompt to standard output and returning the exit code. Order is fixed: (1) resolve project paths from `root` and open a read-only store provider over the resolved store root (no I/O at construction); (2) call `recover()` for the startup recovery pass, returning its error string unchanged; (3) call `heal()` to record `move` events for relocated generated trees, returning its error string unchanged and discarding the healed count (no heal summary is printed, no map is rewritten, no journal is appended); (4) resolve prompt-file aliases from the lock path, which never fails; (5) discover prompt files under `root` in sorted order, returning the I/O error's display string on failure; (6) build (raw, rel) pairs by reading each discovered file, silently skipping unreadable files, and rendering paths relative to `root` in posix form, then return the duplicate-module error message verbatim as Err if any two prompts declare the same module; (7) for each discovered file in order, render its relative path, read it (returning the I/O error display on failure), parse frontmatter (returning the pinned frontmatter message on failure), and classify at HEAD through the store passing the provider, root, relative path, module, targets, and a per-module observer closure that forwards each target as observe(module, target), returning classification errors unchanged; set an error flag when the entry reports an error state and print the entry's rendered line; (8) return Ok(0) when no prompt was in an error state and Ok(1) when at least one was, the error flag folded to i32. Never reads map.json or journal.jsonl, never constructs a map, never reads a clock or probes a process. Frontmatter errors are converted, not displayed: missing frontmatter becomes \"missing YAML frontmatter: a prompt file must start with a --- delimited block\", invalid YAML becomes \"invalid YAML frontmatter: {inner}\" with the inner serde error's display, empty module becomes \"module must not be empty\", and an invalid test field becomes \"{field} must be a mapping\". All error strings are bare, with no prefix or wrapping."
+tests:
+  - name: an_empty_project_prints_nothing_and_exits_zero
+    given: An empty project root with no prompt files, with recover and heal succeeding and observe returning absent.
+    expect: run returns Ok(0) and prints no lines.
+  - name: an_ungenerated_prompt_is_prompt_stale_and_still_exits_zero
+    given: A root containing one prompt `demo.napl` declaring module "demo" and targets [rust], with an empty store.
+    expect: 'run returns Ok(0) and prints exactly one line: "prompt-stale demo.napl (never generated)".'
+  - name: prompts_print_in_discovery_order
+    given: A root containing `b.napl` (module "bee") written before `a.napl` (module "ay").
+    expect: run returns Ok(0) and prints "prompt-stale a.napl (never generated)" then "prompt-stale b.napl (never generated)", in sorted discovery order rather than creation order.
+  - name: a_duplicate_module_is_an_error_before_any_line_prints
+    given: A root containing `a.napl` and `b.napl` both declaring module "demo".
+    expect: run returns Err with exactly the message the duplicate-module detector produces for those (raw, rel) pairs, and no status line is printed.
+  - name: a_prompt_without_frontmatter_reports_the_pinned_message
+    given: A root containing `demo.napl` whose contents have no --- delimited frontmatter block.
+    expect: 'run returns Err("missing YAML frontmatter: a prompt file must start with a --- delimited block").'
+  - name: an_empty_module_reports_the_pinned_message
+    given: A root containing `demo.napl` whose frontmatter declares an empty module string.
+    expect: run returns Err("module must not be empty").
+  - name: invalid_yaml_frontmatter_is_prefixed_with_its_own_wording
+    given: A root containing `demo.napl` whose frontmatter body is unparseable YAML.
+    expect: 'run returns Err whose message starts with "invalid YAML frontmatter: ".'
+  - name: recovery_runs_before_healing_and_classification
+    given: A root with one valid prompt, and recover, heal, and the output sink each appending their name to a shared ordered log.
+    expect: run returns Ok(0) and the log reads exactly ["recover", "heal", "classify"], pinning the step 2, 3, 7 order.
+  - name: a_recovery_failure_short_circuits
+    given: A root with one valid prompt and a recover closure returning Err("recovery refused"), with heal and classification recording whether they ran.
+    expect: run returns Err("recovery refused") verbatim, heal was never called, and no prompt was classified.
+  - name: a_healing_failure_short_circuits
+    given: A root with one valid prompt, recover returning Ok, and a heal closure returning Err("ambiguous move").
+    expect: run returns Err("ambiguous move") verbatim and no prompt was classified.
+  - name: the_module_observer_forwards_its_module_with_each_target
+    given: An observe closure of (module, target) recording every pair it receives, adapted into a target-only observer bound to module "demo", then invoked for targets "rust" and "typescript".
+    expect: Each invocation returns Ok(Some("tree")) and the recorded pairs are exactly [("demo", "rust"), ("demo", "typescript")], showing the (module, target) seam adapts into the classifier's target-only observe seam.
+  - name: declared_prompt_aliases_override_the_curated_defaults
+    given: A root whose lock file declares promptAliases of two emoji aliases.
+    expect: The resolved aliases are exactly those two declared aliases, not the curated defaults.
+  - name: an_absent_lock_falls_back_to_the_curated_aliases
+    given: A root with no lock file present.
+    expect: The resolved aliases equal the curated default alias set, and no error is raised.
+  - name: an_emoji_alias_prompt_is_discovered_and_classified
+    given: A root containing a prompt file named with an emoji alias extension declaring module "demo".
+    expect: run returns Ok(0) and prints one line reporting that emoji-named path as prompt-stale (never generated).

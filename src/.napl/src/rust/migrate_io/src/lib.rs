@@ -36,8 +36,8 @@ pub struct ModuleView {
     /// The map's `prompts` entry key, retained verbatim as the module's prompt
     /// identifier for provenance. In the live ledger this key is the bare
     /// module name, not a filesystem path, so it is a label this module never
-    /// resolves a prompt through: the prompt source is addressed by module
-    /// name at `.napl/prompts-at-gen/<module>.md`.
+    /// resolves a prompt through: the authored source is addressed by the
+    /// injected module-name-to-path mapping handed to `run_migrate`.
     pub prompt_path: String,
     /// Each declared target mapped to its list of generated file paths.
     pub targets: BTreeMap<String, Vec<String>>,
@@ -355,12 +355,15 @@ pub fn seed_module_state(
 }
 
 /// The whole body of the `napl migrate` command: audit, refuse, abort, or seed
-/// and materialize the staged store into `dest`.
+/// and materialize the staged store into `dest`. The `prompt_paths` mapping
+/// carries each module's authored full `.napl` source path relative to `root`,
+/// the single source both the prompt blob and the block index derive from.
 pub fn run_migrate(
     root: &Path,
     dest: &Path,
     dirty: bool,
     sanctioned: &migrate_core::AuditResult,
+    prompt_paths: &BTreeMap<String, String>,
 ) -> Result<MigrateOutcome, MigrateIoError> {
     let journal_text = read_to_string_at(root, "journal.jsonl")?;
     let map_text = read_to_string_at(root, "map.json")?;
@@ -384,19 +387,28 @@ pub fn run_migrate(
         let Some((target, files)) = module.targets.iter().next() else {
             continue;
         };
-        let prompt_bytes = read_bytes_at(
-            root,
-            &format!(".napl/prompts-at-gen/{}.md", module.module),
-        )?;
+        let prompt_path = prompt_paths.get(&module.module).ok_or_else(|| {
+            MigrateIoError::Io(format!(
+                "no authored prompt source path for module {}",
+                module.module
+            ))
+        })?;
+        let prompt_bytes = read_bytes_at(root, prompt_path)?;
         let mapl_bytes = read_optional_at(root, &format!(".napl/mapl/{}.mapl", module.module))?;
         let ir_bytes = read_optional_at(root, &format!(".napl/ir/{}.yaml", module.module))?;
         let attribution_bytes =
             read_optional_at(root, &format!(".napl/attribution/{}.yaml", module.module))?;
 
+        let prefix = format!(".napl/src/{target}/");
         let mut generated = Vec::with_capacity(files.len());
         for path in files {
+            let tree_path = path.strip_prefix(&prefix).ok_or_else(|| {
+                MigrateIoError::Io(format!(
+                    "generated file path {path} does not begin with {prefix}"
+                ))
+            })?;
             generated.push(GeneratedFile {
-                path: path.clone(),
+                path: tree_path.to_string(),
                 bytes: read_bytes_at(root, path)?,
                 mode: store_tree::FILE_MODE,
             });

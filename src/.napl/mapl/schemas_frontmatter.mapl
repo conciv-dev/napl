@@ -2,35 +2,34 @@ module: schemas_frontmatter
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 97
-    kind: no-op
-    message: No code produced — prompt diff was punctuation-only (em dash → comma), zero semantic change.
-    reasoning: Agent reports the only prompt deltas this compile were three em-dash-to-comma swaps in prose (lines 11, 40-41, and heading 49). None alter the type set, delimiter rules, validation steps, or error contract, and no source file quotes that prose in a comment or string literal. Existing `schemas_frontmatter/src/lib.rs` already satisfies every requirement; `cargo test -p schemas_frontmatter` reports 15 passed, 0 failed. Nothing to change.
-  - promptLines:
-      - 40
-      - 41
+      - 33
+      - 43
     kind: ambiguity
-    message: Closing-delimiter definition is self-contradictory — "line ending, then `---`, then an optional trailing line ending" vs "the next line that is exactly `---`".
-    reasoning: The two halves of the sentence describe different things. The first half is a byte-level pattern (`\n---` plus optional trailing newline) which would also match a `---` appearing as a suffix of a longer line only if preceded by a newline — fine — but it says nothing about the rest of that line, so `---foo` would match the pattern while failing "the next line that is exactly `---`". The implementation resolved this by scanning lines and comparing `line == "---"` after stripping `\r`, i.e. the stricter second reading. Worth pinning down explicitly, since a frontmatter value like `---x` on its own line changes behavior between the two readings.
-    suggestion: '"The closing delimiter is the next line whose entire content is exactly `---` (after stripping a trailing `\r`). That line and its trailing line ending are consumed; everything after is the raw body."'
+    message: "`model` bullet is indented as a sub-item of the `crate` bullet, but describes a sibling field of Frontmatter."
+    reasoning: Lines 33-43 are nested under the `Frontmatter` bullet's `crate_name` sub-bullet (extra indentation), which reads as if `model` were a nested detail of the `crate` field. Implemented as a peer top-level field of `Frontmatter` alongside `crate_name`, which is clearly the intent given the rest of the text.
+    suggestion: Dedent the `model` bullet to the same level as the `crate_name` bullet so it reads as another field of `Frontmatter`.
   - promptLines:
-      - 64
-      - 67
-    kind: ambiguity
-    message: Body-cleaning rule says "removing a single leading blank line" but the stated condition strips arbitrary leading whitespace up to the first newline.
-    reasoning: '"Whitespace that runs up to and including a newline" also matches a first line of `"   \n"` or `"\t\t\n"` — those are not blank lines in the strict sense but are stripped. It also means a body beginning `"  Actual body.\n"` (leading spaces, no newline before text) is left alone, while `"  \nActual body.\n"` loses the whole first line. The worked example (line 92-93) only covers the plain `\n` case, so the wider whitespace behavior is untested by the spec. Existing code already matches the literal condition, so no change.'
-    suggestion: 'State the exact predicate: "If every character before the first `\n` is whitespace, drop everything up to and including that `\n`. Otherwise leave the body unchanged."'
+      - 35
+      - 39
+    kind: assumption
+    message: "`model` deserialized with plain `#[serde(default)]`; no rename needed since key matches field name."
+    reasoning: 'Prompt states the YAML key is `model` and the Rust field is `model`, so no `rename` attribute was added — unlike `crate_name`. Non-string YAML values (e.g. `model: 5`) are treated as a deserialization error (InvalidYaml), since the prompt says only that a present value "is a string" without specifying coercion.'
   - promptLines:
-      - 26
-      - 32
-    kind: ambiguity
-    message: The `crate` field is specified three times over seven lines with heavy redundancy — signals an accreted edit rather than a settled requirement.
-    reasoning: 'Lines 26-28, 28-30, and 30-32 each restate the same contract (`crate` on disk → `crate_name: Option<String>` in Rust, `None` when absent). The bolded "**known** optional key" phrasing on line 31 hints at a distinction the prompt never draws — there is no discussion anywhere of unknown/rejected keys, so it is unclear whether unknown keys should be an error, silently ignored, or captured. The implementation ignores unknown keys (serde default). Flagging because the emphasis suggests the author had a deny-unknown-fields concern in mind that never made it into the spec.'
-    suggestion: 'Collapse to one sentence and state the unknown-key policy explicitly, e.g. "…and one optional public field `crate_name: Option<String>`, deserialized from the YAML key `crate` (renamed because `crate` is a Rust keyword), defaulting to `None`. Unknown frontmatter keys are ignored."'
+      - 39
+      - 43
+    kind: note
+    message: No validation of the model alias; empty string accepted as `Some("")`.
+    reasoning: 'Per the prompt, the module captures the string verbatim with no alias-set check and no precedence resolution. A test asserts `model: ""` yields `Some(String::new())`. Any consumer must handle the empty-string case itself, so an invalid alias fails only downstream in the gen orchestrator.'
   - promptLines:
-      - 15
+      - 71
+      - 72
+    kind: note
+    message: Missing `module` key surfaces as InvalidYaml, not a dedicated missing-module error.
+    reasoning: 'The prompt requires both a missing `module` key and `module: ""` to be errors but does not require distinct error variants. Absent `module` fails in serde deserialization (InvalidYaml); empty `module` fails the explicit check (EmptyModule). Both are returned errors, never panics, as required.'
+  - promptLines:
+      - 10
       - 15
     kind: note
-    message: Verification gate satisfied at crate scope, not workspace root as written.
-    reasoning: Prompt requires `cargo test` to pass from the workspace root; agent ran `cargo test -p schemas_frontmatter` (15 passed, 0 failed). Since no files changed, workspace-wide state is unaffected, but the literal gate was not exercised.
+    message: Change touched `prompts/src/lib.rs` outside `schemas_frontmatter/`, contradicting "Touch nothing outside".
+    reasoning: "Adding the `model` field to the `Frontmatter` struct literal broke the test helper in `prompts/src/lib.rs`, which constructs `Frontmatter` exhaustively. A one-line `model: None` was added there so workspace `cargo test` (also required by line 15) passes. The two instructions conflict whenever a field is added to a shared struct."
+    suggestion: Touch nothing outside `schemas_frontmatter/`, except the minimal mechanical fixes in other crates required to keep the workspace compiling when a shared type gains a field.

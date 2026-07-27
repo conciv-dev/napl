@@ -1,0 +1,63 @@
+napl-store blob v1 6273
+module: migrate_io
+target: rust
+entries:
+  - promptLines:
+      - 428
+      - 438
+    kind: ambiguity
+    message: '"module-topped" contradicts the pinned tree path `greeting.rs` produced by stripping `.napl/src/<target>/`.'
+    reasoning: "The rule says strip the leading `.napl/src/<target>/` prefix, and calls the result \"module-topped, target-root-relative\". For the map path `.napl/src/rust/greeting.rs` stripping yields `greeting.rs`, which is only \"module-topped\" by coincidence (file stem equals module name). A real module with several files, e.g. `.napl/src/rust/greeting/lib.rs`, would strip to `greeting/lib.rs`, but a file at `.napl/src/rust/util.rs` would strip to `util.rs` with no module component at all. Implemented the literal strip rule and ignored the \"module-topped\" description.\n"
+    suggestion: "Say only \"the map-recorded path with its leading `.napl/src/<target>/` prefix stripped, so the tree path is target-root-relative\", and drop \"module-topped\", or state explicitly that the generator commits files under a `<module>/` directory inside the target root.\n"
+  - promptLines:
+      - 415
+      - 433
+    kind: ambiguity
+    message: Says "the module's one target" but ModuleView.targets is a map of many; multi-target and zero-target behavior undefined.
+    reasoning: "`ModuleView.targets` is a `BTreeMap<String, Vec<String>>` and `seed_module_state` takes exactly one `target`, yet the prompt never says what to do when a map entry declares two targets or none. Implemented as: take the first target in ascending key order; a module with no targets is skipped silently. The silent skip conflicts with line 449 (\"Every module the map declares is seeded\").\n"
+    suggestion: "State the rule explicitly, e.g. \"a module declaring more than one target is a migration error surfaced as `MigrateIoError::Io`\" and \"a module declaring no target is seeded with an empty targets map\" (or is likewise an error).\n"
+  - promptLines:
+      - 334
+      - 336
+    kind: assumption
+    message: Non-UTF-8 prompt bytes have no specified behavior; used lossy conversion.
+    reasoning: "\"`prompt` is the UTF-8 string of `prompt_bytes`\" assumes valid UTF-8, but `seed_module_state` returns `SeededModule` with no error channel, so invalid bytes cannot surface an error. Used `String::from_utf8_lossy`, which segments over replacement characters rather than panicking. Note this breaks the prompt-blob / block-index identity for non-UTF-8 sources (the blob hashes raw bytes, the index segments the lossy string).\n"
+    suggestion: "Add: \"`prompt_bytes` are assumed valid UTF-8; convert lossily (or panic) since `seed_module_state` is infallible.\"\n"
+  - promptLines:
+      - 294
+      - 300
+    kind: ambiguity
+    message: '"durably at its path" implies fsync, but the write/rename sequence described has no durability step.'
+    reasoning: "The ordering guarantee stated (HEAD last, after every object is \"durably at its path\") only holds against crash on a journalling filesystem if each object file and its directory are fsynced before the HEAD rename. The prompt prescribes exactly write-temp + rename with no sync, so the implementation does write + rename only. The guarantee delivered is against a torn/interrupted *process*, not a power loss.\n"
+    suggestion: "Either say \"atomically visible: no reader ever observes a partial object or a HEAD naming an object not yet renamed into place (crash durability is out of scope)\", or require an explicit `File::sync_all` on each object and on the fan-out directory before HEAD is renamed.\n"
+  - promptLines:
+      - 284
+      - 284
+    kind: note
+    message: Line 284 is an unwrapped run-on inserted mid-paragraph, reading like a late edit.
+    reasoning: "Every other line in the section is hard-wrapped near column 80; this one runs long and its \"Even though this is a bulk write\" clause repeats the point already made in the preceding sentence (\"this is a bulk write of a fresh store, not the concurrent publication primitive\"). Read as emphasis, not as a new requirement.\n"
+  - promptLines:
+      - 33
+      - 36
+    kind: assumption
+    message: store_reduce/store_io described as integration-test-only; wired as dev-dependencies with tests in a `#[cfg(test)] mod tests`.
+    reasoning: "The prompt calls the downstream case an \"integration test\" but the module's test discipline (pinned fixtures reaching private helpers, one file of dedicated tests) fits a unit-test module. Placed all tests in `migrate_io/src/tests.rs` behind `#[cfg(test)]` and declared `store_reduce` and `store_io` as dev-dependencies, not production deps.\n"
+  - promptLines:
+      - 576
+      - 580
+    kind: assumption
+    message: Constructing a `sanctioned` AuditResult in tests requires public AuditResult fields the prompt never enumerated.
+    reasoning: "The API surface (lines 42-44) documents only `current_state_only` as a public field of `migrate_core::AuditResult`, yet the migrate fixtures build baselines directly. Assumed `entries`, `corrupt_lines`, `chains`, and `current_state_only` are all public and constructed the baselines literally. Same for `store_objects::module_state_object_name`, used by the SEED_GREETING test to assert the module-state object is absent — it is never listed in the `store_objects` API.\n"
+    suggestion: "List the full public field set of `AuditResult` and every `store_objects` helper the tests call in the \"Builds on seven modules\" section.\n"
+  - promptLines:
+      - 180
+      - 184
+    kind: assumption
+    message: An empty or dot-only `rel` is refused; the prompt only names absolute paths and `..` climbs.
+    reasoning: "\"does not stay strictly within `root`\" is read as requiring at least one normal component, so `\"\"`, `\".\"`, and `\"a/..\"` are all refused with `MigrateIoError::Io` rather than resolving to `root` itself. Not stated either way.\n"
+  - promptLines:
+      - 235
+      - 243
+    kind: assumption
+    message: object_path on a name shorter than two characters is unspecified.
+    reasoning: The contract is written for sixty-four-character names. Implemented the split by char boundary with a fallback to the whole name, yielding `objects/x/` for a one-character name rather than panicking. No case pins this.

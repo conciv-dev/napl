@@ -336,6 +336,7 @@ mod tests {
                 task_bundle: SAMPLE_HASH.to_string(),
                 diagnostics: Vec::new(),
                 provenance: None,
+                usage: Vec::new(),
             }),
             attempt_id: None,
         };

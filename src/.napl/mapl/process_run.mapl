@@ -2,64 +2,62 @@ module: process_run
 target: rust
 entries:
   - promptLines:
-      - 5
       - 7
+      - 13
     kind: ambiguity
-    message: '"it declares no given/expect corpus" is a comma-spliced fragment referring to an unexplained concept.'
-    reasoning: The clause "it declares no given/expect corpus" appears mid-sentence after a comma splice and references a "given/expect corpus" concept never defined in this prompt. It reads as prose carried over from another document. Treated as narrative only; the doc-comment in lib.rs omits it entirely.
-    suggestion: …so it is an **I/O shell**, not a pure module. It declares no given/expect corpus; its behavior is pinned end-to-end by the conformance suite.
+    message: '"declares no given/expect corpus" and "its `deps:` frontmatter stays empty" describe a prompt/manifest layer the source cannot express.'
+    reasoning: These clauses talk about the module's own spec frontmatter, not about Rust code. Nothing in `process_run/src/lib.rs` or `Cargo.toml` can satisfy or violate them; the only actionable part was "add only serde/serde_json, no sibling crates", which was done. The frontmatter itself was not touched.
+    suggestion: Move corpus/`deps:` statements into the module frontmatter itself and keep the prose to "depends only on serde, serde_derive and serde_json; no sibling-crate dependency".
+  - promptLines:
+      - 3
+      - 5
+    kind: ambiguity
+    message: "\"runs the target's test command\" has no matching function in the contract."
+    reasoning: The overview claims the module runs the target's test command, but the only generic runner specified is `run_command(command, args, cwd)`. Assumed the test command is run by a caller through `run_command`; no dedicated test-runner function was added.
+    suggestion: …and runs arbitrary commands (the CLI uses `run_command` for the target's test command)…
+  - promptLines:
+      - 157
+      - 158
+    kind: ambiguity
+    message: '"The one difference from the prior contract" refers to a prior contract that is not supplied.'
+    reasoning: Lines 157-158 and 217-219 are changelog notes against an earlier revision of this prompt, not requirements. They were read as confirmation that `--output-format json` is intended, not as instructions. Since the prompt is the durable source of truth, a reader with no history cannot check these claims.
+    suggestion: Drop the changelog sentences; the argument list already pins `json`.
+  - promptLines:
+      - 100
+      - 103
+    kind: ambiguity
+    message: "`modelUsage` resolution assumes exactly one key; behavior for multiple keys is unspecified."
+    reasoning: "\"the resolved model id is that object's single key\" states a single-key invariant but does not say what to do if the engine reports several. Implemented as: take the first entry in iteration order, preferring its `canonicalModel` string when present. With multiple entries this is order-dependent (serde_json's default map is insertion-ordered, so it is the first-serialized model)."
+    suggestion: …the resolved model id is the first entry's `canonicalModel` string when it carries one, otherwise that entry's key; additional entries are ignored.
+  - promptLines:
+      - 294
+      - 296
+    kind: assumption
+    message: Added a bounded retry when reading the holder pid, because the concurrency test forbids observing an empty lock file.
+    reasoning: The contract says an unreadable or unparseable lock file means "no held pid" — which would let a loser steal the lock during the winner's create→write gap. But line 336-338 requires every losing thread to observe a fully written holder pid and fail with the contention error. Resolved the conflict by having `read_holder` retry a blank-but-existing file up to 100 times at 1ms before giving up. That retry policy (count and delay) is invented, not specified.
+    suggestion: 'State it directly: "treat an unparseable file as no held pid, but a file that exists and is empty means a competing acquirer has not yet written its pid — poll briefly (bounded) for the pid to land before treating the lock as unheld."'
+  - promptLines:
+      - 74
+      - 79
+    kind: assumption
+    message: "`cost_usd` is `Some` only when `total_cost_usd` is a JSON number; a non-number value yields `None`."
+    reasoning: The prompt says the cost is "read as a JSON number and rendered as its string form (`None` when the key is absent)" but is silent on a key present with a non-numeric value (string, null). Implemented as filter-to-number-then-stringify, so a non-number is treated the same as absent.
+  - promptLines:
+      - 82
+      - 83
+    kind: assumption
+    message: "`num_turns` is read as a u64 and narrowed to u32, falling back to `0` on overflow."
+    reasoning: The field is `u32` but the envelope carries JSON numbers with no stated range. An out-of-range or non-integer `num_turns` becomes `0`, matching the "missing numeric field becomes 0" rule.
+  - promptLines:
+      - 340
+      - 356
+    kind: note
+    message: The agent's summary does not confirm the two mandated broken-pipe tests or the lock round-trip/concurrency tests were added.
+    reasoning: Lines 317-356 require five lock tests plus two stdin-write-failure tests. The final message only names two new envelope tests (`parses_the_coding_agent_result_envelope`, `a_plain_text_stub_carries_no_envelope`) and says existing tests were updated for the new tuple returns. The visible diff is truncated at the start of the test module, so those tests are presumed pre-existing and unmodified — worth verifying they still exist and still exercise the shared `run_piped` path and the new `complete_with` helper signature.
   - promptLines:
       - 36
-      - 41
+      - 36
     kind: note
-    message: Zero-ordinary-comments rule honored, but doc-comments were added beyond the module header.
-    reasoning: The prompt permits `///`/`//!` doc-comments "where a note earns its place". The agent added doc-comments on every public item plus several private helpers (`merge_streams`, `run_piped`, `complete_with`, `read_holder`). No `//` or `/* */` comments exist. Flagging because "earns its place" is a judgment call the prompt left to the implementer.
-  - promptLines:
-      - 186
-      - 189
-    kind: ambiguity
-    message: Contention error is specified only as an indented block; whether the indentation is literal was assumed away.
-    reasoning: The message is presented as an indented code block after a colon, but the prompt says message bytes are load-bearing and must be reproduced verbatim. Assumed the block indentation is markdown formatting, not part of the string, and that the message is a single line with no trailing newline.
-  - promptLines:
-      - 185
-      - 187
-    kind: assumption
-    message: '"treat an unreadable or unparseable file as no held pid" — agent added a 100ms retry loop for the empty-file case.'
-    reasoning: The prompt says an unreadable or unparseable file means no held pid, which literally implies an empty (just-created, not-yet-written) lock file is stealable immediately. But the concurrency test at lines 222-227 demands every losing thread observe a fully written pid and fail with contention. To satisfy both, `read_holder` polls up to 100 times at 1ms for non-empty contents before returning `None`. This bounded sleep-retry is nowhere in the prompt and is observable behavior (up to 100ms latency on a genuinely empty lock file).
-    suggestion: 'Add explicitly: "An existing but empty lock file means a competing acquirer has created it but not yet written its pid; wait a bounded interval for that write to land before treating the lock as unheld."'
-  - promptLines:
-      - 222
-      - 227
-    kind: assumption
-    message: Concurrency test asserts one winner and a parseable final file, but not "no two threads both hold the lock" independently.
-    reasoning: The prompt's last sentence ("No two threads may both come away holding the lock") is arguably the same claim as "exactly one thread acquires". The test asserts `acquired == 1` plus that every Err contains the contention text and the final file parses as an i32. It does not separately snapshot the file mid-race to prove no thread ever read an empty file — that property is enforced by construction via the retry loop rather than asserted.
-  - promptLines:
-      - 17
-      - 25
-    kind: note
-    message: "`run_piped` maps every io::Error — spawn, stdin write, and wait — to the same launch-failure message."
-    reasoning: "The prompt requires stdin-write failures to share the spawn error's message. The chosen implementation returns `io::Result` from the shared helper and maps at the call site, which also folds `wait_with_output` failures into the same `failed to spawn the \"claude\" agent: {e}` string. The prompt does not say what a wait failure should return, so this is a widening the prompt neither mandates nor forbids. `complete_with` does the same for `llm_complete`."
-  - promptLines:
-      - 229
-      - 236
-    kind: note
-    message: The agent-path broken-pipe test appears truncated in the reported diff at line 500.
-    reasoning: The shown source ends mid-test at `let task = "x".repeat(4 * 1024 * 1024);` inside `a_broken_child_stdin_pipe_is_an_error`, with no visible assertion and no closing brace. The final message claims the workspace is green, so the file is presumably complete and the diff view is cut off — but the assertion that the call surfaces an error rather than a successful `RunOutput` could not be confirmed from the reported changes.
-  - promptLines:
-      - 231
-      - 236
-    kind: assumption
-    message: 4 MiB was chosen as "larger than the OS pipe buffer"; `sh -c "exit 0"` as the non-reading child.
-    reasoning: The prompt says "larger than the operating-system pipe buffer" without a size, and "for example a shell invoked to exit immediately" without a command. Both tests use `sh -c "exit 0"` and a 4 MiB input. 4 MiB comfortably exceeds Linux (64 KiB) and macOS (64 KiB) pipe buffers. This test is inherently racy in principle — if the child somehow drained stdin the write would succeed — but a shell that exits without reading cannot.
-  - promptLines:
-      - 153
-      - 159
-    kind: note
-    message: "`is_alive` shells out to `kill` as a program, not the shell builtin; prompt's parenthetical acknowledges this is untested directly."
-    reasoning: The implementation runs `Command::new("kill").args(["-0", pid])`, which requires a `/bin/kill` binary on PATH rather than the shell builtin. On systems where `kill` exists only as a builtin this probe always returns false, making every lock appear stale. The prompt explicitly asks to reproduce this exact probe and notes no test pins it, so this was implemented as specified.
-  - promptLines:
-      - 126
-      - 137
-    kind: note
-    message: "`complete_with` is private, so the second broken-pipe test can only live inside the crate."
-    reasoning: The prompt says tests must drive "the internal completion helper", implying crate-private visibility. The helper is `fn complete_with` (not `pub`), and the test lives in the in-crate `#[cfg(test)] mod tests`. This means no external consumer can inject a command — which matches "internal" but forecloses integration-test use.
+    message: Return types became tuples; a caller crate outside this workspace will not compile until updated.
+    reasoning: "`run_agent`, `run_codex`, `run_custom` and `llm_complete` now return `(RunOutput, UsageRecord)` / `(String, UsageRecord)`. `cargo test` passes from this workspace root as required, but the agent reports that `rust/crates/napl-cli` (a different workspace, outside `process_run/` and therefore off-limits per line 35) still calls the old shapes. The prompt's \"touch nothing outside `process_run/`\" and the breaking signature change are in tension across workspaces."
+    suggestion: 'Add: "Callers live in another workspace and are updated separately; do not touch them, but note the breaking signature change in the final report."'

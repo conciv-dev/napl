@@ -2,42 +2,86 @@ module: schemas_attribution
 target: rust
 entries:
   - promptLines:
-      - 1
-      - 79
-    kind: no-op
-    message: No code emitted — prompt diff was punctuation-only (em-dashes to commas), existing crate already satisfies contract.
-    reasoning: Agent reported the only delta vs the previously compiled prompt was three/four em-dash clauses rewritten with commas (lines 3-5, 10-11, 22-24, 30). Zero semantic change, so the existing `schemas_attribution` crate (types, validators, lookup, sibling `schemas_line_range` dep) already met every requirement. `cargo test -p schemas_attribution` reported 13 passed, 0 failed.
+      - 10
+      - 15
+    kind: note
+    message: Prompt says touch nothing outside `schemas_attribution/`, but agent edited two sibling crates to keep the workspace compiling.
+    reasoning: "Adding the new `generated_by` field to `Attribution` broke every struct-literal construction site. The agent added `generated_by: None` in `gen_attribution_check/src/lib.rs` (test helper) and `cmd_gen_io/src/lib.rs` (2 sites). This violates the letter of the scope rule, but the rule also demands `cargo test` pass from the workspace root — the two requirements conflict whenever a new required field lands on a public struct."
+    suggestion: Touch nothing outside `schemas_attribution/`, except the minimal mechanical fixes in sibling crates needed to keep `cargo test` passing from the workspace root; list any such edits in your final message.
   - promptLines:
-      - 30
-      - 30
+      - 47
+      - 53
     kind: ambiguity
-    message: '"do not depend on any hand-written crate" is unexplained and unenforceable from the prompt alone.'
-    reasoning: The prompt forbids depending on "any hand-written crate" without defining what makes a crate hand-written versus generated. `serde` and `serde_json` are third-party hand-written crates and are explicitly required on line 5-6, so the ban is self-contradictory unless it means only "do not depend on a hand-written line-range crate instead of the generated sibling". The agent read it the narrow way.
-    suggestion: Use the generated sibling crate's `LineRange` for every line range below. Do not reimplement line-range parsing here, and do not substitute a hand-written line-range crate for the generated `schemas_line_range` sibling.
-  - promptLines:
-      - 50
-      - 50
-    kind: ambiguity
-    message: Error type left as `_` in both signatures; the prompt never says what error type validators return.
-    reasoning: Both `validate_attribution` and `parse_attribution_entries` are specified as `Result<_, _>` with the error side written literally as `_`. The prompt distinguishes deserialization errors from validation rejections but never says whether they share one type, whether it is `serde_json::Error`, `String`, or a custom enum. Existing code's choice was retained unreviewed.
-    suggestion: "`validate_attribution(value: serde_json::Value) -> Result<Attribution, AttributionError>`, where `AttributionError` is a public error enum with variants for deserialization failure and validation failure."
-  - promptLines:
-      - 36
-      - 36
-    kind: assumption
-    message: '"comparable" taken as `PartialEq` only, not `Ord`/`PartialOrd`.'
-    reasoning: Lines 36 and 42 say the types are "deserializable, comparable, cloneable". "Comparable" could mean equality or ordering. Equality was assumed (matching line 27, which lists "equality" for `LineRange`); no ordering impls implied.
-    suggestion: "`AttributionEntry`: one mapping entry, deriving `Deserialize`, `PartialEq`, and `Clone`, with public fields:"
+    message: "`generatedBy` prose is heavy on rationale (store event graph, fixed-size block, never fabricates) but states no checkable rule beyond optionality."
+    reasoning: Lines 48-53 describe intent — provenance of the current artifact, overwritten each gen, no history, reader tolerates absence, never fabricates. For a pure serde/validator module none of that is expressible in code; only `Option<...>` + `default` is. The agent implemented exactly the optionality and ignored the rest. If any of it was meant to be enforced (e.g. reject a `generatedBy` carrying an array), it was not.
+    suggestion: "`generated_by: Option<GeneratedBy>`, JSON key `generatedBy`, defaulting to `None` when absent. (Rationale, not a requirement: it records the last successful gen only; per-gen history lives in the store event graph.)"
   - promptLines:
       - 63
-      - 65
-    kind: note
-    message: Normalization paragraph restates `schemas_line_range` behavior; it is example prose, not a new requirement.
-    reasoning: Lines 63-65 describe lenient single-line normalization already guaranteed by the sibling crate's deserializer (lines 19-28). It adds no obligation to this module beyond using that crate, so it produces no code — only test cases.
-  - promptLines:
-      - 73
-      - 78
+      - 64
     kind: ambiguity
-    message: Example entries omit required `file`, `lines`, and document-level `module`/`target` fields.
-    reasoning: The example documents show only `promptLines` and `note`, but lines 39-40 make `file` and `lines` required (no defaults) and lines 44-45 make `module`/`target` required and non-empty. Read literally these example values would fail deserialization/validation. Treated as illustrative shorthand for the lookup behavior only.
-    suggestion: For example, given a document whose entries have `promptLines` of `[2,2]`, `[3,4]`, and `[3,3]` respectively (other required fields elided for brevity), the entries at body line 3 are ...
+    message: "`source` restricted to `cli-flag` | `frontmatter` | `lock`, but no validation was asked for and none was implemented."
+    reasoning: 'The prompt enumerates three legal values yet declares the type `String` and the Validation section says `generatedBy` "adds no new semantic check of its own". The agent followed the explicit no-check statement: any string deserializes. If the enumeration was meant to be enforced, it contradicts line 96.'
+    suggestion: "Either: `source: String` — free-form; the three values `cli-flag`, `frontmatter`, `lock` are documentation only. Or: reject any `source` outside that set with an error."
+  - promptLines:
+      - 74
+      - 77
+    kind: ambiguity
+    message: '`costUsd` is a decimal string defaulting to `"0"` when unreported, but the field is required with no serde default.'
+    reasoning: '"the string `0` when no cost was reported" reads as a default, yet the field is not listed as optional. The agent made every `GeneratedBy` field required — a `generatedBy` block missing `costUsd` is a deserialization error, not a `"0"`. The `"0"` fallback is therefore a producer-side obligation, not a reader-side one.'
+    suggestion: "`cost_usd: String`, JSON key `costUsd`. Required. The producer writes the string `0` when no cost was reported; the reader does not default it."
+  - promptLines:
+      - 60
+      - 62
+    kind: ambiguity
+    message: '`resolvedModel` "empty string when the engine reported none" — same required-vs-defaulted ambiguity as `costUsd`.'
+    reasoning: 'Reads like a fallback but the field is not marked optional. Agent made it required: an absent `resolvedModel` key inside a present `generatedBy` fails deserialization. Only an explicit `""` yields the empty string.'
+  - promptLines:
+      - 82
+      - 82
+    kind: assumption
+    message: "`timestamp` format unspecified; typed as an opaque `String` with no parsing or validation."
+    reasoning: '"When this gen was recorded" names no format (RFC 3339? epoch millis?) and no validation. The agent typed it `String` and validated nothing; the round-trip test uses `2026-07-27T10:00:00Z` as a convention, not an enforced one.'
+    suggestion: "`timestamp: String`, JSON key `timestamp`. An RFC 3339 UTC instant, stored verbatim and not parsed or validated."
+  - promptLines:
+      - 90
+      - 90
+    kind: assumption
+    message: Error type left as `_`; agent defined a public `AttributionError` enum with four variants.
+    reasoning: Both signatures write the error position as `_`, naming no type. The agent introduced `AttributionError { Parse(String), EmptyModule, EmptyTarget, EmptyFile }` with `Display` and `std::error::Error`, shared by both functions. Variant names and messages are unpinned by the prompt, so callers matching on them are matching on an unspecified contract.
+  - promptLines:
+      - 92
+      - 98
+    kind: note
+    message: Validation ordering unspecified; agent checks module, then target, then entries in document order and returns the first failure.
+    reasoning: The prompt lists three checks without saying whether to return the first failure or accumulate all. The agent returns the first, in listed order. `gen_attribution_check` tests separately pin first-violation-in-order for its own check, so this is consistent, but it is a choice the prompt did not make.
+  - promptLines:
+      - 96
+      - 97
+    kind: note
+    message: '"round-trips unchanged" is asserted for `generatedBy` but the module has no serializer.'
+    reasoning: Only `Deserialize` is derived — the prompt never asks for `Serialize`. A true round-trip (JSON → struct → JSON) is not expressible here. The agent read it as "every field deserializes into the struct without loss" and tested field-by-field equality after a deserialize. If actual serialization was intended, `Serialize` is missing.
+    suggestion: A present `generatedBy` block deserializes into `GeneratedBy` with every field preserved; it adds no semantic check and its absence is never an error.
+  - promptLines:
+      - 97
+      - 98
+    kind: ambiguity
+    message: '"An entry missing its `file`, or with an empty `file`, is rejected" conflates two different failure kinds.'
+    reasoning: 'A missing `file` is a serde deserialization failure (`file: String` has no default); an empty `file` is a semantic validation failure. The prompt lumps them under one word, "rejected". The agent maps missing → `Parse`, empty → `EmptyFile`. Both are errors and neither panics, so behavior is compatible, but the error variants differ.'
+  - promptLines:
+      - 100
+      - 104
+    kind: ambiguity
+    message: "`parse_attribution_entries` silently returns an empty list for any non-array, including `null` or a malformed document."
+    reasoning: 'Per line 101 a non-array value is not an error. The agent implemented exactly that: `{"not":"an array"}`, `null`, `42`, and a string all return `Ok(vec![])`, indistinguishable from an empty array `[]`. Callers cannot tell "no entries" from "wrong shape entirely".'
+  - promptLines:
+      - 30
+      - 30
+    kind: note
+    message: '"do not depend on any hand-written crate" is unverifiable from inside this module.'
+    reasoning: The instruction constrains the dependency graph but names no crates to avoid and offers no check. The agent depends on `schemas_line_range` (the generated sibling), `serde`, and `serde_json` as instructed. Whether `schemas_line_range` is in fact generated rather than hand-written cannot be established from within `schemas_attribution/`.
+  - promptLines:
+      - 3
+      - 6
+    kind: assumption
+    message: '"pure: no I/O" honored, but `serde_json::Value` is the only accepted input — no string or byte entry point.'
+    reasoning: The validators take `serde_json::Value` by value (consuming, not borrowing). Callers holding YAML or raw bytes must convert first; `cmd_gen_io` does exactly this via its own `yaml_to_json`. The prompt did not say whether a text entry point belonged here.

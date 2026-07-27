@@ -18,11 +18,31 @@ pub struct AttributionEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedBy {
+    pub requested_model: String,
+    pub resolved_model: String,
+    pub source: String,
+    pub engine: String,
+    pub attempts: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: String,
+    pub duration_ms: u64,
+    pub num_turns: u32,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Attribution {
     pub module: String,
     pub target: String,
     #[serde(default)]
     pub entries: Vec<AttributionEntry>,
+    #[serde(rename = "generatedBy", default)]
+    pub generated_by: Option<GeneratedBy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +140,42 @@ mod tests {
         assert_eq!(attribution.module, "m");
         assert_eq!(attribution.target, "rust");
         assert_eq!(attribution.entries.len(), 3);
+        assert_eq!(attribution.generated_by, None);
+    }
+
+    #[test]
+    fn generated_by_round_trips_when_present() {
+        let mut value = sample_document();
+        value["generatedBy"] = json!({
+            "requestedModel": "sonnet",
+            "resolvedModel": "claude-sonnet-4-5",
+            "source": "frontmatter",
+            "engine": "claude",
+            "attempts": 2,
+            "inputTokens": 1200,
+            "outputTokens": 340,
+            "cacheReadTokens": 900,
+            "cacheWriteTokens": 100,
+            "costUsd": "0.0421",
+            "durationMs": 18_000,
+            "numTurns": 7,
+            "timestamp": "2026-07-27T10:00:00Z"
+        });
+
+        let generated_by = validate_attribution(value).unwrap().generated_by.unwrap();
+        assert_eq!(generated_by.requested_model, "sonnet");
+        assert_eq!(generated_by.resolved_model, "claude-sonnet-4-5");
+        assert_eq!(generated_by.source, "frontmatter");
+        assert_eq!(generated_by.engine, "claude");
+        assert_eq!(generated_by.attempts, 2);
+        assert_eq!(generated_by.input_tokens, 1200);
+        assert_eq!(generated_by.output_tokens, 340);
+        assert_eq!(generated_by.cache_read_tokens, 900);
+        assert_eq!(generated_by.cache_write_tokens, 100);
+        assert_eq!(generated_by.cost_usd, "0.0421");
+        assert_eq!(generated_by.duration_ms, 18_000);
+        assert_eq!(generated_by.num_turns, 7);
+        assert_eq!(generated_by.timestamp, "2026-07-27T10:00:00Z");
     }
 
     #[test]

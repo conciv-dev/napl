@@ -37,6 +37,7 @@ mod tests {
             module: "m".to_string(),
             target: "t".to_string(),
             entries,
+            generated_by: None,
         }
     }
 

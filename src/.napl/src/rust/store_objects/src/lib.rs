@@ -237,6 +237,10 @@ pub struct GenFields {
     /// invocation predates the feature or reported no usage.
     #[serde(rename = "provenance", skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// The per-attempt usage log of this gen's coding-agent attempts, burned
+    /// attempts included, one entry per attempt.
+    #[serde(rename = "usage", default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<AttemptUsage>,
 }
 
 /// A reword step.
@@ -343,6 +347,48 @@ pub struct TokenUsage {
     /// fabricated zero.
     #[serde(rename = "cacheWrite", skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<u64>,
+}
+
+/// One coding-agent attempt's reported usage, the immutable per-attempt record
+/// a gen event carries in its `usage` list, burned attempts included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptUsage {
+    /// The 1-based attempt index within this gen.
+    #[serde(rename = "attempt")]
+    pub attempt: u32,
+    /// This attempt's own loop verdict, a free-form short token recorded
+    /// verbatim; not the gen's `GenOutcome`.
+    #[serde(rename = "outcome")]
+    pub outcome: String,
+    /// The model this attempt asked the engine to run, after precedence
+    /// resolution.
+    #[serde(rename = "requestedModel")]
+    pub requested_model: String,
+    /// The exact model id the engine reported running, or the empty string when
+    /// the engine reported none.
+    #[serde(rename = "resolvedModel")]
+    pub resolved_model: String,
+    /// Which layer supplied the requested model: `cli-flag`, `frontmatter`, or
+    /// `lock`.
+    #[serde(rename = "source")]
+    pub source: String,
+    /// The coarse engine identifier this attempt ran on.
+    #[serde(rename = "engine")]
+    pub engine: String,
+    /// The four token counts this attempt reported.
+    #[serde(rename = "tokens")]
+    pub tokens: TokenUsage,
+    /// The cost the engine reported for this attempt as a decimal string in US
+    /// dollars, `None` when the engine reported no cost.
+    #[serde(rename = "costUsd", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+    /// The wall-clock milliseconds the engine reported for this attempt.
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+    /// The model turns the engine reported for this attempt.
+    #[serde(rename = "numTurns")]
+    pub num_turns: u32,
 }
 
 /// The version of the pinned price table, bumped on any change to its contents

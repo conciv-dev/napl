@@ -27,7 +27,9 @@ pub fn run_agent(
     model: &str,
     allowed_tools: &[String],
 ) -> CliResult<RunOutput> {
-    process_run::run_agent(task, cwd, model, allowed_tools).map_err(CliError::new)
+    process_run::run_agent(task, cwd, model, allowed_tools)
+        .map(|(output, _usage)| output)
+        .map_err(CliError::new)
 }
 
 /// The resolved coding-agent engine the toolchain compiles through.
@@ -53,6 +55,40 @@ pub fn resolve_engine(agent: &napl_core::schemas::AgentConfig) -> AgentEngine {
             command: agent.command.clone().unwrap_or_default(),
         },
     }
+}
+
+/// The engine identity string the store stamps on each committed event's
+/// `engine` field: the same identifier the run resolved, never empty for a
+/// modern gen.
+#[must_use]
+pub fn engine_id(engine: &AgentEngine) -> &'static str {
+    match engine {
+        AgentEngine::Claude => "claude",
+        AgentEngine::Codex => "codex",
+        AgentEngine::Custom { .. } => "custom",
+    }
+}
+
+/// The host identifier the store uses to judge a lock owner's liveness: a lock
+/// on a foreign host is never judged dead. Resolved from the operating system's
+/// hostname through the `gethostname` crate, so every process on one machine
+/// agrees on one stable identity, falling back to the literal `localhost` only
+/// when the host name syscall fails or yields an empty name.
+#[must_use]
+pub fn this_host() -> String {
+    std::panic::catch_unwind(gethostname::gethostname)
+        .ok()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+/// The process-liveness probe the store's recovery and janitor take: whether a
+/// pid is a live process. Wraps `process_run::is_alive` at the `u64` width the
+/// store lock owner pids carry.
+#[must_use]
+pub fn is_alive(pid: u64) -> bool {
+    process_run::is_alive(pid as i32)
 }
 
 /// Probe that the configured coding-agent engine is available on `PATH`.
@@ -93,16 +129,20 @@ pub fn run_coding_agent(
 ) -> CliResult<RunOutput> {
     match engine {
         AgentEngine::Claude => run_agent(task, cwd, model, allowed_tools),
-        AgentEngine::Codex => process_run::run_codex(task, cwd, model).map_err(CliError::new),
-        AgentEngine::Custom { command } => {
-            process_run::run_custom(task, cwd, command).map_err(CliError::new)
-        }
+        AgentEngine::Codex => process_run::run_codex(task, cwd, model)
+            .map(|(output, _usage)| output)
+            .map_err(CliError::new),
+        AgentEngine::Custom { command } => process_run::run_custom(task, cwd, command)
+            .map(|(output, _usage)| output)
+            .map_err(CliError::new),
     }
 }
 
 /// Complete an LLM request via the `claude` CLI, mirroring `createClaudeCliClient`.
 pub fn llm_complete(model: &str, system: &str, user: &str) -> CliResult<String> {
-    process_run::llm_complete(model, system, user).map_err(CliError::new)
+    process_run::llm_complete(model, system, user)
+        .map(|(text, _usage)| text)
+        .map_err(CliError::new)
 }
 
 #[cfg(test)]

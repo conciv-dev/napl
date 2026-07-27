@@ -1,0 +1,190 @@
+napl-store blob v1 23254
+module: store_diff
+deps:
+  - store_blocks
+  - store_tree
+  - store_hash
+  - serde
+  - serde_json
+types:
+  - name: ChangeKind
+    description: 'Closed enumeration of change labels, serialized as a single JSON string pinned to exact wire tokens: Added renders "added", Removed renders "removed", Modified renders "modified". Any string outside the set is a deserialization failure. Value-like: comparable and copyable.
+'
+  - name: BlockLevel
+    description: 'Closed enumeration of block levels, serialized as a single JSON string: Atom renders "atom", SubSpan renders "subSpan". Any other string is a deserialization failure. Value-like: comparable and copyable.
+'
+  - name: OccurrenceSide
+    description: "One side of a changed block, rejecting unknown fields. Fields: atomIndex (unsigned) the atom the occurrence lives in, its own index at atom level or the enclosing atom's index at sub-span level; subIndex (optional unsigned, omitted when absent) present only at sub-span level; contentHash (string) copied verbatim from the block index, expected to be sixty-four lowercase hex characters; text (string) the exact prompt bytes of the record's [byteStart, byteEnd) range; lineStart and lineEnd (unsigned) the inclusive one-based line range. Occurrence identity is snapshot-local: (contentHash, atomIndex) at atom level and (parentAtomIndex, subIndex, contentHash) at sub-span level; identity is never matched by index equality across versions.\n"
+  - name: ChangedBlock
+    description: "One prompt-side change, rejecting unknown fields. Fields: change (ChangeKind); level (BlockLevel); old (optional OccurrenceSide, omitted when absent); new (optional OccurrenceSide, omitted when absent). The label and side presence are coupled: Added has no old and a new, Removed has an old and no new, Modified has both.\n"
+  - name: OwnerRef
+    description: "The occurrence an ownership record attributes a generated region to, rejecting unknown fields. Fields: level (BlockLevel); atomIndex (unsigned); subIndex (optional unsigned, omitted when absent). Level and subIndex are coupled: an Atom owner has no subIndex, a SubSpan owner has one.\n"
+  - name: OwnershipRecord
+    description: "One attribution link resolved against a block index, rejecting unknown fields. Fields: owner (OwnerRef); file (string) the generated file path; lineStart and lineEnd (unsigned) the inclusive one-based generated-file line range carried verbatim from the attribution entry's lines; note (string) the attribution entry's note.\n"
+  - name: CodeChange
+    description: "One generated-file change projected from a tree change, rejecting unknown fields. Fields: change (ChangeKind); path (string) the full slash-joined leaf path; hash (optional string) and mode (optional unsigned) present for an added or removed change; oldHash, oldMode, newHash, newMode (optional) present for a modified change. Optional fields are omitted when absent.\n"
+  - name: OwnershipEntry
+    description: "One authored attribution entry matching the on-disk shape, rejecting unknown fields. Fields: promptLines (two-element unsigned array [start, end]) the inclusive one-based prompt line range attributed; file (string); lines (two-element unsigned array [start, end]) the inclusive one-based generated-file line range; note (string).\n"
+  - name: Attribution
+    description: "One target's attribution document, rejecting unknown fields. Fields: module (string); target (string); entries (list of OwnershipEntry).\n"
+  - name: Bundle
+    description: "The assembled diff bundle for one module, rejecting unknown fields. Fields: module (string); promptChanges (list of ChangedBlock in emission order); ownedOld (list of OwnershipRecord for generated regions a changed block owned on the old side whose file actually changed); ownedNew (the same on the new side); unowned (list of CodeChange owned by no changed prompt block, the audit signal that code moved with no prompt cause).\n"
+  - name: StoreDiffError
+    description: "Closed enumeration of failure reasons: Malformed(message) for any deserialization failure (unknown field at any nesting level, missing required field, wrong JSON type, integer outside the unsigned range); MalformedHash for an occurrence-side contentHash that is not sixty-four lowercase hex; InconsistentChange for a changed block whose label disagrees with its two sides; InconsistentOwner for an owner whose level disagrees with the presence of subIndex; InvalidLineRange for an occurrence side, attribution promptLines, or attribution lines whose start exceeds its end; MissingObject for a tree root or subtree the tree diff needed but the object map lacked.\n"
+functions:
+  - name: code_change_from_tree
+    signature: "(change: TreeChange) -> CodeChange"
+    behavior: "Total projection. An Added tree change yields change Added with hash and mode set and the old/new pair absent; a Removed tree change yields change Removed with hash and mode set; a Modified tree change yields change Modified with oldHash, oldMode, newHash, newMode set and no bare hash or mode. Path is carried verbatim.\n"
+  - name: validate_attribution
+    signature: "(value: JsonValue) -> Result<Attribution, StoreDiffError>"
+    behavior: "Deserializes the JSON value into an Attribution, returning Malformed(message) on any deserialization failure including unknown fields at the document top level or inside an entry. Then checks every entry's promptLines and lines are ascending (element 0 less than or equal to element 1), returning InvalidLineRange otherwise. On success returns the parsed document unchanged.\n"
+  - name: validate_bundle
+    signature: "(value: JsonValue) -> Result<Bundle, StoreDiffError>"
+    behavior: "Deserializes the JSON value into a Bundle, returning Malformed(message) on any deserialization failure at any nesting level. Then applies semantic checks and returns the first failure: for each changed block, every present occurrence side's contentHash must be sixty-four lowercase hex (else MalformedHash) and its lineStart must not exceed its lineEnd (else InvalidLineRange), and the change label must match side presence (Added needs old absent and new present, Removed needs old present and new absent, Modified needs both, else InconsistentChange); for every ownership record in ownedOld and ownedNew, an Atom owner must have no subIndex and a SubSpan owner must have one (else InconsistentOwner). On success returns the parsed bundle unchanged.\n"
+  - name: diff_prompt
+    signature: "(old_index: BlockIndex, old_prompt: text, new_index: BlockIndex, new_prompt: text) -> list of ChangedBlock\n"
+    behavior: "Total. Precondition: the caller supplies prompt bytes consistent with each index, so every record's byte range slices valid text. Content hashes are opaque tokens compared only for equality; no hash is recomputed. Aligns the two atom content-hash sequences by the two-stage rule and walks the resulting operations in emission order. An Unchanged atom emits nothing. An Added atom emits one Added atom-level block with only a new side built from the new atom (its atomIndex, no subIndex, its contentHash, its prompt slice as text, its line range); an added atom's sub-spans are never cross-matched into another atom. A Removed atom emits one Removed atom-level block with only an old side. A Modified atom pair diffs at the sub-span level only when both atoms are sub-span-reliable, meaning each carries at least two sub-spans in its index; otherwise the pair degrades to a single Modified atom-level block carrying both occurrence sides. The sub-span level applies the same two-stage alignment over the two atoms' sub-span content hashes taken in subIndex order, strictly within the atom pair, emitting SubSpan-level blocks: Unchanged emits nothing, Added emits a new side only, Removed emits an old side only, Modified emits both, each side carrying the parent atom's index as atomIndex, the sub-span's subIndex, contentHash, prompt slice as text, and line range. Consequences pinned by the contract: an insertion near the top adds exactly one atom block and never churns the identical suffix, and a paragraph that splits differently on one side degrades to one atom-level block rather than a churn of cross-matched sentences. Alignment rule (shared by both levels): stage one finds anchors by a longest-common-subsequence over token equality computed with the standard dynamic-programming length table, recovered by a deterministic forward traceback that walks from the start of both sequences taking a diagonal match when the current tokens are equal, else advancing the old cursor when the table value below is greater than or equal to the value to the right, else advancing the new cursor. Stage two pairs the runs of non-anchor tokens between consecutive anchors positionally. Operations are emitted in a pinned observable order: treating the end of both sequences as a final sentinel anchor, for each anchor in turn first resolve its preceding gap by emitting Modified operations for the first min(oldRunLen, newRunLen) positional pairs in order, then Removed for each leftover old-run index in order, then Added for each leftover new-run index in order, then emit the anchor as Unchanged; the final sentinel contributes its gap but no anchor operation.\n"
+  - name: resolve_ownership
+    signature: "(index: BlockIndex, attribution: Attribution) -> list of OwnershipRecord"
+    behavior: "Total. For each attribution entry in order, intersects its promptLines against the index by inclusive line overlap (ranges [a0,a1] and [b0,b1] overlap when a0 <= b1 and b0 <= a1) and resolves ownership, coarsening deliberately when a line range cannot uniquely select a sentence: exactly one overlapping sub-span yields a SubSpan owner with that sub-span's parent atom index and subIndex; two or more overlapping sub-spans sharing one parent atom coarsen to a single Atom owner for that atom (the two-sentences-on-one-line rule); overlapping sub-spans spanning several atoms yield one Atom-owner record per overlapped atom in ascending atom-index order; with no overlapping sub-span, fall back to atoms overlapping promptLines, yielding one Atom-owner record per overlapped atom in ascending index order, and no record at all when nothing overlaps (the entry references lines outside this index version and is dropped). Every emitted record carries the resolved owner and the entry's file, lines[0] as lineStart, lines[1] as lineEnd, and note.\n"
+  - name: build_bundle
+    signature: "(module: text, prompt_changes: list of ChangedBlock, old_index: BlockIndex, old_attribution: Attribution, new_index: BlockIndex, new_attribution: Attribution, old_tree_root: optional text, new_tree_root: optional text, tree_objects: ordered map from name to Tree) -> Result<Bundle, StoreDiffError>\n"
+    behavior: "Computes the code side by delegating to the tree module's diff over the two roots and the object map; any tree-diff failure, including a missing root or subtree, surfaces as MissingObject. Each returned tree change is projected into a CodeChange, preserving tree-diff order. The changed-file set is the path of every code change. An owner matches a changed-block occurrence side when they name the same atomIndex and, when both carry a subIndex, the same subIndex, so an atom owner matches any occurrence in its atom and a sub-span owner matches an atom-level occurrence in its atom. ownedOld is every record resolved from the old index and old attribution, in resolution order, whose file is in the changed-file set and whose owner matches the old side of some changed block; ownedNew is the same over the new index and new attribution against new sides. The owned-file set is the file of every record in ownedOld and ownedNew; unowned is every code change, in tree-diff order, whose path is not in that set. Returns the Bundle with the given module, the given prompt changes verbatim, and the three assembled lists. For a no-op changeset (no prompt changes, identical trees) every list is empty.\n"
+  - name: bundle_bytes
+    signature: "(bundle: Bundle) -> bytes"
+    behavior: "Returns the bundle's blob payload: the canonical JSON of the serialized bundle value, obtained from the hash module. Never reimplements canonical JSON. A bundle recovered from these bytes through validate_bundle equals the original.\n"
+  - name: bundle_blob_name
+    signature: "(bundle: Bundle) -> text"
+    behavior: "Returns the blob object name computed by the hash module over the blob object kind and the bundle's payload bytes. Never reimplements hashing.\n"
+tests:
+  - name: change_kind_added_serializes_to_added
+    given: the ChangeKind Added value
+    expect: serializes to the JSON string "added"
+  - name: change_kind_removed_serializes_to_removed
+    given: the ChangeKind Removed value
+    expect: serializes to the JSON string "removed"
+  - name: change_kind_modified_serializes_to_modified
+    given: the ChangeKind Modified value
+    expect: serializes to the JSON string "modified"
+  - name: block_level_atom_serializes_to_atom
+    given: the BlockLevel Atom value
+    expect: serializes to the JSON string "atom"
+  - name: block_level_sub_span_serializes_to_sub_span
+    given: the BlockLevel SubSpan value
+    expect: serializes to the JSON string "subSpan"
+  - name: added_deserializes_to_change_kind_added
+    given: the JSON string "added" deserialized as a ChangeKind
+    expect: equals ChangeKind Added
+  - name: sub_span_deserializes_to_block_level_sub_span
+    given: the JSON string "subSpan" deserialized as a BlockLevel
+    expect: equals BlockLevel SubSpan
+  - name: bd_empty_renders_its_pinned_canonical_bytes
+    given: the BD_EMPTY bundle, module "greeting" with all four lists empty
+    expect: 'bundle_bytes equals exactly {"module":"greeting","ownedNew":[],"ownedOld":[],"promptChanges":[],"unowned":[]} followed by one newline
+'
+  - name: bd_empty_names_its_pinned_blob
+    given: the BD_EMPTY bundle
+    expect: "bundle_blob_name equals 6dc9ca1a0fe393bbed56cce83d42aadded789fac58c3f5ef22d2c13bf25d1bdc\n"
+  - name: bd_empty_round_trips_through_its_canonical_bytes
+    given: the BD_EMPTY bundle rendered to canonical bytes and reparsed as JSON
+    expect: validate_bundle returns a Bundle equal to the original BD_EMPTY value
+  - name: bd_rich_renders_its_pinned_canonical_bytes
+    given: the BD_RICH bundle, the bundle BUNDLE_RICH builds
+    expect: bundle_bytes equals the pinned rich canonical literal exactly
+  - name: bd_rich_names_its_pinned_blob
+    given: the BD_RICH bundle
+    expect: "bundle_blob_name equals 8e42bc109b1229962ccfcecb1aced8316d00145d46129e88e4c0fc71c7f2eee7\n"
+  - name: bd_rich_round_trips_through_its_canonical_bytes
+    given: the BD_RICH bundle rendered to canonical bytes and reparsed as JSON
+    expect: validate_bundle returns a Bundle equal to the original BD_RICH value
+  - name: unknown_top_level_bundle_field_is_malformed
+    given: the BD_EMPTY bundle JSON with the key "bogus" set to the integer 1 at the object top level
+    expect: validate_bundle returns Malformed
+  - name: unknown_changed_block_field_is_malformed
+    given: the BD_RICH bundle JSON with "bogus" set to 1 on the single promptChanges block
+    expect: validate_bundle returns Malformed
+  - name: unknown_occurrence_side_field_is_malformed
+    given: the BD_RICH bundle JSON with "bogus" set to 1 on that block's old side
+    expect: validate_bundle returns Malformed
+  - name: unknown_owner_field_is_malformed
+    given: the BD_RICH bundle JSON with "bogus" set to 1 on the first ownedNew record's owner
+    expect: validate_bundle returns Malformed
+  - name: unknown_ownership_record_field_is_malformed
+    given: the BD_RICH bundle JSON with "bogus" set to 1 on the first ownedNew record
+    expect: validate_bundle returns Malformed
+  - name: unknown_code_change_field_is_malformed
+    given: the BD_RICH bundle JSON with "bogus" set to 1 on the single unowned code change
+    expect: validate_bundle returns Malformed
+  - name: unknown_top_level_attribution_field_is_malformed
+    given: the attribution JSON document with "bogus" set to 1 at the top level
+    expect: validate_attribution returns Malformed
+  - name: unknown_ownership_entry_field_is_malformed
+    given: the attribution JSON document with "bogus" set to 1 on its single entry
+    expect: validate_attribution returns Malformed
+  - name: malformed_occurrence_hash_is_rejected
+    given: the BD_RICH bundle JSON with the changed block's old occurrence contentHash set to "xyz"
+    expect: validate_bundle returns MalformedHash
+  - name: added_block_with_an_old_side_is_inconsistent
+    given: a bundle with one block labelled "added" carrying both an old and a new side
+    expect: validate_bundle returns InconsistentChange
+  - name: removed_block_with_a_new_side_is_inconsistent
+    given: a bundle with one block labelled "removed" carrying both an old and a new side
+    expect: validate_bundle returns InconsistentChange
+  - name: modified_block_missing_its_new_side_is_inconsistent
+    given: a bundle with one block labelled "modified" carrying only an old side
+    expect: validate_bundle returns InconsistentChange
+  - name: atom_owner_carrying_a_sub_index_is_inconsistent
+    given: the BD_RICH bundle JSON with the first ownedNew owner's level set to "atom" while its subIndex stays 1
+    expect: validate_bundle returns InconsistentOwner
+  - name: sub_span_owner_missing_its_sub_index_is_inconsistent
+    given: the BD_RICH bundle JSON with the first ownedNew owner's subIndex removed while its level stays "subSpan"
+    expect: validate_bundle returns InconsistentOwner
+  - name: occurrence_side_with_a_descending_line_range_is_invalid
+    given: the BD_RICH bundle JSON with the old side's lineStart set to 9 and its lineEnd left at 2
+    expect: validate_bundle returns InvalidLineRange
+  - name: attribution_prompt_lines_descending_is_invalid
+    given: the attribution JSON document with an entry's promptLines set to [4, 1]
+    expect: validate_attribution returns InvalidLineRange
+  - name: diff_ins_adds_one_atom_and_leaves_the_suffix_anchored
+    given: 'DIFF_INS: old prompt "Alpha line.\nBeta line.\nGamma line.\n" with three atoms hashed A, B, C at byte ranges [0,12), [12,23), [23,35) on lines 1, 2, 3 and no sub-spans; new prompt "Zeta line.\nAlpha line.\nBeta line.\nGamma line.\n" with four atoms hashed D, A, B, C at byte ranges [0,11), [11,23), [23,34), [34,46) on lines 1, 2, 3, 4 and no sub-spans
+'
+    expect: 'diff_prompt returns exactly one block, an added atom-level block whose new side is at atom index 0 with text "Zeta line.\n", and no block mentions the anchored atoms A, B, or C
+'
+  - name: diff_subdiff_reports_the_changed_sub_span_only
+    given: 'DIFF_SUBDIFF: old prompt "A cat sat. A dog ran.\n" with one atom hashed A at [0,22) line 1 and two sub-spans, subIndex 0 hashed sixty-four "1" at [0,11) line 1 and subIndex 1 hashed S2 at [11,22) line 1; new prompt "A cat sat. A fox ran.\n" with one atom hashed B at [0,22) line 1 and two sub-spans, subIndex 0 hashed sixty-four "1" at [0,11) line 1 and subIndex 1 hashed S3 at [11,22) line 1
+'
+    expect: 'diff_prompt returns exactly one block, a modified sub-span block at atom 0 sub-index 1 whose old text is "A dog ran.\n" and new text is "A fox ran.\n"; the shared first sub-span produced no block
+'
+  - name: diff_degrade_falls_back_to_the_atom_level
+    given: 'DIFF_DEGRADE: old prompt "Single line only.\n" with one atom hashed A at [0,18) line 1 and a single sub-span subIndex 0 hashed S4 at [0,18) line 1; new prompt "Single line only. And more text.\n" with one atom hashed B at [0,33) line 1 and two sub-spans, subIndex 0 hashed sixty-four "1" at [0,18) line 1 and subIndex 1 hashed S2 at [18,33) line 1
+'
+    expect: 'diff_prompt returns exactly one block, a modified block whose level is atom (never subSpan) at atom 0, old text "Single line only.\n" and new text "Single line only. And more text.\n"
+'
+  - name: diff_remove_reports_the_removed_atom
+    given: 'DIFF_REMOVE: old prompt "Alpha line.\nBeta line.\n" with two atoms hashed A and B at [0,12) and [12,23) on lines 1 and 2 and no sub-spans; new prompt "Alpha line.\n" with one atom hashed A at [0,12) line 1
+'
+    expect: 'diff_prompt returns exactly one block, a removed atom-level block whose old side is at atom index 1 with text "Beta line.\n"
+'
+  - name: own_coarsen_owns_at_the_atom_level
+    given: 'OWN_COARSEN: an index with one atom hashed A at [0,22) line 1 and two sub-spans both on line 1 (subIndex 0 at [0,11), subIndex 1 at [11,22)), and an attribution (module "greeting", target "rust") with one entry promptLines [1,1], file "greeting.rs", lines [1,1], note "whole line"
+'
+    expect: "resolve_ownership returns exactly one record whose owner is an Atom owner at index 0, never a SubSpan owner\n"
+  - name: own_unique_owns_the_single_overlapping_sub_span
+    given: 'OWN_UNIQUE: an index with one atom at [0,22) lines 1 to 2 and two sub-spans on distinct lines (subIndex 0 at [0,11) line 1, subIndex 1 at [11,22) line 2), and an attribution with one entry promptLines [2,2], file "greeting.rs", lines [5,7], note "second"
+'
+    expect: "resolve_ownership returns exactly one record whose owner is a SubSpan owner at atom 0 sub-index 1\n"
+  - name: own_nosub_falls_back_to_the_atom
+    given: 'OWN_NOSUB: an index with one atom at [0,10) line 1 and no sub-spans, and an attribution with one entry promptLines [1,1], file "greeting.rs", lines [1,1], note "heading"
+'
+    expect: "resolve_ownership returns exactly one record whose owner is an Atom owner at index 0\n"
+  - name: bundle_noop_has_an_empty_code_side
+    given: 'BUNDLE_NOOP: module "greeting", empty prompt changes, an index and attribution on each side, and the same tree root on both sides (or none on both) so the tree diff is empty
+'
+    expect: promptChanges, ownedOld, ownedNew, and unowned are all empty
+  - name: bundle_rich_labels_the_three_sides_distinctly
+    given: 'BUNDLE_RICH: module "greeting"; old index one atom hashed A at [0,22) lines 1 to 2 with sub-spans subIndex 0 hashed sixty-four "1" at [0,11) line 1 and subIndex 1 hashed S2 at [11,22) line 2; new index one atom hashed sixty-four "0" at [0,22) lines 1 to 2 with sub-spans subIndex 0 hashed sixty-four "1" at [0,11) line 1 and subIndex 1 hashed S3 at [11,22) line 2; old prompt "A cat sat.\nA dog ran.\n", new prompt "A cat sat.\nA fox ran.\n"; prompt changes taken from diff_prompt (one modified sub-span block, old text "A dog ran.\n", new text "A fox ran.\n", both on line 2); old and new attribution each one entry promptLines [2,2], file "greeting.rs", lines [2,2], note "greet"; old tree with greeting.rs hashed sixty-four "a" mode 33188 and extra.rs hashed sixty-four "e" mode 33188, new tree with greeting.rs hashed sixty-four "b" mode 33188 and extra.rs hashed sixty-four "f" mode 33188
+'
+    expect: "ownedOld and ownedNew each carry exactly the one greeting.rs record owned by the changed sub-span, and unowned carries exactly the one extra.rs code change\n"
+  - name: bundle_missing_root_is_missing_object
+    given: "BUNDLE_MISSING_ROOT: a build_bundle call whose old tree root is the sixty-four-hex name D, deliberately absent from the tree object map\n"
+    expect: build_bundle returns MissingObject

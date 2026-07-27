@@ -1,0 +1,65 @@
+napl-store blob v1 5410
+module: schemas_lock
+target: rust
+entries:
+  - promptLines:
+      - 42
+      - 51
+    kind: note
+    message: Adding check_model to HlLock broke a struct literal in state_io, which the agent patched outside schemas_lock.
+    reasoning: "Prompt line 13-14 says touch nothing outside schemas_lock/, but state_io/src/lib.rs builds an HlLock literal and failed to compile with 'missing field check_model'. Agent added check_model: None there (one line, no behavior change) to keep cargo test green from the workspace root. Contract conflict: the no-touch rule and the pass-cargo-test rule cannot both hold when a downstream generated crate constructs HlLock exhaustively."
+    suggestion: "Add: adding a field to HlLock may break sibling generated crates that construct it; if so, patch the minimum needed to keep the workspace compiling and report it, and update state_io's prompt to spell the new field."
+  - promptLines:
+      - 11
+      - 15
+    kind: ambiguity
+    message: '"Touch nothing outside schemas_lock/" vs "ensure cargo test passes from the workspace root" conflict.'
+    reasoning: Workspace-root cargo test compiles sibling crates that depend on schemas_lock, so any struct change can require edits outside the module. Prompt gives no precedence rule. Agent chose green tests over strict isolation.
+    suggestion: 'State which wins: e.g. "Prefer keeping the workspace compiling; if a sibling generated crate must change, make the minimal edit and report it."'
+  - promptLines:
+      - 65
+      - 65
+    kind: assumption
+    message: Error type left as `_`; agent defined a public LockError enum with Display + std::error::Error.
+    reasoning: Prompt writes Result<HlLock, _> without naming the error type. Agent introduced `pub enum LockError` with variants Parse/EmptyModel/EmptyCheckModel/InvalidPromptAlias/CustomAgentMissingCommand/NonCustomAgentHasCommand, deriving PartialEq so tests can assert exact variants. Callers (state_io) stringify it via Display.
+    suggestion: Name the error type and whether it must be public, comparable, and implement std::error::Error.
+  - promptLines:
+      - 88
+      - 88
+    kind: assumption
+    message: '"A valid override list is kept verbatim" read as: no normalization, empty array allowed.'
+    reasoning: An empty promptAliases array vacuously passes validation and is returned as an empty Vec by resolve_prompt_aliases — it does NOT fall back to the curated default (only an absent key does). Prompt never says whether an empty override list is legal or should fall back.
+    suggestion: 'Say explicitly whether `"promptAliases": []` is a validation error, falls back to the default, or resolves to an empty list.'
+  - promptLines:
+      - 83
+      - 85
+    kind: assumption
+    message: ZWJ check applied only after the leading dot, and the code-point rule runs first.
+    reasoning: Prompt says ZWJ must not appear "anywhere", but the implementation strips the leading dot then checks `rest.contains(ZWJ)` — equivalent in practice since the dot is not a ZWJ. Also, the 1-2 code-point check is evaluated before the ZWJ check, so ".👨\u200D💻" is rejected as too-long rather than as a ZWJ sequence. Prompt says exact error wording does not matter, so this is invisible externally.
+  - promptLines:
+      - 37
+      - 41
+    kind: assumption
+    message: deny_unknown_fields applied to AgentConfig only; HlLock accepts unknown keys.
+    reasoning: Prompt requires denied unknown fields only for AgentConfig and is silent for HlLock. Agent left HlLock permissive, so a typo'd top-level key (e.g. "promptaliases") parses silently and is ignored.
+    suggestion: State whether HlLock also denies unknown fields, or explicitly tolerates forward-compatible extra keys.
+  - promptLines:
+      - 31
+      - 34
+    kind: assumption
+    message: '"comparable and copyable" read as PartialEq + Eq + Clone + Copy (+ Debug); Debug/Clone added to all types.'
+    reasoning: Prompt names derives loosely for Backend and says nothing about derives for AgentPreset, AgentConfig, HlLock. Agent derived Debug/Clone/PartialEq/Eq everywhere (plus Copy on both enums) so tests can assert equality and resolvers can clone.
+    suggestion: List required derives per type explicitly (Debug, Clone, Copy, PartialEq, Eq).
+  - promptLines:
+      - 25
+      - 25
+    kind: note
+    message: Dependency on sibling `extensions` crate is a path dep; ordering matters at build time.
+    reasoning: resolve_prompt_aliases calls extensions::default_prompt_aliases() directly, so schemas_lock/Cargo.toml carries a path dependency on ../extensions. If `extensions` is not yet generated, this crate does not compile — the prompt does not say what to do in that case.
+  - promptLines:
+      - 56
+      - 58
+    kind: note
+    message: DEFAULT_MODEL "claude-sonnet-5" and DEFAULT_CHECK_MODEL "sonnet" are inconsistent in form.
+    reasoning: One is a full-looking model id, the other a bare alias. Line 50-51 says check_model is "a model alias or full model id string, exactly like model", so both are legal, but the mismatch reads unintentional and will surface to users as two differently-shaped defaults. Also "claude-sonnet-5" is not a currently published Anthropic model id — worth confirming it is the intended pin.
+    suggestion: Confirm both default strings are intentional, and note whether an alias like "sonnet" is resolved elsewhere or passed through verbatim.

@@ -77,6 +77,7 @@ fn ev_gen() -> Event {
             task_bundle: H4.to_string(),
             diagnostics: Vec::new(),
             provenance: None,
+            usage: Vec::new(),
         }),
         attempt_id: None,
     }
@@ -91,6 +92,57 @@ fn ev_gen_with_provenance(provenance: Provenance) -> Event {
             task_bundle: H4.to_string(),
             diagnostics: Vec::new(),
             provenance: Some(provenance),
+            usage: Vec::new(),
+        }),
+        ..ev_gen()
+    }
+}
+
+fn ev_gen_usage() -> Event {
+    Event {
+        payload: EventPayload::Gen(GenFields {
+            mode: GenMode::Full,
+            outcome: GenOutcome::Ok,
+            attempts: 1,
+            task_bundle: H4.to_string(),
+            diagnostics: Vec::new(),
+            provenance: None,
+            usage: vec![
+                AttemptUsage {
+                    attempt: 1,
+                    outcome: "tests-failed".to_string(),
+                    requested_model: "sonnet".to_string(),
+                    resolved_model: "claude-sonnet-4-5".to_string(),
+                    source: "frontmatter".to_string(),
+                    engine: "claude".to_string(),
+                    tokens: TokenUsage {
+                        input: 1000,
+                        output: 500,
+                        cache_read: None,
+                        cache_write: None,
+                    },
+                    cost_usd: Some("0.0525".to_string()),
+                    duration_ms: 12345,
+                    num_turns: 2,
+                },
+                AttemptUsage {
+                    attempt: 2,
+                    outcome: "ok".to_string(),
+                    requested_model: "sonnet".to_string(),
+                    resolved_model: "claude-sonnet-4-5".to_string(),
+                    source: "frontmatter".to_string(),
+                    engine: "claude".to_string(),
+                    tokens: TokenUsage {
+                        input: 2000,
+                        output: 800,
+                        cache_read: Some(4000),
+                        cache_write: Some(200),
+                    },
+                    cost_usd: Some("0.12".to_string()),
+                    duration_ms: 20000,
+                    num_turns: 3,
+                },
+            ],
         }),
         ..ev_gen()
     }
@@ -192,6 +244,7 @@ fn ev_gen_int() -> Event {
             task_bundle: H4.to_string(),
             diagnostics: vec![H3.to_string()],
             provenance: None,
+            usage: Vec::new(),
         }),
         attempt_id: Some("att-0001".to_string()),
     }
@@ -237,6 +290,7 @@ fn ev_gen_oppres() -> Event {
             task_bundle: H4.to_string(),
             diagnostics: vec!["vendor-sync".to_string()],
             provenance: None,
+            usage: Vec::new(),
         }),
         attempt_id: Some("att-0003".to_string()),
     }
@@ -308,6 +362,7 @@ fn gen_event(outcome: GenOutcome, before: Option<StateRef>, after: Option<StateR
             task_bundle: H4.to_string(),
             diagnostics: Vec::new(),
             provenance: None,
+            usage: Vec::new(),
         }),
         attempt_id: None,
     }
@@ -606,6 +661,7 @@ fn payload_gen_renders_kind_gen() {
         task_bundle: H4.to_string(),
         diagnostics: Vec::new(),
         provenance: None,
+        usage: Vec::new(),
     });
     assert_eq!(json_of(&payload)["kind"], json!("gen"));
 }
@@ -1734,5 +1790,57 @@ fn unknown_provenance_field_is_malformed() {
 fn unknown_token_usage_field_is_malformed() {
     let mut value = json_of(&ev_gen_prov());
     value["payload"]["fields"]["provenance"]["tokens"]["bogus"] = json!(1);
+    assert_malformed(validate_event(value));
+}
+
+#[test]
+fn ev_gen_usage_round_trips_equal() {
+    assert_eq!(
+        validate_event(json_of(&ev_gen_usage())).unwrap(),
+        ev_gen_usage()
+    );
+}
+
+#[test]
+fn ev_gen_usage_round_trips_through_the_verifier() {
+    let canonical = canonical_of(&ev_gen_usage());
+    let name = event_object_name(&ev_gen_usage());
+    let bytes = store_hash::envelope_bytes(ObjectKind::Event, &canonical);
+    let verified: VerifiedObject = store_hash::verify_object(&name, &bytes).unwrap();
+    assert_eq!(verified.kind, ObjectKind::Event);
+}
+
+#[test]
+fn ev_gen_usage_carries_the_usage_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen_usage())).unwrap();
+    assert!(canonical.contains("\"usage\""));
+}
+
+#[test]
+fn ev_gen_omits_the_empty_usage_key() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen())).unwrap();
+    assert!(!canonical.contains("\"usage\""));
+}
+
+#[test]
+fn ev_gen_usage_sorts_its_entry_keys_canonically_after_task_bundle() {
+    let canonical = String::from_utf8(canonical_of(&ev_gen_usage())).unwrap();
+    let expected = format!(
+        "\"taskBundle\":\"{H4}\",\"usage\":[{{\"attempt\":1,\"costUsd\":\"0.0525\",\"durationMs\":12345,\"engine\":\"claude\",\"numTurns\":2,\"outcome\":\"tests-failed\",\"requestedModel\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-4-5\",\"source\":\"frontmatter\",\"tokens\":{{\"input\":1000,\"output\":500}}}}"
+    );
+    assert!(canonical.contains(&expected));
+}
+
+#[test]
+fn unknown_attempt_usage_field_is_malformed() {
+    let mut value = json_of(&ev_gen_usage());
+    value["payload"]["fields"]["usage"][0]["bogus"] = json!(1);
+    assert_malformed(validate_event(value));
+}
+
+#[test]
+fn unknown_attempt_usage_token_field_is_malformed() {
+    let mut value = json_of(&ev_gen_usage());
+    value["payload"]["fields"]["usage"][0]["tokens"]["bogus"] = json!(1);
     assert_malformed(validate_event(value));
 }

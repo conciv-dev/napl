@@ -28,6 +28,8 @@ pub struct Frontmatter {
     pub tests: Vec<PromptTest>,
     #[serde(default, rename = "crate")]
     pub crate_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,6 +186,7 @@ mod tests {
         assert!(parsed.frontmatter.targets.is_empty());
         assert!(parsed.frontmatter.tests.is_empty());
         assert_eq!(parsed.frontmatter.crate_name, None);
+        assert_eq!(parsed.frontmatter.model, None);
         assert_eq!(parsed.body, "Body here.\n");
     }
 
@@ -202,6 +205,31 @@ mod tests {
         let parsed = parse_frontmatter(raw).expect("should parse");
 
         assert_eq!(parsed.frontmatter.crate_name, None);
+    }
+
+    #[test]
+    fn parses_model_key_verbatim() {
+        let raw = "---\nmodule: alpha\nmodel: sonnet\n---\nBody.\n";
+        let parsed = parse_frontmatter(raw).expect("should parse");
+
+        assert_eq!(parsed.frontmatter.module, "alpha");
+        assert_eq!(parsed.frontmatter.model, Some("sonnet".to_string()));
+    }
+
+    #[test]
+    fn model_defaults_to_none_when_absent() {
+        let raw = "---\nmodule: solo\n---\nBody here.\n";
+        let parsed = parse_frontmatter(raw).expect("should parse");
+
+        assert_eq!(parsed.frontmatter.model, None);
+    }
+
+    #[test]
+    fn model_empty_string_captured_verbatim() {
+        let raw = "---\nmodule: alpha\nmodel: \"\"\n---\nBody.\n";
+        let parsed = parse_frontmatter(raw).expect("should parse");
+
+        assert_eq!(parsed.frontmatter.model, Some(String::new()));
     }
 
     #[test]

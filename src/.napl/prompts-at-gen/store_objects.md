@@ -242,10 +242,14 @@ The fields structs, each `#[serde(deny_unknown_fields)]` and deriving `Debug`,
   bundle blob's hash), `diagnostics: Vec<String>` (`diagnostics`, the
   diagnostic references an interrupted or failed gen carried over from its attempt
   marker, defaulting to an empty vector when absent and skipped from serialization
-  when empty), and `provenance: Option<Provenance>` (`provenance`, skipped
+  when empty), `provenance: Option<Provenance>` (`provenance`, skipped
   from serialization when `None`, the model-provenance record for the agent run,
-  described below). See the diagnostics-field ruling below for its serialization and
-  its deliberate exemption from the hash check.
+  described below), and `usage: Vec<AttemptUsage>` (`usage`, the per-attempt usage
+  log of this gen's coding-agent attempts, burned attempts included, defaulting to
+  an empty vector when absent and skipped from serialization when empty, described
+  under "The per-attempt usage log" below). See the diagnostics-field ruling below
+  for the serialization of `diagnostics` and its deliberate exemption from the hash
+  check, and the usage ruling below for the matching treatment of `usage`.
 - `RewordFields`: `verdict: String` (`verdict`), `batch_id: String` (`batchId`),
   `bundle: String` (`bundle`, the bundle blob's hash).
 - `ReconcileFields`: `drift_summary: String` (`driftSummary`), `amendment_bundle:
@@ -434,6 +438,61 @@ provenance record in one place: it sets `estimated_cost_usd` to
 unchanged. This is the only place `PRICE_TABLE_VERSION` is stamped onto a record,
 so the table version and the prices that produced a cost can never disagree.
 
+### The per-attempt usage log
+
+Expose a public struct `AttemptUsage` (deriving `Debug`, `Clone`, `PartialEq`,
+`Eq`, `serde::Serialize`, and `serde::Deserialize`, with
+`#[serde(deny_unknown_fields)]`), one coding-agent attempt's reported usage. It is
+the immutable per-attempt record the gen event carries in its `usage` list, one
+entry per attempt of that gen, burned attempts included, so a reader can see what
+every attempt of a gen cost even when only the last attempt succeeded. It carries no
+nested array, so a gen's `usage` list stays bounded by the gen's attempt count.
+Public fields:
+
+- `attempt: u32`, serde field name `attempt`. The 1-based attempt index within this
+  gen.
+- `outcome: String`, serde field name `outcome`. This attempt's own loop verdict, a
+  free-form short token such as `ok`, `tests-failed`, `deps-gate`, or `agent-error`,
+  recorded verbatim from the attempt loop; it is not the gen's `GenOutcome` and is
+  not constrained to that enum's tokens.
+- `requested_model: String`, serde field name `requestedModel`. The model this
+  attempt asked the engine to run, after precedence resolution.
+- `resolved_model: String`, serde field name `resolvedModel`. The exact model id the
+  engine reported running, or the empty string when the engine reported none.
+- `source: String`, serde field name `source`. Which layer supplied the requested
+  model, one of `cli-flag`, `frontmatter`, or `lock`.
+- `engine: String`, serde field name `engine`. The coarse engine identifier this
+  attempt ran on.
+- `tokens: TokenUsage`, serde field name `tokens`. The four token counts this
+  attempt reported, using the same `TokenUsage` struct the provenance record uses,
+  so the token shape lives in exactly one place.
+- `cost_usd: Option<String>`, serde field name `costUsd`, skipped from serialization
+  when `None`. The cost the engine reported for this attempt as a decimal string in
+  US dollars, never a floating-point number so the event's canonical bytes stay
+  stable; `None` when the engine reported no cost.
+- `duration_ms: u64`, serde field name `durationMs`. The wall-clock milliseconds the
+  engine reported for this attempt.
+- `num_turns: u32`, serde field name `numTurns`. The model turns the engine reported
+  for this attempt.
+
+The `usage: Vec<AttemptUsage>` field on `GenFields` obeys exactly the additive
+contract the plural `diagnostics` field obeys: it carries `#[serde(default)]` so a
+gen payload that omits the `usage` key deserializes to an empty vector, and
+`#[serde(skip_serializing_if = "Vec::is_empty")]` so an empty vector serializes to
+no key at all. A gen event that carries no usage is therefore byte-identical, before
+and after this amendment, to the event it was, so every gen-event object name pinned
+before this amendment is unchanged. When the vector is non-empty it serializes as the
+JSON key `usage` whose value is the array of its entries in order, each a canonical
+object, sorted among the sibling `fields` keys by the canonical encoder like every
+other key. An `AttemptUsage` carries no hash-typed field, so `validate_event` gains
+no new hash check for it and the schema adds no new `StoreObjectError` variant; its
+only strictness is the `#[serde(deny_unknown_fields)]` on `AttemptUsage` (and on the
+`TokenUsage` it nests), so a stray key inside either object is rejected as
+`StoreObjectError::Malformed` through the normal deserialization path. The `usage`
+list is confined to `GenFields`; the other seven payload kinds gain no such field,
+and adding `usage` as a known optional field to `GenFields` never weakens its
+`#[serde(deny_unknown_fields)]`.
+
 ### The mode, outcome, and classification enums
 
 Each of these derives `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`,
@@ -471,7 +530,7 @@ Expose `validate_event(value: serde_json::Value) -> Result<Event,
 StoreObjectError>`: deserialize the JSON value into an `Event`, returning
 `StoreObjectError::Malformed` on any deserialization failure (an unknown top-level
 field, an unknown field inside the payload's `fields`, an unknown field inside a
-`provenance` or `tokens` object, an unknown `kind` token, an unknown mode,
+`provenance`, `tokens`, or `usage`-entry object, an unknown `kind` token, an unknown mode,
 outcome, or classification token, a value of the wrong JSON type), then apply
 these semantic checks, returning the first failure:
 
@@ -487,7 +546,9 @@ these semantic checks, returning the first failure:
   are free-form strings and are NOT subjected to this hash check, per the
   diagnostics-field ruling above; validation never rejects a non-hash `attemptId`
   or a non-hash `diagnostics` entry. A `provenance` record carries no hash-typed
-  field and contributes no hash check.
+  field and contributes no hash check, and neither does any `AttemptUsage` entry of a
+  `Gen` payload's `usage` list, so validation never rejects a usage entry on hash
+  grounds.
 - The non-advancing outcome rule above must hold; a violating event fails as
   `StoreObjectError::NonAdvancingOutcome`.
 
@@ -677,6 +738,27 @@ are well-formed lowercase-hex object names.
   `{"engine":"opus","module":"greeting","ordinal":5,"parents":["<H1>"],"payload":{"fields":{"attempts":1,"mode":"full","outcome":"ok","provenance":{"model":"gpt-4o","priceTableVersion":1,"tokens":{"input":1000,"output":500},"wallMs":12345},"taskBundle":"<H4>"},"kind":"gen"},"stateAfter":"<H3>","stateBefore":"<H2>","target":"rust","timestamp":"2026-07-25T00:00:00Z"}`
   followed by one newline, a payload of six hundred five bytes; its object name is
   `6557d08b593fff22a1cbb29f5bdd7da893e42d87e42c3290043976668a00bbdf`.
+- **EV_GEN_USAGE**: the `EV_GEN` event with its `Gen` payload's `usage` set to a
+  two-entry `Vec<AttemptUsage>` proving the per-attempt log round-trips and carries
+  burned attempts. The first entry is a burned attempt: `attempt` = 1, `outcome` =
+  `tests-failed`, `requested_model` = `sonnet`, `resolved_model` =
+  `claude-sonnet-4-5`, `source` = `frontmatter`, `engine` = `claude`, `tokens` =
+  `TokenUsage { input: 1000, output: 500, cache_read: None, cache_write: None }`,
+  `cost_usd` = `Some("0.0525")`, `duration_ms` = `12345`, `num_turns` = 2. The
+  second entry is the winning attempt: `attempt` = 2, `outcome` = `ok`,
+  `requested_model` = `sonnet`, `resolved_model` = `claude-sonnet-4-5`, `source` =
+  `frontmatter`, `engine` = `claude`, `tokens` = `TokenUsage { input: 2000, output:
+  800, cache_read: Some(4000), cache_write: Some(200) }`, `cost_usd` =
+  `Some("0.12")`, `duration_ms` = `20000`, `num_turns` = 3. Its `provenance` stays
+  `None`. This fixture is pinned by structure only: because its object name depends
+  on the content hash, no object-name or envelope-length pin is given here, and its
+  tests assert round-trip equality, that it verifies as an event, that the `usage`
+  key is present in its canonical bytes while absent from `EV_GEN`'s, and that a
+  usage entry or its nested `tokens` object carrying a stray key is rejected as
+  `Malformed`. Within each usage entry the canonical encoder sorts the keys as
+  `attempt`, `costUsd`, `durationMs`, `engine`, `numTurns`, `outcome`,
+  `requestedModel`, `resolvedModel`, `source`, `tokens`, and the `usage` key sorts
+  last among the gen `fields` keys, after `taskBundle`.
 - **EV_DERIV_PROV**: an `Event` with `parents` = `[H1]`, `module` = `greeting`,
   `target` = `Some("rust")`, `ordinal` = 6, `timestamp` = `2026-07-25T00:00:00Z`,
   `engine` = `opus`, `state_before` = `Some(State(H2))`, `state_after` =

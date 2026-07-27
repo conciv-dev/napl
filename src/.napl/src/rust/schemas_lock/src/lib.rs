@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 const ZWJ: char = '\u{200D}';
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5";
+pub const DEFAULT_CHECK_MODEL: &str = "sonnet";
 pub const DEFAULT_BACKEND: Backend = Backend::ClaudeCli;
 pub const DEFAULT_AGENT_PRESET: AgentPreset = AgentPreset::Claude;
 
@@ -36,6 +37,8 @@ pub struct HlLock {
     pub model: String,
     #[serde(default = "default_backend_value")]
     pub backend: Backend,
+    #[serde(rename = "checkModel", skip_serializing_if = "Option::is_none", default)]
+    pub check_model: Option<String>,
     #[serde(rename = "promptAliases", skip_serializing_if = "Option::is_none", default)]
     pub prompt_aliases: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -57,6 +60,7 @@ pub fn default_agent_config() -> AgentConfig {
 pub enum LockError {
     Parse(String),
     EmptyModel,
+    EmptyCheckModel,
     InvalidPromptAlias(String),
     CustomAgentMissingCommand,
     NonCustomAgentHasCommand,
@@ -67,6 +71,7 @@ impl std::fmt::Display for LockError {
         match self {
             LockError::Parse(msg) => write!(f, "failed to parse lock document: {msg}"),
             LockError::EmptyModel => write!(f, "model must not be empty"),
+            LockError::EmptyCheckModel => write!(f, "checkModel must not be empty"),
             LockError::InvalidPromptAlias(alias) => write!(f, "invalid prompt alias: {alias}"),
             LockError::CustomAgentMissingCommand => {
                 write!(f, "custom agent preset requires a non-empty command")
@@ -117,6 +122,10 @@ pub fn parse_lock(raw: &str) -> Result<HlLock, LockError> {
         return Err(LockError::EmptyModel);
     }
 
+    if lock.check_model.as_deref().is_some_and(str::is_empty) {
+        return Err(LockError::EmptyCheckModel);
+    }
+
     if let Some(aliases) = &lock.prompt_aliases {
         for alias in aliases {
             if !is_valid_prompt_alias(alias) {
@@ -140,6 +149,12 @@ pub fn resolve_prompt_aliases(lock: &HlLock) -> Vec<String> {
 
 pub fn resolve_agent_config(lock: &HlLock) -> AgentConfig {
     lock.agent.clone().unwrap_or_else(default_agent_config)
+}
+
+pub fn resolve_check_model(lock: &HlLock) -> String {
+    lock.check_model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_CHECK_MODEL.to_string())
 }
 
 #[cfg(test)]
@@ -193,6 +208,7 @@ mod tests {
     fn hl_lock_defaults_backend_when_absent() {
         let lock: HlLock = serde_json::from_str(r#"{"model": "m"}"#).unwrap();
         assert_eq!(lock.backend, Backend::ClaudeCli);
+        assert_eq!(lock.check_model, None);
         assert_eq!(lock.prompt_aliases, None);
         assert_eq!(lock.agent, None);
     }
@@ -205,6 +221,52 @@ mod tests {
 
         let json = serde_json::to_string(&lock).unwrap();
         assert!(json.contains("\"promptAliases\":[\".a\"]"));
+    }
+
+    #[test]
+    fn hl_lock_check_model_uses_camel_case_key_and_is_omitted_when_absent() {
+        let lock: HlLock =
+            serde_json::from_str(r#"{"model": "m", "checkModel": "haiku"}"#).unwrap();
+        assert_eq!(lock.check_model, Some("haiku".to_string()));
+
+        let json = serde_json::to_string(&lock).unwrap();
+        assert!(json.contains("\"checkModel\":\"haiku\""));
+
+        let bare = HlLock {
+            model: "m".to_string(),
+            backend: Backend::ClaudeCli,
+            check_model: None,
+            prompt_aliases: None,
+            agent: None,
+        };
+        assert!(!serde_json::to_string(&bare).unwrap().contains("checkModel"));
+    }
+
+    #[test]
+    fn parse_lock_rejects_empty_check_model() {
+        let raw = r#"{"model": "m", "checkModel": ""}"#;
+        assert_eq!(parse_lock(raw).unwrap_err(), LockError::EmptyCheckModel);
+    }
+
+    #[test]
+    fn resolve_check_model_uses_override_or_default() {
+        let with_override = HlLock {
+            model: "m".to_string(),
+            backend: Backend::ClaudeCli,
+            check_model: Some("haiku".to_string()),
+            prompt_aliases: None,
+            agent: None,
+        };
+        assert_eq!(resolve_check_model(&with_override), "haiku");
+
+        let without_override = HlLock {
+            model: "m".to_string(),
+            backend: Backend::ClaudeCli,
+            check_model: None,
+            prompt_aliases: None,
+            agent: None,
+        };
+        assert_eq!(resolve_check_model(&without_override), DEFAULT_CHECK_MODEL);
     }
 
     #[test]
@@ -235,12 +297,14 @@ mod tests {
         let raw = r#"{
             "model": "claude-sonnet-5",
             "backend": "anthropic-api",
+            "checkModel": "sonnet",
             "promptAliases": [".a", ".ab"],
             "agent": {"preset": "custom", "command": ["run", "me"]}
         }"#;
         let lock = parse_lock(raw).unwrap();
         assert_eq!(lock.model, "claude-sonnet-5");
         assert_eq!(lock.backend, Backend::AnthropicApi);
+        assert_eq!(lock.check_model, Some("sonnet".to_string()));
         assert_eq!(
             lock.prompt_aliases,
             Some(vec![".a".to_string(), ".ab".to_string()])
@@ -345,6 +409,7 @@ mod tests {
         let with_override = HlLock {
             model: "m".to_string(),
             backend: Backend::ClaudeCli,
+            check_model: None,
             prompt_aliases: Some(vec![".x".to_string()]),
             agent: None,
         };
@@ -353,6 +418,7 @@ mod tests {
         let without_override = HlLock {
             model: "m".to_string(),
             backend: Backend::ClaudeCli,
+            check_model: None,
             prompt_aliases: None,
             agent: None,
         };
@@ -367,6 +433,7 @@ mod tests {
         let with_override = HlLock {
             model: "m".to_string(),
             backend: Backend::ClaudeCli,
+            check_model: None,
             prompt_aliases: None,
             agent: Some(AgentConfig {
                 preset: AgentPreset::Codex,
@@ -384,6 +451,7 @@ mod tests {
         let without_override = HlLock {
             model: "m".to_string(),
             backend: Backend::ClaudeCli,
+            check_model: None,
             prompt_aliases: None,
             agent: None,
         };

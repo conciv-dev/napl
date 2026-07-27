@@ -1,0 +1,60 @@
+napl-store blob v1 5330
+module: state_io
+deps:
+  - fsutil_io
+  - schemas_map
+  - schemas_lock
+  - schemas_journal
+  - extensions
+  - serde_json
+types: []
+functions:
+  - name: read_map
+    signature: "read_map(map_path: Path) -> Result<NaplMap, String>"
+    behavior: "Reads the file at map_path. If present, parses it with the map schema parser and returns the parsed map, propagating the parser's bare error message on failure. If absent, returns the empty default map. Any other I/O failure returns the I/O error's display string unwrapped.\n"
+  - name: write_map
+    signature: "write_map(map_path: Path, map: NaplMap) -> Result<Unit, String>"
+    behavior: "Serializes map with the map schema's JSON serializer (including its trailing newline) and writes it to map_path, creating parent directories as needed. An I/O failure returns the I/O error's display string unwrapped.\n"
+  - name: read_journal
+    signature: "read_journal(journal_path: Path) -> Result<(List<JournalEntry>, List<String>), String>"
+    behavior: "Reads the file at journal_path. If present, returns the journal parser's result over its contents: the valid entries plus the skip-warnings, which the caller decides how to surface. If absent, returns two empty lists. Any other I/O failure returns the I/O error's display string unwrapped.\n"
+  - name: append_journal_entry
+    signature: "append_journal_entry(journal_path: Path, entry: JournalEntry) -> Result<Unit, String>"
+    behavior: "Ensures the journal's parent directory exists, serializes entry to a compact single-line JSON string, reads the existing journal contents (absent file reads as empty), appends the serialized line followed by a single newline, and writes the whole content back to journal_path. A serialization failure returns the serializer error's display string; an I/O failure returns the I/O error's display string. Each call adds exactly one line and preserves prior lines.\n"
+  - name: read_lock
+    signature: "read_lock(lock_path: Path) -> Result<HlLock, String>"
+    behavior: "Reads the file at lock_path. If present, parses and validates it with the lock schema parser and returns the lock, returning the lock error rendered as a string on failure. If absent, returns the error string \"missing .napl/lock.json — run 'napl init' first\" exactly. Any other I/O failure returns the I/O error's display string unwrapped.\n"
+  - name: write_lock
+    signature: "write_lock(lock_path: Path, lock: HlLock) -> Result<Unit, String>"
+    behavior: "Serializes lock to pretty JSON, appends a single trailing newline, and writes it to lock_path, creating parent directories as needed. A serialization failure returns the serializer error's display string; an I/O failure returns the I/O error's display string.\n"
+  - name: default_lock
+    signature: default_lock() -> HlLock
+    behavior: "Builds the default lock document written by init: model is the schema's default model constant, backend is the default ClaudeCli backend, no prompt aliases are carried, and the agent is the schema's default agent config. Total, never fails; round-trips through write_lock/read_lock unchanged.\n"
+  - name: load_prompt_aliases
+    signature: "load_prompt_aliases(lock_path: Path) -> List<String>"
+    behavior: "Resolves the effective prompt-file aliases and never fails. If the file at lock_path is present and parses as a lock, returns the lock schema's resolved prompt aliases for it. In every other case — file absent, unreadable, or failing to parse — returns the extensions module's default prompt aliases.\n"
+tests:
+  - name: read_map defaults to the empty map
+    given: a map path that does not exist
+    expect: Ok, and serializing the returned map equals serializing the empty default map
+  - name: read_map propagates a parse error
+    given: a map file containing malformed JSON ("{ not json")
+    expect: Err
+  - name: write_map round-trips the empty map
+    given: the empty default map written to a nested, not-yet-existing path
+    expect: the write succeeds creating parents, and read_map on that path returns Ok with a map serializing equal to the empty map
+  - name: read_lock reports the missing-lock message
+    given: a lock path that does not exist
+    expect: Err with message exactly "missing .napl/lock.json — run 'napl init' first"
+  - name: write_lock round-trips the default lock
+    given: the default lock written to a nested, not-yet-existing path
+    expect: the file exists, its contents end with a newline, and read_lock on that path returns Ok with a lock equal to the default lock
+  - name: read_journal defaults to empty
+    given: a journal path that does not exist
+    expect: Ok with an empty entry list and an empty warning list
+  - name: append_journal_entry appends one line each time
+    given: two journal entries appended in sequence to a nested, not-yet-existing journal path
+    expect: the file has exactly two lines, each entry serialized on a single line, and read_journal returns both entries in append order with no warnings
+  - name: load_prompt_aliases falls back and resolves
+    given: an absent lock path, a lock path holding malformed JSON, and a lock path holding a written lock carrying custom prompt aliases
+    expect: the default prompt aliases for the absent and malformed cases, and the lock schema's resolved aliases for the custom lock

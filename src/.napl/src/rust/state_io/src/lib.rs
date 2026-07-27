@@ -76,6 +76,7 @@ pub fn default_lock() -> HlLock {
     HlLock {
         model: DEFAULT_MODEL.to_string(),
         backend: Backend::ClaudeCli,
+        check_model: None,
         prompt_aliases: None,
         agent: Some(default_agent_config()),
     }
