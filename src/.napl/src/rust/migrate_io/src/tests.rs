@@ -53,10 +53,22 @@ const GENERATED_GREETING: &[u8] = b"pub fn greet() -> &'static str { \"hi\" }\n"
 
 const PROMPT_BLOB_NAME: &str = "45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f";
 const MAPL_BLOB_NAME: &str = "4b693e63b8c3b60e9c15db024bf8591e2ebb2af1da3dbe480c1c1a94ec7288ca";
-const ATTRIBUTION_BLOB_NAME: &str =
-    "f47d3959bc381f2897718c89415d753c084f8f00c1fae74576b0948a69657c5e";
 const GENERATED_BLOB_NAME: &str =
     "e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698";
+
+fn attribution_document() -> store_diff::Attribution {
+    store_diff::Attribution {
+        module: "greeting".to_string(),
+        target: "rust".to_string(),
+        entries: Vec::new(),
+    }
+}
+
+fn canonical_attribution_greeting() -> Vec<u8> {
+    let value =
+        serde_json::to_value(attribution_document()).expect("the ownership document serializes");
+    store_hash::canonical_json(&value)
+}
 
 fn write_at(root: &std::path::Path, rel: &str, bytes: &[u8]) {
     let path = root.join(rel);
@@ -348,23 +360,22 @@ fn seed_greeting_seeds_its_module_state_and_objects() {
         bytes: GENERATED_GREETING.to_vec(),
         mode: store_tree::FILE_MODE,
     }];
+    let canonical = canonical_attribution_greeting();
     let seeded = seed_module_state(
         PROMPT_GREETING,
         Some(MAPL_GREETING),
         None,
         "rust",
         &generated,
-        Some(ATTRIBUTION_GREETING),
+        Some(&canonical),
     );
 
     assert_eq!(seeded.state.prompt_blob, PROMPT_BLOB_NAME);
     assert_eq!(seeded.state.mapl, Some(MAPL_BLOB_NAME.to_string()));
     assert_eq!(seeded.state.ir, None);
     let artifacts = &seeded.state.targets["rust"];
-    assert_eq!(
-        artifacts.attribution,
-        Some(ATTRIBUTION_BLOB_NAME.to_string())
-    );
+    let attribution_blob_name = store_hash::object_name(store_hash::ObjectKind::Blob, &canonical);
+    assert_eq!(artifacts.attribution, Some(attribution_blob_name.clone()));
 
     let prompt = String::from_utf8(PROMPT_GREETING.to_vec()).expect("the prompt is UTF-8");
     let index = store_blocks::segment(&prompt, store_blocks::SEG_VERSION);
@@ -381,7 +392,7 @@ fn seed_greeting_seeds_its_module_state_and_objects() {
 
     assert!(seeded.objects.contains_key(PROMPT_BLOB_NAME));
     assert!(seeded.objects.contains_key(MAPL_BLOB_NAME));
-    assert!(seeded.objects.contains_key(ATTRIBUTION_BLOB_NAME));
+    assert!(seeded.objects.contains_key(&attribution_blob_name));
     assert!(seeded.objects.contains_key(GENERATED_BLOB_NAME));
     assert!(seeded.objects.contains_key(&block_index_name));
     assert!(seeded.objects.contains_key(&built.root));
@@ -518,6 +529,21 @@ fn mig_proceed_migrates_the_clean_single_module_root() {
     }])
     .expect("the tree-relative tree builds");
     assert_eq!(state.targets["rust"].generated_tree, expected.root);
+
+    let attribution_name = state.targets["rust"]
+        .attribution
+        .as_deref()
+        .expect("the migrated target carries an attribution blob");
+    let attribution_object = std::fs::read(dest.path().join(object_path(attribution_name)))
+        .expect("the attribution blob object is written");
+    let payload = envelope_payload(&attribution_object);
+    assert_eq!(payload, canonical_attribution_greeting());
+    let value: serde_json::Value =
+        serde_json::from_slice(&payload).expect("the attribution blob payload is json");
+    assert_eq!(
+        store_diff::validate_attribution(value).expect("the payload validates as an attribution"),
+        attribution_document()
+    );
 }
 
 #[test]

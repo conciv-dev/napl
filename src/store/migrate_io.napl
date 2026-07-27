@@ -1,6 +1,6 @@
 ---
 module: migrate_io
-deps: [migrate_core, store_objects, store_hash, store_blocks, store_tree, store_reduce, store_io]
+deps: [migrate_core, store_objects, store_hash, store_blocks, store_tree, store_diff, schemas_attribution, store_reduce, store_io]
 targets: [rust]
 tests:
   - name: a map parses its current file hashes and its module views
@@ -38,7 +38,7 @@ tests:
       prompt_blob: "45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f"
       mapl: "4b693e63b8c3b60e9c15db024bf8591e2ebb2af1da3dbe480c1c1a94ec7288ca"
       ir: null
-      attribution: "f47d3959bc381f2897718c89415d753c084f8f00c1fae74576b0948a69657c5e"
+      attribution_matches_canonical_json: true
       block_index_matches_segment: true
       generated_tree_matches_build_tree: true
       objects_present: true
@@ -89,7 +89,7 @@ object framing, and store assembly are delegated to `migrate_core`; this module 
 only the reading of inputs, the walking of working files, and the writing of the
 staged store.
 
-Bring in `serde` and `serde_json`.
+Bring in `serde`, `serde_json`, and `serde_yaml`.
 
 ## Where this code lives
 
@@ -99,16 +99,18 @@ subdirectory named `migrate_io/`: `migrate_io/Cargo.toml` (package name
 `migrate_io`) and `migrate_io/src/lib.rs`. Touch nothing outside `migrate_io/`.
 Ensure `cargo test` passes from the workspace root before finishing.
 
-## Builds on seven modules of this workspace
+## Builds on nine modules of this workspace
 
-This crate composes on seven generated sibling crates. Use each one's public API, do
+This crate composes on nine generated sibling crates. Use each one's public API, do
 not reimplement its types or logic, and do not depend on any hand-written crate. Do
 not bring in the `sha2` crate directly; all hashing goes through `store_hash`. Do
 not reimplement journal parsing, classification, report rendering, object framing, or
-store assembly; all of those come from `migrate_core`. Five of these are production
-dependencies used by the module body; the last two, `store_reduce` and `store_io`, are
-consumed only by the downstream-consumability integration test, which reads the store
-this module materializes back through the real reducer.
+store assembly; all of those come from `migrate_core`. Do not reimplement attribution
+parsing, validation, or the ownership document; the attribution YAML goes through
+`schemas_attribution` and the canonical attribution document is `store_diff`'s. Seven of
+these are production dependencies used by the module body; the last two, `store_reduce`
+and `store_io`, are consumed only by the downstream-consumability integration test, which
+reads the store this module materializes back through the real reducer.
 
 - **`migrate_core`** (`../migrate_core`) is the pure brain. It uses
   `migrate_core::parse_journal(text: &str) -> migrate_core::ParsedJournal`,
@@ -159,6 +161,25 @@ this module materializes back through the real reducer.
   &store_tree::Tree) -> String`; and the constant `store_tree::FILE_MODE` (the decimal
   value `33188`). This module builds a generated tree through `store_tree::build_tree`
   and never reimplements tree building.
+- **`schemas_attribution`** (`../schemas_attribution`) parses and validates the on-disk
+  attribution YAML into the attribution document. It uses
+  `schemas_attribution::validate_attribution(value: serde_json::Value) ->
+  Result<schemas_attribution::Attribution, schemas_attribution::AttributionError>` and
+  `schemas_attribution::Attribution` with its public fields `module: String`, `target:
+  String`, and `entries: Vec<schemas_attribution::AttributionEntry>`, and
+  `schemas_attribution::AttributionEntry` with its public fields `prompt_lines` and
+  `lines` (each an inclusive line range exposing `start: u32` and `end: u32`), `file:
+  String`, and `note: String`. This module parses a module's attribution YAML through
+  `schemas_attribution::validate_attribution`, never reimplementing the parse or its
+  validation.
+- **`store_diff`** (`../store_diff`) supplies the store's canonical attribution document,
+  the exact form a gen commits. It uses `store_diff::Attribution` with public fields
+  `module: String`, `target: String`, and `entries: Vec<store_diff::OwnershipEntry>`;
+  `store_diff::OwnershipEntry` with public fields `prompt_lines: [u32; 2]`, `file:
+  String`, `lines: [u32; 2]`, and `note: String`; and `store_diff::validate_attribution(value:
+  serde_json::Value) -> Result<store_diff::Attribution, _>`. This module maps a parsed
+  `schemas_attribution::Attribution` into a `store_diff::Attribution` exactly as a gen's
+  ownership document does and never reimplements the canonical attribution type.
 - **`store_reduce`** (`../store_reduce`) is the typed query layer over the
   content-addressed store, used only by the downstream integration test. It uses
   `store_reduce::ObjectProvider`, `store_reduce::classify(provider: &P, module: &str,
@@ -428,14 +449,58 @@ any of them, and assembles both the module-state and its component objects:
   under `name`, where `value` is the serialized `Tree` and `name` equals
   `store_tree::tree_object_name` over that tree.
 - The attribution: when `attribution_bytes` is `Some`, its blob name becomes the
-  target's `attribution` and its blob object is inserted; when `None`, the target's
-  `attribution` is `None`.
+  target's `attribution` and its blob object is inserted verbatim; when `None`, the
+  target's `attribution` is `None`. The `attribution_bytes` are the store's canonical
+  attribution blob, the caller having already parsed the on-disk YAML and mapped it to
+  the canonical form (the attribution-canonical-form rule below), so this function
+  publishes them exactly as it publishes `mapl_bytes` and `ir_bytes`, byte for byte with
+  no re-encoding.
 - Assemble the `store_objects::ModuleState` with the `prompt_blob`, `block_index`,
   `mapl`, and `ir` set above and a `targets` map holding one entry, `target` mapped to
   a `store_objects::TargetArtifacts` with the `generated_tree` and `attribution` set
   above. The module-state object itself is not inserted into `objects`; it is framed
   by `migrate_core::build_staged_store` from the seed, so `objects` carries only the
   components the state references.
+
+## The attribution canonical form
+
+The store's canonical attribution blob is canonical JSON, not the on-disk YAML. A gen
+derives a `store_diff::Attribution` ownership document and publishes
+`store_hash::canonical_json` of its `serde_json::Value` as the blob, and the sole
+store-blob reader, the reducer's attribution loader, JSON-parses that payload and
+validates it through `store_diff::validate_attribution`. The object framing does not
+police a blob payload's shape, so a YAML blob would pass framing yet fail that reader as
+a corrupt object and stall every incremental gen that reads prior attribution. The
+migration therefore never seeds the raw YAML bytes; it reconstructs the exact blob a gen
+would publish.
+
+Canonicalizing a module's attribution proceeds in this order, byte-identical to the gen
+path, and its result is the attribution blob bytes handed to `seed_module_state`:
+
+- Parse the on-disk attribution YAML text into a `serde_json::Value` the same way a gen
+  reads a prior attribution back, deserializing the YAML into a `serde_yaml::Value` and
+  converting that into a `serde_json::Value`.
+- Validate and read that value through `schemas_attribution::validate_attribution` into a
+  `schemas_attribution::Attribution`, the document carrying `module`, `target`, and
+  `entries`, and tolerating the optional `generatedBy` telemetry block a gen also writes.
+- Map that document into a `store_diff::Attribution` exactly as a gen's ownership document
+  does: `module` and `target` verbatim, and one `store_diff::OwnershipEntry` per
+  `schemas_attribution::AttributionEntry` with `prompt_lines` the two-element array of the
+  entry's prompt line range `start` and `end`, `file` the entry's `file`, `lines` the
+  two-element array of the entry's line range `start` and `end`, and `note` the entry's
+  `note`. The mapping keeps only these fields and drops the telemetry block, so the
+  document is the ownership document a gen commits and nothing more.
+- Serialize the `store_diff::Attribution` to a `serde_json::Value`, validate it through
+  `store_diff::validate_attribution` whose `deny_unknown_fields` guarantees the mapping is
+  lossless, and take `store_hash::canonical_json` of that value as the attribution blob
+  bytes. These bytes are byte-identical to the blob a fresh gen publishes for the same
+  attribution.
+
+Any failure along this path, an attribution that is not valid UTF-8, not valid YAML,
+does not validate as an attribution document, or does not map and revalidate as a
+canonical ownership document, is a `MigrateIoError::Io` naming the module, carrying a
+short message whose bytes are not pinned; the migration never falls back to seeding the
+raw YAML bytes.
 
 ## The genesis parent
 
@@ -496,8 +561,12 @@ order, writing nothing to `dest` unless it reaches the materialize step:
   `.napl/mapl/<module>.mapl` through
   `read_optional_at` (an absent file is `None`, an unreadable file is an `Io` error);
   read its ir bytes from `root` joined with `.napl/ir/<module>.yaml` through
-  `read_optional_at`; read its attribution bytes from `root` joined with
-  `.napl/attribution/<module>.yaml` through `read_optional_at`. For the
+  `read_optional_at`; read its attribution YAML from `root` joined with
+  `.napl/attribution/<module>.yaml` through `read_optional_at`, and when it is `Some`
+  canonicalize those YAML bytes into the store's attribution blob bytes before seeding
+  (the attribution-canonical-form rule below), surfacing a present attribution that
+  fails to parse, validate, or map as a `MigrateIoError::Io` naming the module and never
+  seeding it verbatim, while an absent attribution stays `None`. For the
   module's one target and its file list, read each generated file's bytes from `root`
   joined with that file's full map-recorded path (the byte read is always
   root-relative), and build a `GeneratedFile` whose `bytes` are that content, whose
@@ -511,8 +580,8 @@ order, writing nothing to `dest` unless it reaches the materialize step:
   for its target is a migration error surfaced as `MigrateIoError::Io` carrying a short
   message naming the offending path, never a silent verbatim pass-through; the message
   bytes are not pinned. Only the tree path is stripped, the byte read keeps the full
-  root-relative path. Call `seed_module_state` with the authored source bytes and
-  collect its `SeededModule`.
+  root-relative path. Call `seed_module_state` with the authored source bytes and the
+  canonicalized attribution blob bytes and collect its `SeededModule`.
 - Assemble the seeds map (module name to the seeded `store_objects::ModuleState`),
   call `migrate_core::build_staged_store(&journal, &current_audit, &seeds,
   GENESIS_PARENT)`, and merge every seeded module's component objects into the staged
@@ -622,21 +691,26 @@ are derived from these exact bytes and every hash the case pins below is unchang
 newline; `ir_bytes` `None`; `target` `rust`; `generated` one `GeneratedFile` with
 `path` `greeting.rs`, `bytes` the bytes
 `pub fn greet() -> &'static str { "hi" }`, newline, and `mode` `store_tree::FILE_MODE`;
-and `attribution_bytes` the `Some` of the bytes `module: greeting`, newline,
-`target: rust`, newline, `entries: []`, newline. The seeded state's `prompt_blob` is
+and `attribution_bytes` the `Some` of the store's canonical attribution blob bytes for
+this module, the bytes `store_hash::canonical_json` returns for the `serde_json::Value`
+of the `store_diff::Attribution` with `module` `greeting`, `target` `rust`, and an empty
+`entries` list, the canonical JSON blob a fresh gen publishes and never the on-disk YAML.
+The seeded state's `prompt_blob` is
 `45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`, its `mapl` is
 `Some("4b693e63b8c3b60e9c15db024bf8591e2ebb2af1da3dbe480c1c1a94ec7288ca")`, its `ir`
 is `None`, and its one target `rust` carries `attribution`
-`Some("f47d3959bc381f2897718c89415d753c084f8f00c1fae74576b0948a69657c5e")`. The
-seeded state's `block_index` equals `store_blocks::block_index_object_name` over
-`store_blocks::segment(prompt, store_blocks::SEG_VERSION)`, and the target's
-`generated_tree` equals the `root` of `store_tree::build_tree` over the one
-`store_tree::TreeFile` with `path` `greeting.rs`, `hash` the blob name
+`Some(store_hash::object_name(ObjectKind::Blob, &canonical))` where `canonical` is those
+same canonical JSON bytes, the canonical blob name this seeder publishes and never a
+YAML blob name. The seeded state's `block_index` equals
+`store_blocks::block_index_object_name` over `store_blocks::segment(prompt,
+store_blocks::SEG_VERSION)`, and the target's `generated_tree` equals the `root` of
+`store_tree::build_tree` over the one `store_tree::TreeFile` with `path` `greeting.rs`,
+`hash` the blob name
 `e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`, and `mode`
-`store_tree::FILE_MODE`. The `SeededModule.objects` map contains the four pinned blob
-names (the prompt blob `45b2871a...`, the mapl blob `4b693e63...`, the attribution
-blob `f47d3959...`, and the generated file blob `e642c6c1...`), the block-index object
-name, and every tree object name in the build's `objects`, and it does not contain the
+`store_tree::FILE_MODE`. The `SeededModule.objects` map contains the four blob names (the
+prompt blob `45b2871a...`, the mapl blob `4b693e63...`, the canonical attribution blob
+just named, and the generated file blob `e642c6c1...`), the block-index object name, and
+every tree object name in the build's `objects`, and it does not contain the
 module-state object itself.
 
 The migrate fixtures are temporary roots with a `dest` directory. Each is run through
@@ -666,7 +740,8 @@ file at `greeting.napl` holding the same thirty-five-byte prompt as `SEED_GREETI
 `.napl/src/rust/greeting.rs` holding the same bytes as `SEED_GREETING`'s generated file
 (`pub fn greet() -> &'static str { "hi" }`, newline, so its blob name is
 `e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`), a mapl at
-`.napl/mapl/greeting.mapl`, and an attribution at `.napl/attribution/greeting.yaml` (no
+`.napl/mapl/greeting.mapl`, and an attribution YAML at `.napl/attribution/greeting.yaml`
+holding `module: greeting`, newline, `target: rust`, newline, `entries: []`, newline (no
 ir file). The `promptHashAtGen` and per-file `prompts` fields are ignored by
 `parse_map`; the module's prompt blob and its block index are both derived from the
 authored `greeting.napl` bytes read through the injected `prompt_paths`, never from the
@@ -683,9 +758,18 @@ the outcome is `MigrateOutcome::Migrated`, the written `HEAD` file holds the out
 `store_tree::TreeFile` with `path` the tree-relative `greeting.rs`, `hash`
 `e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`, and `mode`
 `store_tree::FILE_MODE`, proving the `.napl/src/rust/` prefix was stripped from the tree
-path, and the store contains the seeded prompt blob object
+path, the store contains the seeded prompt blob object
 `45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f` at its sharded path
-`objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`.
+`objects/45/b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`, and the
+seeded attribution blob is the store's canonical JSON form rather than the on-disk YAML:
+the migration seeds the module-state target's `attribution` as
+`store_hash::object_name(ObjectKind::Blob, &canonical)` where `canonical` is
+`store_hash::canonical_json` of the `serde_json::Value` of the `store_diff::Attribution`
+with module `greeting`, target `rust`, and empty `entries`, and the blob object at that
+name holds exactly `canonical`, so reading that blob's payload back and parsing it the
+way the reducer's attribution loader does, `serde_json` into a value validated through
+`store_diff::validate_attribution`, yields that `store_diff::Attribution` and never a
+corrupt object.
 
 The containment fixtures probe the reader guard against a temporary root holding a
 readable file. `PATH_REJECT_ABSOLUTE` calls `read_bytes_at` (and, in the same test,
@@ -729,8 +813,11 @@ that path the current hash `A64`; the working tree carries the same thirty-five-
 prompt as `SEED_GREETING` as its authored source at `greeting.napl` (frontmatter-free,
 so the seeded prompt blob is unchanged), the generated file at
 `.napl/src/rust/greeting.rs`, a mapl at `.napl/mapl/greeting.mapl`, and an attribution
-at `.napl/attribution/greeting.yaml` (no ir file), and it is migrated with a
-`prompt_paths` mapping of `greeting` to `greeting.napl`. The journal names no path chain and no corrupt line, but `greeting` is
+YAML at `.napl/attribution/greeting.yaml` holding `module: greeting`, newline, `target:
+rust`, newline, `entries: []`, newline (no ir file), and it is migrated with a
+`prompt_paths` mapping of `greeting` to `greeting.napl`; the migration canonicalizes that
+attribution YAML into the store's canonical JSON attribution blob just as `MIG_PROCEED`
+does. The journal names no path chain and no corrupt line, but `greeting` is
 declared in the map inventory and named by no journal entry, so the audit is NOT clean:
 it surfaces `greeting` as a distinct current-state-only scar. `run_audit` over this root
 returns exactly
@@ -849,7 +936,9 @@ asserts each pinned value verbatim: `state.prompt_blob` equals
 `45b2871a9dd98a8c943d93e345cba9f284f39aec307f3d9c9530561f3ce2382f`, `state.mapl`
 equals `Some("4b693e63b8c3b60e9c15db024bf8591e2ebb2af1da3dbe480c1c1a94ec7288ca")`,
 `state.ir` equals `None`, and the target `rust`'s `attribution` equals
-`Some("f47d3959bc381f2897718c89415d753c084f8f00c1fae74576b0948a69657c5e")`. It then
+`Some(store_hash::object_name(ObjectKind::Blob, &canonical))` where `canonical` is the
+same canonical JSON attribution bytes handed in, proving the seeded attribution blob is
+the canonical form and never a YAML blob hash. It then
 asserts the composition agreement, proving the frozen crates are called rather than
 reimplemented: `state.block_index` equals `store_blocks::block_index_object_name`
 over `store_blocks::segment` of the prompt under `store_blocks::SEG_VERSION`, and the
@@ -888,7 +977,15 @@ object under `dest/objects`, parses the module-state, and asserts the `rust` tar
 `e642c6c1db8a3afbd4f38967c99aa12fb18839e27fb65db9a3adfaec1d703698`, and `mode`
 `store_tree::FILE_MODE`, so the `.napl/src/rust/` prefix was stripped from the tree path
 while the file bytes were read from the full `.napl/src/rust/greeting.rs`; it never
-accepts a tree built from the root-relative map path.
+accepts a tree built from the root-relative map path. It also proves the seeded
+attribution blob is canonical JSON rather than the on-disk YAML, making this defect class
+caught forever: from the same module-state it follows the `rust` target's `attribution`
+to that blob object under `dest/objects`, reads the blob's payload, and asserts it parses
+through `serde_json` into a value that `store_diff::validate_attribution` accepts as the
+`store_diff::Attribution` with module `greeting`, target `rust`, and empty `entries`,
+byte-identical to `store_hash::canonical_json` of that document, exactly the round-trip
+the reducer's attribution loader performs; it never accepts a blob whose payload is the
+raw YAML text, which would fail that parse as a corrupt object.
 
 The named-substitution prohibitions for this module's confusable tokens are strict.
 Never write `promptBlob` where a case pins `blockIndex`, nor `generatedTree` where a

@@ -267,6 +267,57 @@ fn publish_atomically(path: &Path, bytes: &[u8]) -> Result<(), MigrateIoError> {
     std::fs::rename(&temp, path).map_err(|error| MigrateIoError::Io(error.to_string()))
 }
 
+fn canonical_attribution(module: &str, yaml_bytes: &[u8]) -> Result<Vec<u8>, MigrateIoError> {
+    let text = std::str::from_utf8(yaml_bytes).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the attribution of module {module} is not valid UTF-8: {error}"
+        ))
+    })?;
+    let yaml: serde_yaml::Value = serde_yaml::from_str(text).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the attribution of module {module} is not valid YAML: {error}"
+        ))
+    })?;
+    let value = serde_json::to_value(yaml).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the attribution of module {module} is not representable as json: {error}"
+        ))
+    })?;
+    let parsed = schemas_attribution::validate_attribution(value).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the attribution of module {module} does not validate: {error}"
+        ))
+    })?;
+
+    let document = store_diff::Attribution {
+        module: parsed.module,
+        target: parsed.target,
+        entries: parsed
+            .entries
+            .iter()
+            .map(|entry| store_diff::OwnershipEntry {
+                prompt_lines: [entry.prompt_lines.start, entry.prompt_lines.end],
+                file: entry.file.clone(),
+                lines: [entry.lines.start, entry.lines.end],
+                note: entry.note.clone(),
+            })
+            .collect(),
+    };
+
+    let ownership = serde_json::to_value(&document).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the ownership document of module {module} does not serialize: {error}"
+        ))
+    })?;
+    store_diff::validate_attribution(ownership.clone()).map_err(|error| {
+        MigrateIoError::Io(format!(
+            "the ownership document of module {module} does not revalidate: {error:?}"
+        ))
+    })?;
+
+    Ok(store_hash::canonical_json(&ownership))
+}
+
 fn blob_object(bytes: &[u8]) -> (String, Vec<u8>) {
     (
         store_hash::object_name(store_hash::ObjectKind::Blob, bytes),
@@ -275,7 +326,9 @@ fn blob_object(bytes: &[u8]) -> (String, Vec<u8>) {
 }
 
 /// Seed one module-state from the bytes of its current working files, plus
-/// every component object that state references.
+/// every component object that state references. The `attribution_bytes` are
+/// the store's canonical attribution blob, already mapped from the on-disk
+/// YAML by the caller, and are published byte for byte with no re-encoding.
 pub fn seed_module_state(
     prompt_bytes: &[u8],
     mapl_bytes: Option<&[u8]>,
@@ -396,8 +449,12 @@ pub fn run_migrate(
         let prompt_bytes = read_bytes_at(root, prompt_path)?;
         let mapl_bytes = read_optional_at(root, &format!(".napl/mapl/{}.mapl", module.module))?;
         let ir_bytes = read_optional_at(root, &format!(".napl/ir/{}.yaml", module.module))?;
-        let attribution_bytes =
+        let attribution_yaml =
             read_optional_at(root, &format!(".napl/attribution/{}.yaml", module.module))?;
+        let attribution_bytes = match attribution_yaml {
+            Some(yaml) => Some(canonical_attribution(&module.module, &yaml)?),
+            None => None,
+        };
 
         let prefix = format!(".napl/src/{target}/");
         let mut generated = Vec::with_capacity(files.len());
