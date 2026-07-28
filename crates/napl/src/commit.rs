@@ -21,8 +21,8 @@ use crate::source::SourceModule;
 use crate::store_view::{get_blob, ObjectSource};
 use crate::target::{builtin_target, placement_root, TargetDef};
 use crate::transaction::{
-    accept, check_candidate_shape, check_manifest_identity, derive_commit, intervening_write_set,
-    success_payload, BuiltAttribution, DerivedCommit, PendingObject,
+    accept, check_candidate_shape, derive_commit, intervening_write_set, success_payload,
+    BuiltAttribution, DerivedCommit, PendingObject,
 };
 use crate::attribution;
 use crate::objects::AttributionState;
@@ -100,10 +100,6 @@ fn run(
     let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
     let root = placement_of(&sources, &receipt.module)?;
     check_candidate_shape(&target, &root, &candidate)?;
-    // The crate manifest is the one shared path that stays owned: every module of
-    // the crate carries identical bytes, and a disagreement is rejected here
-    // rather than installed over another module's committed manifest.
-    check_manifest_identity(&store, &target, &root, &receipt.module, &candidate)?;
 
     // 2. Verify against independently recomputed identities, before publishing.
     crate::transaction::verify_receipt(&store, &sources, &receipt, &candidate)?;
@@ -125,6 +121,17 @@ fn run(
 
     // 4. Publish blobs and provenance outside any lock.
     publish_all(&store, &derived.objects, &derived.transition_id)?;
+    // The module's committed prompt bytes ride along as a content-addressed
+    // blob named by the prompt hash the attribution already records, so
+    // `napl prompt` materializes spec prose from the snapshot, never the tree.
+    if let Some(src) = sources.iter().find(|s| s.module == receipt.module) {
+        disk::publish(
+            &store,
+            napl_store::store_hash::ObjectKind::Blob,
+            src.normalized_body.as_bytes(),
+            &derived.transition_id,
+        )?;
+    }
     published.blobs = true;
     published.provenance = true;
 

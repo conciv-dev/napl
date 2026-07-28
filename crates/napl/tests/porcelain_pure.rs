@@ -16,7 +16,7 @@ use napl::maintenance::{
 };
 use napl::receipt::{normalize_reported, UNAVAILABLE};
 use napl::source::{normalize_body, parse_source, rewrite_deps};
-use napl::target::{builtin_target, derive_projection};
+use napl::target::{builtin_target, derive_lib_projection};
 use napl::textdiff::{render_drift, render_patch};
 use napl_store::store_hash::ObjectKind;
 use serde_json::json;
@@ -119,15 +119,23 @@ fn reachability_runs_only_over_declared_edges() {
 // ----------------------------------------------------------- projections
 
 #[test]
-fn the_shared_manifest_lists_the_union_in_either_order() {
+fn the_crate_lib_projection_is_order_free_over_its_inputs() {
     let target = builtin_target("rust").unwrap();
-    let (path, ab) = derive_projection(&target, &["a".to_string(), "b".to_string()]);
-    let (_, ba) = derive_projection(&target, &["b".to_string(), "a".to_string()]);
-    assert_eq!(path, "Cargo.toml");
+    let files_ab = vec![
+        "crates/base/src/a.rs".to_string(),
+        "crates/base/src/b.rs".to_string(),
+    ];
+    let files_ba = vec![
+        "crates/base/src/b.rs".to_string(),
+        "crates/base/src/a.rs".to_string(),
+    ];
+    let (path, ab) = derive_lib_projection(&target, "crates/base", &files_ab, &[]);
+    let (_, ba) = derive_lib_projection(&target, "crates/base", &files_ba, &[]);
+    assert_eq!(path, "crates/base/src/lib.rs");
     assert_eq!(ab, ba, "member order must not reach the bytes");
     let text = String::from_utf8(ab).unwrap();
-    assert!(text.contains("\"a\","));
-    assert!(text.contains("\"b\","));
+    assert!(text.contains("pub mod a;"));
+    assert!(text.contains("pub mod b;"));
 }
 
 // ----------------------------------------------------------------- diff
@@ -380,7 +388,7 @@ fn a_cost_report_is_byte_identical_across_runs() {
         })),
     )
     .unwrap();
-    let first = cost_report(&[known.clone()]);
+    let first = cost_report(std::slice::from_ref(&known));
     let second = cost_report(&[known]);
     assert_eq!(canonical_bytes(&first), canonical_bytes(&second));
 }

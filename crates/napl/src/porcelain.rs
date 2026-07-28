@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::blame::{blame, blame_json, Revision};
-use crate::compile::{compile, read_surface_items, state_of};
+use crate::compile::{compile, graph_for, read_surface_items, state_of};
 use crate::cost::{cost_report, line_from_reported, CostLine};
 use crate::error::{error, OutcomeCode, Result};
-use crate::graph::Graph;
+use crate::graph::{topological_levels, Graph};
+use crate::slice::receipt_requirements;
 use crate::lint::{lint, lint_json, LintInput, LintReport};
 use crate::maintenance::{
     fsck, fsck_json, gc_json, plan_restore, plan_sweep, reachable_from_head, restore_json,
@@ -25,7 +26,9 @@ use crate::store_view::{
     flatten_tree, get_blob, get_json, get_object, has_object, ObjectSource,
 };
 use crate::surface::surface_json;
-use crate::target::builtin_target;
+use crate::target::{
+    builtin_target, is_manifest_path, owned_globs, placement_root, projection_owned_paths, TargetDef,
+};
 use crate::textdiff::render_drift;
 use napl_store::store_hash::ObjectKind;
 use serde_json::{json, Value};
@@ -70,10 +73,106 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
     Ok(json!({
         "contractVersion": crate::version::CONTRACT_VERSION,
         "head": head,
+        "manifestDiagnostics": manifest_diagnostics(workspace, target, &sources),
         "modules": modules,
         "pending": pending,
         "target": target,
     }))
+}
+
+/// The module PLAN: the invariant requirements a conforming implementation
+/// derives from the working tree's prompts alone. Owned globs, placement root,
+/// projection ownership, receipt requirements, and wave position — never any
+/// candidate-dependent fact, which is `add`'s job.
+pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<Value> {
+    let sources = discover_sources(workspace)?;
+    let target = builtin_target(target_name)?;
+    let source = sources.iter().find(|s| s.module == module).ok_or_else(|| {
+        error(
+            OutcomeCode::MappingIntegrity,
+            format!("module {module:?} has no prompt file in the workspace"),
+        )
+    })?;
+    let graph = graph_for(&sources, target_name)?;
+    let levels = topological_levels(&graph)?;
+    let wave = *levels.get(module).ok_or_else(|| {
+        error(
+            OutcomeCode::MappingIntegrity,
+            format!("module {module:?} is not in the graph for target {target_name:?}"),
+        )
+    })?;
+    let root = placement_root(source);
+    Ok(json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "module": module,
+        "plan": {
+            "ownedGlobs": owned_globs(&target, &root),
+            "placementRoot": root,
+            "projectionOwned": projection_owned_paths(&target, &root),
+            "receiptRequirements": receipt_requirements(),
+            "wave": wave as u64,
+        },
+        "target": target_name,
+    }))
+}
+
+/// Observe, never mutate, the manifest/placement mismatches the toolchain now
+/// only diagnoses: a module placed in a crate the workspace manifest does not
+/// list, or a crate directory missing a manifest. Manifests are user-owned
+/// seams, so these are reports, not writes.
+fn manifest_diagnostics(
+    workspace: &Path,
+    target_name: &str,
+    sources: &[crate::source::SourceModule],
+) -> Vec<Value> {
+    let Ok(target) = builtin_target(target_name) else {
+        return Vec::new();
+    };
+    let members = workspace_members(workspace, &target);
+    let mut roots: Vec<String> = sources.iter().map(placement_root).collect();
+    roots.sort();
+    roots.dedup();
+    let mut out: Vec<Value> = Vec::new();
+    for root in roots {
+        if root.is_empty() {
+            continue;
+        }
+        if let Some(members) = &members {
+            if !members.contains(&root) {
+                out.push(json!({
+                    "crate": root,
+                    "observation": "crate-not-listed-in-workspace-manifest",
+                }));
+            }
+        }
+        let manifest = workspace.join(&root).join(&target.manifest_file);
+        if !manifest.is_file() {
+            out.push(json!({
+                "crate": root,
+                "observation": "crate-directory-missing-manifest",
+            }));
+        }
+    }
+    out
+}
+
+/// The crate directories the workspace-root manifest lists as members, or
+/// `None` when there is no readable workspace manifest to compare against.
+fn workspace_members(workspace: &Path, target: &TargetDef) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(workspace.join(&target.manifest_file)).ok()?;
+    let mut members: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_end_matches(',');
+        if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            if !is_manifest_path(target, inner) && inner.contains('/') {
+                members.push(inner.to_string());
+            }
+        }
+    }
+    Some(members)
 }
 
 /// Classify a module's attribution freshness and, when it is not fresh, name the

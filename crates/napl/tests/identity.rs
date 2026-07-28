@@ -27,8 +27,8 @@ fn dep(module: &str, marker: &str) -> DepSurface {
 }
 
 #[test]
-fn contract_version_is_one() {
-    assert_eq!(napl::version::CONTRACT_VERSION, 1);
+fn contract_version_is_two() {
+    assert_eq!(napl::version::CONTRACT_VERSION, 2);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn input_key_covers_exactly_the_declared_components() {
     assert_eq!(manifest["target"], json!("rust"));
     assert_eq!(manifest["targetDefHash"], json!(target_def_hash(&target)));
     assert_eq!(manifest["entryPointVersion"], json!(1));
-    assert_eq!(manifest["contractVersion"], json!(1));
+    assert_eq!(manifest["contractVersion"], json!(2));
     assert_eq!(manifest["placement"]["root"], json!("crates/consumer"));
 }
 
@@ -130,7 +130,7 @@ fn a_private_body_change_absorbed_by_an_unchanged_surface_moves_no_dependent() {
     // hash the dependents pin is the same fact it was.
     let unchanged = dep("leaf", "same_name");
     assert_eq!(
-        input_key(middle, &target, &[unchanged.clone()]),
+        input_key(middle, &target, std::slice::from_ref(&unchanged)),
         input_key(middle, &target, &[unchanged])
     );
     assert_eq!(
@@ -201,11 +201,11 @@ fn history_nodes_are_causal_hashes_over_content_plus_sorted_parents() {
     // A duplicate parent is the same causal fact.
     assert_eq!(
         event_hash(&content, &[a.clone(), a.clone()]),
-        event_hash(&content, &[a.clone()])
+        event_hash(&content, std::slice::from_ref(&a))
     );
     // Different content is a different node.
     assert_ne!(
-        event_hash(&content, &[a.clone()]),
+        event_hash(&content, std::slice::from_ref(&a)),
         event_hash(&object_name(ObjectKind::Transition, b"u"), &[a])
     );
 }

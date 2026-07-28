@@ -2,34 +2,35 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::authoring::{apply_fix, draft_receipt};
+use crate::authoring::apply_fix;
 use crate::canon::canonical_bytes;
 use crate::cli::{
     flag, has_switch, ok, positional, positionals_from, repeated_flag, require_flag,
     resolve_workspace, usage, CliResult, CommandSpec,
 };
-use crate::commit::{commit, recover};
-use crate::compile::compile;
+use crate::commit::recover;
 use crate::disk;
 use crate::error::{outcome_exit_code, OutcomeCode, Result};
 use crate::lint::{is_auto_fixable, lint_json};
 use crate::mv::relocate_module;
 use crate::porcelain::{
-    add_note, blame_path, cat_file, cost, diff, fsck_store, gc, lint_workspace, log, restore, show,
-    status, surface_of,
+    add_note, blame_path, cat_file, cost, diff, fsck_store, gc, lint_workspace, log, module_plan,
+    restore, show, status, surface_of,
 };
-use crate::workspace::discover_sources;
 
 /// The command table the core toolchain exposes to the derived registry.
+///
+/// `compile` and `draft-receipt` die as public spellings: the compile
+/// derivation is internal, and `add` replaces `draft-receipt`. `commit` now
+/// installs what `add` staged, over `--staged`.
 pub fn commands() -> &'static [CommandSpec] {
     &[
+        CommandSpec { name: "add", run: run_add },
         CommandSpec { name: "blame", run: run_blame },
         CommandSpec { name: "cat-file", run: run_cat_file },
         CommandSpec { name: "commit", run: run_commit },
-        CommandSpec { name: "compile", run: run_compile },
         CommandSpec { name: "cost", run: run_cost },
         CommandSpec { name: "diff", run: run_diff },
-        CommandSpec { name: "draft-receipt", run: run_draft_receipt },
         CommandSpec { name: "fsck", run: run_fsck },
         CommandSpec { name: "gc", run: run_gc },
         CommandSpec { name: "lint", run: run_lint },
@@ -45,52 +46,49 @@ pub fn commands() -> &'static [CommandSpec] {
     ]
 }
 
-fn run_compile(cwd: &Path, args: &[String]) -> Result<CliResult> {
+fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    let target = positional(args, 1)?;
-    let module = flag(args, "--module")?;
-    let store = disk::open(&workspace);
-    let sources = discover_sources(&workspace)?;
-    ok(&compile(&store, &sources, &target, module.as_deref())?.value)
+    let candidate = positional(args, 1)?;
+    let module = require_flag(args, "--module")?;
+    let target = flag(args, "--target")?.unwrap_or_else(|| "rust".to_string());
+    let attribution = flag(args, "--attribution")?;
+    let usage = flag(args, "--usage")?;
+    let no_verify = has_switch(args, "--no-verify");
+    ok(&crate::staging::add(
+        &workspace,
+        &target,
+        &module,
+        Path::new(&candidate),
+        attribution.as_deref().map(Path::new),
+        usage.as_deref().map(Path::new),
+        no_verify,
+    )?)
 }
 
 fn run_commit(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    let receipt = require_flag(args, "--receipt")?;
-    let candidate = require_flag(args, "--candidate")?;
-    let attribution = flag(args, "--attribution")?;
-    let no_verify = has_switch(args, "--no-verify");
-    let report = commit(
-        &workspace,
-        Path::new(&receipt),
-        Path::new(&candidate),
-        attribution.as_deref().map(Path::new),
-        no_verify,
-    );
+    let record = require_flag(args, "--staged")?;
+    // The record path `add` reports is workspace-relative; an absolute path is
+    // honored as given.
+    let record_path = if Path::new(&record).is_absolute() {
+        std::path::PathBuf::from(&record)
+    } else {
+        workspace.join(&record)
+    };
+    let report = crate::staging::commit_staged(&workspace, &record_path);
     Ok(CliResult {
         stdout: canonical_bytes(&report.payload),
         exit_code: outcome_exit_code(report.outcome),
     })
 }
 
-fn run_draft_receipt(cwd: &Path, args: &[String]) -> Result<CliResult> {
-    let workspace = resolve_workspace(cwd, args)?;
-    let target = require_flag(args, "--target")?;
-    let module = require_flag(args, "--module")?;
-    let candidate = require_flag(args, "--candidate")?;
-    let usage = flag(args, "--usage")?;
-    ok(&draft_receipt(
-        &workspace,
-        &target,
-        &module,
-        Path::new(&candidate),
-        usage.as_deref().map(Path::new),
-    )?)
-}
-
 fn run_status(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    ok(&status(&workspace, &positional(args, 1)?)?)
+    let target = positional(args, 1).unwrap_or_else(|_| "rust".to_string());
+    if let Some(module) = flag(args, "--module")? {
+        return ok(&module_plan(&workspace, &target, &module)?);
+    }
+    ok(&status(&workspace, &target)?)
 }
 
 fn run_log(cwd: &Path, args: &[String]) -> Result<CliResult> {

@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    commit_ok, display, draft, head, napl, napl_json, napl_source, napl_source_with_roots, read,
-    rust_candidate, scratch, write, Scratch,
+    commit_ok, commit_receipt, draft, head, napl, napl_json, napl_source, napl_source_with_roots,
+    read, rust_candidate, scratch, write, Scratch,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -257,17 +257,7 @@ fn cost_is_byte_identical_across_runs_and_unknown_for_an_unknown_model() {
             "usage": { "input": 1_000_000, "model": "totally-unknown-model", "output": 1000 }
         })),
     );
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&candidate),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     let receipt_name = payload["receipt"].as_str().unwrap();
@@ -455,17 +445,7 @@ fn a_contended_module_lock_is_reported_as_lock_contended() {
 
     let candidate = rust_candidate(&scratch, "base", "base", BASE_LIB);
     let receipt = draft(&scratch, &ws, "base", "base", &candidate, None);
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&candidate),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(result.exit_code, 13, "lock-contended exits 13");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("lock-contended"));
@@ -474,17 +454,7 @@ fn a_contended_module_lock_is_reported_as_lock_contended() {
 
     // Released, the same receipt lands unchanged.
     napl::disk::release_lock(held).unwrap();
-    let retried = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&candidate),
-            "--no-verify",
-        ],
-    );
+    let retried = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(retried.exit_code, 0);
 }
 
@@ -501,17 +471,7 @@ fn evidence_verdicts_are_reported_without_changing_what_installs() {
         ]
     });
     let receipt = draft(&scratch, &ws, "base", "base", &candidate, Some(reported));
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&candidate),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(
         result.exit_code,
         0,

@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    commit, commit_ok, display, draft, head, napl, napl_json, napl_source, read, rust_candidate,
-    scratch, write, Scratch,
+    commit, commit_ok, commit_receipt, draft, head, napl, napl_json, napl_source, read,
+    rust_candidate, scratch, write, Scratch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,8 @@ fn commit_installs_a_valid_candidate_against_an_unmoved_head() {
     assert!(head(&ws).is_some(), "head advanced");
     assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
     assert_eq!(read(&ws.join("crates/base/src/lib.rs")), "pub mod api;\n");
-    assert!(read(&ws.join("Cargo.toml")).contains("\"crates/base\","));
+    // The manifest is a user-owned seam: the toolchain never writes one.
+    assert!(!ws.join("Cargo.toml").exists(), "the toolchain wrote no manifest");
 }
 
 #[test]
@@ -66,10 +67,6 @@ fn a_recorded_surface_reextracts_byte_identically_from_committed_output() {
 fn a_named_reexport_records_the_written_binding_and_no_resolved_signature() {
     let (scratch, ws) = two_modules("reexport");
     let dir = scratch.root.join("candidate-reexport");
-    write(
-        &dir.join("crates/base/Cargo.toml"),
-        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
     write(
         &dir.join("crates/base/src/api.rs"),
         "pub mod inner;\npub use inner::Widget;\n",
@@ -105,17 +102,7 @@ fn a_moved_head_with_disjoint_footprints_rebases_and_installs() {
     let other = rust_candidate(&scratch, "other", "other", "pub fn other() {}\n");
     commit_ok(&scratch, &ws, "other", "other", &other);
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&consumer),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &consumer);
     assert_eq!(
         result.exit_code,
         0,
@@ -124,16 +111,15 @@ fn a_moved_head_with_disjoint_footprints_rebases_and_installs() {
     );
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["rebased"], json!(true));
-    // The projection was re-derived from the merged head, not carried across.
-    let manifest = read(&ws.join("Cargo.toml"));
-    for member in ["crates/base", "crates/consumer", "crates/other"] {
-        assert!(manifest.contains(&format!("\"{member}\",")), "{manifest}");
-    }
+    // The lib.rs projection was re-derived from the merged head; the manifest is
+    // a user-owned seam the toolchain never touches.
+    assert_eq!(read(&ws.join("crates/consumer/src/lib.rs")), "pub mod api;\n");
+    assert!(!ws.join("Cargo.toml").exists(), "the toolchain wrote no manifest");
 }
 
 #[test]
-fn two_concurrent_disjoint_commits_land_in_either_order_with_the_same_manifest() {
-    let mut manifests: Vec<String> = Vec::new();
+fn two_concurrent_disjoint_commits_land_in_either_order_and_neither_touches_a_manifest() {
+    let mut installed: Vec<(String, String)> = Vec::new();
     for order in [["base", "other"], ["other", "base"]] {
         let (scratch, ws) = two_modules(&format!("order-{}", order[0]));
         napl_source(&ws, "other", &[], "An unrelated module.");
@@ -146,11 +132,16 @@ fn two_concurrent_disjoint_commits_land_in_either_order_with_the_same_manifest()
             let candidate = rust_candidate(&scratch, module, module, lib);
             commit_ok(&scratch, &ws, module, module, &candidate);
         }
-        manifests.push(read(&ws.join("Cargo.toml")));
+        // Both landed, and the toolchain wrote no manifest in either order.
+        assert!(!ws.join("Cargo.toml").exists(), "no workspace manifest is written");
+        installed.push((
+            read(&ws.join("crates/base/src/api.rs")),
+            read(&ws.join("crates/other/src/api.rs")),
+        ));
     }
-    assert_eq!(manifests[0], manifests[1], "manifest bytes are order-free");
-    assert!(manifests[0].contains("\"crates/base\","));
-    assert!(manifests[0].contains("\"crates/other\","));
+    assert_eq!(installed[0], installed[1], "installed bytes are order-free");
+    assert_eq!(installed[0].0, BASE_LIB);
+    assert_eq!(installed[0].1, "pub fn other() {}\n");
 }
 
 #[test]
@@ -172,17 +163,7 @@ fn a_direct_dependencys_moved_surface_returns_stale_input() {
     commit_ok(&scratch, &ws, "leaf2", "leaf", &leaf2);
     let before = head(&ws);
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&middle),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &middle);
     assert_eq!(result.exit_code, 10, "stale-input exits 10");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("stale-input"));
@@ -201,17 +182,7 @@ fn a_modules_own_moved_output_returns_base_output_changed() {
     let stale_receipt = draft(&scratch, &ws, "second", "base", &second, None);
     commit_ok(&scratch, &ws, "first", "base", &first);
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&stale_receipt),
-            "--candidate",
-            &display(&second),
-            "--no-verify",
-        ],
-    );
+    let result = commit_receipt(&ws, &stale_receipt, &second);
     assert_eq!(result.exit_code, 11, "base-output-changed exits 11");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("base-output-changed"));
@@ -222,10 +193,6 @@ fn a_modules_own_moved_output_returns_base_output_changed() {
 fn a_glob_reexport_is_rejected_as_mapping_integrity_publishing_no_semantic_state() {
     let (scratch, ws) = two_modules("glob");
     let dir = scratch.root.join("candidate-glob");
-    write(
-        &dir.join("crates/base/Cargo.toml"),
-        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
     write(
         &dir.join("crates/base/src/api.rs"),
         "mod inner;\npub use inner::*;\n",
@@ -264,16 +231,7 @@ fn a_tampered_slice_hash_is_an_invalid_receipt() {
     receipt["sliceHash"] = json!("0".repeat(64));
     write(&path, &String::from_utf8(common::canonical(&receipt)).unwrap());
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&path),
-            "--candidate",
-            &display(&candidate),
-        ],
-    );
+    let result = commit_receipt(&ws, &path, &candidate);
     assert_eq!(result.exit_code, 21, "invalid-receipt exits 21");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("invalid-receipt"));
@@ -297,16 +255,7 @@ fn oversized_evidence_is_a_resource_limit_with_nothing_published() {
         Some(json!({ "evidence": evidence })),
     );
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&path),
-            "--candidate",
-            &display(&candidate),
-        ],
-    );
+    let result = commit_receipt(&ws, &path, &candidate);
     assert_eq!(result.exit_code, 23, "resource-limit exits 23");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("resource-limit"));
@@ -327,16 +276,7 @@ fn tampering_the_candidate_after_ingestion_never_mixes_into_the_install() {
         "pub fn greet() -> &'static str { \"tampered\" }\n",
     );
 
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&candidate),
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &candidate);
     // Either the receipt no longer describes the candidate, or the candidate
     // installs from immutable blobs; the one outcome ruled out is a mix.
     assert!(
@@ -383,17 +323,26 @@ fn compiling_from_two_different_absolute_paths_gives_identical_artifacts() {
         std::fs::create_dir_all(&ws).unwrap();
         napl_source(&ws, "base", &[], "Expose a greeting.");
         napl_source(&ws, "consumer", &["base"], "Shout the greeting.");
-        artifacts.push(napl(&ws, &["compile", "rust"]).stdout);
+        let store = napl::disk::open(&ws);
+        let sources = napl::workspace::discover_sources(&ws).unwrap();
+        let artifact = napl::compile::compile(&store, &sources, "rust", None).unwrap();
+        artifacts.push(napl::canon::canonical_bytes(&artifact.value));
     }
     assert_eq!(artifacts[0], artifacts[1]);
 }
 
 #[test]
-fn compile_never_writes_to_the_store() {
+fn the_compile_derivation_never_writes_to_the_store() {
     let (_scratch, ws) = two_modules("readonly");
     let before = ws.join(".napl").exists();
-    napl_json(&ws, &["compile", "rust"]);
-    assert_eq!(ws.join(".napl").exists(), before, "compile stayed read-only");
+    let store = napl::disk::open(&ws);
+    let sources = napl::workspace::discover_sources(&ws).unwrap();
+    napl::compile::compile(&store, &sources, "rust", None).unwrap();
+    assert_eq!(
+        ws.join(".napl").exists(),
+        before,
+        "the compile derivation stayed read-only"
+    );
 }
 
 #[test]

@@ -44,6 +44,15 @@ pub fn reachable_from_head(source: &dyn ObjectSource, head: &str) -> Result<BTre
         if let Some(surface) = state["surfaceHash"].as_str() {
             out.insert(surface.to_string());
         }
+        // The attribution record blob and the committed prompt blob it names by
+        // hash both survive gc: the language server reads the record, and
+        // `napl prompt` reads the prompt bytes at their snapshot.
+        if let Some(record) = state["attribution"]["record"].as_str() {
+            out.insert(record.to_string());
+        }
+        if let Some(prompt) = state["attribution"]["promptHash"].as_str() {
+            out.insert(prompt.to_string());
+        }
         let Some(tree) = state["outputTree"].as_str() else {
             continue;
         };

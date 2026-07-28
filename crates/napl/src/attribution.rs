@@ -17,16 +17,25 @@ use crate::error::{error, OutcomeCode, Result};
 use crate::paths::is_under;
 use crate::target::{is_owned_path, TargetDef};
 
-/// One attributed span: a prompt body line range, the generated file, its line
-/// range, and a human note.
+/// One attributed span: a prompt body line range, the generated file and its
+/// line range, and a human note. A law entry owns no file at all: it is
+/// contract-level prose that governs the module rather than any single path, so
+/// its `file` is `None` and its code line range is unused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub prompt_start: u32,
     pub prompt_end: u32,
-    pub file: String,
+    pub file: Option<String>,
     pub line_start: u32,
     pub line_end: u32,
     pub note: String,
+}
+
+impl Entry {
+    /// True when the entry owns no file: a law governing the whole module.
+    pub fn is_law(&self) -> bool {
+        self.file.is_none()
+    }
 }
 
 /// A parsed attribution record for one module and target.
@@ -149,21 +158,34 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut lines: Option<(u32, u32)> = None;
     let mut file: Option<String> = None;
     let mut note = String::new();
+    let mut law = false;
     for (key, values) in fields {
         match key.as_str() {
             "promptLines" => prompt = pair(values),
             "lines" => lines = pair(values),
             "file" => file = values.first().cloned(),
+            "law" => law = values.first().map(|v| v == "true").unwrap_or(false),
             "note" => note = values.first().cloned().unwrap_or_default(),
             _ => {}
         }
     }
     let (prompt_start, prompt_end) = prompt?;
+    if law {
+        // A law entry owns no file and carries no code line range.
+        return Some(Entry {
+            prompt_start,
+            prompt_end,
+            file: None,
+            line_start: 0,
+            line_end: 0,
+            note,
+        });
+    }
     let (line_start, line_end) = lines?;
     Some(Entry {
         prompt_start,
         prompt_end,
-        file: file?,
+        file: Some(file?),
         line_start,
         line_end,
         note,
@@ -210,10 +232,15 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
         out.push_str("  - promptLines:\n");
         out.push_str(&format!("      - {}\n", entry.prompt_start));
         out.push_str(&format!("      - {}\n", entry.prompt_end));
-        out.push_str(&format!("    file: {}\n", entry.file));
-        out.push_str("    lines:\n");
-        out.push_str(&format!("      - {}\n", entry.line_start));
-        out.push_str(&format!("      - {}\n", entry.line_end));
+        match &entry.file {
+            Some(file) => {
+                out.push_str(&format!("    file: {file}\n"));
+                out.push_str("    lines:\n");
+                out.push_str(&format!("      - {}\n", entry.line_start));
+                out.push_str(&format!("      - {}\n", entry.line_end));
+            }
+            None => out.push_str("    law: true\n"),
+        }
         out.push_str(&format!("    note: \"{}\"\n", sanitize_note(&entry.note)));
     }
     out.into_bytes()
@@ -236,8 +263,10 @@ pub fn view_path(module: &str) -> String {
 pub fn remap_prefix(attribution: &mut Attribution, old_root: &str, dest: &str) {
     let prefix = format!("{old_root}/");
     for entry in &mut attribution.entries {
-        if let Some(rest) = entry.file.strip_prefix(&prefix) {
-            entry.file = format!("{dest}/{rest}");
+        if let Some(file) = &entry.file {
+            if let Some(rest) = file.strip_prefix(&prefix) {
+                entry.file = Some(format!("{dest}/{rest}"));
+            }
         }
     }
 }
@@ -281,6 +310,7 @@ pub fn validate(
         )));
     }
     for entry in &attribution.entries {
+        // Every entry, law or not, pins a prompt body range that must exist.
         if entry.prompt_start == 0 || entry.prompt_start > entry.prompt_end {
             return Err(bad(format!(
                 "attribution entry for {:?} has an empty prompt range {}-{}",
@@ -293,29 +323,31 @@ pub fn validate(
                 entry.file, entry.prompt_start, entry.prompt_end, prompt_body_lines
             )));
         }
+        // A law entry owns no file: its prompt range is the whole claim.
+        let Some(file) = &entry.file else {
+            continue;
+        };
         if entry.line_start == 0 || entry.line_start > entry.line_end {
             return Err(bad(format!(
-                "attribution entry for {:?} has an empty code range {}-{}",
-                entry.file, entry.line_start, entry.line_end
+                "attribution entry for {file:?} has an empty code range {}-{}",
+                entry.line_start, entry.line_end
             )));
         }
-        if !is_under(&entry.file, root) || !is_owned_path(target, root, &entry.file) {
+        if !is_under(file, root) || !is_owned_path(target, root, file) {
             return Err(bad(format!(
-                "attribution entry names {:?}, which is not an owned output of the crate {root:?}",
-                entry.file
+                "attribution entry names {file:?}, which is not an owned output of the crate {root:?}"
             )));
         }
-        let Some(bytes) = candidate_files.get(&entry.file) else {
+        let Some(bytes) = candidate_files.get(file) else {
             return Err(bad(format!(
-                "attribution entry names {:?}, which the candidate does not contain",
-                entry.file
+                "attribution entry names {file:?}, which the candidate does not contain"
             )));
         };
         let lines = line_count(&String::from_utf8_lossy(bytes));
         if entry.line_end > lines {
             return Err(bad(format!(
-                "attribution entry names {:?} lines {}-{} but the file has {} lines",
-                entry.file, entry.line_start, entry.line_end, lines
+                "attribution entry names {file:?} lines {}-{} but the file has {} lines",
+                entry.line_start, entry.line_end, lines
             )));
         }
     }

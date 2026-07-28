@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    commit_with_attribution, display, draft, napl, napl_json, napl_source, read, rust_candidate,
-    scratch, write, Scratch,
+    commit_with_attribution, display, draft, napl_json, napl_source, read, rust_candidate, scratch,
+    write, Scratch,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -48,11 +48,27 @@ fn base_status_attribution(ws: &Path) -> serde_json::Value {
 }
 
 fn direct_commit(ws: &Path, receipt: &Path, candidate: &Path, tail: &[&str]) -> napl::cli::CliResult {
-    let receipt = display(receipt);
-    let candidate = display(candidate);
-    let mut args = vec!["commit", "--receipt", &receipt, "--candidate", &candidate];
-    args.extend_from_slice(tail);
-    napl(ws, &args)
+    let mut attribution: Option<PathBuf> = None;
+    let mut no_verify = false;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i] {
+            "--no-verify" => {
+                no_verify = true;
+                i += 1;
+            }
+            "--attribution" => {
+                attribution = Some(PathBuf::from(tail[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let report = napl::commit::commit(ws, receipt, candidate, attribution.as_deref(), no_verify);
+    napl::cli::CliResult {
+        stdout: napl::canon::canonical_bytes(&report.payload),
+        exit_code: napl::error::outcome_exit_code(report.outcome),
+    }
 }
 
 #[test]
@@ -183,7 +199,7 @@ fn a_prompt_edit_marks_a_fresh_attribution_stale() {
 }
 
 #[test]
-fn draft_receipt_carries_a_validated_usage_envelope() {
+fn the_receipt_derivation_folds_a_validated_usage_envelope() {
     let (scratch, ws) = one_module("attr-usage");
     let candidate = rust_candidate(&scratch, "base", "base", LIB);
     let envelope = scratch.root.join("usage.json");
@@ -191,20 +207,8 @@ fn draft_receipt_carries_a_validated_usage_envelope() {
         &envelope,
         "{\"type\":\"result\",\"model\":\"claude-opus-4-8\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"cache_read_input_tokens\":7}}",
     );
-    let receipt = napl_json(
-        &ws,
-        &[
-            "draft-receipt",
-            "--target",
-            "rust",
-            "--module",
-            "base",
-            "--candidate",
-            &display(&candidate),
-            "--usage",
-            &display(&envelope),
-        ],
-    );
+    let receipt = napl::authoring::draft_receipt(&ws, "rust", "base", &candidate, Some(&envelope))
+        .expect("the usage envelope folds in");
     assert_eq!(receipt["reported"]["usage"]["model"], json!("claude-opus-4-8"));
     assert_eq!(receipt["reported"]["usage"]["input"], json!(100));
     assert_eq!(receipt["reported"]["usage"]["output"], json!(50));
@@ -215,26 +219,14 @@ fn draft_receipt_carries_a_validated_usage_envelope() {
 }
 
 #[test]
-fn draft_receipt_refuses_a_malformed_usage_envelope() {
+fn the_receipt_derivation_refuses_a_malformed_usage_envelope() {
     let (scratch, ws) = one_module("attr-usage-bad");
     let candidate = rust_candidate(&scratch, "base", "base", LIB);
     let envelope = scratch.root.join("bad.json");
     write(&envelope, "{not a result envelope");
-    let result = napl(
-        &ws,
-        &[
-            "draft-receipt",
-            "--target",
-            "rust",
-            "--module",
-            "base",
-            "--candidate",
-            &display(&candidate),
-            "--usage",
-            &display(&envelope),
-        ],
-    );
-    assert_eq!(result.exit_code, 21, "{}", String::from_utf8_lossy(&result.stdout));
+    let err = napl::authoring::draft_receipt(&ws, "rust", "base", &candidate, Some(&envelope))
+        .expect_err("a malformed envelope is refused");
+    assert_eq!(err.code, napl::error::OutcomeCode::InvalidReceipt);
 }
 
 #[test]
@@ -246,7 +238,7 @@ fn a_relocation_recomputes_only_the_path_prefix() {
         entries: vec![napl::attribution::Entry {
             prompt_start: 3,
             prompt_end: 7,
-            file: "crates/base/src/api.rs".to_string(),
+            file: Some("crates/base/src/api.rs".to_string()),
             line_start: 10,
             line_end: 20,
             note: "unchanged content".to_string(),
@@ -254,7 +246,7 @@ fn a_relocation_recomputes_only_the_path_prefix() {
     };
     napl::attribution::remap_prefix(&mut record, "crates/base", "crates/renamed");
     let entry = &record.entries[0];
-    assert_eq!(entry.file, "crates/renamed/src/api.rs");
+    assert_eq!(entry.file.as_deref(), Some("crates/renamed/src/api.rs"));
     assert_eq!((entry.prompt_start, entry.prompt_end), (3, 7));
     assert_eq!((entry.line_start, entry.line_end), (10, 20));
     assert_eq!(entry.note, "unchanged content");

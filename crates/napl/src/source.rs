@@ -32,6 +32,11 @@ pub struct SourceModule {
     pub targets: Vec<String>,
     /// Declared test names, sorted and deduplicated.
     pub tests: Vec<String>,
+    /// The frontmatter `tests:` cases in declared order, each a canonical JSON
+    /// object `{name, given, expect}` (an omitted `given`/`expect` is `null`).
+    /// These have no body position; they join the body directive cases in the
+    /// module's case set until migrated into `::: test` blocks.
+    pub frontmatter_cases: Vec<serde_json::Value>,
     /// The declared reachability roots, present only where the file declares
     /// them. `None` is what makes the unreachable-module analysis refuse.
     pub roots: Option<Vec<String>>,
@@ -39,6 +44,10 @@ pub struct SourceModule {
     pub normalized_body: String,
     /// Blob hash of the normalized body.
     pub normalized_source_hash: String,
+    /// The `::: test` directive cases extracted from the normalized body, in
+    /// body order. A malformed directive block is a parse error, so a source
+    /// that parses always carries a well-formed case set.
+    pub directive_cases: Vec<crate::directive::DirectiveCase>,
 }
 
 /// Normalize a body for hashing: LF line endings, no trailing blanks, one final
@@ -117,15 +126,33 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
 
     let normalized_body = normalize_body(body);
     let normalized_source_hash = object_name(ObjectKind::Blob, normalized_body.as_bytes());
+    // Directive recognition is part of the identity contract: a malformed block,
+    // an unknown opener, or a duplicate case name across frontmatter and body is
+    // a compile error here, naming the exact body line.
+    let directive_cases = crate::directive::extract_validated(&normalized_body, &tests)
+        .map_err(|err| error(OutcomeCode::MappingIntegrity, format!("{path}: {}", err.detail)))?;
+    let frontmatter_cases: Vec<serde_json::Value> = fields
+        .front_cases
+        .iter()
+        .map(|(name, given, expect)| {
+            serde_json::json!({
+                "expect": expect.clone().unwrap_or(serde_json::Value::Null),
+                "given": given.clone().unwrap_or(serde_json::Value::Null),
+                "name": name,
+            })
+        })
+        .collect();
     Ok(SourceModule {
         module,
         path: path.to_string(),
         deps,
         targets,
         tests,
+        frontmatter_cases,
         roots,
         normalized_body,
         normalized_source_hash,
+        directive_cases,
     })
 }
 
@@ -172,6 +199,7 @@ struct Frontmatter {
     targets: Vec<String>,
     tests: Vec<String>,
     roots: Option<Vec<String>>,
+    front_cases: Vec<(String, Option<serde_json::Value>, Option<serde_json::Value>)>,
 }
 
 fn find_fence(rest: &str) -> Option<(usize, usize)> {
@@ -193,6 +221,7 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
         targets: Vec::new(),
         tests: Vec::new(),
         roots: None,
+        front_cases: Vec::new(),
     };
     let mut current: Option<&'static str> = None;
     for raw in front.split('\n') {
@@ -207,13 +236,26 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
                 Some(name) if key == "tests" => parse_item(name.trim())?,
                 _ => parse_item(item.trim())?,
             };
+            if key == "tests" {
+                out.front_cases.push((value.clone(), None, None));
+            }
             push_field(&mut out, key, value);
             continue;
         }
         if raw.starts_with(' ') {
-            // A continuation line of a `tests:` mapping item; the identifier is
-            // the item's name, so the remaining keys are read past.
+            // A continuation line of a `tests:` mapping item carries its `given`
+            // and `expect` flow values, read with the directive value grammar.
             if current == Some("tests") {
+                if let Some((key, value)) = raw.trim().split_once(':') {
+                    if let Some(case) = out.front_cases.last_mut() {
+                        let parsed = crate::directive::parse_inline_value(value);
+                        match key.trim() {
+                            "given" => case.1 = parsed,
+                            "expect" => case.2 = parsed,
+                            _ => {}
+                        }
+                    }
+                }
                 continue;
             }
             return Err(format!("unexpected indentation in {raw:?}"));

@@ -35,7 +35,7 @@ use crate::source::SourceModule;
 use crate::store_view::{load_tree_objects, ObjectSource};
 use crate::surface::{extract_surface, surface_hash, surface_json, SurfaceItem};
 use crate::target::{
-    derive_lib_projection, derive_projection, is_owned_path, projection_owned_paths,
+    derive_lib_projection, is_manifest_path, is_owned_path, projection_owned_paths,
     target_def_hash, TargetDef,
 };
 
@@ -108,6 +108,14 @@ pub fn check_candidate_shape(
     }
     let projections = projection_owned_paths(target, root);
     for path in candidate.manifest.keys() {
+        // The manifest is a user-owned glue seam: a candidate that carries one is
+        // rejected rather than installed, because the toolchain never owns it.
+        if is_manifest_path(target, path) {
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!("candidate path {path:?} is a user-owned manifest and cannot be a module output"),
+            ));
+        }
         if !is_under(path, root) {
             return Err(error(
                 OutcomeCode::InvalidCandidate,
@@ -126,13 +134,6 @@ pub fn check_candidate_shape(
                 format!("candidate path {path:?} is not an allowed output for the crate {root:?}"),
             ));
         }
-    }
-    let manifest = format!("{root}/{}", target.manifest_file);
-    if !candidate.manifest.contains_key(&manifest) {
-        return Err(error(
-            OutcomeCode::InvalidCandidate,
-            format!("candidate is missing its manifest {manifest:?}"),
-        ));
     }
     Ok(())
 }
@@ -243,7 +244,7 @@ pub fn derive_commit(
             ownership_write_key(root),
             state_write_key(&target.name, &receipt.module),
         ],
-        derived_projections: vec![target.projection_path.clone()],
+        derived_projections: projection_owned_paths(target, root),
         install_paths: candidate.manifest.keys().cloned().collect(),
     };
     let transition = Transition {
@@ -341,19 +342,18 @@ pub fn accept(
         json_object(ObjectKind::Snapshot, &snapshot_json(&event, &states)),
     ];
 
-    // The projection is recomputed from the merged member set, never reused.
-    // Members are the crate directories the committed modules occupy, read off
-    // each module's own output, so the workspace manifest lists placement paths.
-    let members = member_roots(source, &states, target)?;
-    let (projection_path, projection_bytes) = derive_projection(target, &members);
-    objects.push(blob_object(&projection_bytes));
-
-    // The crate's shared entry files are derived projections too. The crate root
+    // The crate's shared entry file is a derived projection: the crate root
     // `lib.rs` is recomputed from the union of the crate's committed module file
     // sets and the command tables those modules expose, so no module owns it.
+    // It is re-derived from the merged head, never reused across a rebase. The
+    // workspace and crate manifests are user-owned seams and are never derived,
+    // installed, or recorded here.
     let (crate_files, providers) = crate_module_facts(source, target, &states, root)?;
-    let (lib_path, lib_bytes) = derive_lib_projection(target, root, &crate_files, &providers);
-    objects.push(blob_object(&lib_bytes));
+    let (projection_path, projection_bytes) =
+        derive_lib_projection(target, root, &crate_files, &providers);
+    objects.push(blob_object(&projection_bytes));
+    let lib_path = projection_path.clone();
+    let lib_bytes = projection_bytes.clone();
     let crate_projections = projection_owned_paths(target, root);
 
     // Diffing the committed output tree against the candidate tree is what
@@ -385,15 +385,13 @@ pub fn accept(
     // installed it as an owned file, and its removal from this module's output
     // must not delete the projection the same plan is about to write.
     .filter(|change| !crate_projections.iter().any(|p| p == change_path(change)))
+    // A manifest never rides the owned diff either. A module committed under the
+    // old regime carried its crate manifest in its output; dropping it from the
+    // new output must never delete the user-owned manifest from the working tree.
+    .filter(|change| !is_manifest_path(target, change_path(change)))
     .collect();
-    // Both projections ride the same plan. The workspace manifest classifies as
-    // the snapshot-wide derived view; the crate root `lib.rs` classifies as an
-    // ordinary owned write and is authored here rather than by any module.
-    changes.push(TreeChange::Added {
-        path: projection_path.clone(),
-        hash: napl_store::store_hash::object_name(ObjectKind::Blob, &projection_bytes),
-        mode: FILE_MODE,
-    });
+    // The crate root `lib.rs` is the one derived projection: it rides the plan
+    // as an ordinary owned-class write authored here rather than by any module.
     changes.push(TreeChange::Added {
         path: lib_path.clone(),
         hash: napl_store::store_hash::object_name(ObjectKind::Blob, &lib_bytes),
@@ -422,36 +420,6 @@ pub fn accept(
     })
 }
 
-/// The crate directories the committed modules of a target occupy, sorted and
-/// deduplicated. Each root is read off a module's own committed output as the
-/// directory holding its manifest, so the workspace manifest lists placement
-/// paths rather than module names, and several modules sharing one crate
-/// contribute that crate exactly once.
-fn member_roots(
-    source: &dyn ObjectSource,
-    states: &BTreeMap<(String, String), String>,
-    target: &TargetDef,
-) -> Result<Vec<String>> {
-    let suffix = format!("/{}", target.manifest_file);
-    let mut roots: Vec<String> = Vec::new();
-    for ((state_target, _module), state_key) in states {
-        if state_target != &target.name {
-            continue;
-        }
-        let state = read_module_state(source, state_key)?;
-        for (path, _blob) in base_output_files(source, &state)? {
-            if let Some(root) = path.strip_suffix(&suffix) {
-                if !root.is_empty() {
-                    roots.push(root.to_string());
-                }
-            }
-        }
-    }
-    roots.sort();
-    roots.dedup();
-    Ok(roots)
-}
-
 /// The path a tree change touches, regardless of its variant.
 fn change_path(change: &TreeChange) -> &str {
     match change {
@@ -464,17 +432,18 @@ fn change_path(change: &TreeChange) -> &str {
 /// The union of a crate's committed module file sets and the command-table
 /// providers among them, read off the merged states.
 ///
-/// A module belongs to the crate when its committed output carries the crate
-/// manifest, the one shared path every module of the crate holds. A module
-/// provides a command table when its recorded surface exposes a nullary
-/// `commands` function; its file stem is the path the registry aggregator calls.
+/// A module belongs to the crate when its committed output places a file inside
+/// the crate's source tree, since manifests are no longer owned and can no
+/// longer mark membership. A module provides a command table when its recorded
+/// surface exposes a nullary `commands` function; its file stem is the path the
+/// registry aggregator calls.
 fn crate_module_facts(
     source: &dyn ObjectSource,
     target: &TargetDef,
     states: &BTreeMap<(String, String), String>,
     root: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let manifest = format!("{root}/{}", target.manifest_file);
+    let src_root = format!("{root}/{}", target.source_dir);
     let mut files: Vec<String> = Vec::new();
     let mut providers: Vec<String> = Vec::new();
     for ((state_target, _module), state_key) in states {
@@ -483,7 +452,7 @@ fn crate_module_facts(
         }
         let state = read_module_state(source, state_key)?;
         let owned = base_output_files(source, &state)?;
-        if !owned.iter().any(|(path, _)| path == &manifest) {
+        if !owned.iter().any(|(path, _)| is_under(path, &src_root)) {
             continue;
         }
         for (path, _hash) in &owned {
@@ -502,47 +471,6 @@ fn crate_module_facts(
         }
     }
     Ok((files, providers))
-}
-
-/// Reject a candidate whose crate manifest disagrees with a sibling module's
-/// committed manifest bytes.
-///
-/// The crate manifest is owned and shared: every module of a crate carries
-/// identical bytes. A disagreement is a defect rather than an install, because
-/// installing it would overwrite another module's committed manifest.
-pub fn check_manifest_identity(
-    source: &dyn ObjectSource,
-    target: &TargetDef,
-    root: &str,
-    module: &str,
-    candidate: &Candidate,
-) -> Result<()> {
-    let manifest = format!("{root}/{}", target.manifest_file);
-    let Some(mine) = candidate.files.get(&manifest) else {
-        return Ok(());
-    };
-    let states = head_states(source, source.head()?.as_deref())?;
-    for ((state_target, state_module), state_key) in &states {
-        if state_target != &target.name || state_module == module {
-            continue;
-        }
-        let state = read_module_state(source, state_key)?;
-        for (path, hash) in base_output_files(source, &state)? {
-            if path != manifest {
-                continue;
-            }
-            let theirs = crate::store_view::get_blob(source, &hash)?;
-            if &theirs != mine {
-                return Err(error(
-                    OutcomeCode::InvalidCandidate,
-                    format!(
-                        "candidate manifest {manifest:?} disagrees with module {state_module:?}'s committed manifest bytes"
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The canonical success payload of a commit.

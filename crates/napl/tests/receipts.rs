@@ -302,7 +302,7 @@ fn a_candidate_outside_the_placement_root_is_rejected() {
 fn a_candidate_writing_outside_its_allowed_outputs_is_rejected() {
     let target = builtin_target("rust").unwrap();
     let candidate = entries_candidate(&[
-        ("crates/base/Cargo.toml".to_string(), "[package]\n".to_string()),
+        ("crates/base/src/api.rs".to_string(), "pub fn a() {}\n".to_string()),
         ("crates/base/README.md".to_string(), "hello\n".to_string()),
     ]);
     let error = check_candidate_shape(&target, "crates/base", &candidate).unwrap_err();
@@ -311,12 +311,17 @@ fn a_candidate_writing_outside_its_allowed_outputs_is_rejected() {
 }
 
 #[test]
-fn a_candidate_missing_its_manifest_is_rejected() {
+fn a_candidate_containing_a_manifest_is_rejected() {
+    // Manifests are user-owned glue seams: a candidate that carries one is
+    // rejected rather than installed, never required.
     let target = builtin_target("rust").unwrap();
-    let candidate =
-        entries_candidate(&[("crates/base/src/api.rs".to_string(), "pub fn a() {}\n".to_string())]);
+    let candidate = entries_candidate(&[
+        ("crates/base/Cargo.toml".to_string(), "[package]\n".to_string()),
+        ("crates/base/src/api.rs".to_string(), "pub fn a() {}\n".to_string()),
+    ]);
     let error = check_candidate_shape(&target, "crates/base", &candidate).unwrap_err();
-    assert!(error.detail.contains("missing its manifest"));
+    assert_eq!(error.code, OutcomeCode::InvalidCandidate);
+    assert!(error.detail.contains("user-owned manifest"));
 }
 
 #[test]

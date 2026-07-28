@@ -267,7 +267,11 @@ fn generated_entries<'a>(
     let mut out: Vec<(&Attribution, &Entry)> = Vec::new();
     for record in records {
         for entry in &record.entries {
-            if generated_match(file, &entry.file)
+            // A law entry owns no file, so it never resolves from a generated line.
+            let Some(entry_file) = &entry.file else {
+                continue;
+            };
+            if generated_match(file, entry_file)
                 && entry.line_start <= line
                 && line <= entry.line_end
             {
@@ -305,10 +309,13 @@ fn hover(docs: &BTreeMap<String, String>, message: &Value) -> Value {
                 lines.push(STALE_MARKER.to_string());
             }
             for entry in matched {
-                lines.push(format!(
-                    "{}:{}-{} - {}",
-                    entry.file, entry.line_start, entry.line_end, entry.note
-                ));
+                match &entry.file {
+                    Some(file) => lines.push(format!(
+                        "{}:{}-{} - {}",
+                        file, entry.line_start, entry.line_end, entry.note
+                    )),
+                    None => lines.push(format!("law - {}", entry.note)),
+                }
             }
             markdown(lines)
         }
@@ -377,7 +384,9 @@ fn definition(docs: &BTreeMap<String, String>, message: &Value) -> Value {
     match locate(workspace, docs, &records, uri, line0) {
         Located::Prompt { module, line } => {
             for entry in prompt_entries(&records, &module, line) {
-                out.push(location(workspace, &entry.file, entry.line_start, entry.line_end));
+                if let Some(file) = &entry.file {
+                    out.push(location(workspace, file, entry.line_start, entry.line_end));
+                }
             }
         }
         Located::Generated { file, line } => {
@@ -433,7 +442,9 @@ fn references(docs: &BTreeMap<String, String>, message: &Value) -> Value {
                 entry.prompt_end + offset,
             ));
         }
-        out.push(location(workspace, &entry.file, entry.line_start, entry.line_end));
+        if let Some(file) = &entry.file {
+            out.push(location(workspace, file, entry.line_start, entry.line_end));
+        }
     }
     Value::Array(out)
 }
@@ -473,7 +484,9 @@ fn code_lens(docs: &BTreeMap<String, String>, message: &Value) -> Value {
         let mut files: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for entry in &record.entries {
             if entry.prompt_start >= body_line && entry.prompt_start < next {
-                files.insert(entry.file.as_str());
+                if let Some(file) = &entry.file {
+                    files.insert(file.as_str());
+                }
             }
         }
         let raw_line = body_line + offset;

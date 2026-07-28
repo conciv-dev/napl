@@ -18,11 +18,12 @@ use crate::source::SourceModule;
 pub struct TargetDef {
     pub name: String,
     pub entry_point_version: u32,
+    /// The user-owned manifest file name. The toolchain never owns, installs,
+    /// validates, or records it; it names the file only so a candidate carrying
+    /// one can be refused and so `status` can diagnose a missing one.
     pub manifest_file: String,
     pub source_dir: String,
     pub source_extension: String,
-    /// The snapshot-wide derived view this target projects at the workspace root.
-    pub projection_path: String,
 }
 
 /// The names of every built-in target, sorted.
@@ -39,7 +40,6 @@ pub fn builtin_target(name: &str) -> Result<TargetDef> {
             manifest_file: "Cargo.toml".into(),
             source_dir: "src".into(),
             source_extension: "rs".into(),
-            projection_path: "Cargo.toml".into(),
         }),
         "typescript" => Ok(TargetDef {
             name: "typescript".into(),
@@ -47,7 +47,6 @@ pub fn builtin_target(name: &str) -> Result<TargetDef> {
             manifest_file: "package.json".into(),
             source_dir: "src".into(),
             source_extension: "ts".into(),
-            projection_path: "package.json".into(),
         }),
         other => Err(error(
             OutcomeCode::UnsupportedVersion,
@@ -72,24 +71,31 @@ pub fn placement_root(source: &SourceModule) -> String {
     }
 }
 
-/// The owned-output constraint for a crate: the manifest plus the source tree.
-pub fn owned_globs(target: &TargetDef, root: &str) -> Vec<String> {
-    vec![
-        format!("{root}/{}", target.manifest_file),
-        format!("{root}/{}/**", target.source_dir),
-    ]
+/// The owned-output constraint for a crate: the source tree alone.
+///
+/// The manifest is a user-owned glue seam, not a module output, so it is not in
+/// the owned globs; a candidate carrying one is refused rather than installed.
+pub fn owned_globs(_target: &TargetDef, root: &str) -> Vec<String> {
+    vec![format!("{root}/{}/**", _target.source_dir)]
 }
 
 /// True when `path` is an output a crate rooted at `root` may own.
 ///
 /// The crate's shared entry files are derived projections owned by no module, so
-/// they are never ownable even though they sit under the source tree.
+/// they are never ownable even though they sit under the source tree; the
+/// manifest is a user-owned seam and is never ownable either.
 pub fn is_owned_path(target: &TargetDef, root: &str, path: &str) -> bool {
     if projection_owned_paths(target, root).iter().any(|p| p == path) {
         return false;
     }
     let src = format!("{root}/{}", target.source_dir);
-    path == format!("{root}/{}", target.manifest_file) || (is_under(path, &src) && path != src)
+    is_under(path, &src) && path != src
+}
+
+/// True when `path` is a manifest the toolchain must never own, install, or
+/// record: the workspace-root manifest or any crate's manifest.
+pub fn is_manifest_path(target: &TargetDef, path: &str) -> bool {
+    path == target.manifest_file || path.ends_with(&format!("/{}", target.manifest_file))
 }
 
 /// The crate-local paths that are derived projections rather than owned outputs.
@@ -199,9 +205,8 @@ pub fn target_def_json(target: &TargetDef) -> Value {
         "entryPointVersion": target.entry_point_version,
         "manifestFile": target.manifest_file,
         "name": target.name,
-        "ownedGlobs": ["<crate>/{manifest}", "<crate>/{sourceDir}/**"],
+        "ownedGlobs": ["<crate>/{sourceDir}/**"],
         "placement": "<crate>/",
-        "projectionPath": target.projection_path,
         "sourceDir": target.source_dir,
         "sourceExtension": target.source_extension,
         "surfaceGrammar": surface_grammar(target),
@@ -221,29 +226,3 @@ pub fn placement_facts(target: &TargetDef, root: &str) -> Value {
     })
 }
 
-/// Recompute the shared workspace projection from a committed member set.
-///
-/// This is a derived projection: it is never conflict-bearing, and it is always
-/// rebuilt from the winning merged head rather than carried across a rebase. It
-/// is a pure function of the sorted member set, so two concurrent commits that
-/// land in either order derive byte-identical manifests.
-pub fn derive_projection(target: &TargetDef, members: &[String]) -> (String, Vec<u8>) {
-    let mut sorted: Vec<String> = members.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let bytes = match target.name.as_str() {
-        "rust" => {
-            let mut out = String::from("[workspace]\nresolver = \"2\"\nmembers = [\n");
-            for member in &sorted {
-                out.push_str(&format!("    \"{member}\",\n"));
-            }
-            out.push_str("]\n");
-            out.into_bytes()
-        }
-        _ => crate::canon::canonical_bytes(&json!({
-            "private": true,
-            "workspaces": sorted,
-        })),
-    };
-    (target.projection_path.clone(), bytes)
-}

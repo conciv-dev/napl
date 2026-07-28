@@ -1,39 +1,49 @@
 # Generation workflow
 
-Date: 2026-07-28. Status: draft for maintainer review; approval required
-before S6, since this document replaces the loop `napl gen` embedded.
-Maintainer ruling, 2026-07-28: there is no harness product. The user invokes
-the language from whatever agent session they already run (Claude Code,
-Codex, anything else); this document is the workflow those sessions follow.
-Nothing in it adds requirements to the language.
+Date: 2026-07-28, revised same day for the query-pipeline slice (add/commit
+staging, compile internalized, jq query surface, prompt builder, user-owned
+manifests). Maintainer ruling stands: there is no harness product. The user
+invokes the language from whatever agent session they already run; this
+document is the workflow those sessions follow. Nothing in it adds
+requirements to the language.
 
 ## The loop
 
-Per module wave from `napl compile <target>`:
-
-1. Read the artifact slice. It is the entire generation context: normalized
-   source, direct dependency surfaces, placement and allowed-output
-   constraints including the surface grammar, the owned-output base,
-   diagnostics, wave position, receipt requirements. Nothing outside the
-   slice and the repo's own instruction files enters the prompt.
-2. Generate the candidate tree.
-3. Run the inferred gates (below) against the candidate. Record each as a
-   witnessed observation: command, argv, exit status, duration, bounded
-   output digest, bound to the exact candidate tree hash. Output the
-   session did not itself produce can never bind to exact bytes and stays
-   reported.
-4. Assemble the receipt: sliceHash, inputKey, baseStateKey, base workspace
-   and store snapshot hashes, candidate tree hash, output manifest, then
-   usage and the gate observations. The receipt schema is S1 public data.
-5. `napl commit --receipt <file> --candidate <dir>`.
-6. Handle the outcome. `stale-input` or `base-output-changed`: recompile
-   and regenerate. `write-conflict`: surface to the operator.
-   `lock-contended`: retry with backoff. Terminal outcomes (invalid
-   candidate or receipt, mapping-integrity, resource-limit, unsupported
-   version, store-integrity, io-error) never retry unchanged.
+1. `napl status <target>` — what needs doing: pending modules, attribution
+   freshness with fix directives, manifest diagnostics.
+   `napl status --module <m>` — the plan: owned globs, placement root,
+   projection ownership, receipt requirements, wave position. Invariant
+   facts only; validation happens at add.
+2. Context: `napl q '<jq expr>' | napl prompt` — the exact specification
+   prose, pinned cases, and standing laws for the files or sections the
+   work touches. The canonical document (sections, cases, files, history,
+   usage) is `napl q` with no arguments; pipe any command's JSON back
+   through an expression with `-` (`napl status | napl q '.pending' -`).
+3. Author the candidate tree in the session's own staging directory, never
+   in a shared checkout. Candidates contain only the module's owned code
+   paths — never manifests, never derived entry files.
+4. Run the inferred gates against the candidate. Record each as a
+   witnessed observation bound to the exact candidate tree hash.
+5. `napl add <dir> --module <m> --attribution <map> [--usage <envelope>]`
+   — stages: ingests, validates candidate against the slice, validates
+   every attribution claim, attaches evidence. Failures surface here with
+   commit's outcome classes. The staged record is transient litter under
+   `.napl/staging/`, never committed to git.
+6. `napl commit --staged <record>`. Handle the outcome: `stale-input` or
+   `base-output-changed` — re-plan and re-author; `write-conflict` —
+   surface to the operator; `lock-contended` — retry with backoff;
+   terminal outcomes never retry unchanged.
 
 Parallel width is safe by the language's parallelism invariant; how much to
 use is the session's choice.
+
+## Manifests are the user's
+
+`Cargo.toml` at the workspace root and in every crate is a hand-editable
+glue seam: edit it directly when generated code needs a dependency, and
+let the build battery prove it. It is never part of a candidate, never
+owned, never recorded. `napl status` diagnoses manifest/placement
+mismatches as observations.
 
 ## Gate inference
 
@@ -44,36 +54,28 @@ user configuration overrides inference.
 
 ## Recommended defaults
 
-Require green gates before commit. Run the #41 score gates (clippy-max,
+Require green gates before add. Run the #41 score gates (clippy-max,
 fallow) as the quality bar. Both are session policy: the language records
 observations and never enforces them.
-
-## Bootstrap obligation (S5, gate 26)
-
-A user-invoked session following this workflow regenerates modules of the
-deterministic core end to end, recorded surfaces unchanged, the compiler
-binary rebuilding from the result, and the parallel proof re-run through
-the new path, before S6 removes `gen`.
 
 ## Parallel sessions on one crate
 
 The store supports concurrent module work, including modules sharing a
-crate: semantic write sets are per module, shared entry files and the
-workspace manifest are derived projections owned by nobody, and a commit
-against a moved head with disjoint footprints rebases and installs.
+crate: semantic write sets are per module, shared entry files (crate-root
+lib.rs, the command registry) are derived projections owned by nobody,
+manifests belong to the user and are outside footprints entirely, and a
+commit against a moved head with disjoint footprints rebases and installs.
 Genuine overlap returns write-conflict rather than corrupting anything.
 
 The convention that makes this safe in practice: each session builds its
 candidate in its own staging directory, never in a shared checkout of the
-crate. Candidates are plain directories handed to `napl commit`; the
-working tree of the repository is nobody's scratch space. Wave order
-still applies: a module whose dependency's surface is about to change
-should commit after it or expect stale-input.
+crate. Wave order still applies: a module whose dependency's surface is
+about to change should commit after it or expect stale-input.
 
-## Open maintainer decisions
+## Co-located commits and the shared crate
 
-1. Whether `napl receipt check` (validating a draft receipt against a
-   candidate before commit) ships as language plumbing in S4 or waits for
-   S5 evidence of need.
-2. Where the canonical copy of this workflow lives for agents: AGENTS.md
-   section, a dedicated skill, or both.
+Several modules share crate `crates/napl`. What each may touch: its own
+code files (per its plan's owned globs). What nobody may touch: lib.rs and
+the command registry (derived, recomputed at commit) and any Cargo.toml
+(user seam). Sequential co-located commits need no coordination beyond
+wave order; the store's decision table handles interleaving.

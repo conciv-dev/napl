@@ -83,16 +83,30 @@ pub fn placement(module: &str) -> String {
 /// Lay out a candidate directory for a rust module and return its path.
 ///
 /// The module source is written to an owned file rather than the crate root
-/// `lib.rs`, which is a derived projection no module may carry.
+/// `lib.rs`, which is a derived projection no module may carry. The manifest is
+/// a user-owned glue seam and is never part of a candidate.
 pub fn rust_candidate(scratch: &Scratch, label: &str, module: &str, lib: &str) -> PathBuf {
     let dir = scratch.root.join(format!("candidate-{label}"));
     let _ = std::fs::remove_dir_all(&dir);
+    let root = placement(module);
+    write(&dir.join(&root).join("src").join("api.rs"), lib);
+    dir
+}
+
+/// Lay out a candidate that also carries a crate manifest, which the new law
+/// rejects as invalid-candidate.
+pub fn rust_candidate_with_manifest(
+    scratch: &Scratch,
+    label: &str,
+    module: &str,
+    lib: &str,
+) -> PathBuf {
+    let dir = rust_candidate(scratch, label, module, lib);
     let root = placement(module);
     write(
         &dir.join(&root).join("Cargo.toml"),
         &format!("[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
     );
-    write(&dir.join(&root).join("src").join("api.rs"), lib);
     dir
 }
 
@@ -115,8 +129,9 @@ pub fn napl_json(workspace: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&result.stdout).expect("command emits JSON")
 }
 
-/// Draft a receipt for a candidate, optionally splicing in a reported block,
-/// and return the path it was written to.
+/// Build the internal receipt for a candidate through the library derivation,
+/// optionally splicing in a reported block, and return the path it was written
+/// to. The `draft-receipt` CLI spelling is gone; the derivation stays internal.
 pub fn draft(
     scratch: &Scratch,
     workspace: &Path,
@@ -125,18 +140,8 @@ pub fn draft(
     candidate: &Path,
     reported: Option<Value>,
 ) -> PathBuf {
-    let mut receipt = napl_json(
-        workspace,
-        &[
-            "draft-receipt",
-            "--target",
-            "rust",
-            "--module",
-            module,
-            "--candidate",
-            &display(candidate),
-        ],
-    );
+    let mut receipt = napl::authoring::draft_receipt(workspace, "rust", module, candidate, None)
+        .expect("the receipt derivation succeeds");
     if let Some(reported) = reported {
         receipt["reported"] = reported;
     }
@@ -145,7 +150,17 @@ pub fn draft(
     path
 }
 
-/// Draft and commit in one step.
+/// Turn a library commit report into the CliResult shape the tests read.
+fn report_result(report: napl::commit::CommitReport) -> CliResult {
+    CliResult {
+        stdout: canonical(&report.payload),
+        exit_code: napl::error::outcome_exit_code(report.outcome),
+    }
+}
+
+/// Install a candidate directly through the guarded commit engine, escaping the
+/// attribution requirement (tests that care about attribution use the
+/// attribution helper).
 pub fn commit(
     scratch: &Scratch,
     workspace: &Path,
@@ -154,17 +169,12 @@ pub fn commit(
     candidate: &Path,
 ) -> CliResult {
     let receipt = draft(scratch, workspace, label, module, candidate, None);
-    napl(
-        workspace,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(candidate),
-            "--no-verify",
-        ],
-    )
+    report_result(napl::commit::commit(workspace, &receipt, candidate, None, true))
+}
+
+/// Install a receipt already written to a path, through the guarded engine.
+pub fn commit_receipt(workspace: &Path, receipt: &Path, candidate: &Path) -> CliResult {
+    report_result(napl::commit::commit(workspace, receipt, candidate, None, true))
 }
 
 /// Commit with an attribution update supplied through the guarded path.
@@ -179,18 +189,45 @@ pub fn commit_with_attribution(
     let receipt = draft(scratch, workspace, label, module, candidate, None);
     let attribution_path = scratch.root.join(format!("attribution-{label}.yaml"));
     write(&attribution_path, attribution);
-    napl(
+    report_result(napl::commit::commit(
         workspace,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(candidate),
-            "--attribution",
-            &display(&attribution_path),
-        ],
-    )
+        &receipt,
+        candidate,
+        Some(&attribution_path),
+        false,
+    ))
+}
+
+/// Stage a candidate through the `add` CLI and install it through the
+/// `commit --staged` CLI, returning the commit result. This drives the real
+/// command surface end to end.
+pub fn add_then_commit(
+    workspace: &Path,
+    module: &str,
+    candidate: &Path,
+    attribution: Option<&Path>,
+) -> CliResult {
+    let mut add_args: Vec<String> = vec![
+        "add".to_string(),
+        display(candidate),
+        "--module".to_string(),
+        module.to_string(),
+    ];
+    match attribution {
+        Some(path) => {
+            add_args.push("--attribution".to_string());
+            add_args.push(display(path));
+        }
+        None => add_args.push("--no-verify".to_string()),
+    }
+    let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+    let staged = napl(workspace, &add_refs);
+    if staged.exit_code != 0 {
+        return staged;
+    }
+    let payload: Value = serde_json::from_slice(&staged.stdout).expect("add emits JSON");
+    let record = payload["record"].as_str().expect("add names its record");
+    napl(workspace, &["commit", "--staged", record])
 }
 
 /// Commit and assert it succeeded, returning the outcome payload.

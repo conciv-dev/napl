@@ -1,0 +1,362 @@
+//! The query surface: the canonical document, `napl q`, and `napl prompt`.
+//! These prove the vectors the query prompt pins.
+
+mod common;
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use common::{commit_with_attribution, display, napl_source, rust_candidate, scratch, Scratch};
+use napl::document::build_document;
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_napl");
+
+/// Run the built binary against a workspace with optional stdin, returning
+/// (exit code, stdout, stderr).
+fn run(ws: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
+    let mut command = Command::new(BIN);
+    command.arg("--workspace").arg(display(ws));
+    for arg in args {
+        command.arg(arg);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the napl binary spawns");
+    {
+        let mut sink = child.stdin.take().expect("stdin is piped");
+        if let Some(text) = stdin {
+            sink.write_all(text.as_bytes()).expect("stdin writes");
+        }
+    }
+    let out = child.wait_with_output().expect("the binary runs to completion");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn attribution(module: &str, prompt_end: u32, file_end: u32) -> String {
+    format!(
+        "module: {module}\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - {prompt_end}\n    file: crates/{module}/src/api.rs\n    lines:\n      - 1\n      - {file_end}\n    note: the api\n"
+    )
+}
+
+/// Two committed modules with fresh attribution, so the document has content.
+fn two_committed(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    napl_source(&ws, "base", &[], "Expose a greeting.");
+    napl_source(&ws, "consumer", &[], "Shout the greeting.");
+    let base = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    let consumer = rust_candidate(&scratch, "consumer", "consumer", "pub fn shout() {}\n");
+    let ok = commit_with_attribution(&scratch, &ws, "base", "base", &base, &attribution("base", 1, 1));
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+    let ok = commit_with_attribution(&scratch, &ws, "consumer", "consumer", &consumer, &attribution("consumer", 1, 1));
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+    (scratch, ws)
+}
+
+#[test]
+fn q_with_no_arguments_emits_the_document_byte_stably() {
+    let (_s, ws) = two_committed("q-doc");
+    let (c1, first, _) = run(&ws, &["q"], None);
+    let (_c2, second, _) = run(&ws, &["q"], None);
+    assert_eq!(c1, 0);
+    assert_eq!(first, second, "the document is byte stable");
+    let doc: Value = serde_json::from_str(&first).unwrap();
+    let mut keys: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["docVersion", "head", "history", "modules", "state"]);
+    assert_eq!(doc["docVersion"], json!(1));
+}
+
+#[test]
+fn q_evaluates_an_expression_over_the_document() {
+    let (_s, ws) = two_committed("q-expr");
+    let (code, out, _) = run(&ws, &["q", ".modules[].name"], None);
+    assert_eq!(code, 0);
+    let names: Vec<&str> = out.lines().collect();
+    assert_eq!(names, vec!["\"base\"", "\"consumer\""]);
+}
+
+#[test]
+fn q_evaluates_an_expression_over_stdin_dash() {
+    let (_s, ws) = two_committed("q-stdin");
+    let (code, out, _) = run(&ws, &["q", ".pending", "-"], Some("{\"pending\":[\"m\"]}"));
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "[\"m\"]");
+}
+
+#[test]
+fn q_rejects_an_invalid_expression_without_touching_the_store() {
+    let (_s, ws) = two_committed("q-bad");
+    let before = std::fs::read(ws.join(".napl/store/HEAD")).unwrap();
+    let (code, out, err) = run(&ws, &["q", ".[unclosed"], None);
+    assert_eq!(code, 3, "expression parse exits 3");
+    assert!(out.is_empty(), "no stdout on error");
+    assert!(err.contains("expression"), "{err}");
+    assert_eq!(std::fs::read(ws.join(".napl/store/HEAD")).unwrap(), before);
+}
+
+#[test]
+fn q_refuses_impure_builtins() {
+    let (_s, ws) = two_committed("q-impure");
+    let (code, _out, err) = run(&ws, &["q", "now"], None);
+    assert_eq!(code, 3);
+    assert!(err.contains("now"), "the error names the builtin: {err}");
+}
+
+#[test]
+fn the_document_contains_no_absolute_paths() {
+    let (_s, ws) = two_committed("q-abs");
+    let doc = build_document(&ws).unwrap();
+    let text = String::from_utf8(napl::canon::canonical_bytes(&doc)).unwrap();
+    assert!(!text.contains(&display(&ws)), "no absolute workspace path leaks");
+    assert!(!text.contains("\":/"), "no absolute path");
+}
+
+/// A module whose body carries one `::: test` block, committed fresh with an
+/// attribution entry covering the block.
+fn directive_fixture(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    let body = "Prose about greeting.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::";
+    napl_source(&ws, "base", &[], body);
+    let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    // The body normalizes to 7 lines; the entry covers all of them.
+    let attr = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 7\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 1\n    note: greeting\n";
+    let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, attr);
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+    (scratch, ws)
+}
+
+#[test]
+fn directive_cases_appear_inside_their_owning_section() {
+    let (_s, ws) = directive_fixture("q-case");
+    let doc = build_document(&ws).unwrap();
+    let base = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!("base"))
+        .unwrap();
+    let section = &base["sections"][0];
+    let cases = section["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1, "one case in the section: {section}");
+    let mut fields: Vec<&str> = cases[0].as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort();
+    assert_eq!(fields, vec!["expect", "given", "lines", "name"]);
+    assert_eq!(cases[0]["name"], json!("alpha"));
+    assert_eq!(cases[0]["given"], json!({ "x": 1 }));
+    assert_eq!(cases[0]["expect"], json!({ "y": 2 }));
+}
+
+#[test]
+fn stale_attribution_keeps_cases_and_marks_the_association_stale() {
+    let (_s, ws) = directive_fixture("q-stale");
+    // Editing the prompt body makes the recorded attribution stale.
+    let body = "Prose about greeting, now edited.\nAnother line.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::";
+    napl_source(&ws, "base", &[], body);
+    let doc = build_document(&ws).unwrap();
+    let base = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!("base"))
+        .unwrap();
+    assert_eq!(base["attribution"]["status"], json!("stale"));
+    let section = &base["sections"][0];
+    assert_eq!(section["associationStale"], json!(true));
+    assert_eq!(section["cases"].as_array().unwrap().len(), 1, "cases survive staleness");
+}
+
+#[test]
+fn section_refs_are_self_contained() {
+    let (_s, ws) = two_committed("q-refs");
+    let doc = build_document(&ws).unwrap();
+    let section = &doc["modules"][0]["sections"][0];
+    for field in ["head", "lines", "module", "promptPath"] {
+        assert!(section.get(field).is_some(), "section carries {field}: {section}");
+    }
+}
+
+/// One committed module whose section maps to a generated file, for prompt refs.
+fn section_ref(ws: &Path, module: &str) -> String {
+    let doc = build_document(ws).unwrap();
+    let m = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!(module))
+        .unwrap();
+    serde_json::to_string(&m["sections"][0]).unwrap()
+}
+
+fn file_ref(ws: &Path, module: &str) -> String {
+    let doc = build_document(ws).unwrap();
+    let m = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!(module))
+        .unwrap();
+    serde_json::to_string(&m["sections"][0]["files"][0]).unwrap()
+}
+
+#[test]
+fn prompt_materializes_a_prompt_ref_with_a_provenance_header() {
+    let (_s, ws) = two_committed("p-prompt");
+    let ref_line = section_ref(&ws, "base");
+    let (code, out, err) = run(&ws, &["prompt"], Some(&ref_line));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("crates/base/base.napl:1-1"), "provenance header: {out}");
+    assert!(out.contains("Expose a greeting."), "prose is materialized: {out}");
+}
+
+#[test]
+fn prompt_materializes_a_generated_file_ref() {
+    let (_s, ws) = two_committed("p-file");
+    let ref_line = file_ref(&ws, "base");
+    let (code, out, err) = run(&ws, &["prompt", "--no-laws"], Some(&ref_line));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("crates/base/src/api.rs:1-1"), "file header: {out}");
+    assert!(out.contains("pub fn greet"), "code is materialized: {out}");
+}
+
+#[test]
+fn prompt_appends_law_sections_by_default_and_omits_them_under_no_laws() {
+    // A committed module carrying a law entry.
+    let scratch = scratch("p-law");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    napl_source(&ws, "base", &[], "Prose line.\nA law about determinism.");
+    let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    let attr = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 1\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 1\n    note: prose\n  - promptLines:\n      - 2\n      - 2\n    law: true\n    note: the determinism law\n";
+    let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, attr);
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+
+    let ref_line = section_ref(&ws, "base");
+    let (code, with_laws, err) = run(&ws, &["prompt"], Some(&ref_line));
+    assert_eq!(code, 0, "{err}");
+    assert!(with_laws.contains("## Laws"), "laws appended by default: {with_laws}");
+    assert!(with_laws.contains("A law about determinism."), "law prose present");
+
+    let (code, without, _) = run(&ws, &["prompt", "--no-laws"], Some(&ref_line));
+    assert_eq!(code, 0);
+    assert!(!without.contains("## Laws"), "no laws under --no-laws: {without}");
+}
+
+#[test]
+fn prompt_refuses_refs_into_a_stale_module_by_default() {
+    let (_s, ws) = directive_fixture("p-stale");
+    let ref_line = section_ref(&ws, "base");
+    // Make it stale by editing the prompt.
+    napl_source(&ws, "base", &[], "Edited prose.\nMore.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::");
+    let (code, _out, err) = run(&ws, &["prompt"], Some(&ref_line));
+    assert_ne!(code, 0, "stale refs refuse by default");
+    assert!(err.contains("fresh attribution"), "the fix directive is present: {err}");
+    // --allow-stale proceeds.
+    let (code, out, _) = run(&ws, &["prompt", "--allow-stale"], Some(&ref_line));
+    assert_eq!(code, 0, "--allow-stale overrides");
+    assert!(out.contains("(stale)"), "the header is stamped stale: {out}");
+}
+
+#[test]
+fn prompt_errors_on_a_malformed_stdin_line_naming_its_number() {
+    let (_s, ws) = two_committed("p-malformed");
+    let valid = section_ref(&ws, "base");
+    let stdin = format!("{valid}\nnot json\n");
+    let (code, _out, err) = run(&ws, &["prompt"], Some(&stdin));
+    assert_ne!(code, 0);
+    assert!(err.contains("line 2"), "names the offending input line: {err}");
+}
+
+#[test]
+fn prompt_errors_on_empty_stdin() {
+    let (_s, ws) = two_committed("p-empty");
+    let (code, _out, err) = run(&ws, &["prompt"], Some(""));
+    assert_ne!(code, 0);
+    assert!(err.contains("nothing selected"), "{err}");
+}
+
+#[test]
+fn prompt_deduplicates_identical_refs_and_preserves_order() {
+    let (_s, ws) = two_committed("p-dedup");
+    let a = section_ref(&ws, "base");
+    let b = section_ref(&ws, "consumer");
+    let stdin = format!("{a}\n{b}\n{a}\n");
+    let (code, out, err) = run(&ws, &["prompt", "--no-laws"], Some(&stdin));
+    assert_eq!(code, 0, "{err}");
+    let base_headers = out.matches("crates/base/base.napl:1-1").count();
+    assert_eq!(base_headers, 1, "the duplicate base ref is emitted once: {out}");
+    let base_pos = out.find("crates/base/base.napl").unwrap();
+    let consumer_pos = out.find("crates/consumer/consumer.napl").unwrap();
+    assert!(base_pos < consumer_pos, "input order is preserved");
+}
+
+#[test]
+fn prompt_resolves_refs_against_their_snapshot_not_current_head() {
+    let scratch = scratch("p-snapshot");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    napl_source(&ws, "base", &[], "Original prose.");
+    let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, &attribution("base", 1, 1));
+    assert_eq!(ok.exit_code, 0);
+    // Capture a ref at the previous snapshot.
+    let ref_line = section_ref(&ws, "base");
+
+    // Re-commit base with a changed prompt (advances head).
+    napl_source(&ws, "base", &[], "Rewritten prose entirely.");
+    let candidate2 = rust_candidate(&scratch, "base2", "base", "pub fn greet() -> u8 { 1 }\n");
+    let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate2, &attribution("base", 1, 1));
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+
+    // The ref names the OLD snapshot; prompt must materialize the old bytes.
+    let (code, out, err) = run(&ws, &["prompt", "--no-laws", "--allow-stale"], Some(&ref_line));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Original prose."), "old snapshot bytes: {out}");
+    assert!(!out.contains("Rewritten prose"), "not the current head bytes");
+}
+
+#[test]
+fn usage_from_staged_evidence_appears_in_history_entries() {
+    let scratch = scratch("hist-usage");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    napl_source(&ws, "base", &[], "Expose a greeting.");
+    let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    let reported = json!({
+        "usage": { "cacheRead": 7, "input": 100, "model": "claude-opus-4-8", "output": 50 }
+    });
+    let receipt = common::draft(&scratch, &ws, "base", "base", &candidate, Some(reported));
+    let result = common::commit_receipt(&ws, &receipt, &candidate);
+    assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&result.stdout));
+
+    let doc = build_document(&ws).unwrap();
+    let history = doc["history"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    let usage = &history[0]["usage"];
+    let mut fields: Vec<&str> = usage.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort();
+    assert_eq!(fields, vec!["cacheRead", "input", "model", "output"]);
+    assert_eq!(usage["model"], json!("claude-opus-4-8"));
+    assert_eq!(usage["input"], json!(100));
+}
+
+/// A commit with no usage reads back as null usage, never a fabricated zero.
+#[test]
+fn absent_usage_reads_as_null_in_history() {
+    let (_s, ws) = two_committed("hist-null");
+    let doc = build_document(&ws).unwrap();
+    let history = doc["history"].as_array().unwrap();
+    assert!(!history.is_empty());
+    assert!(history.iter().all(|e| e["usage"] == Value::Null), "no usage is null");
+}

@@ -87,51 +87,8 @@ fn init_never_overwrites_an_existing_store_with_commits() {
     assert_eq!(store_snapshot(&ws), before, "committed store bytes are unchanged");
 }
 
-// --------------------------------------------------------------------- q
-
-#[test]
-fn q_modules_lists_modules_in_canonical_order_with_byte_stable_output() {
-    let (_scratch, ws) = two_modules("q-modules");
-    let first = napl(&ws, &["q", "modules"]);
-    assert_eq!(first.exit_code, 0);
-    let second = napl(&ws, &["q", "modules"]);
-    assert_eq!(first.stdout, second.stdout, "output is byte-stable across runs");
-
-    let payload: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    let names: Vec<&str> = payload["modules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["module"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, vec!["consumer", "leaf"]);
-}
-
-#[test]
-fn q_rejects_an_unknown_operation_without_touching_the_store() {
-    let (scratch, ws) = two_modules("q-unknown");
-    let candidate = rust_candidate(&scratch, "leaf", "leaf", BASE_LIB);
-    commit_ok(&scratch, &ws, "leaf", "leaf", &candidate);
-    let before = store_snapshot(&ws);
-
-    let result = napl(&ws, &["q", "nonsense"]);
-    assert_ne!(result.exit_code, 0, "unknown operation exits nonzero");
-    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(payload["outcome"], json!("unknown_operation"));
-    assert_eq!(store_snapshot(&ws), before, "the store is untouched");
-}
-
-#[test]
-fn q_history_equals_the_log_commands_data_source() {
-    let (scratch, ws) = two_modules("q-history");
-    let candidate = rust_candidate(&scratch, "leaf", "leaf", BASE_LIB);
-    commit_ok(&scratch, &ws, "leaf", "leaf", &candidate);
-
-    let q = napl(&ws, &["q", "history", "leaf"]);
-    assert_eq!(q.exit_code, 0);
-    let log = napl(&ws, &["log", "--module", "leaf"]);
-    assert_eq!(q.stdout, log.stdout, "q history is the log data source verbatim");
-}
+// The `q` surface moved to the `query` module and is a jaq engine now, proven
+// by tests/query.rs; the old `q <operation>` spellings are gone.
 
 // ----------------------------------------------------------------- watch
 

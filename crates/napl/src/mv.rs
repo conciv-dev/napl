@@ -7,7 +7,6 @@ use crate::compile::base_output_files;
 use crate::disk;
 use crate::error::{error, error_payload, OutcomeCode, Result};
 use crate::porcelain::committed_state;
-use crate::source::SourceModule;
 use crate::store_view::get_blob;
 use crate::target::{builtin_target, placement_root, TargetDef};
 use crate::workspace::{discover_sources, write_file};
@@ -92,8 +91,7 @@ fn prepare(
     }
 
     let old_root = derive_old_root(&files, &target)?;
-    let placements = module_placements(&sources);
-    let relocated = relocate_files(&files, &old_root, dest, &target, &placements)?;
+    let relocated = relocate_files(&files, &old_root, dest)?;
 
     let staging = store.root.join("tmp").join(format!("mv-{module}"));
     if staging.exists() {
@@ -143,13 +141,15 @@ fn prepare(
 }
 
 /// The placement root a module's committed output currently occupies, read off
-/// its own manifest file rather than any placement rule, so a relocation reads
-/// where the bytes are and not where the rule now says they should be.
+/// its own source tree rather than any placement rule, so a relocation reads
+/// where the bytes are and not where the rule now says they should be. Manifests
+/// are user-owned and never appear in committed output, so the source directory
+/// marks the crate root.
 fn derive_old_root(files: &BTreeMap<String, Vec<u8>>, target: &TargetDef) -> Result<String> {
-    let suffix = format!("/{}", target.manifest_file);
+    let marker = format!("/{}/", target.source_dir);
     let mut roots: Vec<String> = files
         .keys()
-        .filter_map(|path| path.strip_suffix(&suffix).map(str::to_string))
+        .filter_map(|path| path.split_once(&marker).map(|(root, _)| root.to_string()))
         .filter(|root| !root.is_empty())
         .collect();
     roots.sort();
@@ -159,36 +159,20 @@ fn derive_old_root(files: &BTreeMap<String, Vec<u8>>, target: &TargetDef) -> Res
         _ => Err(error(
             OutcomeCode::MappingIntegrity,
             format!(
-                "committed output does not carry exactly one {} manifest",
-                target.manifest_file
+                "committed output does not carry exactly one {} source tree",
+                target.source_dir
             ),
         )),
     }
 }
 
-/// Every discovered crate keyed by the directory name its placement occupies,
-/// so a manifest's relative path dependency can be re-expressed against the
-/// destination by matching the crate directory it points at.
-fn module_placements(sources: &[SourceModule]) -> BTreeMap<String, String> {
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
-    for source in sources {
-        let place = placement_root(source);
-        if let Some(name) = place.rsplit('/').next() {
-            out.insert(name.to_string(), place);
-        }
-    }
-    out
-}
-
-/// Re-root a module's owned files from `old_root` to `dest` and recompute the
-/// placement-derived facts a relocation touches: a manifest's relative path
-/// dependencies are re-expressed against the destination.
+/// Re-root a module's owned files from `old_root` to `dest`. A relocation moves
+/// bytes and recomputes the path prefix only; manifests are the user's to
+/// update, so nothing here rewrites one.
 pub fn relocate_files(
     files: &BTreeMap<String, Vec<u8>>,
     old_root: &str,
     dest: &str,
-    target: &TargetDef,
-    placements: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let prefix = format!("{old_root}/");
     let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -199,70 +183,9 @@ pub fn relocate_files(
                 format!("committed path {path:?} is outside the placement root {old_root:?}"),
             )
         })?;
-        let new_path = format!("{dest}/{rest}");
-        let new_bytes = if rest == target.manifest_file {
-            let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                error(
-                    OutcomeCode::MappingIntegrity,
-                    format!("{path}: manifest is not valid UTF-8"),
-                )
-            })?;
-            rewrite_manifest_paths(&text, dest, placements).into_bytes()
-        } else {
-            bytes.clone()
-        };
-        out.insert(new_path, new_bytes);
+        out.insert(format!("{dest}/{rest}"), bytes.clone());
     }
     Ok(out)
-}
-
-fn rewrite_manifest_paths(
-    text: &str,
-    dest: &str,
-    placements: &BTreeMap<String, String>,
-) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for line in text.split('\n') {
-        lines.push(rewrite_path_line(line, dest, placements));
-    }
-    lines.join("\n")
-}
-
-fn rewrite_path_line(line: &str, dest: &str, placements: &BTreeMap<String, String>) -> String {
-    let indent_len = line.len() - line.trim_start().len();
-    let indent = &line[..indent_len];
-    let body = line.trim_start();
-    let Some(rest) = body.strip_prefix("path") else {
-        return line.to_string();
-    };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('=') else {
-        return line.to_string();
-    };
-    let value = rest.trim();
-    let Some(inner) = quoted_value(value) else {
-        return line.to_string();
-    };
-    if !(inner.starts_with("./") || inner.starts_with("../")) {
-        return line.to_string();
-    }
-    let Some(name) = inner.rsplit('/').next() else {
-        return line.to_string();
-    };
-    let Some(place) = placements.get(name) else {
-        return line.to_string();
-    };
-    let recomputed = relative_dir(dest, place);
-    format!("{indent}path = \"{recomputed}\"")
-}
-
-fn quoted_value(value: &str) -> Option<&str> {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        Some(&value[1..value.len() - 1])
-    } else {
-        None
-    }
 }
 
 /// The `/`-separated relative path from directory `from` to directory `to`,

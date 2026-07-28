@@ -5,36 +5,21 @@ use std::collections::BTreeMap;
 use common::{scratch, write};
 use napl::cli::run_cli;
 use napl::mv::{relative_dir, relocate_files};
-use napl::target::builtin_target;
 
 #[test]
-fn mv_recomputes_manifest_relative_dependency_paths() {
-    let target = builtin_target("rust").unwrap();
+fn relocate_files_re_roots_a_modules_source_tree() {
+    // Manifests are user-owned seams and never appear in committed output, so a
+    // relocation only re-roots the source tree; it rewrites no manifest.
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    files.insert(
-        "napl/Cargo.toml".to_string(),
-        b"[package]\nname = \"napl\"\n\n[dependencies.napl-store]\npath = \"../../napl-store\"\n"
-            .to_vec(),
-    );
     files.insert("napl/src/lib.rs".to_string(), b"pub fn x() {}\n".to_vec());
+    files.insert("napl/src/api.rs".to_string(), b"pub fn y() {}\n".to_vec());
 
-    let mut placements: BTreeMap<String, String> = BTreeMap::new();
-    placements.insert("napl-store".to_string(), "crates/napl-store".to_string());
-    placements.insert("napl".to_string(), "crates/napl".to_string());
+    let out = relocate_files(&files, "napl", "crates/napl").unwrap();
 
-    let out = relocate_files(&files, "napl", "crates/napl", &target, &placements).unwrap();
-
-    let manifest = String::from_utf8(out["crates/napl/Cargo.toml"].clone()).unwrap();
-    assert!(
-        manifest.contains("path = \"../napl-store\""),
-        "the relative path is recomputed from the destination: {manifest}"
-    );
-    assert!(
-        !manifest.contains("../../napl-store"),
-        "the stale relative path is gone: {manifest}"
-    );
     assert_eq!(out["crates/napl/src/lib.rs"], b"pub fn x() {}\n");
-    assert!(!out.contains_key("napl/Cargo.toml"), "old paths are gone");
+    assert_eq!(out["crates/napl/src/api.rs"], b"pub fn y() {}\n");
+    assert!(!out.contains_key("napl/src/lib.rs"), "old paths are gone");
+    assert_eq!(out.len(), 2);
 }
 
 #[test]
@@ -57,11 +42,11 @@ fn a_command_discovers_the_workspace_from_a_nested_working_directory() {
     let nested = root.join("crates").join("thing").join("src");
     std::fs::create_dir_all(&nested).unwrap();
 
-    let result = run_cli(&nested, &["compile".to_string(), "rust".to_string()]);
+    let result = run_cli(&nested, &["status".to_string(), "rust".to_string()]);
     assert_eq!(
         result.exit_code,
         0,
-        "walk-up compile from a nested cwd: {}",
+        "walk-up status from a nested cwd: {}",
         String::from_utf8_lossy(&result.stdout)
     );
     let text = String::from_utf8_lossy(&result.stdout);
@@ -99,6 +84,6 @@ fn a_command_outside_any_workspace_fails_rather_than_guessing() {
     let s = scratch("no-workspace");
     let bare = s.root.join("bare");
     std::fs::create_dir_all(&bare).unwrap();
-    let result = run_cli(&bare, &["compile".to_string(), "rust".to_string()]);
+    let result = run_cli(&bare, &["status".to_string(), "rust".to_string()]);
     assert_ne!(result.exit_code, 0, "no ancestor .napl means no workspace");
 }

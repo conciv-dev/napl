@@ -3,10 +3,26 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
-use crate::cli::{flag, CliResult};
+use crate::cli::{flag, CliResult, CommandSpec};
 use crate::disk;
 use crate::error::Result;
 use crate::workspace::find_workspace_root;
+
+/// The command table the `commands` module contributes to the derived registry:
+/// `init` and `watch`. The query surface that used to live here belongs to the
+/// `query` module now.
+pub fn commands() -> &'static [CommandSpec] {
+    &[
+        CommandSpec {
+            name: "init",
+            run: run_init,
+        },
+        CommandSpec {
+            name: "watch",
+            run: crate::watch::run_watch,
+        },
+    ]
+}
 
 /// `napl init`: bootstrap a workspace by creating the records directory with an
 /// empty store skeleton, unless an ancestor workspace already exists.

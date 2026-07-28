@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{display, draft, napl, scratch, write, Scratch};
+use common::{commit_receipt, draft, head, napl, read, scratch, write, Scratch};
 use napl::target::{
     builtin_target, derive_lib_projection, is_owned_path, projection_owned_paths,
 };
@@ -20,7 +20,8 @@ fn the_crate_root_lib_is_a_projection_and_never_owned() {
     );
     assert!(!is_owned_path(&target, "crates/base", "crates/base/src/lib.rs"));
     assert!(is_owned_path(&target, "crates/base", "crates/base/src/api.rs"));
-    assert!(is_owned_path(&target, "crates/base", "crates/base/Cargo.toml"));
+    // The manifest is a user-owned seam, never a module output.
+    assert!(!is_owned_path(&target, "crates/base", "crates/base/Cargo.toml"));
     assert!(is_owned_path(
         &target,
         "crates/base",
@@ -95,7 +96,11 @@ fn the_napl_crates_installed_lib_equals_its_derivation() {
         &target,
         "crates/napl",
         &files,
-        &["commandset".to_string(), "query".to_string()],
+        &[
+            "commandset".to_string(),
+            "init".to_string(),
+            "query".to_string(),
+        ],
     );
     let on_disk = std::fs::read(src.join("lib.rs")).unwrap();
     assert_eq!(
@@ -126,26 +131,13 @@ fn a_candidate_that_writes_the_projection_lib_is_rejected() {
     napl_prompt(&ws, "crates/base", "base");
 
     let dir = scratch.root.join("candidate");
-    write(
-        &dir.join("crates/base/Cargo.toml"),
-        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
     write(&dir.join("crates/base/src/lib.rs"), "pub mod api;\n");
     write(&dir.join("crates/base/src/api.rs"), "pub fn a() {}\n");
 
     // A well-formed receipt for the candidate carries the pipeline past receipt
     // parsing and into the candidate-shape check that rejects the projection.
     let receipt = draft(&scratch, &ws, "base", "base", &dir, None);
-    let result = napl(
-        &ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&dir),
-        ],
-    );
+    let result = commit_receipt(&ws, &receipt, &dir);
     assert_eq!(result.exit_code, 20, "invalid-candidate exits 20");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("invalid-candidate"));
@@ -167,40 +159,63 @@ fn an_unknown_command_names_itself_and_a_known_command_dispatches() {
     let payload: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
     assert!(payload["detail"].as_str().unwrap().contains("frobnicate"));
 
-    // A known command reaches its handler: compile emits an artifact, proof the
+    // A known command reaches its handler: status emits a report, proof the
     // registry dispatched rather than falling through to the unknown arm.
-    let compiled = napl(&ws, &["compile", "rust"]);
-    assert_eq!(compiled.exit_code, 0);
+    let reported = napl(&ws, &["status", "rust"]);
+    assert_eq!(reported.exit_code, 0);
 }
 
 #[test]
-fn a_co_located_module_must_carry_identical_manifest_bytes() {
-    let scratch = scratch("manifest-identity");
+fn a_candidate_containing_a_manifest_path_is_rejected() {
+    let scratch = scratch("manifest-rejected");
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
-    // Two modules share one crate directory, so they share one manifest.
+    napl_prompt(&ws, "crates/base", "base");
+
+    let dir = scratch.root.join("candidate");
+    write(
+        &dir.join("crates/base/Cargo.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&dir.join("crates/base/src/api.rs"), "pub fn a() {}\n");
+
+    let receipt = draft(&scratch, &ws, "base", "base", &dir, None);
+    let result = commit_receipt(&ws, &receipt, &dir);
+    assert_eq!(
+        result.exit_code,
+        20,
+        "invalid-candidate exits 20: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(payload["outcome"], json!("invalid-candidate"));
+    assert!(payload["detail"]
+        .as_str()
+        .unwrap()
+        .contains("user-owned manifest"));
+    assert_eq!(head(&ws), None, "nothing installs");
+}
+
+#[test]
+fn co_located_modules_share_a_crate_without_manifest_agreement() {
+    let scratch = scratch("co-located");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Two modules share one crate directory. With manifests out of the record
+    // system there is no byte-identity guard, so a shared crate can never
+    // deadlock a dependency change.
     napl_prompt(&ws, "crates/shared", "left");
     napl_prompt(&ws, "crates/shared", "right");
 
-    let manifest = "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-    commit_shared(&scratch, &ws, "left", manifest, "pub fn left() {}\n");
+    let left = commit_shared(&scratch, &ws, "left", "pub fn left() {}\n");
+    assert_eq!(left.exit_code, 0, "{}", String::from_utf8_lossy(&left.stdout));
+    let right = commit_shared(&scratch, &ws, "right", "pub fn right() {}\n");
+    assert_eq!(right.exit_code, 0, "{}", String::from_utf8_lossy(&right.stdout));
 
-    // The same manifest bytes install; the crate now holds both modules.
-    let ok = commit_shared(&scratch, &ws, "right", manifest, "pub fn right() {}\n");
-    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
-
-    // A disagreeing manifest is rejected rather than installed over the sibling.
-    let mismatch = commit_shared(
-        &scratch,
-        &ws,
-        "right",
-        "[package]\nname = \"shared\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
-        "pub fn right() {}\n",
-    );
-    assert_eq!(mismatch.exit_code, 20, "invalid-candidate exits 20");
-    let payload: serde_json::Value = serde_json::from_slice(&mismatch.stdout).unwrap();
-    assert_eq!(payload["outcome"], json!("invalid-candidate"));
-    assert!(payload["detail"].as_str().unwrap().contains("disagrees"));
+    // The derived lib.rs lists both modules' files, and no manifest is written.
+    let lib = read(&ws.join("crates/shared/src/lib.rs"));
+    assert!(lib.contains("pub mod left;") && lib.contains("pub mod right;"), "{lib}");
+    assert!(!ws.join("crates/shared/Cargo.toml").exists());
 }
 
 fn napl_prompt(ws: &Path, root: &str, module: &str) {
@@ -210,27 +225,10 @@ fn napl_prompt(ws: &Path, root: &str, module: &str) {
     );
 }
 
-fn commit_shared(
-    scratch: &Scratch,
-    ws: &Path,
-    module: &str,
-    manifest: &str,
-    body: &str,
-) -> napl::cli::CliResult {
-    let dir = scratch.root.join(format!("cand-{module}-{}", manifest.len()));
+fn commit_shared(scratch: &Scratch, ws: &Path, module: &str, body: &str) -> napl::cli::CliResult {
+    let dir = scratch.root.join(format!("cand-{module}"));
     let _ = std::fs::remove_dir_all(&dir);
-    write(&dir.join("crates/shared/Cargo.toml"), manifest);
     write(&dir.join("crates/shared/src").join(format!("{module}.rs")), body);
     let receipt = draft(scratch, ws, module, module, &dir, None);
-    napl(
-        ws,
-        &[
-            "commit",
-            "--receipt",
-            &display(&receipt),
-            "--candidate",
-            &display(&dir),
-            "--no-verify",
-        ],
-    )
+    commit_receipt(ws, &receipt, &dir)
 }
