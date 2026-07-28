@@ -2,61 +2,6 @@
 module: query
 deps: [napl]
 targets: [rust]
-tests:
-  - name: q with no arguments emits the canonical document byte-stably
-    given: { workspace: fixture_two_modules, runs: 2 }
-    expect: { bytes_equal: true, top_level_keys: [docVersion, head, history, modules, state] }
-  - name: q evaluates a jq expression over the document
-    given: { workspace: fixture_two_modules, expr: ".modules[].name" }
-    expect: { output_lines: [consumer, leaf] }
-  - name: q evaluates an expression over stdin when the input is a dash
-    given: { stdin: '{"pending":["m"]}', expr: ".pending", input: "-" }
-    expect: { output: '["m"]' }
-  - name: q rejects an invalid expression without touching the store
-    given: { workspace: fixture_two_modules, expr: ".[unclosed" }
-    expect: { exit_code: 3, store_bytes_unchanged: true }
-  - name: q refuses impure builtins
-    given: { workspace: fixture_two_modules, expr: "now" }
-    expect: { exit_code: 3, error_names_builtin: true }
-  - name: the document contains no absolute paths
-    given: { workspace: fixture_two_modules }
-    expect: { absolute_paths: 0 }
-  - name: directive cases appear inside their owning section
-    given: { workspace: fixture_with_directive_case, attribution: fresh }
-    expect: { section_cases: 1, case_fields: [expect, given, lines, name] }
-  - name: stale attribution keeps cases and marks the association stale
-    given: { workspace: fixture_with_directive_case, attribution: stale }
-    expect: { section_cases: 1, association_stale: true, module_status: stale }
-  - name: section refs are self-contained
-    given: { workspace: fixture_two_modules }
-    expect: { section_fields_present: [head, lines, module, promptPath] }
-  - name: prompt materializes a prompt ref with a provenance header
-    given: { workspace: fixture_two_modules, stdin: section_ref_for_leaf }
-    expect: { output_contains_prose: true, header_format: "path:start-end" }
-  - name: prompt materializes a generated-file ref symmetrically
-    given: { workspace: fixture_two_modules, stdin: file_ref_for_leaf_output }
-    expect: { output_contains_code: true }
-  - name: prompt appends law sections by default and omits them under no-laws
-    given: { workspace: fixture_with_law_section, stdin: section_ref_non_law }
-    expect: { laws_appended_default: true, laws_with_flag: false }
-  - name: prompt refuses refs into a stale module by default
-    given: { workspace: fixture_with_directive_case, attribution: stale, stdin: section_ref }
-    expect: { exit_nonzero: true, directive_present: true, allow_stale_overrides: true }
-  - name: prompt errors on a malformed stdin line naming its line number
-    given: { stdin_lines: [valid_ref, "not json"] }
-    expect: { exit_nonzero: true, error_names_line: 2 }
-  - name: prompt errors on empty stdin
-    given: { stdin: "" }
-    expect: { exit_nonzero: true, error: nothing_selected }
-  - name: prompt deduplicates identical refs and preserves input order
-    given: { stdin_lines: [ref_a, ref_b, ref_a] }
-    expect: { chunks: 2, order: [ref_a, ref_b] }
-  - name: prompt resolves refs against their snapshot, not current head
-    given: { workspace: fixture_two_modules, ref_head: previous_snapshot, edits_after: leaf_recommitted }
-    expect: { materialized_bytes: previous_snapshot_bytes }
-  - name: usage from staged evidence appears in history entries
-    given: { workspace: fixture_two_modules, commit_with_usage: true }
-    expect: { history_usage_fields: [cacheRead, input, model, output], absent_usage: null }
 ---
 # query: the canonical document, napl q, and napl prompt
 
@@ -106,6 +51,42 @@ tiebreaker), no absolute paths anywhere (`promptPath` and file paths are
 workspace-relative), one trailing newline. The same committed state
 produces the same document bytes on any machine.
 
+::: test
+name: q with no arguments emits the canonical document byte-stably
+given: { workspace: fixture_two_modules, runs: 2 }
+expect: { bytes_equal: true, top_level_keys: [docVersion, head, history, modules, state] }
+:::
+
+::: test
+name: the document contains no absolute paths
+given: { workspace: fixture_two_modules }
+expect: { absolute_paths: 0 }
+:::
+
+::: test
+name: directive cases appear inside their owning section
+given: { workspace: fixture_with_directive_case, attribution: fresh }
+expect: { section_cases: 1, case_fields: [expect, given, lines, name] }
+:::
+
+::: test
+name: stale attribution keeps cases and marks the association stale
+given: { workspace: fixture_with_directive_case, attribution: stale }
+expect: { section_cases: 1, association_stale: true, module_status: stale }
+:::
+
+::: test
+name: section refs are self-contained
+given: { workspace: fixture_two_modules }
+expect: { section_fields_present: [head, lines, module, promptPath] }
+:::
+
+::: test
+name: usage from staged evidence appears in history entries
+given: { workspace: fixture_two_modules, commit_with_usage: true }
+expect: { history_usage_fields: [cacheRead, input, model, output], absent_usage: null }
+:::
+
 ## napl q
 
 `napl q` is shaped exactly like jq and IS jq: expressions are evaluated
@@ -136,6 +117,30 @@ own evaluation stack rather than a compiled-in constant, and an
 expression exceeding it aborts rather than returning wrong data. Piping any napl command's
 canonical JSON back through an expression works by construction:
 `napl status | napl q '.pending' -`.
+
+::: test
+name: q evaluates a jq expression over the document
+given: { workspace: fixture_two_modules, expr: ".modules[].name" }
+expect: { output_lines: [consumer, leaf] }
+:::
+
+::: test
+name: q evaluates an expression over stdin when the input is a dash
+given: { stdin: "{\"pending\":[\"m\"]}", expr: ".pending", input: "-" }
+expect: { output: "[\"m\"]" }
+:::
+
+::: test
+name: q rejects an invalid expression without touching the store
+given: { workspace: fixture_two_modules, expr: ".[unclosed" }
+expect: { exit_code: 3, store_bytes_unchanged: true }
+:::
+
+::: test
+name: q refuses impure builtins
+given: { workspace: fixture_two_modules, expr: "now" }
+expect: { exit_code: 3, error_names_builtin: true }
+:::
 
 ## napl prompt
 
@@ -169,3 +174,51 @@ attribution is stale refuse by default with that module's fix directive;
 `--allow-stale` proceeds and stamps `stale` into the affected provenance
 headers. Unresolvable refs (absent path, unavailable snapshot) error
 naming the ref's input line.
+
+::: test
+name: prompt materializes a prompt ref with a provenance header
+given: { workspace: fixture_two_modules, stdin: section_ref_for_leaf }
+expect: { output_contains_prose: true, header_format: "path:start-end" }
+:::
+
+::: test
+name: prompt materializes a generated-file ref symmetrically
+given: { workspace: fixture_two_modules, stdin: file_ref_for_leaf_output }
+expect: { output_contains_code: true }
+:::
+
+::: test
+name: prompt appends law sections by default and omits them under no-laws
+given: { workspace: fixture_with_law_section, stdin: section_ref_non_law }
+expect: { laws_appended_default: true, laws_with_flag: false }
+:::
+
+::: test
+name: prompt refuses refs into a stale module by default
+given: { workspace: fixture_with_directive_case, attribution: stale, stdin: section_ref }
+expect: { exit_nonzero: true, directive_present: true, allow_stale_overrides: true }
+:::
+
+::: test
+name: prompt errors on a malformed stdin line naming its line number
+given: { stdin_lines: [valid_ref, "not json"] }
+expect: { exit_nonzero: true, error_names_line: 2 }
+:::
+
+::: test
+name: prompt errors on empty stdin
+given: { stdin: "" }
+expect: { exit_nonzero: true, error: nothing_selected }
+:::
+
+::: test
+name: prompt deduplicates identical refs and preserves input order
+given: { stdin_lines: [ref_a, ref_b, ref_a] }
+expect: { chunks: 2, order: [ref_a, ref_b] }
+:::
+
+::: test
+name: "prompt resolves refs against their snapshot, not current head"
+given: { workspace: fixture_two_modules, ref_head: previous_snapshot, edits_after: leaf_recommitted }
+expect: { materialized_bytes: previous_snapshot_bytes }
+:::

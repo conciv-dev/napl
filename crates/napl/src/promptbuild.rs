@@ -31,6 +31,7 @@ struct Ref {
     module: Option<String>,
     note: Option<String>,
     cases: Vec<Value>,
+    input_line: usize,
 }
 
 pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
@@ -156,7 +157,10 @@ fn materialize(store: &Store, head: &str, r: &Ref, module: Option<&str>) -> std:
     };
     let text = String::from_utf8_lossy(&bytes);
     slice_lines(&text, r.start, r.end).ok_or_else(|| {
-        format!("ref {:?} names lines {}-{} out of range", r.path, r.start, r.end)
+        format!(
+            "stdin line {} names lines {}-{} out of range for {:?}",
+            r.input_line, r.start, r.end, r.path
+        )
     })
 }
 
@@ -364,6 +368,7 @@ fn parse_refs(stdin: &str) -> std::result::Result<Vec<Ref>, String> {
             module,
             note,
             cases,
+            input_line: number,
         });
     }
     Ok(refs)
@@ -385,7 +390,11 @@ fn parse_lines(lines: Option<&Value>, number: usize) -> std::result::Result<(u32
     if start == 0 || start > end {
         return Err(format!("stdin line {number} lines range is zero or reversed"));
     }
-    Ok((start as u32, end as u32))
+    let start = u32::try_from(start)
+        .map_err(|_| format!("stdin line {number} lines start is out of range"))?;
+    let end = u32::try_from(end)
+        .map_err(|_| format!("stdin line {number} lines end is out of range"))?;
+    Ok((start, end))
 }
 
 fn fail(code: i32, detail: &str) -> CliResult {

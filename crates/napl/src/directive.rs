@@ -206,9 +206,10 @@ fn parse_case(content: &[(u32, &str)], opener: u32, closer: u32) -> std::result:
         line: opener,
         msg: "case content is not a mapping".into(),
     })?;
+    let mut diags: Vec<Diag> = Vec::new();
     for key in obj.keys() {
         if key != "name" && key != "given" && key != "expect" {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 4,
                 line: opener,
                 msg: format!("case mapping has an unknown key {key:?}"),
@@ -216,54 +217,62 @@ fn parse_case(content: &[(u32, &str)], opener: u32, closer: u32) -> std::result:
         }
     }
     let name = match obj.get("name") {
-        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(_) => {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 5,
                 line: opener,
                 msg: "case `name` must be a non-empty single-line string".into(),
-            })
+            });
+            None
         }
         None => {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 5,
                 line: opener,
                 msg: "case is missing its `name`".into(),
-            })
+            });
+            None
         }
     };
     let expect = match obj.get("expect") {
-        Some(v @ Value::Object(_)) => v.clone(),
+        Some(v @ Value::Object(_)) => Some(v.clone()),
         Some(_) => {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 4,
                 line: opener,
                 msg: "case `expect` must be a mapping".into(),
-            })
+            });
+            None
         }
         None => {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 6,
                 line: opener,
                 msg: "case is missing its `expect`".into(),
-            })
+            });
+            None
         }
     };
     let given = match obj.get("given") {
         Some(v @ Value::Object(_)) => v.clone(),
         None => Value::Null,
         Some(_) => {
-            return Err(Diag {
+            diags.push(Diag {
                 rank: 4,
                 line: opener,
                 msg: "case `given` must be a mapping".into(),
-            })
+            });
+            Value::Null
         }
     };
+    if let Some(diag) = worst(diags) {
+        return Err(diag);
+    }
     Ok(DirectiveCase {
-        name,
+        name: name.expect("name is present when no diagnostic outranks it"),
         given,
-        expect,
+        expect: expect.expect("expect is present when no diagnostic outranks it"),
         line_start: opener,
         line_end: closer,
     })
@@ -571,7 +580,7 @@ fn parse_quoted(chars: &[char], pos: usize, no: u32) -> std::result::Result<(Val
 
 fn parse_plain(chars: &[char], pos: usize, no: u32) -> std::result::Result<(Value, usize), Diag> {
     let mut end = pos;
-    while end < chars.len() && !matches!(chars[end], ',' | '{' | '}' | '[' | ']' | ':' | '#' | '"') {
+    while end < chars.len() && !matches!(chars[end], ',' | '{' | '}' | '[' | ']' | ':' | '#') {
         end += 1;
     }
     let token: String = chars[pos..end].iter().collect();
@@ -592,5 +601,34 @@ fn classify_scalar(token: &str) -> Value {
             Ok(v) if v.is_number() => v,
             _ => Value::String(token.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_scalar_preserves_an_embedded_double_quote() {
+        let body = "::: test\nname: quote case\nexpect: { note: ab\"cd }\n:::";
+        let cases = extract_cases(body).expect("the block parses");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].expect["note"], serde_json::json!("ab\"cd"));
+    }
+
+    #[test]
+    fn a_block_reports_the_rank_four_grammar_error_over_a_missing_expect() {
+        let body = "::: test\nname: both wrong\ngiven: 5\n:::";
+        let err = extract_cases(body).expect_err("the block is invalid");
+        assert!(
+            err.detail.contains("given"),
+            "reports the rank-4 given grammar error: {}",
+            err.detail
+        );
+        assert!(
+            !err.detail.contains("expect"),
+            "not the rank-6 missing-expect error: {}",
+            err.detail
+        );
     }
 }

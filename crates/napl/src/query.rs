@@ -24,9 +24,10 @@ use crate::error::Result;
 /// The compiled-in output ceiling: exceeding it is `resource-limit`.
 pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
 
-/// Impure builtins refused at compile time: an expression must be a pure
-/// function of its input (P1). Recursion depth is bounded by the engine's own
-/// evaluation stack rather than a compiled-in constant.
+/// Impure builtins the argv pre-scan names explicitly, so a well-known name is
+/// refused with a message that names it. These mirror the prompt's enumerated
+/// list; the real guarantee is the reachability filter below, which removes
+/// every impure builtin from the compiled set regardless of this list.
 const IMPURE_BUILTINS: [&str; 7] = [
     "env",
     "now",
@@ -36,6 +37,27 @@ const IMPURE_BUILTINS: [&str; 7] = [
     "stderr",
     "input_line_number",
 ];
+
+/// Native jaq-std filters that read the clock, timezone, or environment, or that
+/// perform I/O. They are removed from the compiled filter set by construction so
+/// an expression is a pure function of its input (P1): a jaq-std upgrade cannot
+/// silently reintroduce a leak because a removed name is simply undefined at
+/// compile time. `input`/`inputs` are never chained in the first place (they live
+/// in `jaq_std::input::funs`, which needs an inputs iterator this engine does not
+/// provide), and `input_line_number`/`$ENV` are likewise never registered.
+pub(crate) const IMPURE_FUNS: [&str; 6] = [
+    "env",
+    "now",
+    "localtime",
+    "strflocaltime",
+    "debug_empty",
+    "stderr_empty",
+];
+
+/// Standard-library definitions built on the impure native funs above (they do
+/// stderr I/O), removed from the compiled definition set for the same reason so
+/// the surviving defs never reference a fun that is no longer registered.
+pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
 /// The command table the `query` module contributes to the derived registry.
 pub fn commands() -> &'static [CommandSpec] {
@@ -94,10 +116,10 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
 /// each result canonically, one per line, under the output ceiling.
 fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
     let defs = jaq_core::defs()
-        .chain(jaq_std::defs())
+        .chain(jaq_std::defs().filter(|d| !IMPURE_DEFS.contains(&d.name)))
         .chain(jaq_json::defs());
     let funs = jaq_core::funs()
-        .chain(jaq_std::funs())
+        .chain(jaq_std::funs().filter(|f| !IMPURE_FUNS.contains(&f.0)))
         .chain(jaq_json::funs());
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -252,4 +274,100 @@ fn fail(code: i32, kind: &str, detail: &str) -> CliResult {
         stdout: Vec::new(),
         exit_code: code,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type D = data::JustLut<Val>;
+
+    fn std_fun_names() -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = jaq_std::funs::<D>().map(|f| f.0).collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn std_def_names() -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = jaq_std::defs().map(|d| d.name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn every_filtered_impure_fun_is_a_real_jaq_std_name() {
+        let names = std_fun_names();
+        for impure in IMPURE_FUNS {
+            assert!(
+                names.contains(&impure),
+                "jaq-std no longer registers native fun {impure:?}; the reachability filter is stale and must be re-derived"
+            );
+        }
+    }
+
+    #[test]
+    fn every_filtered_impure_def_is_a_real_jaq_std_name() {
+        let names = std_def_names();
+        for impure in IMPURE_DEFS {
+            assert!(
+                names.contains(&impure),
+                "jaq-std no longer defines {impure:?}; the reachability filter is stale and must be re-derived"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compiled_fun_set_excludes_every_impure_builtin() {
+        let filtered: Vec<&'static str> = jaq_std::funs::<D>()
+            .filter(|f| !IMPURE_FUNS.contains(&f.0))
+            .map(|f| f.0)
+            .collect();
+        for impure in IMPURE_FUNS {
+            assert!(
+                !filtered.contains(&impure),
+                "impure fun {impure:?} is still reachable in the compiled set"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compiled_def_set_excludes_every_impure_definition() {
+        let filtered: Vec<&'static str> = jaq_std::defs()
+            .filter(|d| !IMPURE_DEFS.contains(&d.name))
+            .map(|d| d.name)
+            .collect();
+        for impure in IMPURE_DEFS {
+            assert!(
+                !filtered.contains(&impure),
+                "impure def {impure:?} is still reachable in the compiled set"
+            );
+        }
+    }
+
+    #[test]
+    fn the_jaq_std_fun_roster_is_frozen_so_a_new_builtin_trips_this_test() {
+        let expected: Vec<&'static str> = FROZEN_STD_FUNS.to_vec();
+        assert_eq!(
+            std_fun_names(),
+            expected,
+            "jaq-std's native filter roster changed: classify each added or renamed name (pure -> add to FROZEN_STD_FUNS, clock/timezone/env/randomness/io -> add to IMPURE_FUNS) before shipping the upgrade"
+        );
+    }
+
+    /// The complete native-filter roster jaq-std registers, frozen at the pinned
+    /// version so any upgrade that adds or renames a filter fails the test above.
+    const FROZEN_STD_FUNS: [&str; 96] = [
+        "acos", "acosh", "ascii_downcase", "ascii_upcase", "asin", "asinh", "atan", "atan2",
+        "atanh", "cbrt", "ceil", "copysign", "cos", "cosh", "debug_empty", "decode_base64",
+        "decode_uri", "encode_base64", "encode_uri", "endswith", "env", "erf", "erfc",
+        "escape_html", "escape_sh", "exp", "exp10", "exp2", "explode", "expm1", "fabs", "fdim",
+        "floor", "fma", "fmax", "fmin", "fmod", "frexp", "fromdateiso8601", "gmtime", "group_by",
+        "halt", "hypot", "ilogb", "implode", "j0", "j1", "jn", "ldexp", "lgamma", "localtime",
+        "log", "log10", "log1p", "log2", "ltrim", "ltrimstr", "matches", "max_by_or_empty",
+        "min_by_or_empty", "mktime", "modf", "nearbyint", "nextafter", "now", "pow", "remainder",
+        "reverse", "rint", "round", "rtrim", "rtrimstr", "scalbln", "sin", "sinh", "sort",
+        "sort_by", "split_", "split_matches", "sqrt", "startswith", "stderr_empty",
+        "strflocaltime", "strftime", "strptime", "tan", "tanh", "tgamma", "todateiso8601", "trim",
+        "trunc", "unescape_html", "utf8bytelength", "y0", "y1", "yn",
+    ];
 }

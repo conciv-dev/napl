@@ -157,9 +157,11 @@ Process boundary, pinned: input is one JSON value or a stream of values
 value canonically serialized, one per line; an empty result stream is exit
 0 with no output. Errors are canonical JSON on stderr with pinned exit
 codes: 2 usage, 3 expression parse, 4 input parse, 5 runtime or type
-error; the compiled-in resource limits (recursion depth, output byte
-ceiling — exact constants pinned in the module prompt) surface as
-`resource-limit`, the existing outcome class.
+error; a compiled-in output byte ceiling surfaces as `resource-limit`,
+the existing outcome class, while recursion depth is bounded by the
+embedded engine's own evaluation stack rather than a compiled-in
+constant, and an expression exceeding it aborts rather than returning
+wrong data.
 
 Replaced and deleted in this slice: `napl q modules|history|surface|
 attribution|state` positional spellings. Marked for deletion once

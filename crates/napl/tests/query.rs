@@ -113,12 +113,48 @@ fn q_refuses_impure_builtins() {
 }
 
 #[test]
+fn q_refuses_every_clock_timezone_env_and_io_builtin() {
+    let (_s, ws) = two_committed("q-impure-all");
+    let refused = [
+        "now",
+        "env",
+        "input",
+        "inputs",
+        "debug",
+        "stderr",
+        "input_line_number",
+        "0 | localtime",
+        "0 | strflocaltime(\"%s\")",
+        "$ENV",
+    ];
+    for expr in refused {
+        let (code, out, err) = run(&ws, &["q", expr], None);
+        assert_eq!(code, 3, "expression {expr:?} must be refused with exit 3: {err}");
+        assert!(out.is_empty(), "no stdout for a refused expression {expr:?}");
+    }
+}
+
+/// Assert no string value anywhere in the tree begins with `/`, walking every
+/// nested value so an absolute path cannot hide inside an array or object.
+fn assert_no_absolute_string_value(value: &Value) {
+    match value {
+        Value::String(s) => assert!(
+            !s.starts_with('/'),
+            "a string value is an absolute path: {s:?}"
+        ),
+        Value::Array(items) => items.iter().for_each(assert_no_absolute_string_value),
+        Value::Object(map) => map.values().for_each(assert_no_absolute_string_value),
+        _ => {}
+    }
+}
+
+#[test]
 fn the_document_contains_no_absolute_paths() {
     let (_s, ws) = two_committed("q-abs");
     let doc = build_document(&ws).unwrap();
     let text = String::from_utf8(napl::canon::canonical_bytes(&doc)).unwrap();
     assert!(!text.contains(&display(&ws)), "no absolute workspace path leaks");
-    assert!(!text.contains("\":/"), "no absolute path");
+    assert_no_absolute_string_value(&doc);
 }
 
 /// A module whose body carries one `::: test` block, committed fresh with an
@@ -359,4 +395,80 @@ fn absent_usage_reads_as_null_in_history() {
     let history = doc["history"].as_array().unwrap();
     assert!(!history.is_empty());
     assert!(history.iter().all(|e| e["usage"] == Value::Null), "no usage is null");
+}
+
+/// A present usage object missing a sub-field reads that sub-field as null, not
+/// a fabricated zero.
+#[test]
+fn usage_missing_a_subfield_reads_as_null_not_zero() {
+    let scratch = scratch("hist-partial");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    napl_source(&ws, "base", &[], "Expose a greeting.");
+    let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
+    let reported = json!({ "usage": { "input": 100, "model": "claude-opus-4-8", "output": 50 } });
+    let receipt = common::draft(&scratch, &ws, "base", "base", &candidate, Some(reported));
+    let result = common::commit_receipt(&ws, &receipt, &candidate);
+    assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&result.stdout));
+
+    let doc = build_document(&ws).unwrap();
+    let usage = &doc["history"][0]["usage"];
+    assert_eq!(usage["cacheRead"], Value::Null, "missing cacheRead is null, not zero");
+    assert_eq!(usage["input"], json!(100));
+    assert_eq!(usage["output"], json!(50));
+    assert_eq!(usage["model"], json!("claude-opus-4-8"));
+}
+
+/// Frontmatter cases sort by name in the document, not declared order.
+#[test]
+fn frontmatter_cases_are_ordered_by_name() {
+    let scratch = scratch("q-fm-order");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    common::write(
+        &ws.join("crates/fm/fm.napl"),
+        "---\nmodule: fm\ndeps: []\ntargets: [rust]\ntests:\n  - name: zebra\n  - name: alpha\n  - name: mango\n---\nBody prose.\n",
+    );
+    let doc = build_document(&ws).unwrap();
+    let fm = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!("fm"))
+        .unwrap();
+    let names: Vec<&str> = fm["frontmatterCases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["alpha", "mango", "zebra"], "frontmatter cases sort by name");
+}
+
+/// An out-of-range line range names the stdin input line it came from.
+#[test]
+fn prompt_out_of_range_ref_names_the_input_line() {
+    let (_s, ws) = two_committed("p-oor");
+    let valid = section_ref(&ws, "consumer");
+    let mut bad: Value = serde_json::from_str(&section_ref(&ws, "base")).unwrap();
+    bad["lines"] = json!([1, 9]);
+    let bad = serde_json::to_string(&bad).unwrap();
+    let stdin = format!("{valid}\n{bad}\n");
+    let (code, _out, err) = run(&ws, &["prompt", "--no-laws"], Some(&stdin));
+    assert_ne!(code, 0);
+    assert!(err.contains("line 2"), "out-of-range error names the input line: {err}");
+    assert!(err.contains("out of range"), "{err}");
+}
+
+/// A line range beyond `u32::MAX` is rejected, never silently truncated.
+#[test]
+fn prompt_rejects_a_line_range_exceeding_u32() {
+    let (_s, ws) = two_committed("p-u32");
+    let mut bad: Value = serde_json::from_str(&section_ref(&ws, "base")).unwrap();
+    bad["lines"] = json!([1_u64, 5_000_000_000_u64]);
+    let bad = serde_json::to_string(&bad).unwrap();
+    let (code, _out, err) = run(&ws, &["prompt"], Some(&bad));
+    assert_ne!(code, 0);
+    assert!(err.contains("line 1"), "{err}");
+    assert!(err.contains("out of range"), "{err}");
 }

@@ -89,7 +89,8 @@ fn build_module(
     let deps = source.map(|s| s.deps.clone()).unwrap_or_default();
     let targets = source.map(|s| s.targets.clone()).unwrap_or_default();
     let surface_hash = state.map(|s| s.surface_hash.clone());
-    let frontmatter_cases = source.map(|s| s.frontmatter_cases.clone()).unwrap_or_default();
+    let mut frontmatter_cases = source.map(|s| s.frontmatter_cases.clone()).unwrap_or_default();
+    frontmatter_cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let status = attribution_status(name, source, state);
     let record = committed_attribution(store, state)?;
@@ -309,10 +310,10 @@ fn usage_index(store: &Store) -> Result<BTreeMap<String, Value>> {
             continue;
         }
         let normalized = json!({
-            "cacheRead": usage.get("cacheRead").cloned().unwrap_or(json!(0)),
-            "input": usage.get("input").cloned().unwrap_or(json!(0)),
+            "cacheRead": usage.get("cacheRead").cloned().unwrap_or(Value::Null),
+            "input": usage.get("input").cloned().unwrap_or(Value::Null),
             "model": usage.get("model").cloned().unwrap_or(Value::Null),
-            "output": usage.get("output").cloned().unwrap_or(json!(0)),
+            "output": usage.get("output").cloned().unwrap_or(Value::Null),
         });
         out.insert(receipt_semantic_hash(&receipt), normalized);
     }

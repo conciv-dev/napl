@@ -2,151 +2,6 @@
 module: napl
 deps: []
 targets: [rust]
-tests:
-  - name: compiling the same workspace twice yields byte-identical artifacts
-    given: { workspace: fixture_two_modules, runs: 2 }
-    expect: { artifacts_equal: true }
-  - name: artifact bytes are independent of discovery order
-    given: { workspace: fixture_two_modules, discovery_orders: [sorted, reversed, shuffled_seed_7] }
-    expect: { artifacts_equal: true }
-  - name: artifact bytes are independent of the absolute workspace path
-    given: { workspace: fixture_two_modules, mounted_at: [rootA, rootB] }
-    expect: { artifacts_equal: true }
-  - name: a module's inputKey covers source, direct dep surfaces, placement, target identity, and contract version
-    given: { workspace: fixture_two_modules, module: consumer }
-    expect: { input_key_components: [source_hash, direct_dep_surface_hashes, placement_facts, target_name, target_definition_hash, entry_point_version, contract_version] }
-  - name: changing a leaf's surface changes the direct dependent's inputKey only
-    given: { workspace: fixture_chain_three, edit: rename_public_item_in_leaf }
-    expect: { changed_input_keys: [middle], unchanged_input_keys: [top] }
-  - name: a leaf edit absorbed by an unchanged intermediate surface leaves higher dependents' inputKeys unchanged
-    given: { workspace: fixture_chain_three, edit: private_body_change_in_leaf }
-    expect: { changed_input_keys: [], unchanged_input_keys: [middle, top] }
-  - name: the ported store hashes objects exactly as the original store crates did
-    given: { vectors: ported_store_hash_test_corpus }
-    expect: { all_pass_unmodified: true }
-  - name: identical payload under two object kinds gets two different names
-    given: { payload: "X", kind_a: blob, kind_b: snapshot }
-    expect: { equal: false }
-  - name: canonical json sorts keys and is byte-stable
-    given: { value: "{\"b\":1,\"a\":2}", encodings: 2 }
-    expect: { bytes_equal: true, sorted_keys: true }
-  - name: commit installs a valid candidate against an unmoved head
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, head: unmoved }
-    expect: { outcome: installed, head_advanced: true, surface_recorded: true }
-  - name: commit against a moved head with disjoint footprints rebases and installs
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: to_unrelated_module }
-    expect: { outcome: installed, rebased: true }
-  - name: commit whose direct dep surface moved underneath returns stale-input
-    given: { workspace: fixture_chain_three, candidate: valid_for_middle, intervening_commit: leaf_surface_change }
-    expect: { outcome: stale_input, head_advanced: false }
-  - name: commit whose own outputs moved underneath returns base-output-changed
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: same_module_other_candidate }
-    expect: { outcome: base_output_changed }
-  - name: two concurrent disjoint commits both land and neither touches a manifest
-    given: { workspace: fixture_two_modules, concurrent_candidates: [module_a, module_b], orders: [ab, ba] }
-    expect: { both_installed: true, manifest_bytes_unchanged: true }
-  - name: a candidate containing a manifest path is rejected
-    given: { workspace: fixture_two_modules, candidate: contains_cargo_toml }
-    expect: { outcome: invalid_candidate, manifest_bytes_unchanged: true }
-  - name: a candidate with a glob re-export is rejected as mapping-integrity
-    given: { workspace: fixture_two_modules, candidate: contains_glob_reexport }
-    expect: { outcome: mapping_integrity, published_semantic_state: false }
-  - name: a candidate with a parent-escaping path is rejected as invalid-candidate
-    given: { workspace: fixture_two_modules, candidate: contains_dotdot_path }
-    expect: { outcome: invalid_candidate, published_semantic_state: false }
-  - name: a receipt whose recomputed slice hash disagrees is rejected as invalid-receipt
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: tampered_slice_hash }
-    expect: { outcome: invalid_receipt, published_semantic_state: false }
-  - name: a named pub use is recorded in the surface as the written binding
-    given: { workspace: fixture_two_modules, candidate: valid_with_named_reexport }
-    expect: { surface_contains_written_binding: true, surface_contains_resolved_signature: false }
-  - name: recorded surface re-extraction from committed output is byte-identical
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer }
-    expect: { reextraction_equal: true }
-  - name: telemetry differences never change transition identity
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipts: [with_usage, without_usage] }
-    expect: { transition_identities_equal: true }
-  - name: absent telemetry reads as unavailable, never zero
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: without_usage }
-    expect: { usage: unavailable }
-  - name: history nodes are causal hashes over content plus sorted parents
-    given: { workspace: fixture_two_modules, commits: 2 }
-    expect: { event_id_components: [content_hash, sorted_parent_ids], ordinal_in_identity: false, timestamp_in_identity: false }
-  - name: the binaries spawn no process and name no provider
-    given: { crate_source: self }
-    expect: { spawns_processes: false, provider_identifiers: [] }
-  - name: a crash between staged materialization and pointer swap leaves a deterministic recovery plan
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, crash_after: staging }
-    expect: { store_readable: true, recovery_plan_deterministic: true, semantic_state_unchanged: true }
-  - name: tampering a staged blob after ingestion never mixes into the install
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, tamper: candidate_file_after_ingest }
-    expect: { outcome_in: [installed_from_immutable_blobs, store_integrity], mixed_content: false }
-  - name: blame over a whole-file regeneration coarsens to the transition, line ancestry survives accepted patches
-    given: { workspace: fixture_two_modules, history: [patch_commit, full_rewrite_commit] }
-    expect: { patched_lines_trace_to_patch: true, rewritten_region_blames_transition: true }
-  - name: lint reports an unreachable module only under declared roots and refuses without them
-    given: { workspace: fixture_orphan_module, roots: absent }
-    expect: { unreachable_analysis: refused }
-  - name: lint with declared roots proposes removal of the orphan with a cascade preview and never auto-applies
-    given: { workspace: fixture_orphan_module, roots: [main_module] }
-    expect: { findings: [unreachable_napl], auto_applied: false, cascade_preview: true }
-  - name: lint --fix drops an unreferenced declared dependency through the guarded commit path
-    given: { workspace: fixture_unused_dep, fix: drop_unused_dep }
-    expect: { outcome: installed, transition_recorded: true, dep_removed: true }
-  - name: cost over one receipt set and pricing version is byte-identical across runs and unknown for unknown models
-    given: { receipts: fixture_receipts, pricing_version: pinned, runs: 2, unknown_model_receipt: included }
-    expect: { reports_equal: true, unknown_model_cost: unknown }
-  - name: gc never deletes an object reachable from the current head and never blocks a concurrent commit
-    given: { workspace: fixture_two_modules, concurrent: [gc, valid_commit] }
-    expect: { reachable_deleted: false, commit_blocked: false, unreachable_swept: true }
-  - name: fsck detects a corrupted object and a broken parent link
-    given: { workspace: fixture_two_modules, corrupt: [flip_byte_in_object, remove_parent_event] }
-    expect: { findings: [hash_mismatch, missing_parent], exit_nonzero: true }
-  - name: restore applies an unambiguous move-repair plan and blocks on ambiguity
-    given: { workspace: fixture_moved_output, ambiguity: [none, two_candidates] }
-    expect: { unambiguous: installed, ambiguous: blocked }
-  - name: evidence failing its validator is invalid and distinguishable from unsupported
-    given: { receipt_evidence: [valid_claude_json, malformed_claude_json, unknown_media_type] }
-    expect: { outcomes: [validated, invalid, unsupported] }
-  - name: a receipt exceeding evidence bounds is rejected as resource-limit with nothing published
-    given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: oversized_evidence }
-    expect: { outcome: resource_limit, published_semantic_state: false, published_provenance: false }
-  - name: diff renders drift between committed output and working tree as a canonical patch
-    given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched }
-    expect: { diff_nonempty: true, canonical_patch: true, byte_stable: true }
-  - name: hover on an attributed prompt line resolves its generated spans
-    given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: within_entry } }
-    expect: { spans_resolved: true, notes_included: true }
-  - name: hover on an unattributed line answers empty, not error
-    given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: outside_entries } }
-    expect: { result: empty, error: false }
-  - name: missing attribution records degrade to empty responses
-    given: { attribution: absent, request: hover }
-    expect: { result: empty, error: false, blocked: false }
-  - name: definition from a generated line targets the prompt at its discovered placement
-    given: { attribution: fixture_attribution_small, prompt_placement: inside_crate_dir, request: definition, position: { file: generated_within_entry } }
-    expect: { location_file: discovered_prompt_path, root_joined_module_name: false }
-  - name: an unclosed test directive block is a compile error naming its opener line
-    given: { body: directive_without_closer }
-    expect: { outcome: compile_error, line_named: opener }
-  - name: an unknown directive name is a compile error, never prose
-    given: { body: unknown_directive_opener }
-    expect: { outcome: compile_error, treated_as_prose: false }
-  - name: a duplicate case name across frontmatter and body errors
-    given: { frontmatter_case: alpha, body_directive_case: alpha }
-    expect: { outcome: compile_error, diagnostic: duplicate_case_name }
-  - name: directive case extraction is deterministic
-    given: { body: fixture_with_two_directives, runs: 2 }
-    expect: { cases: 2, bytes_equal: true }
-  - name: add stages a valid candidate and commit installs it
-    given: { workspace: fixture_two_modules, candidate: valid_with_attribution }
-    expect: { add_outcome: staged, commit_outcome: success }
-  - name: add without an attribution update fails loudly
-    given: { workspace: fixture_two_modules, candidate: valid_without_attribution }
-    expect: { outcome: invalid_candidate, missing_named: attribution }
-  - name: status reports a module plan derived from the working tree
-    given: { workspace: fixture_two_modules, flag: module_leaf }
-    expect: { plan_fields: [owned_globs, placement_root, receipt_requirements, wave_position], candidate_dependent_fields: absent }
 ---
 # NAPL: the deterministic compiler
 
@@ -181,6 +36,18 @@ legacy store crates). Use its public API through a path dependency; do not
 reimplement, wrap thinly, or fork any of its types or logic. The four new
 object kinds the compiler needs (`transition`, `receipt`, `surface`,
 `target-def`) already exist in it additively.
+
+::: test
+name: the ported store hashes objects exactly as the original store crates did
+given: { vectors: ported_store_hash_test_corpus }
+expect: { all_pass_unmodified: true }
+:::
+
+::: test
+name: identical payload under two object kinds gets two different names
+given: { payload: "X", kind_a: blob, kind_b: snapshot }
+expect: { equal: false }
+:::
 
 This module's generated output is as many crates as the design needs, side
 by side in the module's owned directory. Keep it a small, clearly separated
@@ -236,6 +103,12 @@ workspace manifest does not list, or a crate directory missing a
 manifest. A dependency needed by generated code is added by editing the
 manifest, and the build battery is what proves it correct.
 
+::: test
+name: a candidate containing a manifest path is rejected
+given: { workspace: fixture_two_modules, candidate: contains_cargo_toml }
+expect: { outcome: invalid_candidate, manifest_bytes_unchanged: true }
+:::
+
 ## The two principles
 
 P1 ownership: the toolchain owns `.napl` source, the derived layer, the
@@ -247,6 +120,12 @@ randomness in any semantic path. Generation happens outside: the user's
 agent session reads the plan from `napl status`, the specification through
 the query surface, writes candidate code, and calls `napl add` then
 `napl commit`.
+
+::: test
+name: the binaries spawn no process and name no provider
+given: { crate_source: self }
+expect: { spawns_processes: false, provider_identifiers: [] }
+:::
 
 P2 footprint scoping: every operation declares a read set (content
 identities consumed), a semantic write set (owned records changed), and its
@@ -276,6 +155,36 @@ content hashes, never a timestamp, pid, hostname, random value, model, or
 provider. Telemetry lives in provenance records linking to semantic objects
 by hash.
 
+::: test
+name: "a module's inputKey covers source, direct dep surfaces, placement, target identity, and contract version"
+given: { workspace: fixture_two_modules, module: consumer }
+expect: { input_key_components: [source_hash, direct_dep_surface_hashes, placement_facts, target_name, target_definition_hash, entry_point_version, contract_version] }
+:::
+
+::: test
+name: changing a leaf's surface changes the direct dependent's inputKey only
+given: { workspace: fixture_chain_three, edit: rename_public_item_in_leaf }
+expect: { changed_input_keys: [middle], unchanged_input_keys: [top] }
+:::
+
+::: test
+name: a leaf edit absorbed by an unchanged intermediate surface leaves higher dependents' inputKeys unchanged
+given: { workspace: fixture_chain_three, edit: private_body_change_in_leaf }
+expect: { changed_input_keys: [], unchanged_input_keys: [middle, top] }
+:::
+
+::: test
+name: telemetry differences never change transition identity
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipts: [with_usage, without_usage] }
+expect: { transition_identities_equal: true }
+:::
+
+::: test
+name: history nodes are causal hashes over content plus sorted parents
+given: { workspace: fixture_two_modules, commits: 2 }
+expect: { event_id_components: [content_hash, sorted_parent_ids], ordinal_in_identity: false, timestamp_in_identity: false }
+:::
+
 ## The compile derivation
 
 Compilation is a pure derivation and NOT a command: parse the graph,
@@ -292,6 +201,12 @@ reports the module's PLAN from this derivation — owned globs, placement
 root, projection ownership, receipt requirements, wave position — the
 invariant requirements only, a pure function of the working tree's
 prompts; candidate-dependent validation belongs to `add`, never the plan.
+
+::: test
+name: status reports a module plan derived from the working tree
+given: { workspace: fixture_two_modules, flag: module_leaf }
+expect: { plan_fields: [owned_globs, placement_root, receipt_requirements, wave_position], candidate_dependent_fields: absent }
+:::
 
 ## Body directives
 
@@ -327,6 +242,30 @@ Frontmatter `tests:` remains legal; a module's case set is the union of
 both positions; extraction of cases from body bytes is deterministic —
 same bytes, same cases.
 
+::: test
+name: an unclosed test directive block is a compile error naming its opener line
+given: { body: directive_without_closer }
+expect: { outcome: compile_error, line_named: opener }
+:::
+
+::: test
+name: "an unknown directive name is a compile error, never prose"
+given: { body: unknown_directive_opener }
+expect: { outcome: compile_error, treated_as_prose: false }
+:::
+
+::: test
+name: a duplicate case name across frontmatter and body errors
+given: { frontmatter_case: alpha, body_directive_case: alpha }
+expect: { outcome: compile_error, diagnostic: duplicate_case_name }
+:::
+
+::: test
+name: directive case extraction is deterministic
+given: { body: fixture_with_two_directives, runs: 2 }
+expect: { cases: 2, bytes_equal: true }
+:::
+
 ## Recorded surfaces
 
 At commit, extract the candidate's public API with tree-sitter (pinned
@@ -340,6 +279,24 @@ as the unresolved written binding, never a resolved signature. For
 TypeScript: explicit named exports only, no `export *`. Extraction is
 syntactic, deterministic, and loud on malformed input. Re-extraction from
 committed output must reproduce the recorded surface byte-identically.
+
+::: test
+name: a candidate with a glob re-export is rejected as mapping-integrity
+given: { workspace: fixture_two_modules, candidate: contains_glob_reexport }
+expect: { outcome: mapping_integrity, published_semantic_state: false }
+:::
+
+::: test
+name: a named pub use is recorded in the surface as the written binding
+given: { workspace: fixture_two_modules, candidate: valid_with_named_reexport }
+expect: { surface_contains_written_binding: true, surface_contains_resolved_signature: false }
+:::
+
+::: test
+name: recorded surface re-extraction from committed output is byte-identical
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer }
+expect: { reextraction_equal: true }
+:::
 
 ## add, then commit
 
@@ -361,6 +318,30 @@ commit uses. Staged records are transient coordination state, disposable
 litter by the git-state law: never promoted to history, safely deletable,
 re-creatable by re-running add.
 
+::: test
+name: add stages a valid candidate and commit installs it
+given: { workspace: fixture_two_modules, candidate: valid_with_attribution }
+expect: { add_outcome: staged, commit_outcome: success }
+:::
+
+::: test
+name: add without an attribution update fails loudly
+given: { workspace: fixture_two_modules, candidate: valid_without_attribution }
+expect: { outcome: invalid_candidate, missing_named: attribution }
+:::
+
+::: test
+name: a candidate with a parent-escaping path is rejected as invalid-candidate
+given: { workspace: fixture_two_modules, candidate: contains_dotdot_path }
+expect: { outcome: invalid_candidate, published_semantic_state: false }
+:::
+
+::: test
+name: tampering a staged blob after ingestion never mixes into the install
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, tamper: candidate_file_after_ingest }
+expect: { outcome_in: [installed_from_immutable_blobs, store_integrity], mixed_content: false }
+:::
+
 `napl commit --staged <record>` is the one guarded
 transaction over what add staged. Pipeline: verify the staged record
 (recompute sliceHash, inputKey, baseStateKey at the recorded bases,
@@ -371,6 +352,18 @@ materialization outside any lock; then one bounded critical section under
 the pointer lock performing only the footprint recheck and the pointer
 and directory swaps, bounded by the transition's file count, never
 hashing content inside the lock.
+
+::: test
+name: a crash between staged materialization and pointer swap leaves a deterministic recovery plan
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, crash_after: staging }
+expect: { store_readable: true, recovery_plan_deterministic: true, semantic_state_unchanged: true }
+:::
+
+::: test
+name: a receipt whose recomputed slice hash disagrees is rejected as invalid-receipt
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: tampered_slice_hash }
+expect: { outcome: invalid_receipt, published_semantic_state: false }
+:::
 
 The decision table, judged per arriving transition against the current
 head: identities reproduce with head unmoved installs; head moved with
@@ -391,6 +384,42 @@ candidate tree hash, the output manifest, then optional reported fields;
 the compiler recomputes everything derivable and rejects on mismatch;
 absent telemetry is `unavailable`, never zero. `napl notes add --to
 <transition>` attaches later provenance without touching semantic state.
+
+::: test
+name: commit installs a valid candidate against an unmoved head
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, head: unmoved }
+expect: { outcome: installed, head_advanced: true, surface_recorded: true }
+:::
+
+::: test
+name: commit against a moved head with disjoint footprints rebases and installs
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: to_unrelated_module }
+expect: { outcome: installed, rebased: true }
+:::
+
+::: test
+name: commit whose direct dep surface moved underneath returns stale-input
+given: { workspace: fixture_chain_three, candidate: valid_for_middle, intervening_commit: leaf_surface_change }
+expect: { outcome: stale_input, head_advanced: false }
+:::
+
+::: test
+name: commit whose own outputs moved underneath returns base-output-changed
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: same_module_other_candidate }
+expect: { outcome: base_output_changed }
+:::
+
+::: test
+name: two concurrent disjoint commits both land and neither touches a manifest
+given: { workspace: fixture_two_modules, concurrent_candidates: [module_a, module_b], orders: [ab, ba] }
+expect: { both_installed: true, manifest_bytes_unchanged: true }
+:::
+
+::: test
+name: "absent telemetry reads as unavailable, never zero"
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: without_usage }
+expect: { usage: unavailable }
+:::
 
 Attribution rides the staged record; there is no other write path for it.
 `napl add --attribution <map>` carries the module's mapping of prompt body
@@ -474,6 +503,96 @@ ships first); outcomes `validated`, `unsupported`, `invalid`,
 compiled-in constants; exceeding any is `resource-limit` before anything
 publishes.
 
+::: test
+name: diff renders drift between committed output and working tree as a canonical patch
+given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched }
+expect: { diff_nonempty: true, canonical_patch: true, byte_stable: true }
+:::
+
+::: test
+name: "blame over a whole-file regeneration coarsens to the transition, line ancestry survives accepted patches"
+given: { workspace: fixture_two_modules, history: [patch_commit, full_rewrite_commit] }
+expect: { patched_lines_trace_to_patch: true, rewritten_region_blames_transition: true }
+:::
+
+::: test
+name: lint reports an unreachable module only under declared roots and refuses without them
+given: { workspace: fixture_orphan_module, roots: absent }
+expect: { unreachable_analysis: refused }
+:::
+
+::: test
+name: lint with declared roots proposes removal of the orphan with a cascade preview and never auto-applies
+given: { workspace: fixture_orphan_module, roots: [main_module] }
+expect: { findings: [unreachable_napl], auto_applied: false, cascade_preview: true }
+:::
+
+::: test
+name: lint --fix drops an unreferenced declared dependency through the guarded commit path
+given: { workspace: fixture_unused_dep, fix: drop_unused_dep }
+expect: { outcome: installed, transition_recorded: true, dep_removed: true }
+:::
+
+::: test
+name: cost over one receipt set and pricing version is byte-identical across runs and unknown for unknown models
+given: { receipts: fixture_receipts, pricing_version: pinned, runs: 2, unknown_model_receipt: included }
+expect: { reports_equal: true, unknown_model_cost: unknown }
+:::
+
+::: test
+name: gc never deletes an object reachable from the current head and never blocks a concurrent commit
+given: { workspace: fixture_two_modules, concurrent: [gc, valid_commit] }
+expect: { reachable_deleted: false, commit_blocked: false, unreachable_swept: true }
+:::
+
+::: test
+name: fsck detects a corrupted object and a broken parent link
+given: { workspace: fixture_two_modules, corrupt: [flip_byte_in_object, remove_parent_event] }
+expect: { findings: [hash_mismatch, missing_parent], exit_nonzero: true }
+:::
+
+::: test
+name: restore applies an unambiguous move-repair plan and blocks on ambiguity
+given: { workspace: fixture_moved_output, ambiguity: [none, two_candidates] }
+expect: { unambiguous: installed, ambiguous: blocked }
+:::
+
+::: test
+name: hover on an attributed prompt line resolves its generated spans
+given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: within_entry } }
+expect: { spans_resolved: true, notes_included: true }
+:::
+
+::: test
+name: "hover on an unattributed line answers empty, not error"
+given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: outside_entries } }
+expect: { result: empty, error: false }
+:::
+
+::: test
+name: missing attribution records degrade to empty responses
+given: { attribution: absent, request: hover }
+expect: { result: empty, error: false, blocked: false }
+:::
+
+::: test
+name: definition from a generated line targets the prompt at its discovered placement
+given: { attribution: fixture_attribution_small, prompt_placement: inside_crate_dir, request: definition, position: { file: generated_within_entry } }
+expect: { location_file: discovered_prompt_path, root_joined_module_name: false }
+:::
+
+::: test
+name: evidence failing its validator is invalid and distinguishable from unsupported
+given: { receipt_evidence: [valid_claude_json, malformed_claude_json, unknown_media_type] }
+expect: { outcomes: [validated, invalid, unsupported] }
+:::
+
+::: test
+name: a receipt exceeding evidence bounds is rejected as resource-limit with nothing published
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: oversized_evidence }
+expect: { outcome: resource_limit, published_semantic_state: false, published_provenance: false }
+:::
+
 ## Determinism contract
 
 Every collection canonically ordered; every input explicit and content
@@ -485,3 +604,27 @@ twice, from different absolute paths, under different discovery orders,
 locales, and timezones produces byte-identical artifacts. The test suite
 proves the vectors in the frontmatter with deterministic fixtures
 constructed in each crate's `tests/`.
+
+::: test
+name: compiling the same workspace twice yields byte-identical artifacts
+given: { workspace: fixture_two_modules, runs: 2 }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: artifact bytes are independent of discovery order
+given: { workspace: fixture_two_modules, discovery_orders: [sorted, reversed, shuffled_seed_7] }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: artifact bytes are independent of the absolute workspace path
+given: { workspace: fixture_two_modules, mounted_at: [rootA, rootB] }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: canonical json sorts keys and is byte-stable
+given: { value: "{\"b\":1,\"a\":2}", encodings: 2 }
+expect: { bytes_equal: true, sorted_keys: true }
+:::
