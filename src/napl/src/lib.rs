@@ -66,6 +66,7 @@ pub mod authoring;
 pub mod cli;
 pub mod commit;
 pub mod disk;
+pub mod lsp;
 pub mod porcelain;
 pub mod workspace;
 
