@@ -72,7 +72,7 @@ pub fn blame_json(path: &str, lines: &[BlameLine]) -> Value {
         })
         .collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "lines": entries,
         "path": path,
     })

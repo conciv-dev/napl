@@ -67,7 +67,7 @@ pub fn plan_sweep(all: &BTreeSet<String>, reachable: &BTreeSet<String>) -> Vec<S
 /// The canonical JSON body of a gc report.
 pub fn gc_json(swept: &[String], kept: usize) -> Value {
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "kept": kept as u64,
         "swept": swept,
     })
@@ -200,7 +200,7 @@ pub fn fsck_json(findings: &[FsckFinding]) -> Value {
         })
         .collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "findings": entries,
         "healthy": findings.is_empty(),
     })
@@ -308,7 +308,7 @@ pub fn restore_json(plan: &RestorePlan) -> Value {
     match plan {
         RestorePlan::Blocked { path, candidates } => json!({
             "candidates": candidates,
-            "contractVersion": crate::CONTRACT_VERSION,
+            "contractVersion": crate::version::CONTRACT_VERSION,
             "outcome": "blocked",
             "path": path,
         }),
@@ -326,7 +326,7 @@ pub fn restore_json(plan: &RestorePlan) -> Value {
                 })
                 .collect();
             json!({
-                "contractVersion": crate::CONTRACT_VERSION,
+                "contractVersion": crate::version::CONTRACT_VERSION,
                 "outcome": "plan",
                 "steps": entries,
             })

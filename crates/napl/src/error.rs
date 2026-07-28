@@ -98,7 +98,7 @@ pub fn error_payload(
 ) -> Value {
     json!({
         "blobsPublished": blobs_published,
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "detail": err.detail,
         "outcome": outcome_slug(err.code),
         "provenancePublished": provenance_published,

@@ -60,7 +60,7 @@ pub fn surface_json(module: &str, target: &str, items: &[SurfaceItem]) -> Value 
         })
         .collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "items": encoded,
         "module": module,
         "target": target,
@@ -274,6 +274,17 @@ fn extract_rust(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
     if declared.contains_key("") {
         reachable.insert(String::new());
         queue.push_back(String::new());
+    } else {
+        // The crate root `lib.rs` is a derived projection excluded from a
+        // module's owned files, and it declares every top-level source file
+        // `pub mod`. With no crate-root file present, reachability is therefore
+        // rooted at each top-level module file; nested modules still flow only
+        // through the `pub mod` chains their parents declare.
+        for file in sources {
+            if !file.prefix.is_empty() && !file.prefix.contains("::") && reachable.insert(file.prefix.clone()) {
+                queue.push_back(file.prefix.clone());
+            }
+        }
     }
     while let Some(prefix) = queue.pop_front() {
         let Some(children) = declared.get(&prefix) else {

@@ -1,0 +1,235 @@
+//! The crate's shared entry files as derived projections: the crate root
+//! `lib.rs` module list and command registry, the owned/projection boundary,
+//! and the crate manifest byte-identity guard.
+
+mod common;
+
+use common::{display, draft, napl, scratch, write, Scratch};
+use napl::target::{
+    builtin_target, derive_lib_projection, is_owned_path, projection_owned_paths,
+};
+use serde_json::json;
+use std::path::Path;
+
+#[test]
+fn the_crate_root_lib_is_a_projection_and_never_owned() {
+    let target = builtin_target("rust").unwrap();
+    assert_eq!(
+        projection_owned_paths(&target, "crates/base"),
+        vec!["crates/base/src/lib.rs".to_string()]
+    );
+    assert!(!is_owned_path(&target, "crates/base", "crates/base/src/lib.rs"));
+    assert!(is_owned_path(&target, "crates/base", "crates/base/src/api.rs"));
+    assert!(is_owned_path(&target, "crates/base", "crates/base/Cargo.toml"));
+    assert!(is_owned_path(
+        &target,
+        "crates/base",
+        "crates/base/src/nested/mod.rs"
+    ));
+}
+
+#[test]
+fn the_module_list_is_sorted_and_excludes_lib_and_main() {
+    let target = builtin_target("rust").unwrap();
+    let files = vec![
+        "crates/base/Cargo.toml".to_string(),
+        "crates/base/src/main.rs".to_string(),
+        "crates/base/src/zebra.rs".to_string(),
+        "crates/base/src/alpha.rs".to_string(),
+        "crates/base/src/nested/mod.rs".to_string(),
+        "crates/base/src/nested/inner.rs".to_string(),
+    ];
+    let (path, bytes) = derive_lib_projection(&target, "crates/base", &files, &[]);
+    assert_eq!(path, "crates/base/src/lib.rs");
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        "pub mod alpha;\npub mod nested;\npub mod zebra;\n"
+    );
+}
+
+#[test]
+fn the_registry_aggregates_providers_sorted() {
+    let target = builtin_target("rust").unwrap();
+    let files = vec![
+        "crates/base/Cargo.toml".to_string(),
+        "crates/base/src/query.rs".to_string(),
+        "crates/base/src/commandset.rs".to_string(),
+    ];
+    let (_, bytes) = derive_lib_projection(
+        &target,
+        "crates/base",
+        &files,
+        &["query".to_string(), "commandset".to_string()],
+    );
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        "pub mod commandset;\npub mod query;\n\npub fn registry() -> Vec<crate::cli::CommandSpec> {\n    let mut specs: Vec<crate::cli::CommandSpec> = Vec::new();\n    specs.extend_from_slice(crate::commandset::commands());\n    specs.extend_from_slice(crate::query::commands());\n    specs\n}\n"
+    );
+}
+
+#[test]
+fn the_derivation_is_a_pure_function_of_sorted_inputs() {
+    let target = builtin_target("rust").unwrap();
+    let forward = vec![
+        "crates/base/src/a.rs".to_string(),
+        "crates/base/src/b.rs".to_string(),
+    ];
+    let reversed = vec![
+        "crates/base/src/b.rs".to_string(),
+        "crates/base/src/a.rs".to_string(),
+    ];
+    assert_eq!(
+        derive_lib_projection(&target, "crates/base", &forward, &[]),
+        derive_lib_projection(&target, "crates/base", &reversed, &[])
+    );
+}
+
+#[test]
+fn the_napl_crates_installed_lib_equals_its_derivation() {
+    let target = builtin_target("rust").unwrap();
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let src = Path::new(manifest_dir).join("src");
+    let mut files: Vec<String> = Vec::new();
+    collect_rs(&src, &src, &mut files);
+    let (_, bytes) = derive_lib_projection(
+        &target,
+        "crates/napl",
+        &files,
+        &["commandset".to_string(), "query".to_string()],
+    );
+    let on_disk = std::fs::read(src.join("lib.rs")).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        String::from_utf8(on_disk).unwrap(),
+        "the working lib.rs must be byte-identical to what the projection installs"
+    );
+}
+
+fn collect_rs(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            out.push(format!("crates/napl/src/{rel}"));
+        }
+    }
+}
+
+#[test]
+fn a_candidate_that_writes_the_projection_lib_is_rejected() {
+    let scratch = scratch("proj-reject");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    napl_prompt(&ws, "crates/base", "base");
+
+    let dir = scratch.root.join("candidate");
+    write(
+        &dir.join("crates/base/Cargo.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&dir.join("crates/base/src/lib.rs"), "pub mod api;\n");
+    write(&dir.join("crates/base/src/api.rs"), "pub fn a() {}\n");
+
+    // A well-formed receipt for the candidate carries the pipeline past receipt
+    // parsing and into the candidate-shape check that rejects the projection.
+    let receipt = draft(&scratch, &ws, "base", "base", &dir, None);
+    let result = napl(
+        &ws,
+        &[
+            "commit",
+            "--receipt",
+            &display(&receipt),
+            "--candidate",
+            &display(&dir),
+        ],
+    );
+    assert_eq!(result.exit_code, 20, "invalid-candidate exits 20");
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(payload["outcome"], json!("invalid-candidate"));
+    assert!(payload["detail"]
+        .as_str()
+        .unwrap()
+        .contains("derived projection"));
+}
+
+#[test]
+fn an_unknown_command_names_itself_and_a_known_command_dispatches() {
+    let scratch = scratch("dispatch");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    napl_prompt(&ws, "crates/base", "base");
+
+    let unknown = napl(&ws, &["frobnicate"]);
+    assert_ne!(unknown.exit_code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert!(payload["detail"].as_str().unwrap().contains("frobnicate"));
+
+    // A known command reaches its handler: compile emits an artifact, proof the
+    // registry dispatched rather than falling through to the unknown arm.
+    let compiled = napl(&ws, &["compile", "rust"]);
+    assert_eq!(compiled.exit_code, 0);
+}
+
+#[test]
+fn a_co_located_module_must_carry_identical_manifest_bytes() {
+    let scratch = scratch("manifest-identity");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Two modules share one crate directory, so they share one manifest.
+    napl_prompt(&ws, "crates/shared", "left");
+    napl_prompt(&ws, "crates/shared", "right");
+
+    let manifest = "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    commit_shared(&scratch, &ws, "left", manifest, "pub fn left() {}\n");
+
+    // The same manifest bytes install; the crate now holds both modules.
+    let ok = commit_shared(&scratch, &ws, "right", manifest, "pub fn right() {}\n");
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+
+    // A disagreeing manifest is rejected rather than installed over the sibling.
+    let mismatch = commit_shared(
+        &scratch,
+        &ws,
+        "right",
+        "[package]\nname = \"shared\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
+        "pub fn right() {}\n",
+    );
+    assert_eq!(mismatch.exit_code, 20, "invalid-candidate exits 20");
+    let payload: serde_json::Value = serde_json::from_slice(&mismatch.stdout).unwrap();
+    assert_eq!(payload["outcome"], json!("invalid-candidate"));
+    assert!(payload["detail"].as_str().unwrap().contains("disagrees"));
+}
+
+fn napl_prompt(ws: &Path, root: &str, module: &str) {
+    write(
+        &ws.join(root).join(format!("{module}.napl")),
+        &format!("---\nmodule: {module}\ndeps: []\ntargets: [rust]\n---\nThe {module} module.\n"),
+    );
+}
+
+fn commit_shared(
+    scratch: &Scratch,
+    ws: &Path,
+    module: &str,
+    manifest: &str,
+    body: &str,
+) -> napl::cli::CliResult {
+    let dir = scratch.root.join(format!("cand-{module}-{}", manifest.len()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write(&dir.join("crates/shared/Cargo.toml"), manifest);
+    write(&dir.join("crates/shared/src").join(format!("{module}.rs")), body);
+    let receipt = draft(scratch, ws, module, module, &dir, None);
+    napl(
+        ws,
+        &[
+            "commit",
+            "--receipt",
+            &display(&receipt),
+            "--candidate",
+            &display(&dir),
+        ],
+    )
+}

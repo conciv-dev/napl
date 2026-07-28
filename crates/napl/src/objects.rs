@@ -38,7 +38,7 @@ pub struct ModuleState {
 /// The canonical JSON body of a module-state object.
 pub fn module_state_json(state: &ModuleState) -> Value {
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "inputKey": state.input_key,
         "module": state.module,
         "outputTree": state.output_tree,
@@ -128,7 +128,7 @@ pub struct Transition {
 pub fn transition_json(transition: &Transition) -> Value {
     json!({
         "baseStateKey": transition.base_state_key,
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "derivedProjections": transition.footprint.derived_projections,
         "inputKey": transition.input_key,
         "installPaths": transition.footprint.install_paths,
@@ -168,7 +168,7 @@ pub fn snapshot_json(event: &str, states: &BTreeMap<(String, String), String>) -
         .map(|((target, module), state)| json!({ "module": module, "state": state, "target": target }))
         .collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "event": event,
         "states": encoded,
     })

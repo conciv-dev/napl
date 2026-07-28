@@ -81,6 +81,9 @@ pub fn placement(module: &str) -> String {
 }
 
 /// Lay out a candidate directory for a rust module and return its path.
+///
+/// The module source is written to an owned file rather than the crate root
+/// `lib.rs`, which is a derived projection no module may carry.
 pub fn rust_candidate(scratch: &Scratch, label: &str, module: &str, lib: &str) -> PathBuf {
     let dir = scratch.root.join(format!("candidate-{label}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -89,7 +92,7 @@ pub fn rust_candidate(scratch: &Scratch, label: &str, module: &str, lib: &str) -
         &dir.join(&root).join("Cargo.toml"),
         &format!("[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
     );
-    write(&dir.join(&root).join("src").join("lib.rs"), lib);
+    write(&dir.join(&root).join("src").join("api.rs"), lib);
     dir
 }
 

@@ -165,7 +165,7 @@ pub fn is_auto_fixable(finding: &Finding) -> bool {
 pub fn lint_json(report: &LintReport) -> Value {
     let findings: Vec<Value> = report.findings.iter().map(finding_json).collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "findings": findings,
         "unreachableAnalysis": match report.unreachable_analysis {
             Analysis::Performed => "performed",

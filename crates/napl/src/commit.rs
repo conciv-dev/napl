@@ -21,8 +21,8 @@ use crate::source::SourceModule;
 use crate::store_view::{get_blob, ObjectSource};
 use crate::target::{builtin_target, placement_root, TargetDef};
 use crate::transaction::{
-    accept, check_candidate_shape, derive_commit, intervening_write_set, success_payload,
-    DerivedCommit, PendingObject,
+    accept, check_candidate_shape, check_manifest_identity, derive_commit, intervening_write_set,
+    success_payload, DerivedCommit, PendingObject,
 };
 use napl_store::store_txn_core::CommitMarker;
 use serde_json::Value;
@@ -83,6 +83,10 @@ fn run(
     let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
     let root = placement_of(&sources, &receipt.module)?;
     check_candidate_shape(&target, &root, &candidate)?;
+    // The crate manifest is the one shared path that stays owned: every module of
+    // the crate carries identical bytes, and a disagreement is rejected here
+    // rather than installed over another module's committed manifest.
+    check_manifest_identity(&store, &target, &root, &receipt.module, &candidate)?;
 
     // 2. Verify against independently recomputed identities, before publishing.
     crate::transaction::verify_receipt(&store, &sources, &receipt, &candidate)?;
@@ -96,13 +100,15 @@ fn run(
     published.provenance = true;
 
     // 5. The bounded critical section.
-    install(&store, workspace, &target, &receipt, &sources, &candidate, &derived)
+    install(&store, workspace, &target, &root, &receipt, &sources, &candidate, &derived)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install(
     store: &Store,
     workspace: &Path,
     target: &TargetDef,
+    root: &str,
     receipt: &Receipt,
     sources: &[SourceModule],
     candidate: &Candidate,
@@ -116,16 +122,19 @@ fn install(
             return Err(err);
         }
     };
-    let outcome = locked_install(store, workspace, target, receipt, sources, candidate, derived);
+    let outcome =
+        locked_install(store, workspace, target, root, receipt, sources, candidate, derived);
     disk::release_lock(pointer_lock)?;
     disk::release_lock(module_lock)?;
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn locked_install(
     store: &Store,
     workspace: &Path,
     target: &TargetDef,
+    root: &str,
     receipt: &Receipt,
     sources: &[SourceModule],
     candidate: &Candidate,
@@ -167,6 +176,7 @@ fn locked_install(
     let accepted = accept(
         store,
         target,
+        root,
         candidate,
         derived,
         head.as_deref(),

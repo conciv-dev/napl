@@ -98,7 +98,7 @@ fn diff_renders_working_tree_drift_as_a_canonical_byte_stable_patch() {
     assert_eq!(napl_json(&ws, &["diff", "rust"])["patch"], json!(""));
 
     write(
-        &ws.join("crates/base/src/lib.rs"),
+        &ws.join("crates/base/src/api.rs"),
         "pub fn greet() -> &'static str { \"touched\" }\n",
     );
     let first = napl(&ws, &["diff", "rust"]).stdout;
@@ -108,7 +108,7 @@ fn diff_renders_working_tree_drift_as_a_canonical_byte_stable_patch() {
     let report: serde_json::Value = serde_json::from_slice(&first).unwrap();
     let patch = report["patch"].as_str().unwrap();
     assert!(!patch.is_empty());
-    assert!(patch.contains("--- a/crates/base/src/lib.rs"));
+    assert!(patch.contains("--- a/crates/base/src/api.rs"));
     assert!(patch.contains("+pub fn greet() -> &'static str { \"touched\" }"));
 }
 
@@ -133,7 +133,7 @@ fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
     );
     let b = commit_ok(&scratch, &ws, "second", "base", &second);
 
-    let report = napl_json(&ws, &["blame", "crates/base/src/lib.rs"]);
+    let report = napl_json(&ws, &["blame", "crates/base/src/api.rs"]);
     let owners: Vec<&str> = report["lines"]
         .as_array()
         .unwrap()
@@ -157,7 +157,7 @@ fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
         "pub fn alpha() {}\npub fn beta() {}\n",
     );
     let c = commit_ok(&scratch, &ws, "rewrite", "base", &rewrite);
-    let after = napl_json(&ws, &["blame", "crates/base/src/lib.rs"]);
+    let after = napl_json(&ws, &["blame", "crates/base/src/api.rs"]);
     assert!(after["lines"]
         .as_array()
         .unwrap()
@@ -354,24 +354,24 @@ fn restore_installs_an_unambiguous_move_and_blocks_on_ambiguity() {
     commit_ok(&scratch, &ws, "base", "base", &candidate);
 
     // The output moved: same bytes, wrong path.
-    std::fs::rename(ws.join("crates/base/src/lib.rs"), ws.join("crates/base/src/moved.rs")).unwrap();
+    std::fs::rename(ws.join("crates/base/src/api.rs"), ws.join("crates/base/src/moved.rs")).unwrap();
     let plan = napl_json(&ws, &["restore", "rust"]);
     assert_eq!(plan["outcome"], json!("plan"));
     let step = &plan["steps"][0];
     assert_eq!(step["op"], json!("move"));
     assert_eq!(step["from"], json!("crates/base/src/moved.rs"));
-    assert_eq!(step["to"], json!("crates/base/src/lib.rs"));
+    assert_eq!(step["to"], json!("crates/base/src/api.rs"));
 
     napl_json(&ws, &["restore", "rust", "--apply"]);
-    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), BASE_LIB);
+    assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
     assert!(!ws.join("crates/base/src/moved.rs").exists());
 
     // Two candidates with identical content: ambiguity blocks.
-    std::fs::rename(ws.join("crates/base/src/lib.rs"), ws.join("crates/base/src/one.rs")).unwrap();
+    std::fs::rename(ws.join("crates/base/src/api.rs"), ws.join("crates/base/src/one.rs")).unwrap();
     write(&ws.join("crates/base/src/two.rs"), BASE_LIB);
     let blocked = napl_json(&ws, &["restore", "rust"]);
     assert_eq!(blocked["outcome"], json!("blocked"));
-    assert_eq!(blocked["path"], json!("crates/base/src/lib.rs"));
+    assert_eq!(blocked["path"], json!("crates/base/src/api.rs"));
     assert_eq!(
         blocked["candidates"],
         json!(["crates/base/src/one.rs", "crates/base/src/two.rs"])
@@ -384,7 +384,7 @@ fn restore_installs_an_unambiguous_move_and_blocks_on_ambiguity() {
 fn a_crash_between_the_pointer_swap_and_the_install_leaves_a_deterministic_plan() {
     let (scratch, ws, payload) = committed("recover");
     let snapshot = head(&ws).expect("head exists");
-    let installed = read(&ws.join("crates/base/src/lib.rs"));
+    let installed = read(&ws.join("crates/base/src/api.rs"));
 
     // Reconstruct the marker a crash would have left: HEAD already moved, the
     // install not yet applied.
@@ -398,17 +398,17 @@ fn a_crash_between_the_pointer_swap_and_the_install_leaves_a_deterministic_plan(
         owner: payload["transition"].as_str().unwrap().to_string(),
         snapshot: snapshot.clone(),
         steps: vec![napl_store::store_txn_core::InstallStep::WriteFile {
-            path: "crates/base/src/lib.rs".to_string(),
+            path: "crates/base/src/api.rs".to_string(),
             hash: blob,
             mode: napl_store::store_tree::FILE_MODE,
         }],
     };
     napl::disk::write_marker(&store, &marker).unwrap();
-    std::fs::remove_file(ws.join("crates/base/src/lib.rs")).unwrap();
+    std::fs::remove_file(ws.join("crates/base/src/api.rs")).unwrap();
 
     let first = napl_json(&ws, &["recover"]);
     assert_eq!(first["applied"], json!([snapshot]));
-    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), installed);
+    assert_eq!(read(&ws.join("crates/base/src/api.rs")), installed);
     assert_eq!(head(&ws), Some(snapshot), "semantic state is unchanged");
 
     // Recovery is idempotent: the second pass has nothing left to derive.
@@ -521,7 +521,7 @@ fn evidence_verdicts_are_reported_without_changing_what_installs() {
         .map(|item| item["outcome"].as_str().unwrap())
         .collect();
     assert_eq!(outcomes, vec!["validated", "invalid", "unsupported"]);
-    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), BASE_LIB);
+    assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
 }
 
 // ------------------------------------------------------- the P1 boundary

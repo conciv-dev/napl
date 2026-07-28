@@ -187,6 +187,23 @@ final installed location, never authored against a staging tree, and
 acceptance runs at the final installed location, so green certifies the
 bytes where they live.
 
+When several modules share one crate, the crate's shared entry files are
+derived projections owned by no module, exactly like the workspace
+manifest: the crate root `lib.rs` module list is recomputed at commit
+from the union of the crate's committed module file sets, and the
+binary's command registry is recomputed from the command tables the
+crate's modules expose under one fixed convention (each module may expose
+`pub fn commands() -> &'static [CommandSpec]` from its own files; the
+dispatch loop iterates the derived registry and contains no per-command
+match arms of its own). A module's owned output therefore never includes
+the shared entry files, two modules can never claim the same path, and a
+commit that would write a projection-owned path is rejected as
+invalid-candidate. The crate manifest is the one shared path that stays
+owned: every module of the crate carries it in its output and their
+committed bytes must be identical; a candidate whose manifest bytes
+disagree with another module's committed manifest is rejected as
+invalid-candidate rather than installed over it.
+
 ## The two principles
 
 P1 ownership: the toolchain owns `.napl` source, the derived layer, the
@@ -284,6 +301,25 @@ the compiler recomputes everything derivable and rejects on mismatch;
 absent telemetry is `unavailable`, never zero. `napl notes add --to
 <transition>` attaches later provenance without touching semantic state.
 
+Attribution rides the commit; there is no other write path for it. A
+candidate may carry an attribution update for its module (the mapping of
+prompt body line ranges to generated file line ranges with notes); commit
+validates every claim before install: each file path inside the module's
+owned globs, each code line range present in the candidate tree, each
+prompt line range present in the current normalized prompt body; a
+mapping that lies is `invalid-candidate`. A commit without an attribution
+update fails loudly as `invalid-candidate`, naming exactly what is
+missing; `napl commit --no-verify` is the explicit escape hatch that
+installs anyway and records the module's attribution as stale. Any prompt
+edit, code transition, or move that changes what a recorded mapping
+points at marks it stale the same way; nothing ever repairs a mapping
+automatically. `napl status` reports attribution freshness per
+module (`fresh`, `stale`, `absent`) and, for stale or absent, emits a
+machine-readable directive naming the exact fix: commit with a fresh
+attribution for that module. Relocation recomputes only the path prefix
+of a mapping, never its line content. The lsp serves a stale mapping
+marked stale rather than hiding it; absent answers empty.
+
 ## The rest of the porcelain
 
 `napl status` observational classification, zero mutation. `napl log`
@@ -306,9 +342,9 @@ persisted evidence; unambiguous moves install, ambiguity blocks; liveness
 and wall time never decide recovery. `napl mv <module> <dest>` relocation
 as a semantic operation: moves a module's installed files to a new
 placement, recomputes every placement-derived fact (manifest relative
-paths, member lists) from the destination, passes through the guarded
-commit path, and re-verifies there; failed verification at the destination
-installs nothing. A move made outside `napl mv` is drift like any other:
+paths, member lists, attribution file paths) from the destination, passes
+through the guarded commit path, and re-verifies there; failed
+verification at the destination installs nothing. A move made outside `napl mv` is drift like any other:
 the store still holds the committed bytes, `napl restore` re-materializes
 the module at its recorded placement, and when the drifted content matches
 a committed state exactly the plan may instead adopt the new placement

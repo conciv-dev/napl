@@ -33,7 +33,8 @@ fn commit_installs_a_valid_candidate_against_an_unmoved_head() {
     assert_eq!(payload["semanticStatePublished"], json!(true));
     assert!(payload["surfaceHash"].is_string());
     assert!(head(&ws).is_some(), "head advanced");
-    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), BASE_LIB);
+    assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
+    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), "pub mod api;\n");
     assert!(read(&ws.join("Cargo.toml")).contains("\"crates/base\","));
 }
 
@@ -48,7 +49,7 @@ fn a_recorded_surface_reextracts_byte_identically_from_committed_output() {
         &scratch,
         "reextract",
         "base",
-        &read(&ws.join("crates/base/src/lib.rs")),
+        &read(&ws.join("crates/base/src/api.rs")),
     );
     let entries = napl::workspace::scan_candidate(&installed).unwrap();
     let ingested =
@@ -70,7 +71,7 @@ fn a_named_reexport_records_the_written_binding_and_no_resolved_signature() {
         "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     write(
-        &dir.join("crates/base/src/lib.rs"),
+        &dir.join("crates/base/src/api.rs"),
         "pub mod inner;\npub use inner::Widget;\n",
     );
     write(
@@ -83,7 +84,7 @@ fn a_named_reexport_records_the_written_binding_and_no_resolved_signature() {
     let items = surface["items"].as_array().unwrap();
     let binding = items
         .iter()
-        .find(|item| item["path"] == json!("Widget"))
+        .find(|item| item["path"] == json!("api::Widget"))
         .expect("the re-export is recorded");
     assert_eq!(binding["kind"], json!("use"));
     assert_eq!(binding["signature"], json!("pub use inner :: Widget ;"));
@@ -211,7 +212,7 @@ fn a_modules_own_moved_output_returns_base_output_changed() {
     assert_eq!(result.exit_code, 11, "base-output-changed exits 11");
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["outcome"], json!("base-output-changed"));
-    assert_eq!(read(&ws.join("crates/base/src/lib.rs")), BASE_LIB);
+    assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
 }
 
 #[test]
@@ -223,7 +224,7 @@ fn a_glob_reexport_is_rejected_as_mapping_integrity_publishing_no_semantic_state
         "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     write(
-        &dir.join("crates/base/src/lib.rs"),
+        &dir.join("crates/base/src/api.rs"),
         "mod inner;\npub use inner::*;\n",
     );
     write(&dir.join("crates/base/src/inner.rs"), "pub fn thing() {}\n");
@@ -234,7 +235,7 @@ fn a_glob_reexport_is_rejected_as_mapping_integrity_publishing_no_semantic_state
     assert_eq!(payload["outcome"], json!("mapping-integrity"));
     assert_eq!(payload["semanticStatePublished"], json!(false));
     assert_eq!(head(&ws), None, "no head was ever written");
-    assert!(!ws.join("crates/base/src/lib.rs").exists());
+    assert!(!ws.join("crates/base/src/api.rs").exists());
 }
 
 #[test]
@@ -319,7 +320,7 @@ fn tampering_the_candidate_after_ingestion_never_mixes_into_the_install() {
 
     // The bytes the producer signed for are replaced before commit reads them.
     write(
-        &candidate.join("crates/base/src/lib.rs"),
+        &candidate.join("crates/base/src/api.rs"),
         "pub fn greet() -> &'static str { \"tampered\" }\n",
     );
 
@@ -341,9 +342,9 @@ fn tampering_the_candidate_after_ingestion_never_mixes_into_the_install() {
         String::from_utf8_lossy(&result.stdout)
     );
     if result.exit_code == 0 {
-        assert_eq!(read(&ws.join("crates/base/src/lib.rs")), BASE_LIB);
+        assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
     } else {
-        assert!(!ws.join("crates/base/src/lib.rs").exists());
+        assert!(!ws.join("crates/base/src/api.rs").exists());
     }
 }
 

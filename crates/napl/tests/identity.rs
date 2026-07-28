@@ -28,7 +28,7 @@ fn dep(module: &str, marker: &str) -> DepSurface {
 
 #[test]
 fn contract_version_is_one() {
-    assert_eq!(napl::CONTRACT_VERSION, 1);
+    assert_eq!(napl::version::CONTRACT_VERSION, 1);
 }
 
 #[test]

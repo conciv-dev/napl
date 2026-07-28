@@ -14,7 +14,8 @@ use crate::receipt::RECEIPT_VERSION;
 use crate::source::SourceModule;
 use crate::surface::{surface_json, SurfaceItem};
 use crate::target::{
-    owned_globs, placement_facts, placement_root, surface_grammar, target_def_hash, TargetDef,
+    owned_globs, placement_facts, placement_root, projection_owned_paths, surface_grammar,
+    target_def_hash, TargetDef,
 };
 
 /// A dependency's recorded surface as it enters a slice.
@@ -48,7 +49,7 @@ pub fn closure_manifest(source: &SourceModule, target: &TargetDef, deps: &[DepSu
         .map(|dep| json!({ "module": dep.module, "surfaceHash": dep.surface_hash }))
         .collect();
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "deps": encoded,
         "entryPointVersion": target.entry_point_version,
         "normalizedSourceHash": source.normalized_source_hash,
@@ -115,6 +116,7 @@ pub fn build_slice(
         "allowedOutputs".into(),
         json!({
             "ownedGlobs": owned_globs(target, &root),
+            "projectionOwned": projection_owned_paths(target, &root),
             "root": root,
             "surfaceGrammar": surface_grammar(target),
         }),
@@ -128,7 +130,7 @@ pub fn build_slice(
             "surfaceHash": base.surface_hash,
         }),
     );
-    body.insert("contractVersion".into(), json!(crate::CONTRACT_VERSION));
+    body.insert("contractVersion".into(), json!(crate::version::CONTRACT_VERSION));
     body.insert("dependencies".into(), Value::Array(dependencies));
     body.insert("inputKey".into(), json!(input_key));
     body.insert("module".into(), json!(source.module));

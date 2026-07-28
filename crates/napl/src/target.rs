@@ -81,9 +81,93 @@ pub fn owned_globs(target: &TargetDef, root: &str) -> Vec<String> {
 }
 
 /// True when `path` is an output a crate rooted at `root` may own.
+///
+/// The crate's shared entry files are derived projections owned by no module, so
+/// they are never ownable even though they sit under the source tree.
 pub fn is_owned_path(target: &TargetDef, root: &str, path: &str) -> bool {
+    if projection_owned_paths(target, root).iter().any(|p| p == path) {
+        return false;
+    }
     let src = format!("{root}/{}", target.source_dir);
     path == format!("{root}/{}", target.manifest_file) || (is_under(path, &src) && path != src)
+}
+
+/// The crate-local paths that are derived projections rather than owned outputs.
+///
+/// The crate root `lib.rs` is recomputed at commit from the union of the crate's
+/// committed module file sets, so no module ever owns it and a candidate that
+/// writes it is rejected. The crate manifest is deliberately not here: it stays
+/// owned and shared, guarded by a byte-identity check rather than derivation.
+pub fn projection_owned_paths(target: &TargetDef, root: &str) -> Vec<String> {
+    match target.name.as_str() {
+        "rust" => vec![format!("{root}/{}/lib.rs", target.source_dir)],
+        _ => Vec::new(),
+    }
+}
+
+/// The stem a source file contributes to the crate root module list: its first
+/// path segment under `src/`, with a `.rs` file suffix removed. A nested file
+/// such as `store_blocks/mod.rs` contributes its top segment `store_blocks`.
+fn module_list_stem(target: &TargetDef, root: &str, path: &str) -> Option<String> {
+    let src_prefix = format!("{root}/{}/", target.source_dir);
+    let rest = path.strip_prefix(&src_prefix)?;
+    let ext = format!(".{}", target.source_extension);
+    if !rest.ends_with(&ext) {
+        return None;
+    }
+    let segment = rest.split('/').next().unwrap_or(rest);
+    let stem = segment.strip_suffix(&ext).unwrap_or(segment);
+    if stem.is_empty() || stem == "lib" || stem == "main" {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+/// Recompute a crate root `lib.rs` from its committed module file sets.
+///
+/// The body is a sorted `pub mod` list over every distinct source stem the
+/// crate's modules install, followed, only when at least one module exposes a
+/// command table, by a registry aggregator the dispatch loop iterates. It is a
+/// pure function of the sorted inputs, so it derives byte-identically regardless
+/// of the order the modules landed.
+pub fn derive_lib_projection(
+    target: &TargetDef,
+    root: &str,
+    file_paths: &[String],
+    command_providers: &[String],
+) -> (String, Vec<u8>) {
+    let mut stems: Vec<String> = file_paths
+        .iter()
+        .filter_map(|path| module_list_stem(target, root, path))
+        .collect();
+    stems.sort();
+    stems.dedup();
+    let mut providers: Vec<String> = command_providers.to_vec();
+    providers.sort();
+    providers.dedup();
+
+    let mut out = String::new();
+    for stem in &stems {
+        out.push_str("pub mod ");
+        out.push_str(stem);
+        out.push_str(";\n");
+    }
+    if !providers.is_empty() {
+        out.push('\n');
+        out.push_str("pub fn registry() -> Vec<crate::cli::CommandSpec> {\n");
+        out.push_str("    let mut specs: Vec<crate::cli::CommandSpec> = Vec::new();\n");
+        for provider in &providers {
+            out.push_str("    specs.extend_from_slice(crate::");
+            out.push_str(provider);
+            out.push_str("::commands());\n");
+        }
+        out.push_str("    specs\n");
+        out.push_str("}\n");
+    }
+    (
+        format!("{root}/{}/lib.rs", target.source_dir),
+        out.into_bytes(),
+    )
 }
 
 /// The surface grammar that makes extraction sound by construction.
@@ -111,7 +195,7 @@ pub fn surface_grammar(target: &TargetDef) -> Value {
 /// The canonical JSON body of a target definition object.
 pub fn target_def_json(target: &TargetDef) -> Value {
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "entryPointVersion": target.entry_point_version,
         "manifestFile": target.manifest_file,
         "name": target.name,

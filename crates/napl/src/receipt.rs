@@ -153,7 +153,7 @@ pub fn receipt_semantic_json(receipt: &Receipt) -> Value {
         "baseStoreSnapshot": receipt.base_store_snapshot,
         "baseWorkspaceHash": receipt.base_workspace_hash,
         "candidateTreeHash": receipt.candidate_tree_hash,
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "inputKey": receipt.input_key,
         "module": receipt.module,
         "outputManifest": manifest,

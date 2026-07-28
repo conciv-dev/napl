@@ -118,7 +118,7 @@ pub fn cost_report(lines: &[CostLine]) -> Value {
         .collect();
 
     json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "lines": entries,
         "pricing": pricing_provenance(),
         "totals": {

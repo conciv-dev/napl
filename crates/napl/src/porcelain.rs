@@ -67,7 +67,7 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         }));
     }
     Ok(json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "head": head,
         "modules": modules,
         "pending": pending,
@@ -83,7 +83,7 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
     let store = disk::open(workspace);
     let Some(head) = store.head()? else {
         return Ok(json!({
-            "contractVersion": crate::CONTRACT_VERSION,
+            "contractVersion": crate::version::CONTRACT_VERSION,
             "entries": [],
             "head": Value::Null,
         }));
@@ -108,7 +108,7 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
         }));
     }
     Ok(json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "entries": entries,
         "head": head,
     }))
@@ -130,7 +130,7 @@ pub fn show(workspace: &Path, hash: &str) -> Result<Value> {
     };
     Ok(json!({
         "body": body,
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "hash": hash,
         "kind": kind.as_wire(),
     }))
@@ -159,7 +159,7 @@ pub fn diff(workspace: &Path, target: &str) -> Result<Value> {
     let working = read_working_text(workspace, &paths);
     let patch = render_drift(&committed, &working);
     Ok(json!({
-        "contractVersion": crate::CONTRACT_VERSION,
+        "contractVersion": crate::version::CONTRACT_VERSION,
         "patch": patch,
         "target": target,
     }))

@@ -314,7 +314,7 @@ fn a_candidate_writing_outside_its_allowed_outputs_is_rejected() {
 fn a_candidate_missing_its_manifest_is_rejected() {
     let target = builtin_target("rust").unwrap();
     let candidate =
-        entries_candidate(&[("crates/base/src/lib.rs".to_string(), "pub fn a() {}\n".to_string())]);
+        entries_candidate(&[("crates/base/src/api.rs".to_string(), "pub fn a() {}\n".to_string())]);
     let error = check_candidate_shape(&target, "crates/base", &candidate).unwrap_err();
     assert!(error.detail.contains("missing its manifest"));
 }

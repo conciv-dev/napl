@@ -55,6 +55,21 @@ deterministic core end to end, recorded surfaces unchanged, the compiler
 binary rebuilding from the result, and the parallel proof re-run through
 the new path, before S6 removes `gen`.
 
+## Parallel sessions on one crate
+
+The store supports concurrent module work, including modules sharing a
+crate: semantic write sets are per module, shared entry files and the
+workspace manifest are derived projections owned by nobody, and a commit
+against a moved head with disjoint footprints rebases and installs.
+Genuine overlap returns write-conflict rather than corrupting anything.
+
+The convention that makes this safe in practice: each session builds its
+candidate in its own staging directory, never in a shared checkout of the
+crate. Candidates are plain directories handed to `napl commit`; the
+working tree of the repository is nobody's scratch space. Wave order
+still applies: a module whose dependency's surface is about to change
+should commit after it or expect stale-input.
+
 ## Open maintainer decisions
 
 1. Whether `napl receipt check` (validating a draft receipt against a

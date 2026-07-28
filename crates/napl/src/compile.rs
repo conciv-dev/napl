@@ -103,7 +103,7 @@ pub fn compile(
         .collect();
 
     let mut body = Map::new();
-    body.insert("contractVersion".into(), json!(crate::CONTRACT_VERSION));
+    body.insert("contractVersion".into(), json!(crate::version::CONTRACT_VERSION));
     body.insert("head".into(), json!(head));
     body.insert(
         "scope".into(),
