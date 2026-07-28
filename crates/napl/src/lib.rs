@@ -1,3 +1,4 @@
+pub mod attribution;
 pub mod authoring;
 pub mod blame;
 pub mod candidate;

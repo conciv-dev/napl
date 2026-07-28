@@ -230,6 +230,7 @@ fn commit_shared(
             &display(&receipt),
             "--candidate",
             &display(&dir),
+            "--no-verify",
         ],
     )
 }

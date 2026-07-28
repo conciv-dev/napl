@@ -265,6 +265,7 @@ fn cost_is_byte_identical_across_runs_and_unknown_for_an_unknown_model() {
             &display(&receipt),
             "--candidate",
             &display(&candidate),
+            "--no-verify",
         ],
     );
     assert_eq!(result.exit_code, 0);
@@ -462,6 +463,7 @@ fn a_contended_module_lock_is_reported_as_lock_contended() {
             &display(&receipt),
             "--candidate",
             &display(&candidate),
+            "--no-verify",
         ],
     );
     assert_eq!(result.exit_code, 13, "lock-contended exits 13");
@@ -480,6 +482,7 @@ fn a_contended_module_lock_is_reported_as_lock_contended() {
             &display(&receipt),
             "--candidate",
             &display(&candidate),
+            "--no-verify",
         ],
     );
     assert_eq!(retried.exit_code, 0);
@@ -506,6 +509,7 @@ fn evidence_verdicts_are_reported_without_changing_what_installs() {
             &display(&receipt),
             "--candidate",
             &display(&candidate),
+            "--no-verify",
         ],
     );
     assert_eq!(

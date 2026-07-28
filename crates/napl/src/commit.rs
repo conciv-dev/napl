@@ -22,8 +22,10 @@ use crate::store_view::{get_blob, ObjectSource};
 use crate::target::{builtin_target, placement_root, TargetDef};
 use crate::transaction::{
     accept, check_candidate_shape, check_manifest_identity, derive_commit, intervening_write_set,
-    success_payload, DerivedCommit, PendingObject,
+    success_payload, BuiltAttribution, DerivedCommit, PendingObject,
 };
+use crate::attribution;
+use crate::objects::AttributionState;
 use napl_store::store_txn_core::CommitMarker;
 use serde_json::Value;
 
@@ -47,9 +49,22 @@ struct Published {
 /// Run a commit. It never panics and never returns an error: every path
 /// produces a canonical payload naming whether blobs or provenance were
 /// published, and no path publishes semantic state partially.
-pub fn commit(workspace: &Path, receipt_path: &Path, candidate_dir: &Path) -> CommitReport {
+pub fn commit(
+    workspace: &Path,
+    receipt_path: &Path,
+    candidate_dir: &Path,
+    attribution_path: Option<&Path>,
+    no_verify: bool,
+) -> CommitReport {
     let mut published = Published::default();
-    match run(workspace, receipt_path, candidate_dir, &mut published) {
+    match run(
+        workspace,
+        receipt_path,
+        candidate_dir,
+        attribution_path,
+        no_verify,
+        &mut published,
+    ) {
         Ok(payload) => CommitReport {
             outcome: OutcomeCode::Success,
             payload,
@@ -65,6 +80,8 @@ fn run(
     workspace: &Path,
     receipt_path: &Path,
     candidate_dir: &Path,
+    attribution_path: Option<&Path>,
+    no_verify: bool,
     published: &mut Published,
 ) -> Result<Value> {
     let store = disk::init(workspace)?;
@@ -91,8 +108,20 @@ fn run(
     // 2. Verify against independently recomputed identities, before publishing.
     crate::transaction::verify_receipt(&store, &sources, &receipt, &candidate)?;
 
+    // 2b. Prove the attribution update the candidate carries, or refuse to
+    //     install without one. The escape hatch installs it unproven and stale.
+    let built = build_attribution(
+        &sources,
+        &receipt,
+        &target,
+        &root,
+        &candidate,
+        attribution_path,
+        no_verify,
+    )?;
+
     // 3. Extract the surface and derive the whole transition.
-    let derived = derive_commit(&target, &root, &receipt, &candidate)?;
+    let derived = derive_commit(&target, &root, &receipt, &candidate, built.as_ref())?;
 
     // 4. Publish blobs and provenance outside any lock.
     publish_all(&store, &derived.objects, &derived.transition_id)?;
@@ -238,6 +267,86 @@ fn publish_all(store: &Store, objects: &[PendingObject], owner: &str) -> Result<
         disk::publish(store, object.kind, &object.payload, owner)?;
     }
     Ok(())
+}
+
+/// Prove the attribution update a commit carries, or refuse the commit.
+///
+/// A commit without an attribution update fails loudly, naming what is missing,
+/// unless the escape hatch is set. With the escape hatch, an update installs
+/// unproven and is recorded stale, and a commit with no update at all leaves the
+/// module's attribution absent. A proven update is validated against the ingested
+/// candidate and the current normalized prompt body before anything installs.
+#[allow(clippy::too_many_arguments)]
+fn build_attribution(
+    sources: &[SourceModule],
+    receipt: &Receipt,
+    target: &TargetDef,
+    root: &str,
+    candidate: &Candidate,
+    attribution_path: Option<&Path>,
+    no_verify: bool,
+) -> Result<Option<BuiltAttribution>> {
+    let bytes = match attribution_path {
+        Some(path) => std::fs::read(path).map_err(|e| disk::io(path, &e))?,
+        None => {
+            if no_verify {
+                return Ok(None);
+            }
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "commit of module {:?} for target {:?} carries no attribution update; supply --attribution <file> or --no-verify",
+                    receipt.module, target.name
+                ),
+            ));
+        }
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        error(
+            OutcomeCode::InvalidCandidate,
+            "attribution update is not valid UTF-8",
+        )
+    })?;
+    let mut map = attribution::parse(&text).ok_or_else(|| {
+        error(
+            OutcomeCode::InvalidCandidate,
+            "attribution update is not a parseable record",
+        )
+    })?;
+    map.stale = no_verify;
+
+    let source = sources
+        .iter()
+        .find(|source| source.module == receipt.module)
+        .ok_or_else(|| {
+            error(
+                OutcomeCode::MappingIntegrity,
+                format!("module {:?} has no prompt file in the workspace", receipt.module),
+            )
+        })?;
+    if !no_verify {
+        let body_lines = source.normalized_body.lines().count() as u32;
+        attribution::validate(
+            target,
+            root,
+            &receipt.module,
+            &candidate.files,
+            body_lines,
+            &map,
+        )?;
+    }
+
+    let yaml = attribution::to_yaml(&map);
+    let state = AttributionState {
+        record: attribution::record_hash(&map),
+        prompt_hash: source.normalized_source_hash.clone(),
+        stale: no_verify,
+    };
+    Ok(Some(BuiltAttribution {
+        state,
+        yaml,
+        view_path: attribution::view_path(&receipt.module),
+    }))
 }
 
 /// The lock name a module's domain is keyed by. There is no global write lock:

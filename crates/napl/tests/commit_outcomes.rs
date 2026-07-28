@@ -113,6 +113,7 @@ fn a_moved_head_with_disjoint_footprints_rebases_and_installs() {
             &display(&receipt),
             "--candidate",
             &display(&consumer),
+            "--no-verify",
         ],
     );
     assert_eq!(
@@ -179,6 +180,7 @@ fn a_direct_dependencys_moved_surface_returns_stale_input() {
             &display(&receipt),
             "--candidate",
             &display(&middle),
+            "--no-verify",
         ],
     );
     assert_eq!(result.exit_code, 10, "stale-input exits 10");
@@ -207,6 +209,7 @@ fn a_modules_own_moved_output_returns_base_output_changed() {
             &display(&stale_receipt),
             "--candidate",
             &display(&second),
+            "--no-verify",
         ],
     );
     assert_eq!(result.exit_code, 11, "base-output-changed exits 11");

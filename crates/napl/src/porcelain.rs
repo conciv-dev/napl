@@ -57,6 +57,7 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         }
         let state = read_module_state(&store, state_hash)?;
         modules.push(json!({
+            "attribution": attribution_freshness(&state, module, target, &sources),
             "baseStateKey": state_hash,
             "inputKey": state.input_key,
             "module": module,
@@ -73,6 +74,53 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         "pending": pending,
         "target": target,
     }))
+}
+
+/// Classify a module's attribution freshness and, when it is not fresh, name the
+/// exact fix.
+///
+/// It is a pure observation over content already resolved: an absent record, a
+/// record installed unproven, or a record whose recorded prompt hash no longer
+/// matches the current normalized body all read as needing a fresh commit. A
+/// record proven against the body still on disk is fresh.
+fn attribution_freshness(
+    state: &ModuleState,
+    module: &str,
+    target: &str,
+    sources: &[crate::source::SourceModule],
+) -> Value {
+    let directive = json!({
+        "command": "commit",
+        "directive": format!(
+            "commit module {module:?} for target {target:?} with a fresh attribution update"
+        ),
+        "module": module,
+        "target": target,
+    });
+    match &state.attribution {
+        None => json!({ "fix": directive, "status": "absent" }),
+        Some(attribution) => {
+            let current = sources
+                .iter()
+                .find(|source| source.module == module)
+                .map(|source| source.normalized_source_hash.as_str());
+            if attribution.stale {
+                json!({
+                    "fix": directive,
+                    "reason": "installed with --no-verify",
+                    "status": "stale",
+                })
+            } else if current != Some(attribution.prompt_hash.as_str()) {
+                json!({
+                    "fix": directive,
+                    "reason": "the prompt changed since the attribution was recorded",
+                    "status": "stale",
+                })
+            } else {
+                json!({ "status": "fresh" })
+            }
+        }
+    }
 }
 
 /// The causal history reachable from HEAD, optionally narrowed to one module.
@@ -393,6 +441,25 @@ pub fn committed_state(store: &Store, target: &str, module: &str) -> Result<Opti
     let states = snapshot_states(store, &head)?;
     match states.get(&(target.to_string(), module.to_string())) {
         Some(hash) => Ok(Some(read_module_state(store, hash)?)),
+        None => Ok(None),
+    }
+}
+
+/// The materialized attribution view a module committed last, if any.
+///
+/// The bytes are the record blob, which is the view itself: an internal
+/// re-commit reads them to carry the mapping forward rather than fabricating a
+/// new one.
+pub fn committed_attribution_yaml(
+    store: &Store,
+    target: &str,
+    module: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(state) = committed_state(store, target, module)? else {
+        return Ok(None);
+    };
+    match state.attribution {
+        Some(attribution) => Ok(Some(get_blob(store, &attribution.record)?)),
         None => Ok(None),
     }
 }

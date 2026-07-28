@@ -58,7 +58,15 @@ fn run_commit(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let receipt = require_flag(args, "--receipt")?;
     let candidate = require_flag(args, "--candidate")?;
-    let report = commit(&workspace, Path::new(&receipt), Path::new(&candidate));
+    let attribution = flag(args, "--attribution")?;
+    let no_verify = has_switch(args, "--no-verify");
+    let report = commit(
+        &workspace,
+        Path::new(&receipt),
+        Path::new(&candidate),
+        attribution.as_deref().map(Path::new),
+        no_verify,
+    );
     Ok(CliResult {
         stdout: canonical_bytes(&report.payload),
         exit_code: outcome_exit_code(report.outcome),
@@ -70,11 +78,13 @@ fn run_draft_receipt(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let target = require_flag(args, "--target")?;
     let module = require_flag(args, "--module")?;
     let candidate = require_flag(args, "--candidate")?;
+    let usage = flag(args, "--usage")?;
     ok(&draft_receipt(
         &workspace,
         &target,
         &module,
         Path::new(&candidate),
+        usage.as_deref().map(Path::new),
     )?)
 }
 

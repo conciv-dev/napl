@@ -24,6 +24,16 @@ use crate::error::{error, OutcomeCode, Result};
 use crate::store_view::{get_json, ObjectSource};
 use crate::surface::empty_surface_hash;
 
+/// The attribution a committed module state carries: the content identity of
+/// its record, the prompt body hash it was proven against, and whether it was
+/// installed unproven through the escape hatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionState {
+    pub record: String,
+    pub prompt_hash: String,
+    pub stale: bool,
+}
+
 /// The committed owned-output state of one module under one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleState {
@@ -33,19 +43,40 @@ pub struct ModuleState {
     pub slice_hash: Option<String>,
     pub surface_hash: String,
     pub output_tree: String,
+    /// The module's attribution, present once one has ridden a commit. Absent
+    /// states serialize without the key, so a state that predates attribution
+    /// keeps its identity byte for byte.
+    pub attribution: Option<AttributionState>,
 }
 
 /// The canonical JSON body of a module-state object.
+///
+/// The attribution key is emitted only when present: an absent attribution
+/// leaves the body exactly as it was before attribution existed, so every state
+/// committed under the old shape keeps its recorded identity.
 pub fn module_state_json(state: &ModuleState) -> Value {
-    json!({
-        "contractVersion": crate::version::CONTRACT_VERSION,
-        "inputKey": state.input_key,
-        "module": state.module,
-        "outputTree": state.output_tree,
-        "sliceHash": state.slice_hash,
-        "surfaceHash": state.surface_hash,
-        "target": state.target,
-    })
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "contractVersion".into(),
+        json!(crate::version::CONTRACT_VERSION),
+    );
+    body.insert("inputKey".into(), json!(state.input_key));
+    body.insert("module".into(), json!(state.module));
+    body.insert("outputTree".into(), json!(state.output_tree));
+    body.insert("sliceHash".into(), json!(state.slice_hash));
+    body.insert("surfaceHash".into(), json!(state.surface_hash));
+    body.insert("target".into(), json!(state.target));
+    if let Some(attribution) = &state.attribution {
+        body.insert(
+            "attribution".into(),
+            json!({
+                "promptHash": attribution.prompt_hash,
+                "record": attribution.record,
+                "stale": attribution.stale,
+            }),
+        );
+    }
+    Value::Object(body)
 }
 
 /// The `baseStateKey` of a module: the identity of its committed output state.
@@ -62,6 +93,7 @@ pub fn empty_module_state(module: &str, target: &str, empty_tree: &str) -> Modul
         slice_hash: None,
         surface_hash: empty_surface_hash(module, target),
         output_tree: empty_tree.to_string(),
+        attribution: None,
     }
 }
 
@@ -76,6 +108,13 @@ pub fn read_module_state(source: &dyn ObjectSource, hash: &str) -> Result<Module
             )
         })
     };
+    let attribution = value.get("attribution").and_then(|record| {
+        Some(AttributionState {
+            record: record["record"].as_str()?.to_string(),
+            prompt_hash: record["promptHash"].as_str()?.to_string(),
+            stale: record["stale"].as_bool().unwrap_or(false),
+        })
+    });
     Ok(ModuleState {
         module: field("module")?,
         target: field("target")?,
@@ -83,6 +122,7 @@ pub fn read_module_state(source: &dyn ObjectSource, hash: &str) -> Result<Module
         slice_hash: value["sliceHash"].as_str().map(str::to_string),
         surface_hash: field("surfaceHash")?,
         output_tree: field("outputTree")?,
+        attribution,
     })
 }
 

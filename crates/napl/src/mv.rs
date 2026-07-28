@@ -22,7 +22,13 @@ pub fn relocate_module(
     dest: &str,
 ) -> CommitReport {
     match prepare(workspace, target_name, module, dest) {
-        Ok((staging, receipt_path)) => commit(workspace, &receipt_path, &staging),
+        Ok(plan) => commit(
+            workspace,
+            &plan.receipt_path,
+            &plan.staging,
+            plan.attribution_path.as_deref(),
+            plan.no_verify,
+        ),
         Err(err) => CommitReport {
             outcome: err.code,
             payload: error_payload(&err, false, false),
@@ -30,12 +36,21 @@ pub fn relocate_module(
     }
 }
 
+/// The staged relocation ready for the guarded commit, including the attribution
+/// carried forward with its path prefixes recomputed against the destination.
+struct RelocationPlan {
+    staging: std::path::PathBuf,
+    receipt_path: std::path::PathBuf,
+    attribution_path: Option<std::path::PathBuf>,
+    no_verify: bool,
+}
+
 fn prepare(
     workspace: &Path,
     target_name: &str,
     module: &str,
     dest: &str,
-) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+) -> Result<RelocationPlan> {
     let target = builtin_target(target_name)?;
     let sources = discover_sources(workspace)?;
     let source = sources
@@ -88,11 +103,43 @@ fn prepare(
         write_file(&staging.join(path), bytes)?;
     }
 
-    let receipt = draft_receipt(workspace, target_name, module, &staging)?;
+    let receipt = draft_receipt(workspace, target_name, module, &staging, None)?;
     let receipt_path = store.root.join("tmp").join(format!("mv-{module}.json"));
     write_file(&receipt_path, &crate::canon::canonical_bytes(&receipt))?;
 
-    Ok((staging, receipt_path))
+    // A relocation recomputes only the path prefix of a mapping, never its line
+    // content: the committed attribution rides along with each file re-rooted
+    // from the old placement to the destination. A module that never attributed
+    // has nothing to carry, so the relocation rides the escape hatch.
+    let (attribution_path, no_verify) =
+        match crate::porcelain::committed_attribution_yaml(&store, target_name, module)? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    error(
+                        OutcomeCode::MappingIntegrity,
+                        "committed attribution is not valid UTF-8",
+                    )
+                })?;
+                let mut record = crate::attribution::parse(&text).ok_or_else(|| {
+                    error(
+                        OutcomeCode::MappingIntegrity,
+                        "committed attribution is not a parseable record",
+                    )
+                })?;
+                crate::attribution::remap_prefix(&mut record, &old_root, dest);
+                let path = store.root.join("tmp").join(format!("mv-{module}.yaml"));
+                write_file(&path, &crate::attribution::to_yaml(&record))?;
+                (Some(path), false)
+            }
+            None => (None, true),
+        };
+
+    Ok(RelocationPlan {
+        staging,
+        receipt_path,
+        attribution_path,
+        no_verify,
+    })
 }
 
 /// The placement root a module's committed output currently occupies, read off

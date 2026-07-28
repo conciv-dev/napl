@@ -162,6 +162,33 @@ pub fn commit(
             &display(&receipt),
             "--candidate",
             &display(candidate),
+            "--no-verify",
+        ],
+    )
+}
+
+/// Commit with an attribution update supplied through the guarded path.
+pub fn commit_with_attribution(
+    scratch: &Scratch,
+    workspace: &Path,
+    label: &str,
+    module: &str,
+    candidate: &Path,
+    attribution: &str,
+) -> CliResult {
+    let receipt = draft(scratch, workspace, label, module, candidate, None);
+    let attribution_path = scratch.root.join(format!("attribution-{label}.yaml"));
+    write(&attribution_path, attribution);
+    napl(
+        workspace,
+        &[
+            "commit",
+            "--receipt",
+            &display(&receipt),
+            "--candidate",
+            &display(candidate),
+            "--attribution",
+            &display(&attribution_path),
         ],
     )
 }

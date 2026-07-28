@@ -26,7 +26,7 @@ use crate::evidence::{evidence_report, validate_all};
 use crate::objects::{
     event_hash, event_json, module_state_hash, module_state_json, ownership_write_key,
     read_module_state, snapshot_hash, snapshot_json, state_write_key, transition_hash,
-    transition_json, Footprint, ModuleState, Transition,
+    transition_json, AttributionState, Footprint, ModuleState, Transition,
 };
 use crate::paths::is_under;
 use crate::receipt::{receipt_json, receipt_semantic_hash, Receipt, RECEIPT_VERSION};
@@ -63,6 +63,25 @@ pub struct DerivedCommit {
     pub evidence: Value,
     /// Blobs and provenance, published before the critical section.
     pub objects: Vec<PendingObject>,
+    /// The attribution view to materialize and the record it points at, present
+    /// when the commit carried an attribution update. The record blob is already
+    /// among `objects`; the install writes the view from it.
+    pub attribution_install: Option<(String, String)>,
+    /// How the commit left the module's attribution: `fresh`, `stale`, or
+    /// `absent`.
+    pub attribution_status: String,
+}
+
+/// An attribution update that has already been proven and prepared for install.
+///
+/// The caller builds it once, validating the claims and computing the record
+/// identity, so the transaction only has to record it and the install only has
+/// to materialize it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltAttribution {
+    pub state: AttributionState,
+    pub yaml: Vec<u8>,
+    pub view_path: String,
 }
 
 /// The state the accepted transition writes, plus how to materialize it.
@@ -187,6 +206,7 @@ pub fn derive_commit(
     root: &str,
     receipt: &Receipt,
     candidate: &Candidate,
+    built: Option<&BuiltAttribution>,
 ) -> Result<DerivedCommit> {
     let items = extract_surface(target, root, &candidate.files)?;
     // Extraction is claimed to be a pure function of the bytes; a second pass
@@ -207,6 +227,7 @@ pub fn derive_commit(
         slice_hash: Some(receipt.slice_hash.clone()),
         surface_hash: recorded_surface.clone(),
         output_tree: candidate.tree_hash.clone(),
+        attribution: built.map(|b| b.state.clone()),
     };
     let new_state_key = module_state_hash(&new_state);
 
@@ -263,6 +284,17 @@ pub fn derive_commit(
         &transition_json(&transition),
     ));
 
+    let attribution_install = built.map(|b| {
+        objects.push(blob_object(&b.yaml));
+        (b.view_path.clone(), b.state.record.clone())
+    });
+    let attribution_status = match built {
+        Some(b) if b.state.stale => "stale",
+        Some(_) => "fresh",
+        None => "absent",
+    }
+    .to_string();
+
     Ok(DerivedCommit {
         transition,
         transition_id,
@@ -272,6 +304,8 @@ pub fn derive_commit(
         receipt_object: crate::receipt::receipt_hash(receipt),
         evidence: evidence_report(&validate_all(&receipt.evidence)),
         objects,
+        attribution_install,
+        attribution_status,
     })
 }
 
@@ -365,6 +399,16 @@ pub fn accept(
         hash: napl_store::store_hash::object_name(ObjectKind::Blob, &lib_bytes),
         mode: FILE_MODE,
     });
+    // The attribution view rides the same install plan as an owned-class write,
+    // materialized from the record blob the derivation already published, so a
+    // crash between the pointer swap and the write recovers it deterministically.
+    if let Some((view_path, record)) = &derived.attribution_install {
+        changes.push(TreeChange::Added {
+            path: view_path.clone(),
+            hash: record.clone(),
+            mode: FILE_MODE,
+        });
+    }
     let steps = plan_install_steps(&changes);
 
     Ok(Accepted {
@@ -504,6 +548,7 @@ pub fn check_manifest_identity(
 /// The canonical success payload of a commit.
 pub fn success_payload(derived: &DerivedCommit, accepted: &Accepted) -> Value {
     json!({
+        "attribution": derived.attribution_status,
         "blobsPublished": true,
         "contractVersion": crate::version::CONTRACT_VERSION,
         "derivedProjections": [accepted.projection_path.clone()],

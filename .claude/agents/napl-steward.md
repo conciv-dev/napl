@@ -15,7 +15,7 @@ You are the repo steward for the NAPL monorepo (`/Users/omrikatz/Public/web/huma
 - **No stubs, no descoping, no deferred quality**: if a required outcome is unreachable, HALT and report the blocker with evidence instead of shipping a weakened version. Descoping is the user's call, never yours.
 - **Site conventions**: Tailwind-only class tokens (the `napl/tailwind-only-classnames` oxlint rule is default-deny; `cm-*` is the only sanctioned prefix); shadcn base-ui for controls; no new `.css` files; no new `useState`/`useEffect`/`useRef` (closed allowlist).
 - **Content prompt files** under `apps/site/content` use the `*.napl.txt` wrapper — a bare `.napl` there kills the LSP and fails the discovery smoke test.
-- **Generated state is untouchable**: `src/.napl/**`, `src/**/*.napl` prompts, journal, map, attribution, prompts-at-gen. If your task seems to require editing them, that is a regen-lane task — report it, don't do it.
+- **Generated state is untouchable**: `.napl/**` records (store, attribution, ir, mapl), all `*.napl` prompts, and generated code under `crates/` owned by committed modules. If your task seems to require editing them, that is a gen-lane task through the guarded commit path — report it, don't do it.
 - **Checkpoint discipline**: if you approach your token budget or receive a wrap-up message, write a checkpoint (DONE with verification state / IN PROGRESS with exact remaining edits / NOT STARTED) to the scratchpad path your brief names, leave the tree consistent (finish or back out the current file only), then report honestly.
 
 ## Reporting

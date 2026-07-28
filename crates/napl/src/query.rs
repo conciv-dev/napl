@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::canon::canonical_bytes;
 use crate::cli::{ok, positional, resolve_workspace, CliResult, CommandSpec};
 use crate::error::Result;
-use crate::lsp::parse_attribution;
+use crate::attribution::parse as parse_attribution;
 use crate::porcelain::{log, status, surface_of};
 use crate::workspace::discover_sources;
 

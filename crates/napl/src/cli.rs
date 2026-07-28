@@ -67,7 +67,7 @@ fn is_flag(arg: &str) -> bool {
 }
 
 fn is_switch(arg: &str) -> bool {
-    matches!(arg, "--fix" | "--apply")
+    matches!(arg, "--fix" | "--apply" | "--no-verify")
 }
 
 pub(crate) fn positional(args: &[String], index: usize) -> Result<String> {

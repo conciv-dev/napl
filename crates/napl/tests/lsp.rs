@@ -141,6 +141,25 @@ fn hover_on_an_attributed_prompt_line_resolves_its_generated_spans() {
 }
 
 #[test]
+fn hover_on_a_stale_mapping_serves_it_marked_stale() {
+    let scratch = scratch("lsp-hover-stale");
+    let stale = attribution_fixture().replace("target: rust\n", "target: rust\nstale: true\n");
+    let root = workspace(&scratch, Some(&stale));
+    let uri = prompt_uri(&root);
+    let output = session(&root, &uri, &prompt_fixture(), vec![hover_request(2, &uri, 7)]);
+    let responses = decode(&output);
+    let hover = responses
+        .iter()
+        .find(|value| value["id"] == json!(2))
+        .expect("hover response is present");
+    let text = hover["result"]["contents"]["value"]
+        .as_str()
+        .expect("hover carries markdown");
+    assert!(text.contains("stale attribution"), "stale marked: {text}");
+    assert!(text.contains("sample/src/lib.rs"), "span still served: {text}");
+}
+
+#[test]
 fn hover_on_an_unattributed_line_answers_empty_not_error() {
     let scratch = scratch("lsp-hover-empty");
     let root = workspace(&scratch, Some(&attribution_fixture()));

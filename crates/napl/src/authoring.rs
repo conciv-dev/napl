@@ -19,15 +19,22 @@ use serde_json::{json, Value};
 
 use crate::commit::{commit, CommitReport};
 use crate::disk;
+use crate::evidence::{validate_evidence, EvidenceItem, EvidenceOutcome, CLAUDE_CLI_JSON};
 use crate::porcelain::committed_manifest;
 use crate::workspace::{discover_sources, scan_candidate, write_file};
 
 /// Build the receipt a producer would submit for a candidate directory.
+///
+/// An optional reported usage envelope is folded in as provenance when supplied:
+/// it is validated through the evidence registry, carried as an evidence item,
+/// and mapped into the reported usage block so `napl cost` can price it. When
+/// absent, the receipt reports no usage and it reads back as unavailable.
 pub fn draft_receipt(
     workspace: &Path,
     target_name: &str,
     module: &str,
     candidate_dir: &Path,
+    usage_path: Option<&Path>,
 ) -> Result<Value> {
     builtin_target(target_name)?;
     let store = disk::open(workspace);
@@ -41,7 +48,7 @@ pub fn draft_receipt(
         .map(|(path, hash)| json!({ "hash": hash, "path": path }))
         .collect();
 
-    Ok(json!({
+    let mut receipt = json!({
         "baseStateKey": slice.base_state_key,
         "baseStoreSnapshot": head,
         "baseWorkspaceHash": workspace_source_hash(&sources)?,
@@ -52,6 +59,66 @@ pub fn draft_receipt(
         "receiptVersion": RECEIPT_VERSION,
         "sliceHash": slice.slice_hash,
         "target": target_name,
+    });
+    if let Some(path) = usage_path {
+        receipt["reported"] = reported_from_usage(path)?;
+    }
+    Ok(receipt)
+}
+
+/// Turn a Claude CLI usage envelope into a receipt's reported block.
+///
+/// The envelope is validated through the evidence registry first, so an
+/// unrecognized or malformed one is refused rather than silently reported. The
+/// validated envelope is carried as evidence and its token counts are mapped
+/// into the usage shape the cost calculation reads.
+fn reported_from_usage(path: &Path) -> Result<Value> {
+    let bytes = std::fs::read(path).map_err(|e| disk::io(path, &e))?;
+    let body = String::from_utf8(bytes).map_err(|_| {
+        error(
+            OutcomeCode::InvalidReceipt,
+            "usage envelope is not valid UTF-8",
+        )
+    })?;
+    let item = EvidenceItem {
+        media_type: CLAUDE_CLI_JSON.to_string(),
+        body: body.clone(),
+    };
+    if validate_evidence(&item) != EvidenceOutcome::Validated {
+        return Err(error(
+            OutcomeCode::InvalidReceipt,
+            "usage envelope is not a valid Claude CLI JSON result envelope",
+        ));
+    }
+    let envelope: Value = serde_json::from_str(&body).map_err(|e| {
+        error(
+            OutcomeCode::InvalidReceipt,
+            format!("usage envelope is not JSON: {e}"),
+        )
+    })?;
+    let usage = &envelope["usage"];
+    let model = envelope["model"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| {
+            envelope["modelUsage"]
+                .as_object()
+                .and_then(|models| models.keys().min().cloned())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut mapped = serde_json::Map::new();
+    mapped.insert("model".into(), json!(model));
+    mapped.insert("input".into(), json!(usage["input_tokens"].as_u64().unwrap_or(0)));
+    mapped.insert("output".into(), json!(usage["output_tokens"].as_u64().unwrap_or(0)));
+    if let Some(read) = usage["cache_read_input_tokens"].as_u64() {
+        mapped.insert("cacheRead".into(), json!(read));
+    }
+    if let Some(write) = usage["cache_creation_input_tokens"].as_u64() {
+        mapped.insert("cacheWrite".into(), json!(write));
+    }
+    Ok(json!({
+        "evidence": [ { "body": body, "mediaType": CLAUDE_CLI_JSON } ],
+        "usage": Value::Object(mapped),
     }))
 }
 
@@ -118,14 +185,33 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
     let original = std::fs::read_to_string(&source_path).map_err(|e| disk::io(&source_path, &e))?;
     write_file(&source_path, rewrite_deps(&original, &remaining)?.as_bytes())?;
 
-    let receipt = draft_receipt(workspace, target, module, &staging)?;
+    let receipt = draft_receipt(workspace, target, module, &staging, None)?;
     let receipt_path = store.root.join("tmp").join(format!("fix-{module}.json"));
     write_file(
         &receipt_path,
         &crate::canon::canonical_bytes(&receipt),
     )?;
 
-    let report = commit(workspace, &receipt_path, &staging);
+    // The re-commit is the module's own bytes, so the attribution it committed
+    // last still holds: carry it forward to stay fresh. A module that never
+    // attributed has none to carry, so the fix rides the escape hatch.
+    let carried = crate::porcelain::committed_attribution_yaml(&store, target, module)?;
+    let (attribution_path, no_verify) = match carried {
+        Some(bytes) => {
+            let path = store.root.join("tmp").join(format!("fix-{module}.yaml"));
+            write_file(&path, &bytes)?;
+            (Some(path), false)
+        }
+        None => (None, true),
+    };
+
+    let report = commit(
+        workspace,
+        &receipt_path,
+        &staging,
+        attribution_path.as_deref(),
+        no_verify,
+    );
     if report.outcome != OutcomeCode::Success {
         // A rejected fix leaves the source exactly as it was found.
         write_file(&source_path, original.as_bytes())?;

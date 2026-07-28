@@ -4,22 +4,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    pub prompt_start: u32,
-    pub prompt_end: u32,
-    pub file: String,
-    pub line_start: u32,
-    pub line_end: u32,
-    pub note: String,
-}
+use crate::attribution::{parse as parse_attribution, Attribution, Entry};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attribution {
-    pub module: String,
-    pub target: String,
-    pub entries: Vec<Entry>,
-}
+/// The banner a hover carries when the record it resolved is marked stale, so a
+/// reader is told the mapping was never proven rather than being shown nothing.
+const STALE_MARKER: &str = "stale attribution: regenerate with a fresh commit";
 
 pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) {
     let mut docs: BTreeMap<String, String> = BTreeMap::new();
@@ -127,146 +116,6 @@ fn track_change(docs: &mut BTreeMap<String, String>, message: &Value) {
 fn track_close(docs: &mut BTreeMap<String, String>, message: &Value) {
     if let Some(uri) = message["params"]["textDocument"]["uri"].as_str() {
         docs.remove(uri);
-    }
-}
-
-pub fn parse_attribution(text: &str) -> Option<Attribution> {
-    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut module: Option<String> = None;
-    let mut target: Option<String> = None;
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut in_entries = false;
-    let mut entry_indent: Option<usize> = None;
-    let mut current: Vec<(String, Vec<String>)> = Vec::new();
-    let mut pending_key: Option<String> = None;
-
-    let flush = |current: &mut Vec<(String, Vec<String>)>, entries: &mut Vec<Entry>| {
-        if let Some(entry) = build_entry(current) {
-            entries.push(entry);
-        }
-        current.clear();
-    };
-
-    for raw in unified.split('\n') {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let indent = raw.len() - raw.trim_start().len();
-        if indent == 0 {
-            if in_entries {
-                flush(&mut current, &mut entries);
-                in_entries = false;
-            }
-            let (key, value) = raw.split_once(':')?;
-            match key.trim() {
-                "module" => module = Some(unquote(value.trim())),
-                "target" => target = Some(unquote(value.trim())),
-                "entries" => {
-                    in_entries = true;
-                    entry_indent = None;
-                }
-                _ => {}
-            }
-            pending_key = None;
-            continue;
-        }
-        if !in_entries {
-            continue;
-        }
-        let trimmed = raw.trim_start();
-        let is_item = trimmed == "-" || trimmed.starts_with("- ");
-        let starts_entry = is_item && entry_indent.map(|width| indent <= width).unwrap_or(true);
-        if starts_entry {
-            flush(&mut current, &mut entries);
-            entry_indent = Some(indent);
-            pending_key = None;
-            let rest = trimmed.strip_prefix("- ").unwrap_or("").trim();
-            if !rest.is_empty() {
-                append_field(&mut current, &mut pending_key, rest);
-            }
-            continue;
-        }
-        if is_item {
-            let value = trimmed.strip_prefix("- ").unwrap_or("").trim();
-            if let Some(key) = &pending_key {
-                if let Some(slot) = current.iter_mut().find(|(field, _)| field == key) {
-                    slot.1.push(unquote(value));
-                }
-            }
-            continue;
-        }
-        append_field(&mut current, &mut pending_key, trimmed);
-    }
-    if in_entries {
-        flush(&mut current, &mut entries);
-    }
-
-    Some(Attribution {
-        module: module?,
-        target: target.unwrap_or_default(),
-        entries,
-    })
-}
-
-fn append_field(
-    current: &mut Vec<(String, Vec<String>)>,
-    pending_key: &mut Option<String>,
-    text: &str,
-) {
-    let Some((key, value)) = text.split_once(':') else {
-        return;
-    };
-    let key = key.trim().to_string();
-    let value = value.trim();
-    if value.is_empty() {
-        current.push((key.clone(), Vec::new()));
-        *pending_key = Some(key);
-    } else {
-        current.push((key, vec![unquote(value)]));
-        *pending_key = None;
-    }
-}
-
-fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
-    let mut prompt: Option<(u32, u32)> = None;
-    let mut lines: Option<(u32, u32)> = None;
-    let mut file: Option<String> = None;
-    let mut note = String::new();
-    for (key, values) in fields {
-        match key.as_str() {
-            "promptLines" => prompt = pair(values),
-            "lines" => lines = pair(values),
-            "file" => file = values.first().cloned(),
-            "note" => note = values.first().cloned().unwrap_or_default(),
-            _ => {}
-        }
-    }
-    let (prompt_start, prompt_end) = prompt?;
-    let (line_start, line_end) = lines?;
-    Some(Entry {
-        prompt_start,
-        prompt_end,
-        file: file?,
-        line_start,
-        line_end,
-        note,
-    })
-}
-
-fn pair(values: &[String]) -> Option<(u32, u32)> {
-    let first = values.first()?.parse::<u32>().ok()?;
-    let second = values.get(1)?.parse::<u32>().ok()?;
-    Some((first.min(second), first.max(second)))
-}
-
-fn unquote(text: &str) -> String {
-    let quoted = text.len() >= 2
-        && ((text.starts_with('"') && text.ends_with('"'))
-            || (text.starts_with('\'') && text.ends_with('\'')));
-    if quoted {
-        text[1..text.len() - 1].to_string()
-    } else {
-        text.to_string()
     }
 }
 
@@ -448,7 +297,13 @@ fn hover(docs: &BTreeMap<String, String>, message: &Value) -> Value {
             if matched.is_empty() {
                 return Value::Null;
             }
+            let stale = records
+                .iter()
+                .any(|record| record.module == module && record.stale);
             let mut lines: Vec<String> = Vec::new();
+            if stale {
+                lines.push(STALE_MARKER.to_string());
+            }
             for entry in matched {
                 lines.push(format!(
                     "{}:{}-{} - {}",
@@ -462,7 +317,11 @@ fn hover(docs: &BTreeMap<String, String>, message: &Value) -> Value {
             if matched.is_empty() {
                 return Value::Null;
             }
+            let stale = matched.iter().any(|(record, _)| record.stale);
             let mut lines: Vec<String> = Vec::new();
+            if stale {
+                lines.push(STALE_MARKER.to_string());
+            }
             for (record, entry) in matched {
                 lines.push(format!(
                     "{}.napl:{}-{} - {}",
