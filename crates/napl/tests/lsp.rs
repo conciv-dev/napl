@@ -337,6 +337,65 @@ fn references_enumerate_the_attributed_spans_of_the_entry_under_the_cursor() {
     assert!(uris.iter().any(|uri| uri.ends_with("sample/src/lib.rs")));
 }
 
+fn crate_dir_prompt_fixture() -> String {
+    let frontmatter = "---\nmodule: sample\ndeps: []\ntargets: [rust]\n---\n";
+    let body = "# Sample\n\n## Identity\n\nThe contract version constant.\n\n## Commit\n\nThe guarded commit path.\n";
+    format!("{frontmatter}{body}")
+}
+
+fn crate_dir_attribution_fixture() -> String {
+    let mut out = String::from("module: sample\ntarget: rust\nentries:\n");
+    out.push_str("  - promptLines:\n      - 3\n      - 3\n");
+    out.push_str("    file: crates/sample/src/lib.rs\n    lines:\n      - 10\n      - 14\n");
+    out.push_str("    note: contract version constant\n");
+    out.push_str("generatedBy:\n  requestedModel: opus\n  attempts: 1\n");
+    out
+}
+
+fn crate_dir_workspace(scratch: &Scratch) -> std::path::PathBuf {
+    let root = scratch.root.join("ws");
+    write(&root.join("crates").join("sample").join("sample.napl"), &crate_dir_prompt_fixture());
+    write(
+        &root.join(".napl").join("attribution").join("sample.yaml"),
+        &crate_dir_attribution_fixture(),
+    );
+    root
+}
+
+#[test]
+fn definition_from_a_generated_line_targets_the_prompt_at_its_discovered_placement() {
+    let scratch = scratch("lsp-definition-discovered");
+    let root = crate_dir_workspace(&scratch);
+    let uri = format!("file://{}", root.join("crates/sample/src/lib.rs").to_string_lossy());
+    let request = json!({
+        "id": 2,
+        "jsonrpc": "2.0",
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": { "uri": &uri },
+            "position": { "line": 11, "character": 0 }
+        }
+    });
+    let output = session(&root, &uri, "one\ntwo\n", vec![request]);
+    let responses = decode(&output);
+    let definition = responses
+        .iter()
+        .find(|value| value["id"] == json!(2))
+        .expect("definition response is present");
+    let locations = definition["result"].as_array().expect("array of locations");
+    assert_eq!(locations.len(), 1);
+    let target = locations[0]["uri"].as_str().unwrap_or("");
+    assert!(
+        target.ends_with("crates/sample/sample.napl"),
+        "definition targets the discovered prompt placement inside the crate directory: {target}"
+    );
+    let root_joined = format!("file://{}", root.join("sample.napl").to_string_lossy());
+    assert_ne!(
+        target, root_joined,
+        "the prompt path is never fabricated by joining the module name against the workspace root"
+    );
+}
+
 #[test]
 fn code_lens_counts_attributed_files_per_prompt_section() {
     let scratch = scratch("lsp-codelens");

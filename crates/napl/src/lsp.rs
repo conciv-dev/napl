@@ -323,9 +323,11 @@ fn hover(docs: &BTreeMap<String, String>, message: &Value) -> Value {
                 lines.push(STALE_MARKER.to_string());
             }
             for (record, entry) in matched {
+                let rel = discovered_prompt(workspace, &record.module)
+                    .unwrap_or_else(|| format!("{}.napl", record.module));
                 lines.push(format!(
-                    "{}.napl:{}-{} - {}",
-                    record.module, entry.prompt_start, entry.prompt_end, entry.note
+                    "{}:{}-{} - {}",
+                    rel, entry.prompt_start, entry.prompt_end, entry.note
                 ));
             }
             markdown(lines)
@@ -347,10 +349,17 @@ fn location(workspace: &Path, file: &str, start: u32, end: u32) -> Value {
     })
 }
 
-fn prompt_offset(workspace: &Path, docs: &BTreeMap<String, String>, module: &str) -> u32 {
-    let rel = format!("{module}.napl");
-    let uri = format!("file://{}", workspace.join(&rel).to_string_lossy());
-    document_text(workspace, docs, &uri, &rel)
+fn discovered_prompt(workspace: &Path, module: &str) -> Option<String> {
+    crate::workspace::discover_sources(workspace)
+        .ok()?
+        .into_iter()
+        .find(|source| source.module == module)
+        .map(|source| source.path)
+}
+
+fn prompt_offset(workspace: &Path, docs: &BTreeMap<String, String>, rel: &str) -> u32 {
+    let uri = format!("file://{}", workspace.join(rel).to_string_lossy());
+    document_text(workspace, docs, &uri, rel)
         .map(|text| frontmatter_lines(&text))
         .unwrap_or(0)
 }
@@ -373,10 +382,13 @@ fn definition(docs: &BTreeMap<String, String>, message: &Value) -> Value {
         }
         Located::Generated { file, line } => {
             for (record, entry) in generated_entries(&records, &file, line) {
-                let offset = prompt_offset(workspace, docs, &record.module);
+                let Some(rel) = discovered_prompt(workspace, &record.module) else {
+                    continue;
+                };
+                let offset = prompt_offset(workspace, docs, &rel);
                 out.push(location(
                     workspace,
-                    &format!("{}.napl", record.module),
+                    &rel,
                     entry.prompt_start + offset,
                     entry.prompt_end + offset,
                 ));
@@ -412,13 +424,15 @@ fn references(docs: &BTreeMap<String, String>, message: &Value) -> Value {
         };
     let mut out: Vec<Value> = Vec::new();
     for (record, entry) in matched {
-        let offset = prompt_offset(workspace, docs, &record.module);
-        out.push(location(
-            workspace,
-            &format!("{}.napl", record.module),
-            entry.prompt_start + offset,
-            entry.prompt_end + offset,
-        ));
+        if let Some(rel) = discovered_prompt(workspace, &record.module) {
+            let offset = prompt_offset(workspace, docs, &rel);
+            out.push(location(
+                workspace,
+                &rel,
+                entry.prompt_start + offset,
+                entry.prompt_end + offset,
+            ));
+        }
         out.push(location(workspace, &entry.file, entry.line_start, entry.line_end));
     }
     Value::Array(out)
