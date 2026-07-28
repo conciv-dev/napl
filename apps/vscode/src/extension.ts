@@ -40,7 +40,7 @@ export function activate(context: ExtensionContext): void {
       {scheme: 'file', language: 'napl'},
       {scheme: 'file', pattern: '**/*.mapl'},
       {scheme: 'file', pattern: '**/*.\u{1F916}'},
-      {scheme: 'file', pattern: '**/.napl/src/**'},
+      {scheme: 'file', pattern: '**/crates/**/*.rs'},
     ],
   }
   client = new LanguageClient('napl', 'NAPL', serverOptions, clientOptions)
