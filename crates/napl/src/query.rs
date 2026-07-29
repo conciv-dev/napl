@@ -17,12 +17,16 @@ use jaq_json::Val;
 use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
-use crate::cli::{resolve_workspace, CliResult, CommandSpec};
-use crate::document::build_document;
+use crate::cli::{has_switch, resolve_workspace, CliResult, CommandSpec};
+use crate::document::build_document_view;
 use crate::error::Result;
 
 /// The compiled-in output ceiling: exceeding it is `resource-limit`.
 pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
+
+/// Switches `napl q` accepts after the command word. They are not operands, so
+/// the argv grammar keeps its exactly-four forms and one-input rule.
+const Q_SWITCHES: [&str; 1] = ["--working-tree"];
 
 /// Impure builtins the argv pre-scan names explicitly, so a well-known name is
 /// refused with a message that names it. These mirror the prompt's enumerated
@@ -65,6 +69,7 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec { name: "q", run: run_q },
         CommandSpec { name: "prompt", run: crate::promptbuild::run_prompt },
         CommandSpec { name: "p", run: crate::promptbuild::run_prompt },
+        CommandSpec { name: "check", run: crate::check::run_check },
     ]
 }
 
@@ -89,7 +94,8 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let input_bytes = match &input {
         None => {
             let workspace = resolve_workspace(cwd, args)?;
-            canonical_bytes(&build_document(&workspace)?)
+            let working_tree = has_switch(args, "--working-tree");
+            canonical_bytes(&build_document_view(&workspace, working_tree)?)
         }
         Some(Input::Stdin) => {
             let mut buf = Vec::new();
@@ -232,6 +238,10 @@ fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), S
         }
         if arg == "--" && !past_dashdash {
             past_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !past_dashdash && Q_SWITCHES.contains(&arg.as_str()) {
             i += 1;
             continue;
         }

@@ -2,10 +2,19 @@
 //!
 //! It reads typed refs from stdin — the objects a `napl q` stage selected — and
 //! emits markdown built from committed state at the refs' snapshot, never the
-//! working tree and never the current head. A prompt ref yields specification
-//! prose; a file ref yields code: one resolver, both directions. Law sections of
-//! every module a ref touches are appended by default; refs into a stale module
-//! refuse unless `--allow-stale` is set.
+//! current head and never the working tree except under the explicit
+//! `--working-tree` mode. A prompt ref yields specification prose; a file ref
+//! yields code: one resolver, both directions. Law sections of every module a
+//! ref touches are appended by default; refs into a stale module refuse unless
+//! `--allow-stale` is set.
+//!
+//! Two retrieval modes sharpen the builder for a tool that is about to amend a
+//! prompt. `--working-tree` resolves a ref against the on-disk file, so what is
+//! read is what is pending; such a ref carries `workingTree: true` and no head,
+//! and mixing the two kinds in one invocation is a usage error. `--bytes` is
+//! byte-exact retrieval of exactly one ref: the source bytes of the named range
+//! and one trailing newline, with no reflow, no header, no cases, and no laws,
+//! so retrieve-then-splice is deterministic by construction.
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -18,12 +27,16 @@ use crate::cli::{has_switch, resolve_workspace, CliResult};
 use crate::disk::{self, Store};
 use crate::error::Result;
 use crate::objects::{read_module_state, snapshot_states};
-use crate::store_view::{flatten_tree, get_blob, has_object};
+use crate::source::SourceModule;
+use crate::store_view::{flatten_tree, get_blob, has_object, ObjectSource};
 use crate::workspace::discover_sources;
 
-/// One typed ref from stdin.
+/// One typed ref from stdin. A committed ref carries a head; a working-tree ref
+/// carries `workingTree: true` and none, because no hash exists for bytes that
+/// were never committed.
 struct Ref {
-    head: String,
+    head: Option<String>,
+    working_tree: bool,
     is_prompt: bool,
     path: String,
     start: u32,
@@ -37,6 +50,8 @@ struct Ref {
 pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let no_laws = has_switch(args, "--no-laws");
     let allow_stale = has_switch(args, "--allow-stale");
+    let working_tree_flag = has_switch(args, "--working-tree");
+    let bytes_mode = has_switch(args, "--bytes");
     let workspace = resolve_workspace(cwd, args)?;
     let store = disk::open(&workspace);
 
@@ -44,31 +59,61 @@ pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
     if std::io::stdin().read_to_string(&mut stdin).is_err() {
         return Ok(fail(2, "could not read stdin"));
     }
-    let refs = match parse_refs(&stdin) {
+    let refs = match parse_refs(&stdin, working_tree_flag) {
         Ok(refs) => refs,
         Err(msg) => return Ok(fail(2, &msg)),
     };
     if refs.is_empty() {
         return Ok(fail(2, "nothing selected"));
     }
-    let heads: std::collections::BTreeSet<&str> = refs.iter().map(|r| r.head.as_str()).collect();
-    if heads.len() > 1 {
-        return Ok(fail(2, "refs name more than one head"));
+    let working_tree = refs[0].working_tree;
+    if let Some(mixed) = refs.iter().find(|r| r.working_tree != working_tree) {
+        return Ok(fail(
+            2,
+            &format!(
+                "stdin line {} mixes working-tree and committed refs in one invocation",
+                mixed.input_line
+            ),
+        ));
     }
-    let head = refs[0].head.clone();
+    if bytes_mode && refs.len() > 1 {
+        return Ok(fail(
+            2,
+            &format!(
+                "stdin line {} is a second ref; --bytes accepts exactly one",
+                refs[1].input_line
+            ),
+        ));
+    }
 
-    // Staleness is judged against the current prompt bodies, and a stale module
-    // refuses by default with its fix directive.
+    // A working-tree ref names no snapshot, so committed lookups it still needs
+    // (a file ref, law closure) read the current head.
+    let head = match &refs[0].head {
+        Some(head) => {
+            let heads: std::collections::BTreeSet<&str> =
+                refs.iter().filter_map(|r| r.head.as_deref()).collect();
+            if heads.len() > 1 {
+                return Ok(fail(2, "refs name more than one head"));
+            }
+            head.clone()
+        }
+        None => store.head()?.unwrap_or_default(),
+    };
+
     let sources = discover_sources(&workspace).unwrap_or_default();
     let mut touched: Vec<String> = Vec::new();
     for r in &refs {
-        if let Some(module) = ref_module(&store, &head, r)? {
+        if let Some(module) = ref_module(&store, &head, r, &sources)? {
             if !touched.contains(&module) {
                 touched.push(module);
             }
         }
     }
-    if !allow_stale {
+    // Staleness is judged against the current prompt bodies, and a stale module
+    // refuses by default with its fix directive. A working-tree ref asked for
+    // the pending bytes by name, so there is no committed association to
+    // distrust and nothing to refuse.
+    if !allow_stale && !working_tree {
         for module in &touched {
             if module_stale(&store, &head, module, &sources)? {
                 return Ok(fail_stale(module));
@@ -76,21 +121,40 @@ pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
         }
     }
 
+    if bytes_mode {
+        let r = &refs[0];
+        let module = ref_module(&store, &head, r, &sources)?;
+        return match materialize(&store, &head, r, module.as_deref(), &sources, &workspace) {
+            Ok(body) => Ok(CliResult {
+                stdout: format!("{body}\n").into_bytes(),
+                exit_code: 0,
+            }),
+            Err(msg) => Ok(fail(2, &msg)),
+        };
+    }
+
     let mut out = String::new();
     let mut seen: std::collections::BTreeSet<(String, bool, String, u32, u32)> =
         std::collections::BTreeSet::new();
     for r in &refs {
-        let key = (r.head.clone(), r.is_prompt, r.path.clone(), r.start, r.end);
+        let key = (
+            r.head.clone().unwrap_or_default(),
+            r.is_prompt,
+            r.path.clone(),
+            r.start,
+            r.end,
+        );
         if !seen.insert(key) {
             continue;
         }
-        let module = ref_module(&store, &head, r)?;
+        let module = ref_module(&store, &head, r, &sources)?;
         let stale_stamp = allow_stale
+            && !working_tree
             && module
                 .as_ref()
                 .map(|m| module_stale(&store, &head, m, &sources).unwrap_or(false))
                 .unwrap_or(false);
-        match materialize(&store, &head, r, module.as_deref()) {
+        match materialize(&store, &head, r, module.as_deref(), &sources, &workspace) {
             Ok(body) => {
                 out.push_str(&header(r, module.as_deref(), stale_stamp));
                 out.push_str(&body);
@@ -120,17 +184,24 @@ pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
 
 /// The module a ref resolves to at the snapshot: a prompt ref carries it (or is
 /// matched by prompt path); a file ref is resolved through the output manifests.
-fn ref_module(store: &Store, head: &str, r: &Ref) -> Result<Option<String>> {
+fn ref_module(
+    store: &Store,
+    head: &str,
+    r: &Ref,
+    sources: &[SourceModule],
+) -> Result<Option<String>> {
     if let Some(module) = &r.module {
         return Ok(Some(module.clone()));
     }
     if r.is_prompt {
         // Fall back to matching the prompt path against a discovered source.
-        let sources = discover_sources(&store.workspace).unwrap_or_default();
         return Ok(sources
-            .into_iter()
+            .iter()
             .find(|s| s.path == r.path)
-            .map(|s| s.module));
+            .map(|s| s.module.clone()));
+    }
+    if head.is_empty() {
+        return Ok(None);
     }
     // A file ref: find the committed module whose output owns the path.
     for ((_, module), state_hash) in snapshot_states(store, head)? {
@@ -145,9 +216,26 @@ fn ref_module(store: &Store, head: &str, r: &Ref) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Materialize a ref's bytes from the snapshot's content-addressed blobs.
-fn materialize(store: &Store, head: &str, r: &Ref, module: Option<&str>) -> std::result::Result<String, String> {
-    let bytes = if r.is_prompt {
+/// Materialize a ref's bytes: from the snapshot's content-addressed blobs for a
+/// committed ref, and from the named file on disk for a working-tree ref. A
+/// working-tree prompt ref reads the normalized body, which is the text the
+/// document's line ranges are expressed in.
+fn materialize(
+    store: &Store,
+    head: &str,
+    r: &Ref,
+    module: Option<&str>,
+    sources: &[SourceModule],
+    workspace: &Path,
+) -> std::result::Result<String, String> {
+    let bytes = if r.working_tree {
+        working_tree_bytes(r, sources, workspace).ok_or_else(|| {
+            format!(
+                "stdin line {} names {:?}, which is not readable in the working tree",
+                r.input_line, r.path
+            )
+        })?
+    } else if r.is_prompt {
         prompt_bytes(store, head, module).ok_or_else(|| {
             format!("cannot resolve prompt ref {:?} at its snapshot", r.path)
         })?
@@ -162,6 +250,18 @@ fn materialize(store: &Store, head: &str, r: &Ref, module: Option<&str>) -> std:
             r.input_line, r.start, r.end, r.path
         )
     })
+}
+
+/// The on-disk bytes a working-tree ref names: the normalized body of a prompt
+/// the workspace discovered, or the raw bytes of a generated file.
+fn working_tree_bytes(r: &Ref, sources: &[SourceModule], workspace: &Path) -> Option<Vec<u8>> {
+    if r.is_prompt {
+        return sources
+            .iter()
+            .find(|s| s.path == r.path)
+            .map(|s| s.normalized_body.clone().into_bytes());
+    }
+    std::fs::read(workspace.join(&r.path)).ok()
 }
 
 /// The committed prompt bytes of a module at a snapshot, from the blob the
@@ -246,6 +346,9 @@ fn fenced_json(value: &Value) -> String {
 /// The law sections of every touched module, deduplicated, ordered by module
 /// then prompt range, materialized as prose.
 fn law_closure(store: &Store, head: &str, touched: &[String]) -> Result<String> {
+    if head.is_empty() {
+        return Ok(String::new());
+    }
     let mut modules: Vec<String> = touched.to_vec();
     modules.sort();
     modules.dedup();
@@ -323,7 +426,7 @@ fn module_stale(
     Ok(current != Some(attribution.prompt_hash.as_str()))
 }
 
-fn parse_refs(stdin: &str) -> std::result::Result<Vec<Ref>, String> {
+fn parse_refs(stdin: &str, working_tree_flag: bool) -> std::result::Result<Vec<Ref>, String> {
     let mut refs: Vec<Ref> = Vec::new();
     for (index, line) in stdin.lines().enumerate() {
         let number = index + 1;
@@ -335,11 +438,27 @@ fn parse_refs(stdin: &str) -> std::result::Result<Vec<Ref>, String> {
         let object = value
             .as_object()
             .ok_or_else(|| format!("stdin line {number} is not an object"))?;
-        let head = object
-            .get("head")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("stdin line {number} has no head"))?
-            .to_string();
+        let declared_head = object.get("head").and_then(Value::as_str);
+        let declared_working = object
+            .get("workingTree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if declared_working && declared_head.is_some() {
+            return Err(format!(
+                "stdin line {number} carries both a head and workingTree; a working-tree ref has no snapshot"
+            ));
+        }
+        if working_tree_flag && declared_head.is_some() {
+            return Err(format!(
+                "stdin line {number} carries a committed head under --working-tree"
+            ));
+        }
+        let working_tree = declared_working || (working_tree_flag && declared_head.is_none());
+        let head = match declared_head {
+            Some(head) => Some(head.to_string()),
+            None if working_tree => None,
+            None => return Err(format!("stdin line {number} has no head")),
+        };
         let prompt_path = object.get("promptPath").and_then(Value::as_str);
         let file_path = object.get("path").and_then(Value::as_str);
         let (is_prompt, path) = match (prompt_path, file_path) {
@@ -361,6 +480,7 @@ fn parse_refs(stdin: &str) -> std::result::Result<Vec<Ref>, String> {
             .unwrap_or_default();
         refs.push(Ref {
             head,
+            working_tree,
             is_prompt,
             path,
             start,

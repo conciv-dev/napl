@@ -9,11 +9,12 @@ The language answers every question through one query surface and builds
 agent context through one prompt builder. This module owns both commands
 and the document they share. Everything here is a pure read: no store
 writes, no locks held, no clock, no randomness, no network (P1). Reads
-serve committed records, with one stated exception: reference staleness
+serve committed records, with two stated exceptions: reference staleness
 is computed at read time from the working tree as well as the committed
 bytes, so a hand edit to either end of a reference reads stale without
-anything being stored. The same committed state plus the same working
-tree produces the same bytes. This module owns `src/query.rs` (taken over
+anything being stored; and the working-tree read mode below serves the
+pending prompt when asked to explicitly. The same committed state plus
+the same working tree produces the same bytes. This module owns `src/query.rs` (taken over
 from the commands module), plus the document builder and prompt builder
 sources it introduces.
 
@@ -156,8 +157,9 @@ expect: { exit_code: 3, error_names_builtin: true }
 
 `napl prompt` (alias `napl p`) is the prompt builder: it reads refs from
 stdin — the objects a `napl q` stage selected — and emits markdown built
-from committed state at the refs' snapshot, never the working tree and
-never current head. Stdin is typed-ref JSONL: one JSON object per line
+from committed state at the refs' snapshot, never current head, and
+never the working tree except under the explicit `--working-tree` mode
+defined in the working-tree reads section. Stdin is typed-ref JSONL: one JSON object per line
 carrying `head`, `lines`, and exactly one of `path` or `promptPath`;
 unknown extra fields are ignored. A line that is not an object, carries
 both path kinds or neither, or has a non-integer, zero, reversed, or
@@ -231,4 +233,106 @@ expect: { chunks: 2, order: [ref_a, ref_b] }
 name: "prompt resolves refs against their snapshot, not current head"
 given: { workspace: fixture_two_modules, ref_head: previous_snapshot, edits_after: leaf_recommitted }
 expect: { materialized_bytes: previous_snapshot_bytes }
+:::
+
+## Working-tree reads, byte-exact retrieval, and pre-add validation
+
+Three reads exist so that a tool amending a prompt can read exactly what
+it is amending, retrieve the exact bytes it is about to splice, and
+validate the result before anything stages, without a single raw file
+read. All three are pure reads: no store writes, no locks, no clock, no
+staging. Each is a pure function of the committed state plus the on-disk
+prompt bytes it explicitly names, and byte-stable across runs over the
+same inputs.
+
+`napl q --working-tree` builds the canonical document with every
+prompt-derived fact enumerated from the on-disk prompt files instead of
+the committed blobs: frontmatter, sections, `::: test` directive cases,
+and body line ranges all reflect the pending working-tree prompt,
+including sections and cases that exist only in the working tree.
+Store-derived facts are unchanged and still committed: `head`, module
+states, history, receipts. The top level carries `workingTree: true`,
+and each section carries `workingTree: true` in place of a committed
+`head` value, so a working-tree ref can never be mistaken for a
+committed one and no hash is ever invented for uncommitted bytes.
+Section-to-file association under a stale attribution behaves exactly as
+today: sections carry their cases, `associationStale: true` marks the
+pairing untrustworthy, and nothing pretends freshness. Reference
+staleness fields serve exactly as in the committed document.
+
+`napl prompt --working-tree` resolves `promptPath` refs against the
+on-disk prompt file instead of a committed blob. A working-tree ref
+carries `workingTree: true` and no `head`; a ref carrying both, or a mix
+of working-tree and committed refs in one invocation, is a usage error
+naming the input line. Everything else about materialization holds:
+provenance headers, law closure from committed state, case rendering,
+error shapes.
+
+`napl prompt --bytes` is byte-exact retrieval, the inverse of the edit a
+tool is about to make: the ref's line range materializes as the exact
+source bytes of that range, no reflow, no case rendering, no law
+closure, no provenance header, one trailing newline. It accepts exactly
+one ref; more than one is a usage error. It composes with
+`--working-tree` so a splice can be computed against the pending file.
+The bytes returned are byte-identical to the named lines of the source,
+so retrieve-then-splice is deterministic by construction.
+
+`napl check <promptPath>` is dry validation of an on-disk prompt file
+before `add`: frontmatter shape and module-name rules per the napl
+contract, body normalization, directive grammar for every `::: test`
+block including canonical JSON in `given` and `expect`, and case-name
+uniqueness. Findings are canonical JSON on stdout, each naming the file,
+the line, and what failed. Exit codes are pinned: 0 for a valid prompt,
+1 when findings exist, 2 for usage including an unreadable path. The
+store is never touched and nothing stages. `check` passing means the
+prompt parses under the same reader `add` uses; it does not predict
+`add` outcomes that depend on candidates, attribution, or placement, and
+its wording never implies otherwise.
+
+::: test
+name: q working-tree enumerates a section that exists only in the working tree
+given: { workspace: fixture_two_modules, working_tree_edit: leaf_prompt_gains_section, flags: [--working-tree] }
+expect: { new_section_enumerated: true, top_level_working_tree: true, committed_document_unchanged: true }
+:::
+
+::: test
+name: working-tree sections carry no committed head and mark themselves
+given: { workspace: fixture_two_modules, working_tree_edit: leaf_prompt_gains_section, flags: [--working-tree] }
+expect: { section_working_tree: true, section_head_absent: true }
+:::
+
+::: test
+name: the working-tree document is byte-stable across runs
+given: { workspace: fixture_two_modules, working_tree_edit: leaf_prompt_gains_section, runs: 2 }
+expect: { bytes_equal: true }
+:::
+
+::: test
+name: prompt bytes round-trips the exact source bytes of a range
+given: { workspace: fixture_two_modules, stdin: section_ref_for_leaf, flags: [--bytes] }
+expect: { bytes_equal_raw_slice: true, reflow: false, headers: false }
+:::
+
+::: test
+name: prompt bytes refuses more than one ref as a usage error
+given: { stdin_lines: [ref_a, ref_b], flags: [--bytes] }
+expect: { exit_code: 2, error_names_line: 2 }
+:::
+
+::: test
+name: a ref carrying both a head and working-tree is a usage error naming its line
+given: { stdin_lines: [ref_with_head_and_working_tree], flags: [--working-tree] }
+expect: { exit_nonzero: true, error_names_line: 1 }
+:::
+
+::: test
+name: check passes a valid prompt with exit zero and no findings
+given: { workspace: fixture_two_modules, prompt: leaf_prompt_valid }
+expect: { exit_code: 0, findings: 0, store_bytes_unchanged: true }
+:::
+
+::: test
+name: check reports a malformed directive with a finding naming its line
+given: { workspace: fixture_two_modules, prompt: leaf_prompt_broken_directive }
+expect: { exit_code: 1, finding_names_line: true, store_bytes_unchanged: true }
 :::

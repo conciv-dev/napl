@@ -9,6 +9,13 @@
 //! from the records: a reference whose code side no longer matches the committed
 //! bytes reads stale at both endpoints. It is computed here at read time and
 //! never stored, so drift appears and heals without a transition.
+//!
+//! The working-tree view is the second stated exception. Asked for it
+//! explicitly, the builder enumerates every prompt-derived fact from the on-disk
+//! prompt bodies instead of the committed blobs, so a section or a case that
+//! exists only in the working tree is served. Store-derived facts stay
+//! committed, and no hash is invented for uncommitted bytes: a working-tree
+//! section carries `workingTree: true` in place of a committed `head`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,8 +40,15 @@ use crate::workspace::discover_sources;
 /// The document schema version. Bumped only when the shape changes.
 pub const DOC_VERSION: u32 = 1;
 
-/// Build the canonical document for a workspace.
+/// Build the canonical document for a workspace from committed records.
 pub fn build_document(workspace: &Path) -> Result<Value> {
+    build_document_view(workspace, false)
+}
+
+/// Build the canonical document, serving prompt-derived facts from the on-disk
+/// prompt bodies when `working_tree` is set. Store-derived facts are committed
+/// either way, so the two views differ only where the prompt does.
+pub fn build_document_view(workspace: &Path, working_tree: bool) -> Result<Value> {
     let store = disk::open(workspace);
     let head = store.head()?;
     let sources = discover_sources(workspace)?;
@@ -70,19 +84,26 @@ pub fn build_document(workspace: &Path) -> Result<Value> {
             source,
             state.as_ref(),
             pending.contains(name),
+            working_tree,
         )?);
     }
 
     let history = build_history(&store, head.as_deref(), &usage_by_receipt)?;
     let state_block = status(workspace, target)?;
 
-    Ok(json!({
+    let mut document = json!({
         "docVersion": DOC_VERSION,
         "head": head.clone().map(Value::String).unwrap_or(Value::Null),
         "history": history,
         "modules": modules,
         "state": state_block,
-    }))
+    });
+    if working_tree {
+        if let Some(object) = document.as_object_mut() {
+            object.insert("workingTree".to_string(), Value::Bool(true));
+        }
+    }
+    Ok(document)
 }
 
 fn build_module(
@@ -93,6 +114,7 @@ fn build_module(
     source: Option<&SourceModule>,
     state: Option<&ModuleState>,
     pending: bool,
+    working_tree: bool,
 ) -> Result<Value> {
     let prompt_path = source.map(|s| s.path.clone());
     let deps = source.map(|s| s.deps.clone()).unwrap_or_default();
@@ -103,17 +125,32 @@ fn build_module(
 
     let status = attribution_status(name, source, state);
     let record = committed_attribution(store, state)?;
-    let cases = committed_cases(store, state)?;
     let drift = working_drift(workspace, store, state)?;
-    let sections = build_sections(
-        head,
-        name,
-        prompt_path.as_deref(),
-        record.as_ref(),
-        status == "stale",
-        &cases,
-        &drift,
-    );
+    let sections = if working_tree {
+        let cases = source.map(|s| s.directive_cases.clone()).unwrap_or_default();
+        let body = source.map(|s| s.normalized_body.as_str()).unwrap_or("");
+        build_working_tree_sections(
+            head,
+            name,
+            prompt_path.as_deref(),
+            body,
+            record.as_ref(),
+            status == "stale",
+            &cases,
+            &drift,
+        )
+    } else {
+        let cases = committed_cases(store, state)?;
+        build_sections(
+            head,
+            name,
+            prompt_path.as_deref(),
+            record.as_ref(),
+            status == "stale",
+            &cases,
+            &drift,
+        )
+    };
     let files = owned_files(store, state)?;
 
     Ok(json!({
@@ -292,6 +329,119 @@ fn build_sections(
 
     sections.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     sections.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// The heading blocks of a normalized prompt body, in body order: the preamble
+/// before the first `## ` heading, then one block per heading running to the
+/// line before the next. A body with no heading is one block. This is what a
+/// section is when the enumeration comes from the prompt itself rather than from
+/// a committed attribution record, so a heading added in the working tree is a
+/// section the moment it is typed.
+fn body_blocks(body: &str) -> Vec<(u32, u32)> {
+    let lines: Vec<&str> = body.lines().collect();
+    let total = lines.len() as u32;
+    if total == 0 {
+        return Vec::new();
+    }
+    let starts: Vec<u32> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("## "))
+        .map(|(index, _)| (index + 1) as u32)
+        .collect();
+    let mut blocks: Vec<(u32, u32)> = Vec::new();
+    let first = starts.first().copied().unwrap_or(total + 1);
+    if first > 1 {
+        blocks.push((1, first - 1));
+    }
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).map(|next| next - 1).unwrap_or(total);
+        blocks.push((*start, end));
+    }
+    blocks
+}
+
+/// Sections enumerated from the on-disk prompt body. Each block carries the
+/// working-tree cases whose range it contains and the committed attribution
+/// entries whose prompt range it intersects, which is where its files, note,
+/// direction, and provenance come from. A block no entry intersects is a section
+/// that exists only in the working tree: it owns no file and invents no hash.
+#[allow(clippy::too_many_arguments)]
+fn build_working_tree_sections(
+    head: Option<&str>,
+    module: &str,
+    prompt_path: Option<&str>,
+    body: &str,
+    record: Option<&Attribution>,
+    stale: bool,
+    cases: &[DirectiveCase],
+    drift: &BTreeMap<String, bool>,
+) -> Vec<Value> {
+    let head_v = head.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null);
+    let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
+    let mut sections: Vec<Value> = Vec::new();
+
+    for (start, end) in body_blocks(body) {
+        let mut section_cases: Vec<Value> = cases
+            .iter()
+            .filter(|case| ranges_intersect(case.line_start, case.line_end, start, end))
+            .map(case_json)
+            .collect();
+        section_cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+        let matched: Vec<&Entry> = entries
+            .iter()
+            .filter(|entry| ranges_intersect(entry.prompt_start, entry.prompt_end, start, end))
+            .collect();
+        let mut files: Vec<(String, u32, Value)> = matched
+            .iter()
+            .filter_map(|entry| {
+                entry.file.as_ref().map(|file| {
+                    (
+                        file.clone(),
+                        entry.line_start,
+                        json!({
+                            "head": head_v,
+                            "lines": [entry.line_start, entry.line_end],
+                            "path": file,
+                        }),
+                    )
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let files: Vec<Value> = files.into_iter().map(|(_, _, value)| value).collect();
+
+        let code_drift = matched.iter().any(|entry| {
+            entry
+                .file
+                .as_ref()
+                .and_then(|file| drift.get(file).copied())
+                .unwrap_or(false)
+        });
+        let reference = reference_status(stale, false, code_drift);
+        let law = !matched.is_empty() && matched.iter().all(|entry| entry.file.is_none());
+        let fallback = Entry::default();
+        let representative = matched.first().copied().unwrap_or(&fallback);
+
+        sections.push(json!({
+            "associationStale": stale,
+            "cases": section_cases,
+            "direction": representative.direction.as_str(),
+            "files": files,
+            "law": law,
+            "lines": [start, end],
+            "module": module,
+            "note": representative.note,
+            "promptPath": prompt_path,
+            "provenance": provenance_json(representative),
+            "referenceStatus": reference.as_str(),
+            "staleEndpoints": reference.endpoints,
+            "workingTree": true,
+        }));
+    }
+
+    sections
 }
 
 fn case_json(case: &DirectiveCase) -> Value {
