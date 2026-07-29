@@ -242,6 +242,7 @@ fn a_relocation_recomputes_only_the_path_prefix() {
             line_start: 10,
             line_end: 20,
             note: "unchanged content".to_string(),
+            ..Default::default()
         }],
     };
     napl::attribution::remap_prefix(&mut record, "crates/base", "crates/renamed");

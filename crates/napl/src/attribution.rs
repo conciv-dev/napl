@@ -1,5 +1,5 @@
-//! Attribution: the mapping from prompt body line ranges to generated line
-//! ranges, the one owned fact whose write path is the commit.
+//! Attribution: the reference record relating prompt body line ranges and
+//! generated line ranges, the one owned fact whose write path is the commit.
 //!
 //! An attribution update rides a commit for its module. Commit validates every
 //! claim it makes against content it can recompute: the file paths against the
@@ -8,6 +8,15 @@
 //! body. A claim that cannot be proven is rejected, never guessed past. The
 //! record is content addressed and materialized as a view the language server
 //! reads; freshness is a separate fact the module state carries.
+//!
+//! An entry is a reference and a reference has a direction: prompt-to-code, a
+//! prompt body range naming generated lines, or code-to-prompt, a generated line
+//! range naming a prompt body range. Validation is identical for both and
+//! referential only, so nothing about a direction says the sentence describes the
+//! code. A reference also carries a provenance block the compiler records at
+//! staging time from what the caller supplied; every absent field reads
+//! `unavailable`, never zero, never invented, and provenance never enters an
+//! identity.
 
 use std::collections::BTreeMap;
 
@@ -17,11 +26,86 @@ use crate::error::{error, OutcomeCode, Result};
 use crate::paths::is_under;
 use crate::target::{is_owned_path, TargetDef};
 
-/// One attributed span: a prompt body line range, the generated file and its
-/// line range, and a human note. A law entry owns no file at all: it is
-/// contract-level prose that governs the module rather than any single path, so
-/// its `file` is `None` and its code line range is unused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What an absent provenance field reads as, everywhere it is served.
+pub const UNAVAILABLE: &str = "unavailable";
+
+/// The endpoint names a stale reference reports, in canonical order.
+pub const ENDPOINTS: [&str; 2] = ["code", "prompt"];
+
+/// Which way a reference was recorded. A record written before directions
+/// existed carries no direction token and reads as `PromptToCode`: the migration
+/// is a reading of the stored bytes, never a rewrite of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    PromptToCode,
+    CodeToPrompt,
+}
+
+impl Direction {
+    /// The record and query spelling of a direction.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Direction::PromptToCode => "prompt_to_code",
+            Direction::CodeToPrompt => "code_to_prompt",
+        }
+    }
+
+    /// Read a direction token. Anything the vocabulary does not name reads as
+    /// the pre-direction default rather than failing the record.
+    pub fn from_token(text: &str) -> Direction {
+        match text {
+            "code_to_prompt" => Direction::CodeToPrompt,
+            _ => Direction::PromptToCode,
+        }
+    }
+}
+
+/// The provenance a reference carries: who recorded it, when, with which tool,
+/// and against which usage envelope. Every field is optional because the caller
+/// may supply none of them, and an absent field is served as `unavailable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub model: Option<String>,
+    pub timestamp: Option<String>,
+    pub tool_version: Option<String>,
+    pub usage: Option<String>,
+}
+
+impl Provenance {
+    /// True when the caller supplied nothing at all, so the record carries no
+    /// provenance block and every field reads `unavailable`.
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.timestamp.is_none()
+            && self.tool_version.is_none()
+            && self.usage.is_none()
+    }
+
+    /// The four fields in canonical order, each already resolved to the value a
+    /// reader is served.
+    pub fn served(&self) -> [(&'static str, &str); 4] {
+        [
+            ("model", or_unavailable(&self.model)),
+            ("timestamp", or_unavailable(&self.timestamp)),
+            ("toolVersion", or_unavailable(&self.tool_version)),
+            ("usage", or_unavailable(&self.usage)),
+        ]
+    }
+}
+
+fn or_unavailable(field: &Option<String>) -> &str {
+    match field {
+        Some(value) => value.as_str(),
+        None => UNAVAILABLE,
+    }
+}
+
+/// One reference: a prompt body line range, the generated file and its line
+/// range, a direction, a provenance block, and a human note. A law entry owns no
+/// file at all: it is contract-level prose that governs the module rather than
+/// any single path, so its `file` is `None` and its code line range is unused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     pub prompt_start: u32,
     pub prompt_end: u32,
@@ -29,12 +113,63 @@ pub struct Entry {
     pub line_start: u32,
     pub line_end: u32,
     pub note: String,
+    pub direction: Direction,
+    pub provenance: Provenance,
 }
 
 impl Entry {
     /// True when the entry owns no file: a law governing the whole module.
     pub fn is_law(&self) -> bool {
         self.file.is_none()
+    }
+}
+
+/// How a reference reads right now: fresh, or stale with both endpoints named.
+///
+/// Staleness is a fact about the pair, so a drifted end stales the reference at
+/// both of its endpoints: the sentence whose code moved and the code whose
+/// sentence changed. This is computed at read time from the records and the
+/// working tree and is never stored as a transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceStatus {
+    pub stale: bool,
+    pub endpoints: Vec<&'static str>,
+}
+
+impl ReferenceStatus {
+    /// The status word a reader is served.
+    pub fn as_str(&self) -> &'static str {
+        if self.stale {
+            "stale"
+        } else {
+            "fresh"
+        }
+    }
+}
+
+/// Derive a reference's status from the three ways an end changes: a record the
+/// escape hatch never proved, a prompt side that differs from the bytes the
+/// record was written against, and a code side that differs from the committed
+/// bytes.
+pub fn reference_status(
+    record_stale: bool,
+    prompt_drifted: bool,
+    code_drifted: bool,
+) -> ReferenceStatus {
+    let stale = record_stale || prompt_drifted || code_drifted;
+    ReferenceStatus {
+        stale,
+        endpoints: if stale { ENDPOINTS.to_vec() } else { Vec::new() },
+    }
+}
+
+/// True when working-tree bytes no longer hash to the committed blob a reference
+/// points at. An unknown committed blob or an unreadable working file is not
+/// drift: the reader knows nothing, so it claims nothing.
+pub fn code_drifted(committed_blob: Option<&str>, working_bytes: Option<&[u8]>) -> bool {
+    match (committed_blob, working_bytes) {
+        (Some(blob), Some(bytes)) => object_name(ObjectKind::Blob, bytes) != blob,
+        _ => false,
     }
 }
 
@@ -159,6 +294,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut file: Option<String> = None;
     let mut note = String::new();
     let mut law = false;
+    let mut direction = Direction::default();
+    let mut provenance = Provenance::default();
     for (key, values) in fields {
         match key.as_str() {
             "promptLines" => prompt = pair(values),
@@ -166,6 +303,16 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             "file" => file = values.first().cloned(),
             "law" => law = values.first().map(|v| v == "true").unwrap_or(false),
             "note" => note = values.first().cloned().unwrap_or_default(),
+            "direction" => {
+                direction = values
+                    .first()
+                    .map(|value| Direction::from_token(value))
+                    .unwrap_or_default()
+            }
+            "model" => provenance.model = values.first().cloned(),
+            "timestamp" => provenance.timestamp = values.first().cloned(),
+            "toolVersion" => provenance.tool_version = values.first().cloned(),
+            "usage" => provenance.usage = values.first().cloned(),
             _ => {}
         }
     }
@@ -179,6 +326,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             line_start: 0,
             line_end: 0,
             note,
+            direction,
+            provenance,
         });
     }
     let (line_start, line_end) = lines?;
@@ -189,6 +338,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
         line_start,
         line_end,
         note,
+        direction,
+        provenance,
     })
 }
 
@@ -264,8 +415,40 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
             None => out.push_str("    law: true\n"),
         }
         out.push_str(&format!("    note: {}\n", quoted(&sanitize_note(&entry.note))));
+        if entry.direction != Direction::PromptToCode {
+            out.push_str(&format!("    direction: {}\n", entry.direction.as_str()));
+        }
+        if !entry.provenance.is_empty() {
+            out.push_str("    provenance:\n");
+            for (key, value) in provenance_fields(&entry.provenance) {
+                out.push_str(&format!(
+                    "      {key}: {}\n",
+                    quoted(&sanitize_note(&value))
+                ));
+            }
+        }
     }
     out.into_bytes()
+}
+
+/// The provenance fields a record actually carries, in canonical order. A field
+/// the caller never supplied is absent from the bytes rather than written as an
+/// invented value, which is what lets it read `unavailable` later.
+fn provenance_fields(provenance: &Provenance) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    if let Some(model) = &provenance.model {
+        out.push(("model", model.clone()));
+    }
+    if let Some(timestamp) = &provenance.timestamp {
+        out.push(("timestamp", timestamp.clone()));
+    }
+    if let Some(tool_version) = &provenance.tool_version {
+        out.push(("toolVersion", tool_version.clone()));
+    }
+    if let Some(usage) = &provenance.usage {
+        out.push(("usage", usage.clone()));
+    }
+    out
 }
 
 /// The content identity of an attribution record: the blob name of its canonical
@@ -309,6 +492,11 @@ fn line_count(text: &str) -> u32 {
 /// candidate, a code line range past the end of its file, a prompt line range
 /// past the end of the normalized body. An update that maps nothing is rejected
 /// too, so an empty update can never stand in for a real one.
+///
+/// Validation is referential and nothing more, and it is the same for both
+/// directions: a code-to-prompt reference proves the same claims a
+/// prompt-to-code reference proves, checked the same way. Nothing semantic is
+/// examined, so the record never implies the sentence describes the code.
 pub fn validate(
     target: &TargetDef,
     root: &str,

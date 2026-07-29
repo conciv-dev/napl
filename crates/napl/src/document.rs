@@ -1,9 +1,14 @@
 //! The canonical document, `docVersion 1`: one JSON value built at query time
 //! from committed state, the value `napl q` evaluates against and `napl prompt`
-//! materializes from. Everything here is a pure read over committed records: no
-//! store writes, no locks, no clock, no randomness, no network. Every collection
-//! is totally ordered and no absolute path appears, so the same committed state
-//! yields the same document bytes on any machine.
+//! materializes from. Everything here is a pure read: no store writes, no locks,
+//! no clock, no randomness, no network. Every collection is totally ordered and
+//! no absolute path appears, so the same committed state and the same working
+//! tree yield the same document bytes on any machine.
+//!
+//! Reference staleness is the one fact read from the working tree as well as
+//! from the records: a reference whose code side no longer matches the committed
+//! bytes reads stale at both endpoints. It is computed here at read time and
+//! never stored, so drift appears and heals without a transition.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,7 +16,9 @@ use std::path::Path;
 use napl_store::store_hash::ObjectKind;
 use serde_json::{json, Value};
 
-use crate::attribution::{self, Attribution, Entry};
+use crate::attribution::{
+    self, code_drifted, reference_status, Attribution, Direction, Entry,
+};
 use crate::compile::compile;
 use crate::directive::{extract_cases, DirectiveCase};
 use crate::disk::{self, Store};
@@ -56,6 +63,7 @@ pub fn build_document(workspace: &Path) -> Result<Value> {
             None => None,
         };
         modules.push(build_module(
+            workspace,
             &store,
             head.as_deref(),
             name,
@@ -78,6 +86,7 @@ pub fn build_document(workspace: &Path) -> Result<Value> {
 }
 
 fn build_module(
+    workspace: &Path,
     store: &Store,
     head: Option<&str>,
     name: &str,
@@ -95,6 +104,7 @@ fn build_module(
     let status = attribution_status(name, source, state);
     let record = committed_attribution(store, state)?;
     let cases = committed_cases(store, state)?;
+    let drift = working_drift(workspace, store, state)?;
     let sections = build_sections(
         head,
         name,
@@ -102,6 +112,7 @@ fn build_module(
         record.as_ref(),
         status == "stale",
         &cases,
+        &drift,
     );
     let files = owned_files(store, state)?;
 
@@ -159,6 +170,39 @@ fn committed_cases(store: &Store, state: Option<&ModuleState>) -> Result<Vec<Dir
     Ok(extract_cases(&String::from_utf8_lossy(&bytes)).unwrap_or_default())
 }
 
+/// Working-tree drift per owned path: true when the bytes on disk no longer hash
+/// to the committed blob. This is read at query time and never stored, so a hand
+/// edit to generated source shows up as drift the moment it is made and
+/// disappears the moment it is healed.
+fn working_drift(
+    workspace: &Path,
+    store: &Store,
+    state: Option<&ModuleState>,
+) -> Result<BTreeMap<String, bool>> {
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    let Some(state) = state else {
+        return Ok(out);
+    };
+    if !has_object(store, &state.output_tree) {
+        return Ok(out);
+    }
+    for (path, (blob, _mode)) in crate::store_view::flatten_tree(store, &state.output_tree)? {
+        let bytes = std::fs::read(workspace.join(&path)).ok();
+        out.insert(path, code_drifted(Some(blob.as_str()), bytes.as_deref()));
+    }
+    Ok(out)
+}
+
+/// The provenance a reader is served for one entry: every field present, every
+/// absent field spelled `unavailable` rather than zero or invented.
+fn provenance_json(entry: &Entry) -> Value {
+    let mut out = serde_json::Map::new();
+    for (key, value) in entry.provenance.served() {
+        out.insert(key.to_string(), Value::String(value.to_string()));
+    }
+    Value::Object(out)
+}
+
 fn build_sections(
     head: Option<&str>,
     module: &str,
@@ -166,6 +210,7 @@ fn build_sections(
     record: Option<&Attribution>,
     stale: bool,
     cases: &[DirectiveCase],
+    drift: &BTreeMap<String, bool>,
 ) -> Vec<Value> {
     let head_v = head.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null);
     let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
@@ -190,12 +235,19 @@ fn build_sections(
             })],
             None => Vec::new(),
         };
+        let code_drift = entry
+            .file
+            .as_ref()
+            .and_then(|file| drift.get(file).copied())
+            .unwrap_or(false);
+        let reference = reference_status(stale, false, code_drift);
         sections.push((
             start,
             end,
             json!({
                 "associationStale": stale,
                 "cases": section_cases,
+                "direction": entry.direction.as_str(),
                 "files": files,
                 "head": head_v,
                 "law": entry.file.is_none(),
@@ -203,6 +255,9 @@ fn build_sections(
                 "module": module,
                 "note": entry.note,
                 "promptPath": prompt_path,
+                "provenance": provenance_json(entry),
+                "referenceStatus": reference.as_str(),
+                "staleEndpoints": reference.endpoints,
             }),
         ));
     }
@@ -213,12 +268,14 @@ fn build_sections(
         if covered[idx] {
             continue;
         }
+        let reference = reference_status(stale, false, false);
         sections.push((
             case.line_start,
             case.line_end,
             json!({
                 "associationStale": stale,
                 "cases": [case_json(case)],
+                "direction": Direction::default().as_str(),
                 "files": [],
                 "head": head_v,
                 "law": false,
@@ -226,6 +283,9 @@ fn build_sections(
                 "module": module,
                 "note": "",
                 "promptPath": prompt_path,
+                "provenance": provenance_json(&Entry::default()),
+                "referenceStatus": reference.as_str(),
+                "staleEndpoints": reference.endpoints,
             }),
         ));
     }

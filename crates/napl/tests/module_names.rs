@@ -79,6 +79,7 @@ fn a_name_with_yaml_metacharacters_is_written_quoted_and_reparses_identically() 
             line_start: 1,
             line_end: 3,
             note: "a note".to_string(),
+            ..Default::default()
         }],
     };
     let yaml = String::from_utf8(to_yaml(&record)).expect("the view is utf-8");

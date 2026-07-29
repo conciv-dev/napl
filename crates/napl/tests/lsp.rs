@@ -140,6 +140,44 @@ fn hover_on_an_attributed_prompt_line_resolves_its_generated_spans() {
     );
 }
 
+fn referenced_fixture() -> String {
+    let mut out = String::from("module: sample\ntarget: rust\nentries:\n");
+    out.push_str("  - promptLines:\n      - 3\n      - 3\n");
+    out.push_str("    file: sample/src/lib.rs\n    lines:\n      - 10\n      - 14\n");
+    out.push_str("    note: contract version constant\n");
+    out.push_str("    direction: code_to_prompt\n");
+    out.push_str("    provenance:\n      model: claude-opus-4-8\n");
+    out
+}
+
+#[test]
+fn provenance_is_served_with_the_entry_and_absent_fields_read_unavailable_on_hover() {
+    let scratch = scratch("lsp-hover-provenance");
+    let root = workspace(&scratch, Some(&referenced_fixture()));
+    let uri = prompt_uri(&root);
+    let output = session(
+        &root,
+        &uri,
+        &prompt_fixture(),
+        vec![hover_request(2, &uri, 7)],
+    );
+    let responses = decode(&output);
+    let hover = responses
+        .iter()
+        .find(|value| value["id"] == json!(2))
+        .expect("hover response is present");
+    let text = hover["result"]["contents"]["value"]
+        .as_str()
+        .expect("hover carries markdown");
+    assert!(text.contains("code_to_prompt"), "direction served: {text}");
+    assert!(text.contains("model claude-opus-4-8"), "provenance: {text}");
+    assert!(text.contains("timestamp unavailable"), "absent field: {text}");
+    assert!(text.contains("toolVersion unavailable"), "absent field: {text}");
+    assert!(text.contains("usage unavailable"), "absent field: {text}");
+    assert!(text.contains("referentially valid"), "claim scope: {text}");
+    assert!(text.contains("fresh"), "freshness: {text}");
+}
+
 #[test]
 fn hover_on_a_stale_mapping_serves_it_marked_stale() {
     let scratch = scratch("lsp-hover-stale");
