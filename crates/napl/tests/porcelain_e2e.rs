@@ -503,7 +503,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
             "Command::new",
             "SystemTime::now",
             "Instant::now",
-            "std::env::var",
             "anthropic",
             "openai",
             "api_key",
@@ -514,6 +513,28 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
                 "{} names {forbidden}",
                 path.display()
             );
+        }
+        // The ambient environment is excluded from every semantic path, and the
+        // one exception the contract names is the capture verbs' session window:
+        // `--session` absent, the verb reads NAPL_SESSION so a call made under
+        // `napl agent` carries its window with no extra argument. That read is
+        // provenance, never identity, so it is pinned to the one variable in the
+        // one file rather than banned outright.
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let reads = text.matches("std::env::var").count();
+        if file == "capture.rs" {
+            assert_eq!(
+                reads, 1,
+                "{} reads the environment more than the one session lookup the contract allows",
+                path.display()
+            );
+            assert!(
+                text.contains("std::env::var(SESSION_VARIABLE)"),
+                "{} reads an environment variable other than the session window",
+                path.display()
+            );
+        } else {
+            assert_eq!(reads, 0, "{} reads the environment", path.display());
         }
     }
 }

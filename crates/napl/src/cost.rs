@@ -79,6 +79,62 @@ pub fn line_from_reported(receipt: &str, module: &str, reported: &Value) -> Resu
     })
 }
 
+/// The cost lines of one usage-proxy session window, priced at read time.
+///
+/// A capture verb records the window as a reference (media type, log path,
+/// session, line span) and sums nothing at record time, so this is where the
+/// log's own lines become numbers. One line per logged call keeps the report
+/// honest about what it is pricing: a call whose usage the proxy could not read
+/// is `unavailable`, and a model the table does not know is `unknown`.
+pub fn lines_from_session(log: &str, session: &str) -> Vec<CostLine> {
+    let mut out: Vec<CostLine> = Vec::new();
+    for (index, line) in log.lines().enumerate() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["session"].as_str() != Some(session) {
+            continue;
+        }
+        let receipt = format!("{session}:{}", index + 1);
+        let usage = &value["usage"];
+        let Some(model) = value["model"].as_str().filter(|name| *name != UNAVAILABLE) else {
+            out.push(CostLine {
+                receipt,
+                module: session.to_string(),
+                model: None,
+                tokens: None,
+                cost_usd: None,
+            });
+            continue;
+        };
+        let Some(input) = usage["input_tokens"].as_u64() else {
+            out.push(CostLine {
+                receipt,
+                module: session.to_string(),
+                model: None,
+                tokens: None,
+                cost_usd: None,
+            });
+            continue;
+        };
+        let tokens = TokenUsage {
+            input,
+            output: usage["output_tokens"].as_u64().unwrap_or_default(),
+            cache_read: usage["cache_read_input_tokens"].as_u64(),
+            cache_write: usage["cache_creation_input_tokens"].as_u64(),
+        };
+        let cost_usd = estimate_cost(model, &tokens);
+        out.push(CostLine {
+            receipt,
+            module: session.to_string(),
+            model: Some(model.to_string()),
+            tokens: Some(tokens),
+            cost_usd,
+        });
+    }
+    out
+}
+
 /// The canonical JSON body of a cost report over an explicit receipt set.
 ///
 /// The total is the sum of the priced lines only, and the report says how many

@@ -394,11 +394,28 @@ pub fn lint_workspace(workspace: &Path, target: &str) -> Result<(Graph, LintRepo
     Ok((graph, report, value))
 }
 
-/// Cost over an explicit receipt set: object names in the store, file paths, or
-/// both.
-pub fn cost(workspace: &Path, names: &[String], files: &[String]) -> Result<Value> {
+/// Cost over an explicit set: receipt object names in the store, receipt file
+/// paths, usage-proxy session windows, or any mixture.
+///
+/// A session window is priced here, lazily, at read time: a capture verb records
+/// the window as a reference and never aggregates it, so the log lines are summed
+/// only when a reader asks. A model the pinned table does not know stays
+/// `unknown`, never zero.
+pub fn cost(
+    workspace: &Path,
+    names: &[String],
+    files: &[String],
+    sessions: &[String],
+) -> Result<Value> {
     let store = disk::open(workspace);
     let mut lines: Vec<CostLine> = Vec::new();
+    for session in sessions {
+        lines.extend(crate::cost::lines_from_session(
+            &std::fs::read_to_string(workspace.join(crate::capture::USAGE_LOG_PATH))
+                .unwrap_or_default(),
+            session,
+        ));
+    }
     for name in names {
         let body = get_json(&store, name, ObjectKind::Receipt)?;
         lines.push(line_from_reported(

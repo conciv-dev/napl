@@ -2,8 +2,10 @@
 //!
 //! Every failure the compiler can report is one of the outcomes named by the
 //! deterministic-compiler contract. Four are concurrency outcomes a caller may
-//! retry after regenerating; seven are terminal and must never be retried
-//! unchanged.
+//! retry after regenerating; ten are terminal and must never be retried
+//! unchanged. The last three joined the closed table with the capture verbs
+//! under contract 4 and continue the pinned exit-code order; none of them reuses
+//! `mapping-integrity`, because a refused edit is not a broken mapping.
 
 use serde_json::{json, Value};
 
@@ -24,6 +26,14 @@ pub enum OutcomeCode {
     UnsupportedVersion,
     StoreIntegrity,
     IoError,
+    /// A capture verb's `--old-string` matched nowhere, matched more than once
+    /// without `--replace-all`, or equalled `--new-string`.
+    EditMismatch,
+    /// A capture verb's `--ref` named a line or a path the post-edit bytes and
+    /// the owning module's placement cannot carry.
+    ReferenceUnresolvable,
+    /// A capture verb's result would not parse as the prompt it replaces.
+    PromptInvalid,
 }
 
 /// The stable machine-readable slug for an outcome.
@@ -41,10 +51,13 @@ pub fn outcome_slug(code: OutcomeCode) -> &'static str {
         OutcomeCode::UnsupportedVersion => "unsupported-version",
         OutcomeCode::StoreIntegrity => "store-integrity",
         OutcomeCode::IoError => "io-error",
+        OutcomeCode::EditMismatch => "edit-mismatch",
+        OutcomeCode::ReferenceUnresolvable => "reference-unresolvable",
+        OutcomeCode::PromptInvalid => "prompt-invalid",
     }
 }
 
-/// Process exit code: 0 success, 10..=13 concurrency, 20..=26 terminal.
+/// Process exit code: 0 success, 10..=13 concurrency, 20..=29 terminal.
 pub fn outcome_exit_code(code: OutcomeCode) -> i32 {
     match code {
         OutcomeCode::Success => 0,
@@ -59,6 +72,9 @@ pub fn outcome_exit_code(code: OutcomeCode) -> i32 {
         OutcomeCode::UnsupportedVersion => 24,
         OutcomeCode::StoreIntegrity => 25,
         OutcomeCode::IoError => 26,
+        OutcomeCode::EditMismatch => 27,
+        OutcomeCode::ReferenceUnresolvable => 28,
+        OutcomeCode::PromptInvalid => 29,
     }
 }
 

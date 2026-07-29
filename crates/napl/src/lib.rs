@@ -3,6 +3,7 @@ pub mod authoring;
 pub mod blame;
 pub mod candidate;
 pub mod canon;
+pub mod capture;
 pub mod check;
 pub mod cli;
 pub mod commandset;

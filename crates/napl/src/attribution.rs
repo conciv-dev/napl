@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 
 use napl_store::store_hash::{object_name, ObjectKind};
+use serde_json::{json, Value};
 
 use crate::error::{error, OutcomeCode, Result};
 use crate::paths::is_under;
@@ -61,15 +62,75 @@ impl Direction {
     }
 }
 
+/// A usage-proxy session window: the evidence a capture verb records instead of
+/// an aggregate.
+///
+/// It names the log rather than copying it, so nothing is summed at record time
+/// and `napl cost` prices the span lazily at read time. The span is the line
+/// numbers observed at staging, one-based and inclusive, over the log's bytes as
+/// they stood then; the log is append-only, so a later reader sees at least
+/// those lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageWindow {
+    pub media_type: String,
+    /// The log's path, workspace-relative, so no absolute path enters a record.
+    pub log_path: String,
+    pub session: String,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// What a reference's recorded usage points at.
+///
+/// The envelope form is the receipt-era evidence reference a caller may supply
+/// by hand. The window form is what the capture verbs record: the session window
+/// itself, never a total.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageRef {
+    Envelope(String),
+    Window(UsageWindow),
+}
+
+impl UsageRef {
+    /// The one-line rendering a text reader (hover) is served.
+    pub fn rendered(&self) -> String {
+        match self {
+            UsageRef::Envelope(reference) => reference.clone(),
+            UsageRef::Window(window) => format!(
+                "session {} lines {}-{} of {} ({})",
+                window.session,
+                window.line_start,
+                window.line_end,
+                window.log_path,
+                window.media_type
+            ),
+        }
+    }
+
+    /// The structured value a JSON reader is served.
+    pub fn as_json(&self) -> Value {
+        match self {
+            UsageRef::Envelope(reference) => Value::String(reference.clone()),
+            UsageRef::Window(window) => json!({
+                "lineEnd": window.line_end,
+                "lineStart": window.line_start,
+                "logPath": window.log_path,
+                "mediaType": window.media_type,
+                "session": window.session,
+            }),
+        }
+    }
+}
+
 /// The provenance a reference carries: who recorded it, when, with which tool,
-/// and against which usage envelope. Every field is optional because the caller
+/// and against which usage evidence. Every field is optional because the caller
 /// may supply none of them, and an absent field is served as `unavailable`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Provenance {
     pub model: Option<String>,
     pub timestamp: Option<String>,
     pub tool_version: Option<String>,
-    pub usage: Option<String>,
+    pub usage: Option<UsageRef>,
 }
 
 impl Provenance {
@@ -82,22 +143,42 @@ impl Provenance {
             && self.usage.is_none()
     }
 
-    /// The four fields in canonical order, each already resolved to the value a
+    /// The four fields in canonical order, each already resolved to the text a
     /// reader is served.
-    pub fn served(&self) -> [(&'static str, &str); 4] {
-        [
+    pub fn served(&self) -> Vec<(&'static str, String)> {
+        vec![
             ("model", or_unavailable(&self.model)),
             ("timestamp", or_unavailable(&self.timestamp)),
             ("toolVersion", or_unavailable(&self.tool_version)),
-            ("usage", or_unavailable(&self.usage)),
+            (
+                "usage",
+                match &self.usage {
+                    Some(usage) => usage.rendered(),
+                    None => UNAVAILABLE.to_string(),
+                },
+            ),
         ]
+    }
+
+    /// The same four fields as a JSON object, where a recorded window keeps its
+    /// structure rather than collapsing to a sentence.
+    pub fn served_json(&self) -> Value {
+        json!({
+            "model": or_unavailable(&self.model),
+            "timestamp": or_unavailable(&self.timestamp),
+            "toolVersion": or_unavailable(&self.tool_version),
+            "usage": match &self.usage {
+                Some(usage) => usage.as_json(),
+                None => Value::String(UNAVAILABLE.to_string()),
+            },
+        })
     }
 }
 
-fn or_unavailable(field: &Option<String>) -> &str {
+fn or_unavailable(field: &Option<String>) -> String {
     match field {
-        Some(value) => value.as_str(),
-        None => UNAVAILABLE,
+        Some(value) => value.clone(),
+        None => UNAVAILABLE.to_string(),
     }
 }
 
@@ -296,6 +377,11 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut law = false;
     let mut direction = Direction::default();
     let mut provenance = Provenance::default();
+    let mut window_media_type: Option<String> = None;
+    let mut window_log_path: Option<String> = None;
+    let mut window_session: Option<String> = None;
+    let mut window_line_start: Option<u32> = None;
+    let mut window_line_end: Option<u32> = None;
     for (key, values) in fields {
         match key.as_str() {
             "promptLines" => prompt = pair(values),
@@ -312,9 +398,36 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             "model" => provenance.model = values.first().cloned(),
             "timestamp" => provenance.timestamp = values.first().cloned(),
             "toolVersion" => provenance.tool_version = values.first().cloned(),
-            "usage" => provenance.usage = values.first().cloned(),
+            "usage" => {
+                provenance.usage = values.first().cloned().map(UsageRef::Envelope)
+            }
+            "usageMediaType" => window_media_type = values.first().cloned(),
+            "usageLogPath" => window_log_path = values.first().cloned(),
+            "usageSession" => window_session = values.first().cloned(),
+            "usageLineStart" => {
+                window_line_start = values.first().and_then(|v| v.parse().ok())
+            }
+            "usageLineEnd" => window_line_end = values.first().and_then(|v| v.parse().ok()),
             _ => {}
         }
+    }
+    // A complete window supersedes a bare envelope reference: the five keys only
+    // ever appear together, written by a capture verb, and a partial set is not a
+    // window at all rather than a window with invented fields.
+    if let (Some(media_type), Some(log_path), Some(session), Some(start), Some(end)) = (
+        window_media_type,
+        window_log_path,
+        window_session,
+        window_line_start,
+        window_line_end,
+    ) {
+        provenance.usage = Some(UsageRef::Window(UsageWindow {
+            media_type,
+            log_path,
+            session,
+            line_start: start,
+            line_end: end,
+        }));
     }
     let (prompt_start, prompt_end) = prompt?;
     if law {
@@ -445,8 +558,16 @@ fn provenance_fields(provenance: &Provenance) -> Vec<(&'static str, String)> {
     if let Some(tool_version) = &provenance.tool_version {
         out.push(("toolVersion", tool_version.clone()));
     }
-    if let Some(usage) = &provenance.usage {
-        out.push(("usage", usage.clone()));
+    match &provenance.usage {
+        Some(UsageRef::Envelope(reference)) => out.push(("usage", reference.clone())),
+        Some(UsageRef::Window(window)) => {
+            out.push(("usageLineEnd", window.line_end.to_string()));
+            out.push(("usageLineStart", window.line_start.to_string()));
+            out.push(("usageLogPath", window.log_path.clone()));
+            out.push(("usageMediaType", window.media_type.clone()));
+            out.push(("usageSession", window.session.clone()));
+        }
+        None => {}
     }
     out
 }

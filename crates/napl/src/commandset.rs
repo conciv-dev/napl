@@ -31,6 +31,10 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec { name: "commit", run: run_commit },
         CommandSpec { name: "cost", run: run_cost },
         CommandSpec { name: "diff", run: run_diff },
+        CommandSpec {
+            name: "edit",
+            run: crate::capture::run_edit,
+        },
         CommandSpec { name: "fsck", run: run_fsck },
         CommandSpec { name: "gc", run: run_gc },
         CommandSpec { name: "lint", run: run_lint },
@@ -43,6 +47,10 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec { name: "show", run: run_show },
         CommandSpec { name: "status", run: run_status },
         CommandSpec { name: "surface", run: run_surface },
+        CommandSpec {
+            name: "write",
+            run: crate::capture::run_write,
+        },
     ]
 }
 
@@ -156,7 +164,8 @@ fn run_cost(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let names = positionals_from(args, 1);
     let files = repeated_flag(args, "--file");
-    ok(&cost(&workspace, &names, &files)?)
+    let sessions = repeated_flag(args, "--session");
+    ok(&cost(&workspace, &names, &files, &sessions)?)
 }
 
 fn run_gc(cwd: &Path, args: &[String]) -> Result<CliResult> {

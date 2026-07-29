@@ -139,10 +139,11 @@ seams no operation reads as identity or writes at all.
 
 ## Identity
 
-Expose `pub const CONTRACT_VERSION: u32 = 3` in napl-core (bumped from 1
+Expose `pub const CONTRACT_VERSION: u32 = 4` in napl-core (bumped from 1
 by the body-directive grammar, which changes how the same source bytes
-are interpreted, and from 2 by the relaxed module-name rule below, which
-accepts sources contract 2 rejected). Per module and
+are interpreted, from 2 by the relaxed module-name rule below, which
+accepts sources contract 2 rejected, and from 3 by the capture verbs,
+whose three refusal outcomes join the closed terminal-outcome table). Per module and
 target: `surfaceHash` (hash of the recorded public surface), `inputKey`
 (hash of the canonical closure manifest over normalized source hash, direct
 dependencies' surfaceHashes, placement facts, entry-point version, target
@@ -569,6 +570,124 @@ expect: { reference_status: stale, stale_endpoints: [prompt, code], stored_trans
 name: a code-to-prompt reference naming a missing prompt range is invalid-candidate
 given: { workspace: fixture_two_modules, candidate: code_to_prompt_reference_to_missing_range }
 expect: { outcome: invalid_candidate, published_semantic_state: false }
+:::
+
+## edit and write: the capture verbs
+
+`napl edit` and `napl write` are the deterministic capture layer in
+front of the same guarded door. They carry the familiar tool
+signatures: `napl edit <path> --old-string <bytes> --new-string <bytes>
+[--replace-all]` replaces an exact occurrence in a file, and
+`napl write <path>` writes stdin as the file's full content. Either
+side is editable, a prompt or a generated file, by a human or an LLM;
+a hand edit through an ordinary editor stays equally legal, and the
+verbs add capture, never exclusivity. The verbs never synthesize or
+rewrite prose beyond the bytes given, never invoke a model, never
+decide placement, never repair a reference, and never bypass the
+guard: `add` and `commit` remain exactly what they are.
+
+Each call, deterministically and in this order: validate, apply,
+capture. When the target is a prompt file, the result of the edit is
+validated first by the same reader `check` and `add` use; a result
+that fails validation refuses as `prompt-invalid` and applies nothing.
+An `--old-string` that matches nowhere, matches more than once
+without `--replace-all`, or equals `--new-string` refuses as
+`edit-mismatch` and applies nothing, so a no-op edit can never mint a
+record. Only a call that will succeed touches the working tree, so
+every refusal leaves every file byte-identical.
+
+A call may carry one reference: `--ref <json>`, a single object naming
+a direction and both endpoints, prompt body line range and generated
+file line range, in either direction per the reference contract above.
+The reference is validated referentially only, exactly as strong as
+attribution validation and no stronger: the file path inside the
+owning module's placement, both line ranges present in the
+post-edit bytes of their files. A reference naming a missing line or
+a path outside placement refuses as `reference-unresolvable` and
+applies nothing. A valid reference-bearing call stages a
+reference-only record and commits it through the guarded transaction
+in the same invocation: the transition carries the reference entry and
+its provenance, no output-tree change and no surface change, and every
+rule of the decision table, journaled atomicity, and recovery applies
+to it unchanged. A call without `--ref` is a plain edit: apply, no
+record, no store touch. Any existing reference whose endpoint the edit
+moved needs no marking, because both-ends staleness is already
+computed at read time from the working tree; the verbs store nothing
+about it.
+
+Provenance rides the session window: `--session <id>` names the
+usage-proxy session whose log lines are this call's evidence, and when
+the flag is absent the verb reads the `NAPL_SESSION` environment
+variable, so a call made under `napl agent` carries its window with no
+extra argument. The recorded usage reference is the window itself,
+media type, workspace-relative log path, session id, and the line span
+observed at staging, priced lazily by `napl cost` at read time, never
+aggregated at record time. Model identity and timestamp come from the
+window's log lines, or read `unavailable` when there is no window;
+the verbs read no clock, so the same call over the same working tree,
+store state, and log bytes produces byte-identical records. Absent is
+`unavailable`, never zero, never invented, and provenance never
+enters identity.
+
+The three refusals join the closed terminal-outcome table under the
+contract bump to 4, pinned exit codes continuing the table order:
+`edit-mismatch` 27, `reference-unresolvable` 28, `prompt-invalid` 29.
+None reuses `mapping-integrity`, and each is a canonical
+machine-readable JSON payload naming what failed and that nothing was
+applied or published.
+
+::: test
+name: an edit with a valid code-to-prompt reference stages and commits in one call
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref }
+expect: { outcome: installed, served_direction: code_to_prompt, output_tree_changed: false }
+:::
+
+::: test
+name: the same edit call twice produces byte-identical records
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, runs_from_same_base: 2 }
+expect: { records_byte_identical: true }
+:::
+
+::: test
+name: a reference to a missing line refuses as reference-unresolvable and applies nothing
+given: { workspace: fixture_two_modules, edit: ref_names_missing_line }
+expect: { outcome: reference_unresolvable, exit_code: 28, files_byte_identical: true }
+:::
+
+::: test
+name: a prompt edit that breaks the prompt refuses as prompt-invalid and applies nothing
+given: { workspace: fixture_two_modules, edit: prompt_edit_breaking_directive }
+expect: { outcome: prompt_invalid, exit_code: 29, files_byte_identical: true }
+:::
+
+::: test
+name: an ambiguous old-string without replace-all refuses as edit-mismatch
+given: { workspace: fixture_two_modules, edit: old_string_matches_twice }
+expect: { outcome: edit_mismatch, exit_code: 27, files_byte_identical: true }
+:::
+
+::: test
+name: a prose-only edit needs no reference and touches no store state
+given: { workspace: fixture_two_modules, edit: plain_prompt_edit_valid }
+expect: { applied: true, store_bytes_unchanged: true }
+:::
+
+::: test
+name: an edit touching a referenced line reads stale on both endpoints afterward
+given: { workspace: fixture_two_modules, edit: plain_edit_on_referenced_code_line }
+expect: { reference_status: stale, stale_endpoints: [prompt, code] }
+:::
+
+::: test
+name: a session window from the environment is recorded as the usage reference
+given: { workspace: fixture_two_modules, env: { NAPL_SESSION: s1 }, log: proxy_log_with_s1_lines, edit: referenced_code_edit_with_ref }
+expect: { provenance_usage_session: s1, usage_span_recorded: true, aggregated_at_record: false }
+:::
+
+::: test
+name: an edit with no session window records provenance unavailable
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, env: {} }
+expect: { provenance_model: unavailable, provenance_usage: unavailable }
 :::
 
 ## The rest of the porcelain

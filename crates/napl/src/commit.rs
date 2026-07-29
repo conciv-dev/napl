@@ -46,6 +46,26 @@ struct Published {
     provenance: bool,
 }
 
+/// How a commit treats the attribution update it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributionMode {
+    /// Prove every claim against the ingested candidate and the current prompt
+    /// body before anything installs. The default, and what `add` requires.
+    Prove,
+    /// Install an update whose claims were already proven, referentially and in
+    /// full, against the exact bytes they name. This is the capture verbs' mode:
+    /// a reference-bearing edit proves its ranges against the post-edit working
+    /// tree, which is the content the reference is about, and the candidate it
+    /// re-commits is the module's unchanged committed output. Re-proving the
+    /// reference against those older bytes would judge a claim nobody made. The
+    /// guard is untouched: the whole transaction, decision table, journal, and
+    /// recovery run exactly as they do for `commit`.
+    PreProven,
+    /// The explicit escape hatch: install unproven and record the module's
+    /// attribution as stale.
+    Escape,
+}
+
 /// Run a commit. It never panics and never returns an error: every path
 /// produces a canonical payload naming whether blobs or provenance were
 /// published, and no path publishes semantic state partially.
@@ -56,13 +76,29 @@ pub fn commit(
     attribution_path: Option<&Path>,
     no_verify: bool,
 ) -> CommitReport {
+    let mode = if no_verify {
+        AttributionMode::Escape
+    } else {
+        AttributionMode::Prove
+    };
+    commit_with_mode(workspace, receipt_path, candidate_dir, attribution_path, mode)
+}
+
+/// Run a commit under an explicit attribution mode.
+pub fn commit_with_mode(
+    workspace: &Path,
+    receipt_path: &Path,
+    candidate_dir: &Path,
+    attribution_path: Option<&Path>,
+    mode: AttributionMode,
+) -> CommitReport {
     let mut published = Published::default();
     match run(
         workspace,
         receipt_path,
         candidate_dir,
         attribution_path,
-        no_verify,
+        mode,
         &mut published,
     ) {
         Ok(payload) => CommitReport {
@@ -81,7 +117,7 @@ fn run(
     receipt_path: &Path,
     candidate_dir: &Path,
     attribution_path: Option<&Path>,
-    no_verify: bool,
+    mode: AttributionMode,
     published: &mut Published,
 ) -> Result<Value> {
     let store = disk::init(workspace)?;
@@ -113,7 +149,7 @@ fn run(
         &root,
         &candidate,
         attribution_path,
-        no_verify,
+        mode,
     )?;
 
     // 3. Extract the surface and derive the whole transition.
@@ -282,7 +318,9 @@ fn publish_all(store: &Store, objects: &[PendingObject], owner: &str) -> Result<
 /// unless the escape hatch is set. With the escape hatch, an update installs
 /// unproven and is recorded stale, and a commit with no update at all leaves the
 /// module's attribution absent. A proven update is validated against the ingested
-/// candidate and the current normalized prompt body before anything installs.
+/// candidate and the current normalized prompt body before anything installs. A
+/// pre-proven update installs fresh without a second validation, because its
+/// claims were already proven against the exact bytes they name.
 #[allow(clippy::too_many_arguments)]
 fn build_attribution(
     sources: &[SourceModule],
@@ -291,8 +329,9 @@ fn build_attribution(
     root: &str,
     candidate: &Candidate,
     attribution_path: Option<&Path>,
-    no_verify: bool,
+    mode: AttributionMode,
 ) -> Result<Option<BuiltAttribution>> {
+    let no_verify = mode == AttributionMode::Escape;
     let bytes = match attribution_path {
         Some(path) => std::fs::read(path).map_err(|e| disk::io(path, &e))?,
         None => {
@@ -331,7 +370,7 @@ fn build_attribution(
                 format!("module {:?} has no prompt file in the workspace", receipt.module),
             )
         })?;
-    if !no_verify {
+    if mode == AttributionMode::Prove {
         let body_lines = source.normalized_body.lines().count() as u32;
         attribution::validate(
             target,

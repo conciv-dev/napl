@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::attribution;
 use crate::authoring::draft_receipt;
 use crate::candidate::{default_limits, ingest, Candidate};
-use crate::commit::{commit, CommitReport};
+use crate::commit::{commit_with_mode, AttributionMode, CommitReport};
 use crate::disk;
 use crate::error::{error, error_payload, OutcomeCode, Result};
 use crate::target::{builtin_target, placement_root};
@@ -73,12 +73,7 @@ pub fn add(
 
     // Write the staged record: a content-addressed, re-creatable directory of
     // the ingested candidate copy, the receipt, and the attribution map.
-    let record_id = format!(
-        "{}-{}",
-        crate::paths::encode_name(module),
-        &candidate.tree_hash[..16]
-    );
-    let record_dir = workspace.join(STAGING_DIR).join(&record_id);
+    let record_dir = record_dir(workspace, module, &candidate.tree_hash);
     if record_dir.exists() {
         std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
     }
@@ -96,17 +91,17 @@ pub fn add(
         }
         None => false,
     };
-    let record = json!({
-        "attribution": attribution_present,
-        "candidateTreeHash": candidate.tree_hash,
-        "module": module,
-        "noVerify": no_verify,
-        "receiptVersion": crate::receipt::RECEIPT_VERSION,
-        "target": target_name,
-    });
-    write_file(
-        &record_dir.join("record.json"),
-        &crate::canon::canonical_bytes(&record),
+    write_record(
+        &record_dir,
+        module,
+        target_name,
+        &candidate.tree_hash,
+        attribution_present,
+        if no_verify {
+            AttributionMode::Escape
+        } else {
+            AttributionMode::Prove
+        },
     )?;
 
     Ok(json!({
@@ -116,6 +111,59 @@ pub fn add(
         "record": display_path(workspace, &record_dir),
         "target": target_name,
     }))
+}
+
+/// The wire spelling of an attribution mode on a staged record.
+pub fn mode_slug(mode: AttributionMode) -> &'static str {
+    match mode {
+        AttributionMode::Prove => "prove",
+        AttributionMode::PreProven => "pre-proven",
+        AttributionMode::Escape => "escape",
+    }
+}
+
+/// Write the staged record's metadata: what commit needs to find the pieces and
+/// to know how the attribution update was meant to be judged.
+///
+/// The mode rides the record rather than the command line so that a staged
+/// record commits the same way whoever picks it up. A record written before
+/// modes existed carries only `noVerify` and reads as `escape` or `prove`.
+pub fn write_record(
+    record_dir: &Path,
+    module: &str,
+    target_name: &str,
+    tree_hash: &str,
+    attribution_present: bool,
+    mode: AttributionMode,
+) -> Result<()> {
+    let record = json!({
+        "attribution": attribution_present,
+        "candidateTreeHash": tree_hash,
+        "mode": mode_slug(mode),
+        "module": module,
+        "noVerify": mode == AttributionMode::Escape,
+        "receiptVersion": crate::receipt::RECEIPT_VERSION,
+        "target": target_name,
+    });
+    write_file(
+        &record_dir.join("record.json"),
+        &crate::canon::canonical_bytes(&record),
+    )
+}
+
+/// The workspace-relative directory a staged record for one candidate lives in.
+pub fn record_dir(workspace: &Path, module: &str, tree_hash: &str) -> PathBuf {
+    workspace.join(STAGING_DIR).join(format!(
+        "{}-{}",
+        crate::paths::encode_name(module),
+        &tree_hash[..16]
+    ))
+}
+
+/// The workspace-relative spelling of a path, the form `add` reports and
+/// `commit --staged` accepts.
+pub fn relative_record(workspace: &Path, path: &Path) -> String {
+    display_path(workspace, path)
 }
 
 /// Read, parse, and validate the attribution map the candidate carries, or
@@ -163,12 +211,12 @@ fn validate_attribution(
 /// commit over the immutable staged copy.
 pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
     match resolve(record) {
-        Ok((receipt_path, candidate_dir, attribution_path, no_verify)) => commit(
+        Ok((receipt_path, candidate_dir, attribution_path, mode)) => commit_with_mode(
             workspace,
             &receipt_path,
             &candidate_dir,
             attribution_path.as_deref(),
-            no_verify,
+            mode,
         ),
         Err(err) => CommitReport {
             outcome: err.code,
@@ -177,7 +225,7 @@ pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
     }
 }
 
-fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool)> {
+fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, AttributionMode)> {
     let record_dir = if record.join("record.json").is_file() {
         record.to_path_buf()
     } else if record.file_name().and_then(|n| n.to_str()) == Some("record.json") {
@@ -200,6 +248,14 @@ fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool)> {
         )
     })?;
     let no_verify = meta["noVerify"].as_bool().unwrap_or(false);
+    let mode = match meta["mode"].as_str() {
+        Some("pre-proven") => AttributionMode::PreProven,
+        Some("escape") => AttributionMode::Escape,
+        Some("prove") => AttributionMode::Prove,
+        // A record written before modes existed says only whether it escaped.
+        _ if no_verify => AttributionMode::Escape,
+        _ => AttributionMode::Prove,
+    };
     let attribution_path = if meta["attribution"].as_bool().unwrap_or(false) {
         Some(record_dir.join("attribution.yaml"))
     } else {
@@ -209,7 +265,7 @@ fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool)> {
         record_dir.join("receipt.json"),
         record_dir.join("candidate"),
         attribution_path,
-        no_verify,
+        mode,
     ))
 }
 

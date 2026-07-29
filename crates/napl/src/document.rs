@@ -231,13 +231,12 @@ fn working_drift(
 }
 
 /// The provenance a reader is served for one entry: every field present, every
-/// absent field spelled `unavailable` rather than zero or invented.
+/// absent field spelled `unavailable` rather than zero or invented. A recorded
+/// usage window is served with its structure intact (media type, log path,
+/// session, and line span) because it is a reference to be priced later and not
+/// a total already taken.
 fn provenance_json(entry: &Entry) -> Value {
-    let mut out = serde_json::Map::new();
-    for (key, value) in entry.provenance.served() {
-        out.insert(key.to_string(), Value::String(value.to_string()));
-    }
-    Value::Object(out)
+    entry.provenance.served_json()
 }
 
 fn build_sections(
