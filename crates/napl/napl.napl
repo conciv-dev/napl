@@ -729,9 +729,27 @@ the workspace root; hover on a prompt line presents the attributed
 generated spans with their notes, hover on a generated line presents the
 owning prompt lines and note, definition jumps across the mapping in both
 directions, references enumerates every attributed span, code lens counts
-attributed files per prompt section. Pure reads only: no mutation, no
+attributed files per prompt section. The server publishes diagnostics
+derived from reference staleness: for every stale reference it emits one
+diagnostic on each endpoint, the prompt span whose code moved and the
+code span whose prompt changed, so sync debt is visible where the edit
+happens, like a type error for documentation. Publication is a pure
+derivation from committed records plus the working tree at the moment
+the protocol asks, no background mutation, no clocks, no scanning loops
+beyond what the editor protocol requires; opening or changing a
+document refreshes that document's diagnostics and its counterparts'.
+Severity is warning, never error: drift is a legal state, marked, not
+policed. The diagnostic message states exactly what is known and
+nothing more: which end drifted, the reference's direction, recorded
+model or `unavailable`, referentially valid, and the healing verbs
+(re-record through `napl edit`, or restore); no wording implies the
+sentence describes the code. A fresh reference publishes nothing.
+Resolving is always a human or LLM re-affirming or re-pointing the
+reference through the capture verbs; the server proposes nothing and
+repairs nothing. Pure reads only: no mutation, no
 clocks, no background scanning. A request whose records are missing or
-unparseable answers empty rather than erroring or blocking; a stale
+unparseable answers empty rather than erroring or blocking, and missing
+or unparseable records degrade to no diagnostics, never an error; a stale
 mapping is served marked stale, consistent with the attribution contract;
 the server never hangs on a malformed or absent record. Record resolution is
 anchored per document: walk up from the document's filesystem path to the
@@ -749,6 +767,36 @@ ships first); outcomes `validated`, `unsupported`, `invalid`,
 `validator-error`; invalid stays visible as failed. Evidence bounds are
 compiled-in constants; exceeding any is `resource-limit` before anything
 publishes.
+
+::: test
+name: a stale reference publishes one diagnostic on each endpoint
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched, lsp: [open_prompt, open_code] }
+expect: { prompt_diagnostics: 1, code_diagnostics: 1, severity: warning }
+:::
+
+::: test
+name: a fresh reference publishes nothing
+given: { workspace: fixture_two_modules, lsp: [open_prompt, open_code] }
+expect: { prompt_diagnostics: 0, code_diagnostics: 0 }
+:::
+
+::: test
+name: "the diagnostic message carries drifted end, direction, and provenance and nothing semantic"
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_prompt_line_touched, lsp: [open_code] }
+expect: { message_names_drifted_end: true, message_names_direction: true, message_model_or_unavailable: true, message_semantic_claims: 0 }
+:::
+
+::: test
+name: absent or unparseable records publish no diagnostics and answer empty
+given: { workspace: fixture_two_modules, records: attribution_file_corrupted, lsp: [open_prompt] }
+expect: { diagnostics: 0, error_responses: 0, server_alive: true }
+:::
+
+::: test
+name: committing the drifted code clears both endpoints' diagnostics on refresh
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched, then: commit_module, lsp: [change_code_document] }
+expect: { prompt_diagnostics: 0, code_diagnostics: 0 }
+:::
 
 ::: test
 name: diff renders drift between committed output and working tree as a canonical patch
