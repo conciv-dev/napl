@@ -1,7 +1,11 @@
 # Plan: `napl edit` / `napl write`, epistemic core first
 
 Date: 2026-07-29
-Status: plan. Successor to `2026-07-29-napl-edit-write-idea.md` (the idea, the
+Status: SUPERSEDED in full by `2026-07-29-references-first-plan.md` after the
+bidirectional-references pivot (`2026-07-29-bidirectional-references-pivot.md`).
+Retained as the historical record of the epistemic-core sequence; its Phase 1-3
+artifacts survive as the lint and audit tiers of the successor plan.
+Originally: plan. Successor to `2026-07-29-napl-edit-write-idea.md` (the idea, the
 18-spike program, the 12 requirements, both independent reviews). Scope confirmed
 by the user: resolve the epistemic core, attribution first, then build
 `edit` / `write` / `status` / `commit`. This is not a straight build plan; the
