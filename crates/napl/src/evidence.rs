@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
 use crate::error::{error, OutcomeCode, Result};
+use crate::receipt::UNAVAILABLE;
 
 /// The most evidence items one receipt may carry.
 pub const MAX_EVIDENCE_ITEMS: usize = 8;
@@ -22,6 +23,23 @@ pub const MAX_EVIDENCE_TOTAL_BYTES: usize = 256 * 1024;
 
 /// The media type of the Claude CLI JSON envelope, the first shipped validator.
 pub const CLAUDE_CLI_JSON: &str = "application/vnd.claude-cli+json";
+
+/// The media type of the usage-proxy log, the second shipped validator. The
+/// usage-proxy prompt names the type and writes the lines; the registry here is
+/// the only thing that judges them.
+pub const USAGE_PROXY_JSONL: &str = "application/x-napl-usage-proxy-jsonl-v1";
+
+/// The fields every usage-proxy log line carries, in canonical order. A line
+/// missing any of them fails the shape.
+const USAGE_PROXY_FIELDS: [&str; 7] = [
+    "endpoint",
+    "model",
+    "requestId",
+    "session",
+    "status",
+    "timestamp",
+    "usage",
+];
 
 /// The verdict on one evidence item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +73,9 @@ pub struct EvidenceItem {
 
 /// The media types this build knows how to validate, sorted.
 pub fn registered_media_types() -> Vec<String> {
-    vec![CLAUDE_CLI_JSON.to_string()]
+    let mut out = vec![CLAUDE_CLI_JSON.to_string(), USAGE_PROXY_JSONL.to_string()];
+    out.sort();
+    out
 }
 
 /// Read the evidence list out of a receipt's reported block.
@@ -136,6 +156,7 @@ pub fn check_evidence_bounds(items: &[EvidenceItem]) -> Result<()> {
 pub fn validate_evidence(item: &EvidenceItem) -> EvidenceOutcome {
     match item.media_type.as_str() {
         CLAUDE_CLI_JSON => validate_claude_cli_json(&item.body),
+        USAGE_PROXY_JSONL => validate_usage_proxy_jsonl(&item.body),
         _ => EvidenceOutcome::Unsupported,
     }
 }
@@ -193,6 +214,74 @@ fn validate_claude_cli_json(body: &str) -> EvidenceOutcome {
     } else {
         EvidenceOutcome::Invalid
     }
+}
+
+/// The usage-proxy log validator.
+///
+/// The log is one canonical JSON object per line, so the shape is checked line by
+/// line and canonicity is checked by re-serializing: a line that reparses to
+/// different bytes is not the line the proxy writes. Every field the proxy
+/// promises must be present, an absent value is the string `unavailable` rather
+/// than a null or a zero, and a token count that is present must be a
+/// non-negative integer. A line failing any of that is `invalid`, which stays
+/// visible as failed rather than being read as a cheap run.
+fn validate_usage_proxy_jsonl(body: &str) -> EvidenceOutcome {
+    let mut lines = 0usize;
+    for line in body.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return EvidenceOutcome::Invalid;
+        };
+        let Some(object) = value.as_object() else {
+            return EvidenceOutcome::Invalid;
+        };
+        let mut canonical = canonical_bytes(&value);
+        if canonical.last() == Some(&b'\n') {
+            canonical.pop();
+        }
+        if canonical != line.as_bytes() {
+            return EvidenceOutcome::Invalid;
+        }
+        if !USAGE_PROXY_FIELDS.iter().all(|key| object.contains_key(*key)) {
+            return EvidenceOutcome::Invalid;
+        }
+        let texts = ["endpoint", "model", "requestId", "session", "timestamp"];
+        if !texts
+            .iter()
+            .all(|key| object[*key].as_str().is_some_and(|text| !text.is_empty()))
+        {
+            return EvidenceOutcome::Invalid;
+        }
+        if object["status"].as_u64().is_none() {
+            return EvidenceOutcome::Invalid;
+        }
+        if !usage_shape_holds(&object["usage"]) {
+            return EvidenceOutcome::Invalid;
+        }
+        lines += 1;
+    }
+    if lines == 0 {
+        EvidenceOutcome::Invalid
+    } else {
+        EvidenceOutcome::Validated
+    }
+}
+
+/// The `usage` field of one log line: the string `unavailable`, or an object
+/// whose token counts are non-negative integers wherever they appear.
+fn usage_shape_holds(usage: &Value) -> bool {
+    if usage.as_str() == Some(UNAVAILABLE) {
+        return true;
+    }
+    let Some(object) = usage.as_object() else {
+        return false;
+    };
+    object
+        .iter()
+        .filter(|(key, _)| key.ends_with("tokens"))
+        .all(|(_, value)| value.as_u64().is_some())
 }
 
 /// Enforce the bound on the whole reported block's canonical size.

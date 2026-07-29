@@ -418,11 +418,7 @@ pub fn cost(
     }
     for name in names {
         let body = get_json(&store, name, ObjectKind::Receipt)?;
-        lines.push(line_from_reported(
-            name,
-            body["module"].as_str().unwrap_or_default(),
-            &normalize_reported(&body["reported"]),
-        )?);
+        lines.push(receipt_line(workspace, name, &body)?);
     }
     for file in files {
         let path = Path::new(file);
@@ -434,13 +430,41 @@ pub fn cost(
             )
         })?;
         let name = crate::canon::json_hash(ObjectKind::Receipt, &body);
-        lines.push(line_from_reported(
-            &name,
-            body["module"].as_str().unwrap_or_default(),
-            &normalize_reported(&body["reported"]),
-        )?);
+        lines.push(receipt_line(workspace, &name, &body)?);
     }
     Ok(cost_report(&lines))
+}
+
+/// One receipt's cost line: a reported total priced directly, a recorded session
+/// window priced against the log the record names.
+fn receipt_line(workspace: &Path, name: &str, body: &Value) -> Result<CostLine> {
+    let module = body["module"].as_str().unwrap_or_default();
+    let reported = normalize_reported(&body["reported"]);
+    match crate::cost::window_from_reported(&reported) {
+        Some(window) => {
+            let log = window_log(workspace, &window.log_path);
+            Ok(crate::cost::line_from_window(
+                name,
+                module,
+                &window,
+                log.as_deref(),
+            ))
+        }
+        None => line_from_reported(name, module, &reported),
+    }
+}
+
+/// The bytes of a log a record names, read at the moment the reader asks.
+///
+/// The path is a record's own workspace-relative path, so a path that escapes
+/// the workspace or is absolute is not a log this reader will open: it reads as
+/// absent, which the report already knows how to say.
+fn window_log(workspace: &Path, log_path: &str) -> Option<String> {
+    let candidate = Path::new(log_path);
+    if candidate.is_absolute() || log_path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    std::fs::read_to_string(workspace.join(candidate)).ok()
 }
 
 /// Sweep every object no named head reaches.

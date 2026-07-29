@@ -704,7 +704,17 @@ findings are proposals with cascade previews; `napl lint --fix` applies
 only complete deterministic mapping-safe edits through the guarded commit
 path and never removes lines. `napl cost` pure calculation over an explicit
 receipt set and a pinned pricing-table provenance object; unknown is
-unknown, never zero. `napl gc` stages sweeps outside locks, swaps pointers
+unknown, never zero. Edits price the way generations price: records the
+capture verbs staged enter the same receipt set, their session-window
+usage references resolve at read time against the named log's bytes,
+summing the window's lines under the same pinned pricing table, and
+`napl cost --session <id>` reports one session's calls directly from
+the log. A record without a window prices `unavailable`; a window whose
+log file or session lines are absent prices `unavailable` and says
+which; a model the pricing table does not name prices unknown; nothing
+is ever silently zero and nothing is aggregated at record time. The
+same receipt set, log bytes, and pricing table produce byte-identical
+reports. `napl gc` stages sweeps outside locks, swaps pointers
 inside the bounded section, never blocks writers, never deletes anything
 reachable from a named head. `napl fsck` envelope hashes, kind validity,
 causal parent links. `napl restore` deterministic repair plans from
@@ -763,7 +773,11 @@ prompt path, and a module whose prompt cannot be discovered answers empty.
 Crash safety: every persisted application step leaves markers such that
 recovery derives a deterministic plan from content alone. Evidence
 validators are a registry keyed by media type (Claude CLI JSON envelope
-ships first); outcomes `validated`, `unsupported`, `invalid`,
+ships first, and `application/x-napl-usage-proxy-jsonl-v1` validates
+usage-proxy logs: one canonical JSON object per line, required fields
+present, absent values the string `unavailable`, token counts
+non-negative integers when present, a line failing the shape is
+`invalid`); outcomes `validated`, `unsupported`, `invalid`,
 `validator-error`; invalid stays visible as failed. Evidence bounds are
 compiled-in constants; exceeding any is `resource-limit` before anything
 publishes.
@@ -826,6 +840,42 @@ expect: { findings: [unreachable_napl], auto_applied: false, cascade_preview: tr
 name: lint --fix drops an unreferenced declared dependency through the guarded commit path
 given: { workspace: fixture_unused_dep, fix: drop_unused_dep }
 expect: { outcome: installed, transition_recorded: true, dep_removed: true }
+:::
+
+::: test
+name: a cost report over a receipt set containing verb-staged records includes the edits
+given: { workspace: fixture_two_modules, receipts: [generation_with_usage, edit_with_session_window], log: proxy_log_with_window_lines }
+expect: { report_rows: 2, edit_row_priced: true, same_pricing_table: true }
+:::
+
+::: test
+name: an edit without a window and a window with missing log lines both price unavailable naming why
+given: { workspace: fixture_two_modules, receipts: [edit_without_window, edit_with_window_to_missing_lines] }
+expect: { priced_unavailable: 2, reason_named_per_row: true, zeros: 0 }
+:::
+
+::: test
+name: a model absent from the pricing table prices unknown never zero
+given: { workspace: fixture_two_modules, receipts: [edit_with_unknown_model_window], log: proxy_log_unknown_model }
+expect: { priced_unknown: 1, zeros: 0 }
+:::
+
+::: test
+name: cost reports are byte-identical across runs over the same receipts log and table
+given: { workspace: fixture_two_modules, receipts: [generation_with_usage, edit_with_session_window], log: proxy_log_with_window_lines, runs: 2 }
+expect: { bytes_equal: true }
+:::
+
+::: test
+name: cost session reports one session's calls directly from the log
+given: { workspace: fixture_two_modules, log: proxy_log_two_sessions, session: s1 }
+expect: { rows_for_session: 2, rows_for_other_sessions: 0, priced_from_log: true }
+:::
+
+::: test
+name: a proxy log line failing the shape validates invalid and stays visible as failed
+given: { evidence: proxy_log_with_malformed_line, media_type: application_x_napl_usage_proxy_jsonl_v1 }
+expect: { outcome: invalid, visible_as_failed: true }
 :::
 
 ::: test

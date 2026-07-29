@@ -511,7 +511,8 @@ fn record_reference(
     // Carry the module's recorded references forward and add this one, with the
     // provenance the session window supplies.
     let mut entry = resolved.entry.clone();
-    entry.provenance = window_provenance(workspace, session);
+    let provenance = window_provenance(workspace, session);
+    entry.provenance = provenance.clone();
     let mut record = match crate::porcelain::committed_attribution_yaml(&store, &target, &resolved.module)? {
         Some(bytes) => attribution::parse(&String::from_utf8_lossy(&bytes)).ok_or_else(|| {
             error(
@@ -550,13 +551,20 @@ fn record_reference(
     for (path, bytes) in &candidate.files {
         write_file(&record_dir.join("candidate").join(path), bytes)?;
     }
-    let receipt = crate::authoring::draft_receipt(
+    // The staged record reports its session window, never a total: the window is
+    // the reference, and `napl cost` sums the log's lines at read time. Reported
+    // telemetry never enters a receipt's semantic identity, so this changes what
+    // the record says it cost and nothing about what it installs.
+    let mut receipt = crate::authoring::draft_receipt(
         workspace,
         &target,
         &resolved.module,
         &scratch,
         None,
     )?;
+    if let Some(window @ UsageRef::Window(_)) = &provenance.usage {
+        receipt["reported"] = json!({ "usage": { "window": window.as_json() } });
+    }
     write_file(
         &record_dir.join("receipt.json"),
         &canonical_bytes(&receipt),
