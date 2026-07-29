@@ -139,9 +139,10 @@ seams no operation reads as identity or writes at all.
 
 ## Identity
 
-Expose `pub const CONTRACT_VERSION: u32 = 2` in napl-core (bumped from 1
+Expose `pub const CONTRACT_VERSION: u32 = 3` in napl-core (bumped from 1
 by the body-directive grammar, which changes how the same source bytes
-are interpreted). Per module and
+are interpreted, and from 2 by the relaxed module-name rule below, which
+accepts sources contract 2 rejected). Per module and
 target: `surfaceHash` (hash of the recorded public surface), `inputKey`
 (hash of the canonical closure manifest over normalized source hash, direct
 dependencies' surfaceHashes, placement facts, entry-point version, target
@@ -183,6 +184,67 @@ expect: { transition_identities_equal: true }
 name: history nodes are causal hashes over content plus sorted parents
 given: { workspace: fixture_two_modules, commits: 2 }
 expect: { event_id_components: [content_hash, sorted_parent_ids], ordinal_in_identity: false, timestamp_in_identity: false }
+:::
+
+## Module names
+
+A module name is any non-empty single-line scalar. The empty string is the only
+value rejected, surfaced as `mapping-integrity`. No character class, case, or
+identifier shape is required: `todo-app`, `todo_app`, and non-ascii names are all
+legal. The same rule governs every name position the parser reads, the `module`
+frontmatter value, each `deps` entry, and each declared root, so all three accept
+exactly the set the module rule accepts. This relaxation replaces the contract 2
+identifier constraint and rides the CONTRACT_VERSION bump to 3, the sanctioned
+identity transition. As with the 1-to-2 bump, every module's inputKey recomputes
+because CONTRACT_VERSION is one of its components; no source or surface changes,
+only the version does.
+
+Because a name is unrestricted, it is never used raw as a filesystem path segment
+or a store key. napl-core exposes one injective, reversible encoding used at every
+such site: each byte outside `[A-Za-z0-9._-]` is percent-encoded as `%XX` with
+uppercase hex, and a name that is exactly `.` or `..` has its dots percent-encoded
+too, so an encoded segment is never `/`, `\`, empty, `.`, or `..` and can never
+traverse or alias a directory. A name already matching `[A-Za-z0-9._-]` and not
+equal to `.` or `..` encodes to itself, so existing records keep their on-disk
+names: `todo-app` stays `todo-app`. Every writer that keys a record or scratch
+path by module name, the mapl, ir, attribution, and prompt-at-gen documents, the
+staging and relocation scratch directories, and the store root map, uses the
+encoded segment; decoding recovers the exact name. On a case-insensitive
+filesystem two names differing only in ascii case can still share one segment;
+that collision is the author's concern, distinct from the traversal safety above.
+
+Wherever a module name is serialized into a record it is written as a quoted,
+escaped scalar, never interpolated raw, so a name containing YAML or JSON
+metacharacters reparses to the identical name.
+
+::: test
+name: a non-identifier module name is accepted
+given: { workspace: fixture_single_module, module_name: "todo-app" }
+expect: { outcome: ok }
+:::
+
+::: test
+name: an empty module name is rejected as mapping-integrity
+given: { workspace: fixture_single_module, module_name: "" }
+expect: { outcome: mapping_integrity }
+:::
+
+::: test
+name: deps entries and declared roots accept the same names as the module rule
+given: { module_name: "todo-app", dep_name: "a-b", root_name: "x.y" }
+expect: { all_accepted: true }
+:::
+
+::: test
+name: the name encoding is injective reversible and never traverses
+given: { names: ["todo-app", "a/b", "..", "café", "a b"] }
+expect: { decode_roundtrip_equal: true, no_segment_in: ["/", "\\", "", ".", ".."], safe_subset_unchanged: ["todo-app"] }
+:::
+
+::: test
+name: a name with yaml metacharacters is written quoted and reparses identically
+given: { module_name: "a: {b} #c" }
+expect: { record_reparse_equal: true, written_as_quoted_scalar: true }
 :::
 
 ## The compile derivation

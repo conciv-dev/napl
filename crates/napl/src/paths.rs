@@ -67,3 +67,53 @@ pub fn normalize_path_key(path: &str) -> String {
 pub fn is_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
+
+/// True for the bytes an encoded segment may carry unchanged.
+fn is_segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-'
+}
+
+/// Encode an unrestricted name as one path segment, injectively and reversibly.
+///
+/// A module name is any non-empty single-line scalar, so it is never used raw
+/// where a record path or a store key needs a segment. Every byte outside
+/// `[A-Za-z0-9._-]` becomes `%XX` with uppercase hex, and a name that is exactly
+/// `.` or `..` has its dots encoded as well. An encoded segment is therefore
+/// never `/`, `\`, empty, `.`, or `..`, and can neither traverse nor alias a
+/// directory. A name already drawn from the safe subset, and not `.` or `..`,
+/// encodes to itself, so `todo-app` stays `todo-app` on disk.
+pub fn encode_name(name: &str) -> String {
+    if name == "." || name == ".." {
+        return name.chars().map(|_| "%2E").collect();
+    }
+    let mut out = String::with_capacity(name.len());
+    for byte in name.as_bytes() {
+        if is_segment_byte(*byte) {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Recover the exact name an encoded segment was produced from.
+///
+/// `None` is a segment this encoding could not have produced: a truncated or
+/// non-hex escape, or bytes that are not valid UTF-8 once decoded.
+pub fn decode_name(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}

@@ -359,7 +359,7 @@ fn build_attribution(
 /// The lock name a module's domain is keyed by. There is no global write lock:
 /// two modules commit concurrently without ever contending.
 pub fn lock_key(target: &str, module: &str) -> String {
-    format!("module-{target}-{module}")
+    format!("module-{target}-{}", crate::paths::encode_name(module))
 }
 
 /// The crate directory a module's prompt sits in, read off the discovered

@@ -141,7 +141,7 @@ pub struct Footprint {
 
 /// The semantic write key for a module's committed state.
 pub fn state_write_key(target: &str, module: &str) -> String {
-    format!("module-state:{target}/{module}")
+    format!("module-state:{target}/{}", crate::paths::encode_name(module))
 }
 
 /// The semantic write key claiming physical ownership of an install root.

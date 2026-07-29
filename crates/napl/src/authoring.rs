@@ -161,7 +161,8 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
     // source. Order matters: the candidate must be the output that was committed
     // against the *old* source, and the commit that follows re-derives every
     // identity against the new one.
-    let staging = store.root.join("tmp").join(format!("fix-{module}"));
+    let scratch = crate::paths::encode_name(module);
+    let staging = store.root.join("tmp").join(format!("fix-{scratch}"));
     if staging.exists() {
         std::fs::remove_dir_all(&staging).map_err(|e| disk::io(&staging, &e))?;
     }
@@ -186,7 +187,7 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
     write_file(&source_path, rewrite_deps(&original, &remaining)?.as_bytes())?;
 
     let receipt = draft_receipt(workspace, target, module, &staging, None)?;
-    let receipt_path = store.root.join("tmp").join(format!("fix-{module}.json"));
+    let receipt_path = store.root.join("tmp").join(format!("fix-{scratch}.json"));
     write_file(
         &receipt_path,
         &crate::canon::canonical_bytes(&receipt),
@@ -198,7 +199,7 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
     let carried = crate::porcelain::committed_attribution_yaml(&store, target, module)?;
     let (attribution_path, no_verify) = match carried {
         Some(bytes) => {
-            let path = store.root.join("tmp").join(format!("fix-{module}.yaml"));
+            let path = store.root.join("tmp").join(format!("fix-{scratch}.yaml"));
             write_file(&path, &bytes)?;
             (Some(path), false)
         }

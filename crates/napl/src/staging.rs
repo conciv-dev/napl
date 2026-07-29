@@ -73,7 +73,11 @@ pub fn add(
 
     // Write the staged record: a content-addressed, re-creatable directory of
     // the ingested candidate copy, the receipt, and the attribution map.
-    let record_id = format!("{module}-{}", &candidate.tree_hash[..16]);
+    let record_id = format!(
+        "{}-{}",
+        crate::paths::encode_name(module),
+        &candidate.tree_hash[..16]
+    );
     let record_dir = workspace.join(STAGING_DIR).join(&record_id);
     if record_dir.exists() {
         std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;

@@ -202,11 +202,33 @@ fn unquote(text: &str) -> String {
     let quoted = text.len() >= 2
         && ((text.starts_with('"') && text.ends_with('"'))
             || (text.starts_with('\'') && text.ends_with('\'')));
-    if quoted {
-        text[1..text.len() - 1].to_string()
-    } else {
-        text.to_string()
+    if !quoted {
+        return text.to_string();
     }
+    let inner = &text[1..text.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Render a scalar as a quoted, escaped YAML value.
+///
+/// A module name is any non-empty single-line scalar, so every name the record
+/// carries is written quoted rather than interpolated raw: a name holding YAML
+/// metacharacters reparses to the identical name. `unquote` is the exact
+/// inverse.
+fn quoted(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// A note reduced to the small character set the view grammar round trips: a
@@ -224,8 +246,8 @@ fn sanitize_note(note: &str) -> String {
 /// the record's shape and the compiler only proves it.
 pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
     let mut out = String::new();
-    out.push_str(&format!("module: {}\n", attribution.module));
-    out.push_str(&format!("target: {}\n", attribution.target));
+    out.push_str(&format!("module: {}\n", quoted(&attribution.module)));
+    out.push_str(&format!("target: {}\n", quoted(&attribution.target)));
     out.push_str(&format!("stale: {}\n", attribution.stale));
     out.push_str("entries:\n");
     for entry in &attribution.entries {
@@ -234,14 +256,14 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
         out.push_str(&format!("      - {}\n", entry.prompt_end));
         match &entry.file {
             Some(file) => {
-                out.push_str(&format!("    file: {file}\n"));
+                out.push_str(&format!("    file: {}\n", quoted(file)));
                 out.push_str("    lines:\n");
                 out.push_str(&format!("      - {}\n", entry.line_start));
                 out.push_str(&format!("      - {}\n", entry.line_end));
             }
             None => out.push_str("    law: true\n"),
         }
-        out.push_str(&format!("    note: \"{}\"\n", sanitize_note(&entry.note)));
+        out.push_str(&format!("    note: {}\n", quoted(&sanitize_note(&entry.note))));
     }
     out.into_bytes()
 }
@@ -253,8 +275,12 @@ pub fn record_hash(attribution: &Attribution) -> String {
 }
 
 /// The workspace-relative path an attribution view materializes at.
+///
+/// The module name is a record key here, so it goes through the reversible
+/// segment encoding rather than into the path raw. A name already drawn from the
+/// safe subset keeps its on-disk spelling.
 pub fn view_path(module: &str) -> String {
-    format!(".napl/attribution/{module}.yaml")
+    format!(".napl/attribution/{}.yaml", crate::paths::encode_name(module))
 }
 
 /// Re-root every entry's file prefix from `old_root` to `dest`, leaving line

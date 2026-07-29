@@ -70,22 +70,28 @@ pub fn normalize_body(raw: &str) -> String {
     out
 }
 
-/// Validate a module name: lowercase ASCII, starting with a letter.
+/// Validate a name in any position the parser reads one: the `module`
+/// frontmatter value, a `deps` entry, or a declared root.
+///
+/// A name is any non-empty single-line scalar. No character class, case, or
+/// identifier shape is required, so `todo-app` and a non-ascii name are as legal
+/// as `todo_app`. The empty string is the only rejection; a line break cannot
+/// reach here through the line-oriented frontmatter grammar, and is refused
+/// explicitly so the rule holds for every caller.
 pub fn check_module_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if ok {
-        Ok(())
-    } else {
-        Err(error(
+    if name.is_empty() {
+        return Err(error(
             OutcomeCode::MappingIntegrity,
-            format!("module name {name:?} is not [a-z][a-z0-9_]*"),
-        ))
+            "module name is empty",
+        ));
     }
+    if name.contains('\n') || name.contains('\r') {
+        return Err(error(
+            OutcomeCode::MappingIntegrity,
+            format!("module name {name:?} spans more than one line"),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse one `.napl` file already read into memory.
