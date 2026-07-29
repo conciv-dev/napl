@@ -1,7 +1,10 @@
 # Draft: conflict and capture protocol
 
 Date: 2026-07-29
-Status: Phase 3 deliverable of `2026-07-29-napl-edit-write-plan.md`. Companion to
+Status: ACCEPTED by the user on 2026-07-29, including the two admitted
+incompletenesses (undetected contradictions on untested behavior, misclassified
+idempotence) and the conservative defaults holding until S12 and S13 report.
+The Phase 3 gate is closed. Companion to
 the attribution-claim and oracle-integrity drafts, both revised after the
 adversarial review that closed Phase 2. This draft fixes the protocol for every
 case where the spike program showed the model layer unreliable or silently

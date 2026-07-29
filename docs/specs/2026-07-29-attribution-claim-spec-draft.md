@@ -49,13 +49,19 @@ The causal check, run per claimed entry:
    from any report about it.
 3. The claim is supported when W passes in the with-S arm and fails in the
    without-S arm, each side meeting the recorded threshold, and the
-   between-arm diff intersects C. Before testing intersection, any token
-   literally present in S is excluded from the between-arm delta, so a sentence
-   cannot steer the geometry by naming the tokens of the span it wants to own.
-   The verdict records the actual hit region and the ratio of hit region to
-   claimed span, so an adversarially inflated C (up to the whole file, which
-   the referential layer alone would admit) is visible as a near-zero ratio
-   rather than a free pass.
+   between-arm diff intersects C. Before testing intersection, tokens excluded
+   from the between-arm delta are those equal to a token of S under exact
+   lexical-token equality by the metric's own tokenizer, never substring or
+   stem matching, so "trimmed" in S does not exclude a `trim` call, while a
+   sentence cannot steer the geometry by naming the exact tokens of the span
+   it wants to own. Because S11's measured rates were scored on the unamended
+   metric, the amended metric is re-scored against the archived S11 samples as
+   part of the pre-splice probe run, and the parameters section records the
+   re-scored rates before anything generates from this spec. The verdict
+   records the actual hit region and the ratio of hit region to claimed span,
+   so an adversarially inflated C (up to the whole file, which the referential
+   layer alone would admit) is visible as a near-zero ratio rather than a free
+   pass.
 
 What the check guarantees when it passes: S is causally load-bearing for the
 witnessed behavior under the recorded model, and that behavior's implementation
@@ -115,9 +121,9 @@ expect: { add_outcome: staged, grade: referential }
 :::
 
 ::: test
-name: a generator model change demotes ablation-supported to verified-under-prior-model without re-judging
+name: a generator model change reads as prior-model currency with the grade unchanged
 given: { workspace: fixture_two_modules, history: [ablation_supported_entry], event: model_identity_changed }
-expect: { grade: verified_under_prior_model, rejudged: false }
+expect: { grade: ablation_supported, currency: prior_model, rejudged: false, stored_transition: false }
 :::
 
 ---

@@ -33,6 +33,10 @@ witness does not land.
 - W passes in the with-S arm of the ablation run at its recorded n and k; this
   leg shares the ablation's samples rather than adding a single-sample check,
   because single-sample regeneration noise was measured at 20 percent in S11.
+  A code edit whose entries claim only the referential grade gets no ablation
+  run under the on-demand cadence; its witness is recorded artifact-verified
+  only, a named state the first two legs still establish by execution, and the
+  third leg attaches if and when the entry is ever checked.
 
 Fails-before means the assertion itself: W loaded a successfully built pre-edit
 artifact and its assertion evaluated false, or its asserted throw did not occur.
@@ -115,9 +119,10 @@ expect: { commit_outcome: refused, verdict_installed: false }
 Adding, modifying, or deleting a `::: test` case is its own verb invocation,
 surfaced in status as an oracle change awaiting confirmation, and confirmed by a
 human before it becomes part of the judging set. A confirmed oracle change
-demotes, never deletes: every verdict recorded against the prior test-set hash
-drops to a verified-under-prior-oracle state, visible as such, never silently
-re-judged and never presented as current.
+never deletes history: verdicts recorded against the prior test-set hash
+simply read as prior-oracle currency from then on, per rule 4's computed
+currency, with no stored transition, never silently re-judged and never
+presented as current.
 
 What this does not guarantee, stated plainly: a human who confirms a weakened
 test set has still weakened it. The guarantee is narrower: weakening cannot
@@ -126,9 +131,9 @@ oracle change, and history never pretends the old verdicts were judged by the
 new oracle.
 
 ::: test
-name: a confirmed test change demotes prior verdicts to verified-under-prior-oracle
+name: a confirmed test change reads prior verdicts as prior-oracle currency
 given: { workspace: fixture_two_modules, history: [supported_entry], event: oracle_change_confirmed }
-expect: { prior_verdicts: verified_under_prior_oracle, rejudged: false, deleted: false }
+expect: { currency: prior_oracle, rejudged: false, deleted: false, stored_transition: false }
 :::
 
 ## Rule 4: verdict provenance
@@ -138,7 +143,9 @@ validation runner into store-side records keyed by the run. They never arrive
 from outside: a candidate attribution map that carries a grade, a verdict, or
 any rule-4 field is invalid-candidate, because a verdict the compiler did not
 compute is a verdict the compiler refuses to believe, the same law the receipt
-already lives by. `napl add --no-verify` caps every entry it stages at the
+already lives by. This bans verdict fields in attribution maps only; the
+existing `napl add --usage` evidence path for generation usage is untouched,
+the validation run's own usage being the compiler-owned field meant here. `napl add --no-verify` caps every entry it stages at the
 referential grade and stale, stated here so the escape hatch cannot smuggle a
 higher grade past the validation path it skips.
 
