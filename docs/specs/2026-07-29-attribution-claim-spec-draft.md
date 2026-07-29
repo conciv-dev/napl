@@ -49,7 +49,13 @@ The causal check, run per claimed entry:
    from any report about it.
 3. The claim is supported when W passes in the with-S arm and fails in the
    without-S arm, each side meeting the recorded threshold, and the
-   between-arm diff intersects C.
+   between-arm diff intersects C. Before testing intersection, any token
+   literally present in S is excluded from the between-arm delta, so a sentence
+   cannot steer the geometry by naming the tokens of the span it wants to own.
+   The verdict records the actual hit region and the ratio of hit region to
+   claimed span, so an adversarially inflated C (up to the whole file, which
+   the referential layer alone would admit) is visible as a near-zero ratio
+   rather than a free pass.
 
 What the check guarantees when it passes: S is causally load-bearing for the
 witnessed behavior under the recorded model, and that behavior's implementation
@@ -59,13 +65,22 @@ behavior no test exercises. An entry's grade states exactly which guarantee was
 earned and under what n and model; the status vocabulary repeats it rather than
 folding both grades into one green.
 
-Scoping and staleness: an `ablation-supported` verdict is scoped to its recorded
-model identity, prompt slice hash, and test-set hash. Any change to what those
-hashes cover demotes the entry to `referential` with the prior verdict retained
-as history; a generator model change demotes every `ablation-supported` entry in
-the store to a distinct verified-under-prior-model state, which is neither fresh
-nor stale and is never silently re-judged. Nothing repairs a demoted grade
-automatically; re-running the check is an explicit act.
+Scoping and staleness: an `ablation-supported` verdict is scoped to its
+recorded model identity, prompt slice hash, and test-set hash. The prompt slice
+hash is the hash of the exact full prompt body both arms were built from, not a
+neighborhood of S: S11 measured 20 percent cross-talk from neighboring
+sentences, so necessity is only defined given the rest of the prompt, and a
+narrower hash would let later innocent prose additions keep a now-false
+certification current. The consequence is accepted and stated: every prompt
+edit renders the module's supported verdicts non-current, and re-earning
+currency is the explicit re-run the check already defines. Grade and currency
+are orthogonal, per the oracle-integrity draft: the grade (referential or
+ablation-supported) is a fact about what check ran; currency (current,
+prior-oracle, prior-model) is computed at read time by comparing the recorded
+hashes and model identity against the present ones, never stored as a
+transition. A non-current verdict is served under its recorded conditions,
+never as current, never silently re-judged; re-running the check is an
+explicit act.
 
 ## Proposed test cases
 
@@ -128,7 +143,15 @@ expect: { grade: verified_under_prior_model, rejudged: false }
   install, roughly ten generator calls per checked claim; not per edit call.
 - S11 caveats carried to the honest-limits ledger: the region-scoped metric was
   designed after seeing the token metric fail and is not held out; three true
-  claims bound false-reject weakly; single model in all roles.
+  claims bound false-reject weakly; single model in all roles; the
+  prompt-injection adversary (prose written to steer generators toward passing
+  W without true causal support) was never tested. The probe set gating the
+  splice into napl.napl therefore includes an injection stimulus and a
+  whole-file-span stimulus alongside the S11 cases.
+- Post-review additions (2026-07-29 adversarial review): token exclusion and
+  hit-region ratio in the geometry check, full-body slice hash, and the
+  grade-currency vocabulary above; rejected and pending flag semantics live in
+  the oracle-integrity draft and bind here.
 
 ## Relation to the plan
 
