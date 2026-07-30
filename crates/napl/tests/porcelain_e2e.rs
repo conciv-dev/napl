@@ -499,6 +499,11 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
 
     for path in sources {
         let text = std::fs::read_to_string(&path).unwrap();
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        // Process replacement is the one exception the contract states: the
+        // `agent` module's single forwarding verb execs the usage proxy on
+        // explicit user invocation. Every other forbidden name still binds it.
+        let spawns_by_contract = file == "agent.rs";
         for forbidden in [
             "Command::new",
             "SystemTime::now",
@@ -508,6 +513,9 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
             "api_key",
             "apiKey",
         ] {
+            if forbidden == "Command::new" && spawns_by_contract {
+                continue;
+            }
             assert!(
                 !text.contains(forbidden),
                 "{} names {forbidden}",
@@ -520,7 +528,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
         // `napl agent` carries its window with no extra argument. That read is
         // provenance, never identity, so it is pinned to the one variable in the
         // one file rather than banned outright.
-        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let reads = text.matches("std::env::var").count();
         if file == "capture.rs" {
             assert_eq!(

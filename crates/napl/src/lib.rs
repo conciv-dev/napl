@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod attribution;
 pub mod authoring;
 pub mod blame;
@@ -43,6 +44,7 @@ pub mod workspace;
 
 pub fn registry() -> Vec<crate::cli::CommandSpec> {
     let mut specs: Vec<crate::cli::CommandSpec> = Vec::new();
+    specs.extend_from_slice(crate::agent::commands());
     specs.extend_from_slice(crate::commandset::commands());
     specs.extend_from_slice(crate::init::commands());
     specs.extend_from_slice(crate::query::commands());
