@@ -113,3 +113,83 @@ comments, em dashes, or emoji in product artifacts.
   smart-context hook was injecting Payzen boilerplate into every
   message in every repo). Re-enable per Payzen repo via project
   settings when needed.
+
+## Evening addendum (2026-07-30): the five-wave usability arc
+
+The cold-start blocker list became the work order and five
+amend-then-regen waves ran, each ONE opus napl-gen agent, each with a
+friction log that fed the next wave. Battery 836 to 899+ tests,
+contract stays 4, six modules fresh throughout.
+
+- Wave 1 (77bb097 amendment, bc8c8f0 regen, 210k): CLI contract
+  section, central help and strict parsing in the dispatch loop from
+  CommandSpec tables, exit 2 pinned usage error with nearest-flag
+  suggestion, root-level placement = workspace root (killed the
+  empty-placement-root trap at target.rs placement_root), loud lint
+  refusal. Cold start works end to end for the first time.
+- Wave 2 (44e5fcf amendment, 425762b regen, 241k): clap builder behind
+  the CommandSpec registry (strict refusal stays ours, clap normalizes
+  spellings), completions command, write --empty teaching, init
+  nextSteps with a check-valid minimal prompt, untracked honesty on
+  diff/blame, headless prerequisite errors, workspace-wide
+  unused_imports deny (caught a real dead import in generated store
+  code; drift adopted through guarded re-commit). Friction log:
+  docs/specs/2026-07-30-wave2-friction-log.md (17 items; headline:
+  --working-tree fabricated a file association by range overlap).
+- Wave 3 (47dfa7b amendment, 174cc3e regen, 300k): THE TRANSPORT.
+  crates/napl/src/transport.rs carries committed attribution claims
+  through content-addressed diffs for add and the working-tree view;
+  refusals list untransportable claims with observed bounds;
+  affirmations layer; add takes working-tree paths or --module like
+  git add; status reports drift and staleReferences per module; q -r
+  and outline. Friction log: 2026-07-30-wave3-friction-log.md
+  (headline: lib.rs projection circularity; shared-crate new files
+  need path-with-module).
+- Wave 4 (149e3a1 amendment, e4c8882 regen, 328k, over band): first
+  add stages a nobody-authored whole map (attribution fresh, no
+  --no-verify cold path), whole-spelled claims end range
+  transcription, add --check dry run, bare commit, gc --apply sweeps
+  staging, ref contract taught on first failure, status --module live
+  state + projection content, show lists notes, help --human,
+  module-name grammar findings at physical lines. Friction log:
+  2026-07-30-wave4-friction-log.md. TRANSPORT MEASURED: carries
+  line-shift edits free but only 43% of claims on a heavy amendment;
+  whole spellings are the real fix. GC INCIDENT: gc --apply swept
+  2206 historical objects (reachable_from_head not transitive over
+  history); current head was intact; full recovery via git restore of
+  .napl/store/objects; fsck healthy.
+- Wave 5 (db6fb1c amendment, regen IN FLIGHT at handoff-write time,
+  220-320k band): transitive gc (fsck defines reachable, pinned
+  gc-with-history test), projection labeling + legal-first-output
+  (the lib.rs trap), honest --check verdict (names code validity as
+  not judged), per-side transport verdicts, map contract on bad
+  attribution files, bare commit re-derives head-moved records
+  (shared-crate sets land in one invocation) and sweeps on success,
+  edit payload carries the reference + drift-until-commit fact, show
+  lists references, diff <target-name> teaching, q -r newline fix,
+  init starter prompt declares roots, init scaffolds napl-agents.md
+  + CLAUDE.md/AGENTS.md pointers (no-clobber, no env sniffing).
+
+Cold-start audits, same 3-task protocol, fresh codex each time:
+- v1 (2026-07-30-cold-start-audit-codex.md): 132 commands, 3 FAIL.
+- v2 (…-v2-…, after wave 1+2... run after wave 3): 41 commands,
+  3 PASS but only via --no-verify; 13 blockers.
+- v3 (…-v3-…, after wave 4): 44 commands, 3 PASS on the honest path,
+  no --no-verify; 10 blockers, mostly wording/display; verdict "a
+  patient stranger could create and commit a first module today".
+  Wave 5 targets most of the ten. Audit v4 due after wave 5 lands.
+
+Ops learnings this session: opus agents stall silently (3 incidents,
+20+ min quiet, no build running) — a Monitor watches transcript
+output-token burn AND stall (mtime stale 15 min with no cargo/rustc
+by pgrep -x); recovery is TaskStop then SendMessage resume from
+transcript, zero loss every time. Band accounting is OUTPUT tokens
+(UI shows input+cache too). Whole-day agent spend: waves 1-5 approx
+210+241+300+328+(wave5) plus codex runs.
+
+Parked/next beyond wave 5: audit v4; the proxy repair regen (still
+parked, unchanged); filesystem-watcher ambient capture (open, no
+plan); generated-tests plan Phase 1; references-first Phase 5 (lint
+tier); wrangler-style scaffold shipped in wave 5 covers the
+init-agents idea (user-driven); ratatui/opentui dashboard discussion
+parked (tty human rendering shipped for help only in wave 4).
