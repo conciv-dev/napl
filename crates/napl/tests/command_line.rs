@@ -137,9 +137,9 @@ fn help_lists_every_command_and_per_command_help_states_exact_usage() {
         .map(|entry| entry["name"].as_str().unwrap().to_string())
         .collect();
     for expected in [
-        "add", "agent", "blame", "cat-file", "check", "commit", "cost", "diff", "edit", "fsck",
-        "gc", "init", "lint", "log", "lsp", "mv", "notes", "p", "prompt", "q", "recover",
-        "restore", "show", "status", "surface", "watch", "write",
+        "add", "agent", "blame", "cat-file", "check", "commit", "completions", "cost", "diff",
+        "edit", "fsck", "gc", "init", "lint", "log", "lsp", "mv", "notes", "p", "prompt", "q",
+        "recover", "restore", "show", "status", "surface", "watch", "write",
     ] {
         assert!(names.contains(&expected.to_string()), "help lists {expected}");
     }
@@ -413,6 +413,388 @@ fn a_fresh_workspace_with_a_root_level_prompt_commits_its_first_module() {
     let (code, out, _) = run(&ws, &["fsck"]);
     assert_eq!(code, 0);
     assert_eq!(json(&out)["healthy"], true);
+}
+
+// --------------------------------------------------- the clap spellings
+
+/// clap parses the arguments now, so every conventional spelling it understands
+/// is legal, and the dispatch loop reduces them to one normalized vector before a
+/// command body reads an argument. `--flag value` and `--flag=value` therefore
+/// cannot produce different output: the bytes are identical.
+#[test]
+fn a_flag_with_an_equals_value_is_byte_identical_to_the_separated_form() {
+    let (_scratch, ws) = workspace_with_committed_module("clap-equals");
+    let (separated_code, separated, err) = run(&ws, &["status", "--module", "base"]);
+    assert_eq!(separated_code, 0, "{err}");
+    let (joined_code, joined, err) = run(&ws, &["status", "--module=base"]);
+    assert_eq!(joined_code, 0, "{err}");
+    assert_eq!(
+        separated, joined,
+        "the two spellings are the same invocation, byte for byte"
+    );
+    assert_eq!(json(&separated)["module"], "base");
+}
+
+/// The same equivalence where the flag value is a path rather than a name, and on
+/// a command that reads several flags, so the reduction is not a one-flag trick.
+#[test]
+fn the_equals_spelling_holds_for_every_declared_value_flag() {
+    let (_scratch, ws) = workspace_with_committed_module("clap-equals-many");
+    let (a_code, a, _) = run(&ws, &["log", "--module", "base"]);
+    let (b_code, b, _) = run(&ws, &["log", "--module=base"]);
+    assert_eq!((a_code, b_code), (0, 0));
+    assert_eq!(a, b);
+
+    let (a_code, a, _) = run(&ws, &["q", ".head", "--workspace", ws.to_str().unwrap()]);
+    let (b_code, b, _) = run(
+        &ws,
+        &["q", ".head", &format!("--workspace={}", ws.to_str().unwrap())],
+    );
+    assert_eq!((a_code, b_code), (0, 0));
+    assert_eq!(a, b);
+}
+
+// ----------------------------------------------------------- completions
+
+/// `napl completions <shell>` is generated from the same registry help and
+/// parsing are built from, so a completion can never offer a flag the grammar
+/// does not declare. It is a pure read on stdout.
+#[test]
+fn completions_generates_a_script_for_every_known_shell_and_writes_nothing() {
+    let (_scratch, ws) = workspace_with_committed_module("completions");
+    let before = footprint(&ws);
+    for shell in ["bash", "zsh", "fish"] {
+        let (code, out, err) = run(&ws, &["completions", shell]);
+        assert_eq!(code, 0, "{shell}: {err}");
+        assert!(out.len() > 200, "{shell} produced a script: {out}");
+        assert!(err.is_empty(), "{shell} wrote nothing to stderr: {err}");
+        assert!(
+            out.contains("status") && out.contains("commit"),
+            "{shell}'s script is derived from the registry: {out}"
+        );
+        assert!(
+            out.contains("module"),
+            "{shell}'s script carries the declared flags, under that shell's own spelling: {out}"
+        );
+    }
+    assert_eq!(footprint(&ws), before, "completions is a pure read");
+}
+
+/// An unknown shell name is a usage error under the command line contract: exit
+/// 2, canonical JSON on stderr, nothing on stdout, and the shells that do exist
+/// named so the error teaches the grammar.
+#[test]
+fn completions_refuses_an_unknown_shell_as_a_usage_error() {
+    let (_scratch, ws) = workspace_with_committed_module("completions-unknown");
+    let before = footprint(&ws);
+    let (code, out, err) = run(&ws, &["completions", "tcsh"]);
+    assert_eq!(code, 2, "the pinned usage-error code");
+    assert!(out.is_empty(), "nothing goes to stdout: {out}");
+    let payload = json(&err);
+    assert_eq!(payload["outcome"], "usage");
+    assert_eq!(payload["command"], "completions");
+    assert_eq!(payload["usage"], "napl completions <shell>");
+    let detail = payload["detail"].as_str().unwrap();
+    assert!(detail.contains("tcsh"), "the refusal names what was given: {detail}");
+    for shell in ["bash", "zsh", "fish"] {
+        assert!(detail.contains(shell), "the refusal names {shell}: {detail}");
+    }
+    assert_eq!(footprint(&ws), before, "the refusal wrote nothing");
+}
+
+// ------------------------------------------------------ write from stdin
+
+/// `napl write` takes the file's full content from stdin, and a forgotten pipe
+/// arrives as empty stdin. Truncating would make the commonest mistake the most
+/// destructive one, so it refuses as a usage error naming `--empty`, the flag that
+/// authorizes a zero-byte write, and the target stays byte-identical.
+#[test]
+fn write_with_empty_stdin_refuses_naming_the_empty_flag_and_changes_no_bytes() {
+    let (_scratch, ws) = workspace_with_committed_module("write-empty");
+    let target = ws.join("crates/base/notes.txt");
+    write(&target, "keep me\n");
+    let before = std::fs::read(&target).unwrap();
+
+    let (code, out, err) = run(&ws, &["write", "crates/base/notes.txt"]);
+    assert_eq!(code, 2, "the pinned usage-error code");
+    assert!(out.is_empty(), "nothing goes to stdout: {out}");
+    let payload = json(&err);
+    assert_eq!(payload["outcome"], "usage");
+    assert_eq!(payload["command"], "write");
+    let detail = payload["detail"].as_str().unwrap();
+    assert!(detail.contains("--empty"), "the refusal names the flag: {detail}");
+    assert!(detail.contains("stdin"), "the refusal names stdin: {detail}");
+    assert!(
+        payload["usage"].as_str().unwrap().contains("stdin"),
+        "the usage line says the content comes from stdin: {payload}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        before,
+        "the refusal left the file byte-identical"
+    );
+}
+
+/// The flag exists so the intent can be stated, and stating it works: `--empty`
+/// authorizes the zero-byte write the bare call refuses.
+#[test]
+fn write_with_the_empty_flag_authorizes_the_zero_byte_write() {
+    let (_scratch, ws) = workspace_with_committed_module("write-empty-ok");
+    let target = ws.join("crates/base/notes.txt");
+    write(&target, "replace me\n");
+
+    let (code, out, err) = run(&ws, &["write", "crates/base/notes.txt", "--empty"]);
+    assert_eq!(code, 0, "{err}{out}");
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        Vec::<u8>::new(),
+        "the authorized write emptied the file"
+    );
+}
+
+// --------------------------------------------------------- init teaches
+
+/// The init payload teaches the first mile: a complete minimal prompt, the fact
+/// that discovery finds prompts by the `.napl` extension, and the exact sequence
+/// from writing that prompt through `add` and `commit`. The prompt it hands over
+/// is not a resemblance: written to disk it passes `napl check` with exit 0.
+#[test]
+fn the_init_payload_carries_a_minimal_prompt_that_round_trips_through_check() {
+    let (scratch, dir) = empty_dir("init-next-steps");
+    let (code, out, err) = run(&dir, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    let payload = json(&out);
+    let steps = &payload["nextSteps"];
+
+    let prompt = steps["minimalPrompt"].as_str().expect("a minimal prompt");
+    assert!(prompt.starts_with("---\n"), "it opens with a fence: {prompt:?}");
+    for key in ["module:", "deps:", "targets:"] {
+        assert!(prompt.contains(key), "the prompt declares {key}: {prompt:?}");
+    }
+    assert_eq!(steps["promptExtension"], ".napl");
+    assert!(
+        steps["discovery"].as_str().unwrap().contains("napl"),
+        "the payload states how discovery finds a prompt: {steps}"
+    );
+
+    let sequence: Vec<String> = steps["sequence"]
+        .as_array()
+        .expect("a command sequence")
+        .iter()
+        .map(|entry| entry["command"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        sequence.iter().any(|c| c.starts_with("napl add ")),
+        "the sequence names add: {sequence:?}"
+    );
+    assert!(
+        sequence.iter().any(|c| c.starts_with("napl commit ")),
+        "the sequence names commit: {sequence:?}"
+    );
+    assert!(
+        sequence.iter().any(|c| c.contains(".napl")),
+        "the sequence names writing the prompt file: {sequence:?}"
+    );
+
+    // The example is the grammar, so it survives the round trip it teaches.
+    let written = scratch.root.join("dir").join("example.napl");
+    std::fs::write(&written, prompt).unwrap();
+    let (code, out, err) = run(&dir, &["check", "example.napl"]);
+    assert_eq!(code, 0, "the taught prompt passes check: {out}{err}");
+    assert_eq!(json(&out)["valid"], true);
+    assert_eq!(json(&out)["findings"].as_array().unwrap().len(), 0);
+}
+
+// -------------------------------------------------------- check teaches
+
+/// A file with no opening frontmatter fence is almost always a file whose author
+/// has not seen the grammar, so the finding embeds a complete minimal valid prompt
+/// inline, and that example itself passes check.
+#[test]
+fn the_missing_fence_finding_embeds_a_prompt_that_itself_passes_check() {
+    let (scratch, ws) = workspace_with_committed_module("check-fence");
+    let broken = ws.join("crates/base/broken.napl");
+    write(&broken, "module: broken\nno fence anywhere in this file\n");
+
+    let (code, out, err) = run(&ws, &["check", "crates/base/broken.napl"]);
+    assert_eq!(code, 1, "findings exist: {err}");
+    let findings = json(&out)["findings"].as_array().unwrap().clone();
+    let fence = findings
+        .iter()
+        .find(|finding| finding["detail"].as_str().unwrap().contains("opening frontmatter fence"))
+        .expect("the missing-fence finding");
+    let example = fence["example"].as_str().expect("an inline example prompt");
+
+    let written = scratch.root.join("taught.napl");
+    std::fs::write(&written, example).unwrap();
+    let (code, out, err) = run(&ws, &["check", written.to_str().unwrap()]);
+    assert_eq!(code, 0, "the embedded example passes check: {out}{err}");
+    assert_eq!(json(&out)["valid"], true);
+}
+
+/// Content validity is not the only way a prompt fails to exist. A file whose
+/// name lacks the extension is a file discovery never opens, so check says so and
+/// names the extension, whatever else is right about the bytes.
+#[test]
+fn a_checked_file_without_the_napl_extension_is_told_discovery_will_never_find_it() {
+    let (_scratch, ws) = workspace_with_committed_module("check-extension");
+    let before = footprint(&ws);
+    let named = ws.join("crates/base/greeting.md");
+    write(
+        &named,
+        "---\nmodule: greeting\ndeps: []\ntargets: [rust]\n---\nOne sentence of specification prose.\n",
+    );
+
+    let (code, out, err) = run(&ws, &["check", "crates/base/greeting.md"]);
+    assert_eq!(code, 1, "a name finding is still a finding: {err}");
+    let payload = json(&out);
+    assert_eq!(payload["valid"], false);
+    let finding = payload["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["extension"] == ".napl")
+        .expect("the extension finding")
+        .clone();
+    let detail = finding["detail"].as_str().unwrap();
+    assert!(detail.contains(".napl"), "it names the extension: {detail}");
+    assert!(
+        detail.contains("discovery"),
+        "it says discovery will never find the file: {detail}"
+    );
+    assert_eq!(
+        footprint(&ws),
+        {
+            let mut expected = before.clone();
+            expected.push("crates/base/greeting.md".to_string());
+            expected.sort();
+            expected
+        },
+        "check wrote nothing of its own"
+    );
+}
+
+// ------------------------------------------------------ untracked honesty
+
+/// A path no committed module owns has no ancestry to replay, and empty ancestry
+/// would read as a file that exists and was never written. It answers
+/// `tracked: false` with a reason naming the absent baseline, at exit 0, because
+/// the question was answered honestly rather than refused.
+#[test]
+fn blame_on_a_path_no_module_owns_says_untracked_rather_than_empty_ancestry() {
+    let (_scratch, ws) = committed_workspace("untracked-blame");
+    let stray = ws.join("crates/base/hand-written.rs");
+    write(&stray, "// nothing generated this\n");
+
+    let (code, out, err) = run(&ws, &["blame", "crates/base/hand-written.rs"]);
+    assert_eq!(code, 0, "an honest answer is a success: {err}");
+    let payload = json(&out);
+    assert_eq!(payload["tracked"], false);
+    assert!(
+        payload.get("lines").is_none(),
+        "no empty ancestry that reads as success: {payload}"
+    );
+    let reason = payload["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("committed"),
+        "the reason names the absent baseline: {reason}"
+    );
+}
+
+/// The same honesty for `diff`: a target no committed module owns anything under
+/// has no baseline, and an empty patch would say "nothing drifted" when the truth
+/// is "nothing was compared".
+#[test]
+fn diff_on_a_target_with_no_committed_baseline_says_untracked() {
+    let (_scratch, ws) = committed_workspace("untracked-diff");
+    let (code, out, err) = run(&ws, &["diff", "typescript"]);
+    assert_eq!(code, 0, "{err}");
+    let payload = json(&out);
+    assert_eq!(payload["tracked"], false);
+    assert!(
+        payload.get("patch").is_none(),
+        "no empty patch that reads as success: {payload}"
+    );
+    assert!(payload["reason"].as_str().unwrap().contains("baseline"));
+
+    // The committed target still answers with a patch and says it is tracked.
+    let (code, out, err) = run(&ws, &["diff", "rust"]);
+    assert_eq!(code, 0, "{err}");
+    let tracked = json(&out);
+    assert_eq!(tracked["tracked"], true);
+    assert_eq!(tracked["patch"], "");
+}
+
+/// A command whose meaning requires a committed head, run where there is none,
+/// answers with the prerequisite sequence: what is missing and the exact commands
+/// that create it, from init through commit. Never an empty success shape.
+#[test]
+fn a_headless_workspace_answers_baseline_commands_with_the_prerequisite_sequence() {
+    let (_scratch, ws) = workspace_with_committed_module("headless");
+    let (code, out, err) = run(&ws, &["blame", "crates/base/src/api.rs"]);
+    assert_eq!(code, 2, "the pinned usage-error code");
+    assert!(out.is_empty(), "no empty success shape on stdout: {out}");
+    let payload = json(&err);
+    assert_eq!(payload["outcome"], "prerequisite");
+    assert_eq!(payload["missing"], "head");
+    assert!(
+        payload["detail"].as_str().unwrap().contains("head"),
+        "the refusal names the missing head: {payload}"
+    );
+    let steps: Vec<String> = payload["sequence"]
+        .as_array()
+        .expect("the sequence that creates a head")
+        .iter()
+        .map(|entry| entry["step"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(steps, vec!["init", "prompt", "add", "commit"]);
+    let commands: Vec<String> = payload["sequence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["command"].as_str().unwrap().to_string())
+        .collect();
+    assert!(commands.iter().any(|c| c == "napl init"));
+    assert!(commands.iter().any(|c| c.starts_with("napl add ")));
+    assert!(commands.iter().any(|c| c.starts_with("napl commit ")));
+
+    // `diff` answers the same way, for the same reason.
+    let (code, out, err) = run(&ws, &["diff", "rust"]);
+    assert_eq!(code, 2);
+    assert!(out.is_empty());
+    assert_eq!(json(&err)["outcome"], "prerequisite");
+}
+
+/// A workspace with one module actually committed, for the tests that need a real
+/// baseline to be missing from somewhere else.
+fn committed_workspace(label: &str) -> (Scratch, PathBuf) {
+    let (scratch, ws) = workspace_with_committed_module(label);
+    let candidate = scratch.root.join("candidate");
+    write(
+        &candidate.join("crates/base/src/api.rs"),
+        "pub fn greet() -> &'static str {\n    \"hi\"\n}\n",
+    );
+    let map = scratch.root.join("attribution.yaml");
+    write(
+        &map,
+        "module: \"base\"\ntarget: \"rust\"\nstale: false\nentries:\n  - promptLines:\n      - 1\n      - 3\n    file: \"crates/base/src/api.rs\"\n    lines:\n      - 1\n      - 3\n    note: \"the module exposes one greeting function\"\n",
+    );
+    let (code, out, err) = run(
+        &ws,
+        &[
+            "add",
+            candidate.to_str().unwrap(),
+            "--module",
+            "base",
+            "--attribution",
+            map.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "add failed: {err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    let (code, out, err) = run(&ws, &["commit", "--staged", &record]);
+    assert_eq!(code, 0, "commit failed: {err}{out}");
+    (scratch, ws)
 }
 
 /// A workspace with one committed module, used by the tests above that need a

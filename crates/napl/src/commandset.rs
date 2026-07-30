@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 use crate::authoring::apply_fix;
 use crate::canon::canonical_bytes;
 use crate::cli::{
-    flag, has_switch, ok, positional, positionals_from, repeated_flag, require_flag,
-    resolve_workspace, switch, usage, value, CliResult, CommandSpec, FlagSpec, USAGE_EXIT_CODE,
-    WORKSPACE_FLAG,
+    clap_root, emit_prerequisite, flag, has_switch, ok, positional, positionals_from, repeated_flag,
+    require_flag, resolve_workspace, switch, usage, value, CliResult, CommandSpec, FlagSpec,
+    USAGE_EXIT_CODE, WORKSPACE_FLAG,
 };
 use crate::commit::recover;
 use crate::disk;
@@ -89,10 +89,14 @@ const EDIT_FLAGS: &[FlagSpec] = &[
 ];
 
 const WRITE_FLAGS: &[FlagSpec] = &[
+    switch("--empty", "authorize writing a zero-byte file, which empty stdin alone never does"),
     value("--ref", "a reference to record for the written bytes"),
     value("--session", "the session window recorded as provenance"),
     WORKSPACE_FLAG,
 ];
+
+/// The shells `napl completions` generates for.
+pub const COMPLETION_SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
 
 /// The command table the core toolchain exposes to the derived registry.
 ///
@@ -133,6 +137,14 @@ pub fn commands() -> &'static [CommandSpec] {
             flags: COMMIT_FLAGS,
             passthrough: false,
             run: run_commit,
+        },
+        CommandSpec {
+            name: "completions",
+            summary: "emit a shell completion script generated from the command registry",
+            usage: "napl completions <shell>",
+            flags: &[],
+            passthrough: false,
+            run: run_completions,
         },
         CommandSpec {
             name: "cost",
@@ -257,7 +269,7 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec {
             name: "write",
             summary: "write a file's full content from stdin and capture it as a record",
-            usage: "napl write <path> [--ref <reference>] [--session <id>]",
+            usage: "napl write <path> [--empty] [--ref <reference>] [--session <id>] < content-on-stdin",
             flags: WRITE_FLAGS,
             passthrough: false,
             run: crate::capture::run_write,
@@ -335,13 +347,60 @@ fn run_surface(cwd: &Path, args: &[String]) -> Result<CliResult> {
     ok(&surface_of(&workspace, &target, &module)?)
 }
 
+/// `napl completions <shell>`: a completion script generated from the registry.
+///
+/// The script is derived from the same `clap::Command` tree parsing and help are
+/// built from, so a completion can never offer a flag the grammar does not
+/// declare. It is a pure read on stdout: no workspace is resolved, no store is
+/// opened, nothing is written. An unknown shell name is a usage error under the
+/// command line contract, naming the shells that exist.
+fn run_completions(_cwd: &Path, args: &[String]) -> Result<CliResult> {
+    let shell = positional(args, 1).map_err(|_| {
+        usage(&format!(
+            "napl completions needs a shell name, one of {}",
+            COMPLETION_SHELLS.join(", ")
+        ))
+    })?;
+    let generator = match shell.as_str() {
+        "bash" => clap_complete::Shell::Bash,
+        "zsh" => clap_complete::Shell::Zsh,
+        "fish" => clap_complete::Shell::Fish,
+        other => {
+            return Err(usage(&format!(
+                "unknown shell {other:?}: napl completions generates {}",
+                COMPLETION_SHELLS.join(", ")
+            )))
+        }
+    };
+    let mut root = clap_root(&crate::registry());
+    let mut script: Vec<u8> = Vec::new();
+    clap_complete::generate(generator, &mut root, "napl", &mut script);
+    Ok(CliResult {
+        stdout: script,
+        exit_code: 0,
+    })
+}
+
+/// `napl diff`, which means nothing without a committed baseline to compare
+/// against. A headless workspace gets the prerequisite sequence, and a target no
+/// committed module owns anything under answers `tracked: false` with its reason
+/// rather than the empty patch that would read as "no drift".
 fn run_diff(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
+    if !crate::porcelain::has_committed_head(&workspace)? {
+        return Ok(emit_prerequisite("napl diff"));
+    }
     ok(&diff(&workspace, &positional(args, 1)?)?)
 }
 
+/// `napl blame`, under the same rule: no head means the prerequisite sequence, and
+/// a path no committed module owns is untracked rather than a file with no
+/// ancestry.
 fn run_blame(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
+    if !crate::porcelain::has_committed_head(&workspace)? {
+        return Ok(emit_prerequisite("napl blame"));
+    }
     ok(&blame_path(&workspace, &positional(args, 1)?)?)
 }
 

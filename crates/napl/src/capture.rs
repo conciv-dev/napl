@@ -13,6 +13,11 @@
 //! succeed touches the working tree, so every refusal leaves every file
 //! byte-identical, and a refusal payload says so.
 //!
+//! `napl write` takes the file's full content from stdin, which its usage line
+//! says, and empty stdin refuses rather than truncating: `--empty` is the
+//! spelling that authorizes writing a zero-byte file, so a forgotten pipe can
+//! never silently empty a file.
+//!
 //! The verbs read no clock. Model identity and timestamp come from the session
 //! window's log lines or read `unavailable`, so the same call over the same
 //! working tree, store state, and log bytes produces byte-identical records.
@@ -86,6 +91,17 @@ pub(crate) fn run_write(cwd: &Path, args: &[String]) -> Result<CliResult> {
             OutcomeCode::IoError,
             "napl write reads the file's full content from stdin, which could not be read",
         )));
+    }
+    // A forgotten pipe reaches here as empty stdin, and truncating the target
+    // silently would make the commonest mistake the most destructive one. Writing
+    // nothing is a legitimate intent, so it has a spelling: `--empty` authorizes
+    // it explicitly and empty stdin alone never does. The refusal is a usage
+    // error under the command line contract and applies nothing.
+    if bytes.is_empty() && !has_switch(args, "--empty") {
+        return Err(crate::cli::usage(
+            "napl write takes the file's full content from stdin, and stdin was empty: \
+             pass --empty to authorize writing a zero-byte file, or pipe the content in",
+        ));
     }
     apply_and_capture(&workspace, args, Application { path, bytes })
 }

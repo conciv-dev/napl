@@ -7,10 +7,23 @@
 //! wrong: help is answered before the command runs and is a pure read, and any
 //! flag the command's table does not name is a usage error before the command
 //! executes. Exit 2 is the pinned usage-error code for the whole binary.
+//!
+//! The parser behind the contract is clap's builder API, constructed at dispatch
+//! from the registry: [`clap_command_for`] turns one [`CommandSpec`] into one
+//! `clap::Command`, so the registry stays the single source of grammar and clap
+//! is only its execution engine. There are no derive macros and no per-command
+//! clap declarations anywhere. clap's own renderings are never emitted: every
+//! parse failure is caught and served as the canonical JSON usage error below,
+//! byte-shaped by this contract alone. Because clap does the parsing, all the
+//! conventional spellings it understands are legal, and `--flag value`,
+//! `--flag=value`, and clustered short switches reduce to the same normalized
+//! argument vector before any command body reads an argument, so they cannot
+//! produce different output.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use clap::{Arg, ArgAction};
 use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
@@ -128,12 +141,21 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
     if wants_help(&spec, args) {
         return Ok(ok_bytes(&help_command_json(&spec)));
     }
-    if !spec.passthrough {
+    // A passthrough command's grammar is the program it forwards to, so its
+    // arguments reach that program exactly as typed and neither strict parsing
+    // nor clap normalization touches them.
+    let arguments: Vec<String> = if spec.passthrough {
+        args.to_vec()
+    } else {
         if let Some(problem) = strict_parse(&spec, args) {
             return Ok(emit_usage(&problem));
         }
-    }
-    match (spec.run)(cwd, args) {
+        match normalize_arguments(&spec, args) {
+            Ok(normalized) => normalized,
+            Err(problem) => return Ok(emit_usage(&problem)),
+        }
+    };
+    match (spec.run)(cwd, &arguments) {
         Err(err) if err.code == OutcomeCode::Usage => {
             Ok(emit_usage(&usage_json(Some(&spec), &err.detail, None, None)))
         }
@@ -237,6 +259,203 @@ fn strict_parse(spec: &CommandSpec, args: &[String]) -> Option<Value> {
         }
     }
     None
+}
+
+/// clap's command builder under the name it has here: the grammar of one
+/// registered command, derived from that command's `CommandSpec`.
+///
+/// The alias earns its keep twice. It says at every use site that what is being
+/// built is a grammar rather than a process, and it keeps the P1 boundary scan
+/// exact: constructing a `std::process::Command` in this crate means spawning a
+/// process, which only the agent module's exec is allowed to do, and a parser
+/// type whose constructor shares that spelling would turn a real guarantee into
+/// a name collision.
+type Grammar = clap::Command;
+
+/// The clap argument id the operands of a command collect under. It is not a
+/// spelling any user types; the leading underscores keep it out of the flag
+/// namespace the registry declares.
+const OPERANDS: &str = "__operands";
+
+/// The `clap::Command` one registry entry declares, constructed here and nowhere
+/// else. Every fact comes from the [`CommandSpec`]: the name, the summary, the
+/// exact usage line, and the closed flag table with each flag's arity. clap's own
+/// help and error output is disabled, because the contract renders both itself.
+///
+/// Value flags accept hyphen-leading values, because the value of a declared flag
+/// is a value and never a flag to validate. Operands deliberately do not: a
+/// permissive operand would swallow `--flag=value` whole and hand a command a
+/// spelling that must parse as a flag, so `-` for stdin stays an operand by being
+/// a value clap already accepts, and anything genuinely hyphen-leading is written
+/// after `--`, which the grammar takes as the operand escape.
+pub fn clap_command_for(spec: &CommandSpec) -> Grammar {
+    let mut command = Grammar::new(spec.name)
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .disable_help_subcommand(true)
+        .disable_version_flag(true)
+        .about(spec.summary)
+        .override_usage(spec.usage);
+    for flag in spec.flags {
+        let id = flag_id(flag.name);
+        let arg = Arg::new(id).long(id).help(flag.meaning);
+        command = command.arg(match flag.arity {
+            FlagArity::Switch => arg.action(ArgAction::SetTrue),
+            FlagArity::Value => arg
+                .action(ArgAction::Append)
+                .num_args(1)
+                .allow_hyphen_values(true)
+                .value_name("value"),
+        });
+    }
+    command.arg(
+        Arg::new(OPERANDS)
+            .num_args(0..)
+            .value_name("arguments"),
+    )
+}
+
+/// The whole registry as one clap command tree: the binary with one subcommand
+/// per registered command. This is what `napl completions` generates from, so a
+/// completion script is derived from the same declarations help and parsing use
+/// and can never drift from them.
+pub fn clap_root(registry: &[CommandSpec]) -> Grammar {
+    let mut listed: Vec<&CommandSpec> = registry.iter().collect();
+    listed.sort_by_key(|spec| spec.name);
+    let mut root = Grammar::new("napl")
+        .disable_help_flag(true)
+        .disable_help_subcommand(true)
+        .disable_version_flag(true)
+        .override_usage(BINARY_USAGE);
+    for spec in listed {
+        root = root.subcommand(clap_command_for(spec).no_binary_name(false));
+    }
+    root
+}
+
+/// The clap argument id for a declared flag: its spelling without the dashes,
+/// which is also the long spelling clap registers, so `--old-string` is the only
+/// way to write it and the id never invents a second name.
+fn flag_id(name: &'static str) -> &'static str {
+    name.trim_start_matches('-')
+}
+
+/// Parse a command's arguments with clap and reduce them to one normalized
+/// vector: the command word, then every operand in order, then every flag in
+/// declared order as a separated `--name value` pair.
+///
+/// Reduction is where the conventional spellings converge. `--module=leaf` and
+/// `--module leaf` both arrive here as different tokens and both leave as the
+/// same two, so a command body reads one shape and byte-identical output for the
+/// two spellings is a property of the parser rather than a promise each command
+/// keeps. Failure is the canonical JSON usage error, never clap's rendering.
+fn normalize_arguments(spec: &CommandSpec, args: &[String]) -> std::result::Result<Vec<String>, Value> {
+    let (word, rest) = split_command_word(args);
+    let matches = clap_command_for(spec)
+        .try_get_matches_from(rest)
+        .map_err(|err| clap_usage(spec, args, &err))?;
+    let mut out: Vec<String> = vec![word];
+    if let Some(values) = matches.get_many::<String>(OPERANDS) {
+        out.extend(values.cloned());
+    }
+    for flag in spec.flags {
+        let id = flag_id(flag.name);
+        match flag.arity {
+            FlagArity::Switch => {
+                if matches.get_flag(id) {
+                    out.push(flag.name.to_string());
+                }
+            }
+            FlagArity::Value => {
+                if let Some(values) = matches.get_many::<String>(id) {
+                    for given in values {
+                        out.push(flag.name.to_string());
+                        out.push(given.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Split the command word out of the arguments, leaving what clap parses.
+///
+/// The command word is the first operand, which is not always the first token: a
+/// flag the command declares may precede it, as in `napl --workspace /w status`.
+fn split_command_word(args: &[String]) -> (String, Vec<String>) {
+    let mut rest: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if word.is_none() && !is_flag(arg) && arg != "--" {
+            word = Some(arg.clone());
+            continue;
+        }
+        rest.push(arg.clone());
+        if word.is_none() && is_flag(arg) && !is_switch(arg) && !arg.contains('=') {
+            if let Some(value) = iter.next() {
+                rest.push(value.clone());
+            }
+        }
+    }
+    (word.unwrap_or_default(), rest)
+}
+
+/// Translate one clap parse failure into the canonical JSON usage error.
+///
+/// Nothing clap wrote is read: the outcome is classified by kind and the detail
+/// is this contract's own sentence, so the bytes a caller sees are the bytes the
+/// contract pins whatever clap's messages say this release.
+fn clap_usage(spec: &CommandSpec, args: &[String], err: &clap::Error) -> Value {
+    use clap::error::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand | ErrorKind::NoEquals
+    ) {
+        let unknown = undeclared_token(spec, args);
+        let names: Vec<String> = spec.flags.iter().map(|flag| flag.name.to_string()).collect();
+        return usage_json(
+            Some(spec),
+            &format!("unknown flag {unknown:?} for command {:?}", spec.name),
+            Some(&unknown),
+            nearest(&unknown, &names).as_deref(),
+        );
+    }
+    let detail = match err.kind() {
+        ErrorKind::InvalidValue | ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => {
+            "a declared flag was given no value, or a value its grammar does not accept"
+        }
+        ErrorKind::MissingRequiredArgument => "a required argument is missing",
+        ErrorKind::TooManyValues => "a declared flag was given more values than it accepts",
+        ErrorKind::ArgumentConflict => "two of the given arguments cannot be used together",
+        ErrorKind::InvalidUtf8 => "an argument is not valid UTF-8",
+        _ => "the arguments do not parse under this command's declared grammar",
+    };
+    usage_json(Some(spec), detail, None, None)
+}
+
+/// The first `--` token the command's table does not declare, which is the token
+/// a caller means when clap reports an unknown argument. Falling back to the
+/// whole failing invocation would name nothing, so an absent token reads as the
+/// empty spelling and the suggestion machinery simply finds nothing near it.
+fn undeclared_token(spec: &CommandSpec, args: &[String]) -> String {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        let name = arg.split('=').next().unwrap_or(arg);
+        if is_help_token(name) {
+            continue;
+        }
+        if declared_flag(spec, name).is_none() {
+            return name.to_string();
+        }
+    }
+    String::new()
 }
 
 /// The nearest candidate by edit distance, when one is close enough to mean it.
@@ -401,6 +620,49 @@ fn emit_usage(payload: &Value) -> CliResult {
         stdout: Vec::new(),
         exit_code: USAGE_EXIT_CODE,
     }
+}
+
+/// The canonical body of a prerequisite refusal: a command whose meaning requires
+/// a committed head, run in a workspace that has none.
+///
+/// An empty success shape would be a lie here, because nothing was compared: the
+/// payload names what is missing and the exact sequence that creates it, from
+/// `napl init` through writing a prompt beside `.napl`, `add`, and `commit`.
+pub fn prerequisite_json(command: &str) -> Value {
+    json!({
+        "command": command,
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "detail": format!(
+            "{command} needs a committed head to compare against, and this workspace has none"
+        ),
+        "exitCode": USAGE_EXIT_CODE,
+        "missing": "head",
+        "outcome": "prerequisite",
+        "sequence": [
+            {
+                "command": "napl init",
+                "step": "init",
+            },
+            {
+                "command": "napl write <name>.napl < prompt",
+                "step": "prompt",
+            },
+            {
+                "command": "napl add <candidate-dir> --module <name> --attribution <map>",
+                "step": "add",
+            },
+            {
+                "command": "napl commit --staged <record>",
+                "step": "commit",
+            },
+        ],
+    })
+}
+
+/// Write a prerequisite refusal to stderr as canonical JSON under the pinned
+/// usage-error code, so a caller piping stdout never reads a refusal as a result.
+pub fn emit_prerequisite(command: &str) -> CliResult {
+    emit_usage(&prerequisite_json(command))
 }
 
 fn ok_bytes(value: &Value) -> CliResult {

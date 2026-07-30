@@ -11,6 +11,12 @@
 //! Passing says the prompt parses. It says nothing about outcomes that depend on
 //! a candidate, an attribution map, or placement, and its wording never implies
 //! otherwise.
+//!
+//! It teaches while it refuses. The finding for a missing opening frontmatter
+//! fence embeds a complete minimal valid prompt inline, so the first error a cold
+//! user sees contains the whole grammar they were missing, and a checked file
+//! whose name lacks the `.napl` extension is told that discovery will never find
+//! it, naming the extension, whatever else is valid about its content.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,7 +26,7 @@ use serde_json::{json, Value};
 use crate::canon::canonical_bytes;
 use crate::cli::{positional, resolve_workspace, CliResult};
 use crate::error::Result;
-use crate::source::parse_source;
+use crate::source::{parse_source, MINIMAL_PROMPT, SOURCE_EXTENSION};
 
 /// The findings schema version. Bumped only when the shape changes.
 pub const CHECK_VERSION: u32 = 1;
@@ -42,10 +48,16 @@ pub(crate) fn run_check(cwd: &Path, args: &[String]) -> Result<CliResult> {
     };
 
     let file = displayed_path(cwd, args, &absolute, &given);
-    let findings: Vec<Value> = match parse_source(&file, &text) {
+    let mut findings: Vec<Value> = match parse_source(&file, &text) {
         Ok(_) => Vec::new(),
         Err(err) => vec![finding(&file, &text, &err.detail)],
     };
+    // A name finding is independent of content: a perfectly valid prompt under
+    // the wrong extension is still a file discovery will never open, and saying
+    // nothing about it would let a user chase a module that cannot exist.
+    if let Some(naming) = extension_finding(&file, &absolute) {
+        findings.push(naming);
+    }
     let exit_code = if findings.is_empty() { 0 } else { 1 };
     let payload = json!({
         "checkVersion": CHECK_VERSION,
@@ -75,16 +87,54 @@ fn displayed_path(cwd: &Path, args: &[String], absolute: &Path, given: &str) -> 
 /// One finding: the file, the file line it sits on, and what failed. The reader
 /// reports the highest precedence problem it found, so a prompt with several
 /// faults names the one that stops `add` first.
+///
+/// A refusal is also the best teaching moment there is, so one finding carries
+/// more than a complaint: a file with no opening frontmatter fence is almost
+/// always a file whose author has not seen the grammar at all, and the finding
+/// embeds a complete minimal valid prompt inline. It is the reader's own
+/// [`MINIMAL_PROMPT`], so the example passes this very command by construction and
+/// cannot drift from what the reader accepts.
 fn finding(file: &str, text: &str, detail: &str) -> Value {
     let stripped = detail
         .strip_prefix(&format!("{file}: "))
         .unwrap_or(detail)
         .to_string();
-    json!({
-        "detail": stripped,
+    let mut body = serde_json::Map::new();
+    body.insert("detail".into(), json!(stripped));
+    body.insert("file".into(), json!(file));
+    body.insert("line".into(), json!(locate(text, &stripped)));
+    if stripped.contains("missing opening frontmatter fence") {
+        body.insert("example".into(), json!(MINIMAL_PROMPT));
+        body.insert(
+            "teaching".into(),
+            json!(
+                "a prompt opens with a `---` fence, carries `module`, `deps`, and `targets`, \
+                 closes the fence with `---`, and then has its body. The example field is a \
+                 complete minimal prompt that passes napl check as written."
+            ),
+        );
+    }
+    Value::Object(body)
+}
+
+/// The finding a file earns for its name rather than its content: without the
+/// `.napl` extension, discovery never walks to it, so no module it declares will
+/// ever exist however valid the bytes are.
+fn extension_finding(file: &str, absolute: &Path) -> Option<Value> {
+    let extension = absolute.extension().and_then(|e| e.to_str());
+    if extension == Some(SOURCE_EXTENSION) {
+        return None;
+    }
+    Some(json!({
+        "detail": format!(
+            "the file name does not end in .{SOURCE_EXTENSION}, so module discovery will never find it: \
+             discovery walks the workspace for files with the .{SOURCE_EXTENSION} extension, and nothing \
+             else registers a prompt, whatever else is valid about this file's content"
+        ),
+        "extension": format!(".{SOURCE_EXTENSION}"),
         "file": file,
-        "line": locate(text, &stripped),
-    })
+        "line": 1,
+    }))
 }
 
 /// The file line a diagnostic names. A directive diagnostic names a

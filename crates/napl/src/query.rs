@@ -294,6 +294,13 @@ fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), S
             i += 1;
             continue;
         }
+        // A declared value flag and its value are never operands. The dispatch
+        // loop hands this body a normalized vector where every flag trails the
+        // operands in separated form, so skipping the pair here is exact.
+        if !past_dashdash && arg == "--workspace" {
+            i += 2;
+            continue;
+        }
         operands.push(arg.clone());
         i += 1;
     }

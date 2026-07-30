@@ -19,6 +19,17 @@ pub const SOURCE_EXTENSION: &str = "napl";
 /// Largest source file discovery will accept, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
+/// The smallest prompt this reader accepts, complete and valid: both frontmatter
+/// fences, the three required keys, and one body line.
+///
+/// It lives here, beside the reader that judges it, because two commands teach
+/// with it and neither may drift from the grammar: `napl init` puts it in the
+/// success payload's next steps, and the missing-fence finding of `napl check`
+/// embeds it inline, so the first error a cold user sees carries the whole
+/// grammar they were missing. The module name is a placeholder the writer
+/// replaces; every other byte is the shape.
+pub const MINIMAL_PROMPT: &str = "---\nmodule: example\ndeps: []\ntargets: [rust]\n---\nOne sentence of specification prose.\n";
+
 /// One parsed `.napl` source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceModule {

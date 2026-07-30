@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::blame::{blame, blame_json, Revision};
+use crate::blame::{blame, blame_json, untracked_json, Revision};
 use crate::compile::{compile, graph_for, read_surface_items, state_of};
 use crate::cost::{cost_report, line_from_reported, CostLine};
 use crate::error::{error, OutcomeCode, Result};
@@ -139,21 +139,49 @@ fn manifest_diagnostics(
         }
         if let Some(members) = &members {
             if !members.contains(&root) {
-                out.push(json!({
-                    "crate": root,
-                    "observation": "crate-not-listed-in-workspace-manifest",
-                }));
+                out.push(manifest_diagnostic(
+                    &root,
+                    // The manifest this observation means is the workspace-root
+                    // one, which holds the member list, not the crate's own.
+                    &target.manifest_file,
+                    "crate-not-listed-in-workspace-manifest",
+                    &format!("the crate {root:?} holds a placed module but the workspace manifest does not list it as a member"),
+                ));
             }
         }
         let manifest = workspace.join(&root).join(&target.manifest_file);
         if !manifest.is_file() {
-            out.push(json!({
-                "crate": root,
-                "observation": "crate-directory-missing-manifest",
-            }));
+            out.push(manifest_diagnostic(
+                &root,
+                &crate::paths::join_root(&root, &target.manifest_file),
+                "crate-directory-missing-manifest",
+                &format!("the crate directory {root:?} receives placed modules but has no manifest"),
+            ));
         }
     }
     out
+}
+
+/// One manifest observation, which always locates the file it means.
+///
+/// A manifest is a user-owned seam: the toolchain never writes one, so a
+/// diagnostic that only alluded to "the manifest" would leave the reader hunting
+/// for the file they are the only one allowed to edit. Every diagnostic therefore
+/// carries the exact workspace-relative path and says plainly whose file it is.
+fn manifest_diagnostic(
+    crate_root: &str,
+    manifest: &str,
+    observation: &str,
+    detail: &str,
+) -> Value {
+    json!({
+        "crate": crate_root,
+        "detail": detail,
+        "manifest": manifest,
+        "observation": observation,
+        "owner": "user",
+        "remedy": format!("{manifest} is yours to edit; the toolchain diagnoses manifests and never writes them"),
+    })
 }
 
 /// The crate directories the workspace-root manifest lists as members, or
@@ -298,10 +326,33 @@ pub fn surface_of(workspace: &Path, target: &str, module: &str) -> Result<Value>
     Ok(surface_json(module, target, &items))
 }
 
+/// Whether this workspace has a committed head at all.
+///
+/// The one observation a command whose meaning requires a baseline makes before
+/// it answers, so a headless workspace gets the prerequisite sequence instead of
+/// an empty shape that would read as success.
+pub fn has_committed_head(workspace: &Path) -> Result<bool> {
+    Ok(disk::open(workspace).head()?.is_some())
+}
+
 /// Drift between committed outputs and the working tree, as a canonical patch.
+///
+/// A target no committed module owns anything under has no baseline, and the
+/// honest answer is `tracked: false` with the reason: an empty patch would say
+/// "nothing drifted" when the truth is "nothing was compared".
 pub fn diff(workspace: &Path, target: &str) -> Result<Value> {
     let store = disk::open(workspace);
     let committed = committed_text(&store, target)?;
+    if committed.is_empty() {
+        return Ok(json!({
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "reason": format!(
+                "no committed module owns any output under target {target:?}, so there is no baseline to diff against"
+            ),
+            "target": target,
+            "tracked": false,
+        }));
+    }
     let paths: Vec<String> = committed.keys().cloned().collect();
     let working = read_working_text(workspace, &paths);
     let patch = render_drift(&committed, &working);
@@ -309,15 +360,29 @@ pub fn diff(workspace: &Path, target: &str) -> Result<Value> {
         "contractVersion": crate::version::CONTRACT_VERSION,
         "patch": patch,
         "target": target,
+        "tracked": true,
     }))
 }
 
 /// Derived line ancestry for one committed path.
+///
+/// A path no committed module owns has no ancestry to replay, and empty ancestry
+/// would read as a file that exists and was never written. It answers
+/// `tracked: false` naming the absent baseline instead, an honest success shape.
 pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
     let store = disk::open(workspace);
     let Some(head) = store.head()? else {
-        return Ok(blame_json(path, &[]));
+        return Ok(untracked_json(
+            path,
+            "this workspace has no committed head, so no module owns this path yet",
+        ));
     };
+    if !committed_manifest_all_targets(&store)?.contains(path) {
+        return Ok(untracked_json(
+            path,
+            "no committed module owns this path, so there is no committed baseline to trace it through",
+        ));
+    }
     let mut revisions: Vec<Revision> = Vec::new();
     for event in causal_order(&store, &head)? {
         let transition_id = event_transition(&store, &event)?;
@@ -519,8 +584,30 @@ pub fn restore(workspace: &Path, target: &str, apply: bool) -> Result<Value> {
 
 /// Attach later provenance to a recorded transition without touching semantic
 /// state.
+/// The refusal a `--to` that is not an object name earns.
+///
+/// A working path is the mistake a reader makes here, because every other verb
+/// takes one, so the refusal does not merely say no: it names the two commands
+/// that produce and inspect an object name and shows the one line that gets one.
+fn not_an_object_name(given: &str) -> crate::error::CompilerError {
+    error(
+        OutcomeCode::Usage,
+        format!(
+            "--to expects the object name of a recorded transition, and {given:?} is not one. \
+             Object names come from `napl log`, and `napl show <object>` inspects one, \
+             for example: napl log | napl q '.entries[-1].transition' -"
+        ),
+    )
+}
+
 pub fn add_note(workspace: &Path, transition: &str, note: &str) -> Result<Value> {
     let store = disk::init(workspace)?;
+    // A path is never an object name, and neither is anything else outside the
+    // store's name alphabet: refuse before opening anything, so the reader is
+    // told how to get a name rather than handed a missing-object error.
+    if !is_object_name(transition) || !has_object(&store, transition) {
+        return Err(not_an_object_name(transition));
+    }
     get_json(&store, transition, ObjectKind::Transition)?;
     let body = json!({ "note": note, "transition": transition });
     let payload = crate::canon::canonical_bytes(&body);
@@ -617,6 +704,28 @@ pub fn committed_manifest(store: &Store, target: &str) -> Result<BTreeMap<String
         let state = read_module_state(store, &hash)?;
         for (path, (blob, _)) in flatten_tree(store, &state.output_tree)? {
             out.insert(path, blob);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a token is shaped like a store object name at all: the lowercase hex
+/// of a SHA-256, and nothing else. A workspace path fails on the first separator.
+fn is_object_name(given: &str) -> bool {
+    given.len() == 64 && given.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Every path any committed module owns, across every target: the set that
+/// decides whether a path is tracked at all.
+fn committed_manifest_all_targets(store: &Store) -> Result<BTreeSet<String>> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let Some(head) = store.head()? else {
+        return Ok(out);
+    };
+    for (_, hash) in snapshot_states(store, &head)? {
+        let state = read_module_state(store, &hash)?;
+        for (path, _) in flatten_tree(store, &state.output_tree)? {
+            out.insert(path);
         }
     }
     Ok(out)
