@@ -11,9 +11,17 @@ use crate::error::Result;
 
 pub const PROXY_BINARY: &str = "napl-usage-proxy";
 
+/// The `agent` verb's grammar is the usage proxy's, not this binary's: every
+/// argument after `agent` is forwarded verbatim, so the flag table is open and
+/// strict parsing does not apply. Help is still answered here, ahead of the
+/// forward, because help is the dispatch loop's to own.
 pub fn commands() -> &'static [CommandSpec] {
     &[CommandSpec {
         name: "agent",
+        summary: "forward a session to the usage proxy, which records what it costs",
+        usage: "napl agent [arguments forwarded verbatim to napl-usage-proxy agent]",
+        flags: &[],
+        passthrough: true,
         run: run_agent,
     }]
 }

@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -6,49 +7,259 @@ use crate::authoring::apply_fix;
 use crate::canon::canonical_bytes;
 use crate::cli::{
     flag, has_switch, ok, positional, positionals_from, repeated_flag, require_flag,
-    resolve_workspace, usage, CliResult, CommandSpec,
+    resolve_workspace, switch, usage, value, CliResult, CommandSpec, FlagSpec, USAGE_EXIT_CODE,
+    WORKSPACE_FLAG,
 };
 use crate::commit::recover;
 use crate::disk;
 use crate::error::{outcome_exit_code, OutcomeCode, Result};
-use crate::lint::{is_auto_fixable, lint_json};
+use crate::lint::{is_auto_fixable, lint_json, refusal_json, Analysis};
 use crate::mv::relocate_module;
 use crate::porcelain::{
     add_note, blame_path, cat_file, cost, diff, fsck_store, gc, lint_workspace, log, module_plan,
     restore, show, status, surface_of,
 };
 
+/// Only `--workspace`: the command reads the workspace and nothing else.
+const WORKSPACE_ONLY: &[FlagSpec] = &[WORKSPACE_FLAG];
+
+const ADD_FLAGS: &[FlagSpec] = &[
+    value("--attribution", "path to the attribution map the candidate proves"),
+    value("--module", "the module the candidate is output for"),
+    switch("--no-verify", "stage without the acceptance verification pass"),
+    value("--target", "the target to stage for, default rust"),
+    value("--usage", "path to the usage envelope recorded as provenance"),
+    WORKSPACE_FLAG,
+];
+
+const COMMIT_FLAGS: &[FlagSpec] = &[
+    value("--staged", "path to the staged record `napl add` reported"),
+    WORKSPACE_FLAG,
+];
+
+const STATUS_FLAGS: &[FlagSpec] = &[
+    value("--module", "report one module's generation plan instead of the workspace"),
+    WORKSPACE_FLAG,
+];
+
+const LOG_FLAGS: &[FlagSpec] = &[
+    value("--module", "limit the history to one module"),
+    WORKSPACE_FLAG,
+];
+
+const MODULE_FLAGS: &[FlagSpec] = &[
+    value("--module", "the module to read"),
+    WORKSPACE_FLAG,
+];
+
+const LINT_FLAGS: &[FlagSpec] = &[
+    switch("--fix", "apply the auto-fixable findings through the guarded commit path"),
+    WORKSPACE_FLAG,
+];
+
+const COST_FLAGS: &[FlagSpec] = &[
+    value("--file", "an extra receipt file to price, repeatable"),
+    value("--session", "price one session's calls from the log, repeatable"),
+    WORKSPACE_FLAG,
+];
+
+const APPLY_FLAGS: &[FlagSpec] = &[
+    switch("--apply", "apply the plan instead of only reporting it"),
+    WORKSPACE_FLAG,
+];
+
+const NOTES_FLAGS: &[FlagSpec] = &[
+    value("--note", "the note text to attach"),
+    value("--to", "the transition the note attaches to"),
+    WORKSPACE_FLAG,
+];
+
+const MV_FLAGS: &[FlagSpec] = &[
+    value("--target", "the target the module is placed for, default rust"),
+    WORKSPACE_FLAG,
+];
+
+const EDIT_FLAGS: &[FlagSpec] = &[
+    value("--new-string", "the replacement text"),
+    value("--old-string", "the exact text to replace"),
+    value("--ref", "a reference to record for the edited bytes"),
+    switch("--replace-all", "replace every occurrence instead of requiring exactly one"),
+    value("--session", "the session window recorded as provenance"),
+    WORKSPACE_FLAG,
+];
+
+const WRITE_FLAGS: &[FlagSpec] = &[
+    value("--ref", "a reference to record for the written bytes"),
+    value("--session", "the session window recorded as provenance"),
+    WORKSPACE_FLAG,
+];
+
 /// The command table the core toolchain exposes to the derived registry.
 ///
-/// `compile` and `draft-receipt` die as public spellings: the compile
-/// derivation is internal, and `add` replaces `draft-receipt`. `commit` now
-/// installs what `add` staged, over `--staged`.
+/// Every entry declares its full grammar: a one-line summary, the exact usage
+/// line, and the closed table of flags it accepts with each flag's arity and
+/// meaning. The dispatch loop answers help and refuses undeclared flags from
+/// these tables, so no command parses its own arguments ad hoc.
 pub fn commands() -> &'static [CommandSpec] {
     &[
-        CommandSpec { name: "add", run: run_add },
-        CommandSpec { name: "blame", run: run_blame },
-        CommandSpec { name: "cat-file", run: run_cat_file },
-        CommandSpec { name: "commit", run: run_commit },
-        CommandSpec { name: "cost", run: run_cost },
-        CommandSpec { name: "diff", run: run_diff },
+        CommandSpec {
+            name: "add",
+            summary: "stage a candidate as a module's output, validating every claim it makes",
+            usage: "napl add <candidate-dir> --module <name> [--target <name>] [--attribution <path>] [--usage <path>] [--no-verify]",
+            flags: ADD_FLAGS,
+            passthrough: false,
+            run: run_add,
+        },
+        CommandSpec {
+            name: "blame",
+            summary: "trace a generated file's lines back through the transitions that wrote them",
+            usage: "napl blame <path>",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_blame,
+        },
+        CommandSpec {
+            name: "cat-file",
+            summary: "print one stored object's raw bytes",
+            usage: "napl cat-file <hash>",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_cat_file,
+        },
+        CommandSpec {
+            name: "commit",
+            summary: "install what add staged, through the one guarded transaction",
+            usage: "napl commit --staged <record>",
+            flags: COMMIT_FLAGS,
+            passthrough: false,
+            run: run_commit,
+        },
+        CommandSpec {
+            name: "cost",
+            summary: "price an explicit receipt set under a pinned pricing table",
+            usage: "napl cost [<module>...] [--file <path>]... [--session <id>]...",
+            flags: COST_FLAGS,
+            passthrough: false,
+            run: run_cost,
+        },
+        CommandSpec {
+            name: "diff",
+            summary: "render drift between committed outputs and the working tree",
+            usage: "napl diff <target>",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_diff,
+        },
         CommandSpec {
             name: "edit",
+            summary: "replace exact text in a file and capture the change as a record",
+            usage: "napl edit <path> --old-string <text> --new-string <text> [--replace-all] [--ref <reference>] [--session <id>]",
+            flags: EDIT_FLAGS,
+            passthrough: false,
             run: crate::capture::run_edit,
         },
-        CommandSpec { name: "fsck", run: run_fsck },
-        CommandSpec { name: "gc", run: run_gc },
-        CommandSpec { name: "lint", run: run_lint },
-        CommandSpec { name: "log", run: run_log },
-        CommandSpec { name: "lsp", run: run_lsp },
-        CommandSpec { name: "mv", run: run_mv },
-        CommandSpec { name: "notes", run: run_notes },
-        CommandSpec { name: "recover", run: run_recover },
-        CommandSpec { name: "restore", run: run_restore },
-        CommandSpec { name: "show", run: run_show },
-        CommandSpec { name: "status", run: run_status },
-        CommandSpec { name: "surface", run: run_surface },
+        CommandSpec {
+            name: "fsck",
+            summary: "verify envelope hashes, kind validity, and causal parent links",
+            usage: "napl fsck",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_fsck,
+        },
+        CommandSpec {
+            name: "gc",
+            summary: "report, or with --apply sweep, objects no named head reaches",
+            usage: "napl gc [--apply]",
+            flags: APPLY_FLAGS,
+            passthrough: false,
+            run: run_gc,
+        },
+        CommandSpec {
+            name: "lint",
+            summary: "diagnose unreachable modules, unconsumed surface entries, and staleness",
+            usage: "napl lint <target> [--fix]",
+            flags: LINT_FLAGS,
+            passthrough: false,
+            run: run_lint,
+        },
+        CommandSpec {
+            name: "log",
+            summary: "read the store's history, per module or workspace wide",
+            usage: "napl log [--module <name>]",
+            flags: LOG_FLAGS,
+            passthrough: false,
+            run: run_log,
+        },
+        CommandSpec {
+            name: "lsp",
+            summary: "serve the language server over stdio for editor extensions",
+            usage: "napl lsp",
+            flags: &[],
+            passthrough: false,
+            run: run_lsp,
+        },
+        CommandSpec {
+            name: "mv",
+            summary: "relocate a module's installed files through the guarded commit path",
+            usage: "napl mv <module> <destination> [--target <name>]",
+            flags: MV_FLAGS,
+            passthrough: false,
+            run: run_mv,
+        },
+        CommandSpec {
+            name: "notes",
+            summary: "attach a note to a recorded transition",
+            usage: "napl notes add --to <transition> --note <text>",
+            flags: NOTES_FLAGS,
+            passthrough: false,
+            run: run_notes,
+        },
+        CommandSpec {
+            name: "recover",
+            summary: "replay the persisted markers a crash left, deterministically",
+            usage: "napl recover",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_recover,
+        },
+        CommandSpec {
+            name: "restore",
+            summary: "derive, or with --apply install, a repair plan from persisted evidence",
+            usage: "napl restore <target> [--apply]",
+            flags: APPLY_FLAGS,
+            passthrough: false,
+            run: run_restore,
+        },
+        CommandSpec {
+            name: "show",
+            summary: "inspect one stored object as canonical JSON",
+            usage: "napl show <object>",
+            flags: WORKSPACE_ONLY,
+            passthrough: false,
+            run: run_show,
+        },
+        CommandSpec {
+            name: "status",
+            summary: "classify what needs doing, observationally and with zero mutation",
+            usage: "napl status [<target>] [--module <name>]",
+            flags: STATUS_FLAGS,
+            passthrough: false,
+            run: run_status,
+        },
+        CommandSpec {
+            name: "surface",
+            summary: "print a module's recorded public surface",
+            usage: "napl surface <target> --module <name>",
+            flags: MODULE_FLAGS,
+            passthrough: false,
+            run: run_surface,
+        },
         CommandSpec {
             name: "write",
+            summary: "write a file's full content from stdin and capture it as a record",
+            usage: "napl write <path> [--ref <reference>] [--session <id>]",
+            flags: WRITE_FLAGS,
+            passthrough: false,
             run: crate::capture::run_write,
         },
     ]
@@ -134,10 +345,26 @@ fn run_blame(cwd: &Path, args: &[String]) -> Result<CliResult> {
     ok(&blame_path(&workspace, &positional(args, 1)?)?)
 }
 
+/// `napl lint`, whose reachability analysis has one prerequisite it will not
+/// guess. With no declared roots the refusal is loud: canonical JSON naming the
+/// missing prerequisite and the exact declaration that satisfies it, exit 2, and
+/// no `findings` field at all, because an empty findings list under exit 0 would
+/// read as "nothing is wrong" when the truth is "nothing was checked".
 fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let target = positional(args, 1)?;
     let (_, report, value) = lint_workspace(&workspace, &target)?;
+    if report.unreachable_analysis == Analysis::Refused {
+        let bytes = canonical_bytes(&refusal_json());
+        let stderr = std::io::stderr();
+        let mut lock = stderr.lock();
+        let _ = lock.write_all(&bytes);
+        let _ = lock.flush();
+        return Ok(CliResult {
+            stdout: Vec::new(),
+            exit_code: USAGE_EXIT_CODE,
+        });
+    }
     if !has_switch(args, "--fix") {
         return ok(&value);
     }

@@ -677,7 +677,7 @@ fn observed_facts(workspace: &Path, roots: &BTreeSet<String>) -> Result<Vec<File
                 continue;
             }
             out.push(FileFact {
-                path: format!("{root}/{}", entry.path),
+                path: crate::paths::join_root(root, &entry.path),
                 hash: napl_store::store_hash::object_name(ObjectKind::Blob, &entry.bytes),
             });
         }

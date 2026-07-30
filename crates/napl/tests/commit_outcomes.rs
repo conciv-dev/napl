@@ -349,9 +349,12 @@ fn the_compile_derivation_never_writes_to_the_store() {
 fn an_unknown_command_is_reported_rather_than_guessed() {
     let (_scratch, ws) = two_modules("unknown");
     let result = napl(&ws, &["frobnicate"]);
-    assert_ne!(result.exit_code, 0);
-    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert!(payload["detail"].as_str().unwrap().contains("frobnicate"));
+    // An unknown command is a usage error: the pinned code 2, canonical JSON on
+    // stderr, and nothing on stdout, so a caller piping output never mistakes a
+    // refusal for a result. The stderr bytes are asserted end to end in
+    // tests/command_line.rs against the real binary.
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stdout.is_empty(), "a usage error writes no stdout");
 }
 
 /// The store directory of a workspace.

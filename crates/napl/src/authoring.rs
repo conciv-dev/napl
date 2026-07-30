@@ -170,7 +170,7 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
     let root = placement_root(declared);
     let owned: BTreeMap<&String, &String> = committed
         .iter()
-        .filter(|(path, _)| path.starts_with(&format!("{root}/")))
+        .filter(|(path, _)| crate::paths::is_under(path, &root))
         .collect();
     if owned.is_empty() {
         return Err(error(

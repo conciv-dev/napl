@@ -171,13 +171,23 @@ fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
 fn lint_refuses_the_unreachable_analysis_without_declared_roots() {
     let (_scratch, ws) = one_module("lint-refuse");
     napl_source(&ws, "orphan", &[], "An orphan.");
-    let report = napl_json(&ws, &["lint", "rust"]);
-    assert_eq!(report["unreachableAnalysis"], json!("refused"));
-    assert!(!report["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["kind"] == json!("unreachable-module")));
+    // The refusal is loud: exit 2, nothing on stdout, and a canonical refusal
+    // body that names the missing prerequisite and the exact declaration that
+    // would satisfy it. It never reports findings:[] under exit 0, because that
+    // would read as "nothing is wrong" when the truth is "nothing was checked".
+    let result = napl(&ws, &["lint", "rust"]);
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stdout.is_empty(), "a refusal writes no stdout");
+
+    let refusal = napl::lint::refusal_json();
+    assert_eq!(refusal["unreachableAnalysis"], json!("refused"));
+    assert_eq!(refusal["missing"], json!("roots"));
+    assert!(refusal["declaration"].as_str().unwrap().contains("roots:"));
+    assert!(refusal["detail"].as_str().unwrap().contains("roots"));
+    assert!(
+        refusal.get("findings").is_none(),
+        "the findings field is absent on refusal"
+    );
 }
 
 #[test]
@@ -209,7 +219,16 @@ fn lint_fix_drops_an_unreferenced_dependency_through_the_guarded_commit_path() {
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     napl_source(&ws, "used", &[], "Exposes something.");
-    napl_source(&ws, "holder", &["used"], "Declares a dep it never names.");
+    // Roots are declared so the reachability analysis has its prerequisite and
+    // lint reports rather than refusing; the finding under test is the unused
+    // dependency, not reachability.
+    napl_source_with_roots(
+        &ws,
+        "holder",
+        &["used"],
+        &["holder"],
+        "Declares a dep it never names.",
+    );
 
     let used = rust_candidate(&scratch, "used", "used", "pub fn exported_thing() {}\n");
     commit_ok(&scratch, &ws, "used", "used", &used);

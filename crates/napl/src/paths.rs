@@ -64,8 +64,30 @@ pub fn normalize_path_key(path: &str) -> String {
 }
 
 /// True when `path` is inside the directory `prefix`, or is it.
+///
+/// The empty prefix is the workspace root itself, exactly as a prompt at the
+/// workspace root means the workspace root is the crate directory. Every
+/// workspace-relative path is inside it, so containment against the empty root
+/// is total rather than vacuously false.
 pub fn is_under(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
     path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+/// Join a placement root with a workspace-relative remainder.
+///
+/// The empty root is the workspace root, so the join is the remainder itself:
+/// it never fabricates a leading separator that nothing could match.
+pub fn join_root(root: &str, rest: &str) -> String {
+    if root.is_empty() {
+        return rest.to_string();
+    }
+    if rest.is_empty() {
+        return root.to_string();
+    }
+    format!("{root}/{rest}")
 }
 
 /// True for the bytes an encoded segment may carry unchanged.

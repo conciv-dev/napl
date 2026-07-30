@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutcomeCode {
     Success,
+    /// The invocation did not match the command's declared grammar: an unknown
+    /// command, an unknown flag, a missing required flag or positional, a
+    /// malformed flag value. It is a grammar failure rather than a compilation
+    /// outcome, so it records nothing and carries the pinned code 2.
+    Usage,
     // Concurrency outcomes, in decision-table order.
     StaleInput,
     BaseOutputChanged,
@@ -40,6 +45,7 @@ pub enum OutcomeCode {
 pub fn outcome_slug(code: OutcomeCode) -> &'static str {
     match code {
         OutcomeCode::Success => "success",
+        OutcomeCode::Usage => "usage",
         OutcomeCode::StaleInput => "stale-input",
         OutcomeCode::BaseOutputChanged => "base-output-changed",
         OutcomeCode::WriteConflict => "write-conflict",
@@ -57,10 +63,15 @@ pub fn outcome_slug(code: OutcomeCode) -> &'static str {
     }
 }
 
-/// Process exit code: 0 success, 10..=13 concurrency, 20..=29 terminal.
+/// Process exit code: 0 success, 2 usage, 10..=13 concurrency, 20..=29 terminal.
+///
+/// Exit 2 is pinned binary-wide for every usage error, so a caller can tell
+/// "you spelled the invocation wrong" from "the compiler refused the work"
+/// without reading a payload.
 pub fn outcome_exit_code(code: OutcomeCode) -> i32 {
     match code {
         OutcomeCode::Success => 0,
+        OutcomeCode::Usage => 2,
         OutcomeCode::StaleInput => 10,
         OutcomeCode::BaseOutputChanged => 11,
         OutcomeCode::WriteConflict => 12,

@@ -174,6 +174,31 @@ pub fn lint_json(report: &LintReport) -> Value {
     })
 }
 
+/// The declaration that would satisfy the missing prerequisite, stated exactly.
+pub const ROOTS_DECLARATION: &str =
+    "roots: [<module-name>, ...] in the frontmatter of a prompt in this workspace";
+
+/// The canonical JSON body of a lint refusal.
+///
+/// With no declared roots the unreachable-module analysis cannot run, and
+/// running the rest under exit 0 would report an empty findings list that reads
+/// as "nothing is wrong" when the truth is "nothing was checked". The refusal is
+/// loud instead: it names the missing prerequisite and the exact declaration
+/// that would satisfy it, carries no `findings` field at all, and exits with the
+/// pinned usage code.
+pub fn refusal_json() -> Value {
+    json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "declaration": ROOTS_DECLARATION,
+        "detail": "napl lint cannot judge reachability without declared roots: \
+                   \"unreachable\" would describe the guess, not the workspace",
+        "exitCode": 2,
+        "missing": "roots",
+        "outcome": "usage",
+        "unreachableAnalysis": "refused",
+    })
+}
+
 /// The canonical JSON body of one finding, including its cascade preview.
 pub fn finding_json(finding: &Finding) -> Value {
     match finding {

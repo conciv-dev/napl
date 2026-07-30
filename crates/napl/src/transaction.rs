@@ -443,7 +443,7 @@ fn crate_module_facts(
     states: &BTreeMap<(String, String), String>,
     root: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let src_root = format!("{root}/{}", target.source_dir);
+    let src_root = crate::paths::join_root(root, &target.source_dir);
     let mut files: Vec<String> = Vec::new();
     let mut providers: Vec<String> = Vec::new();
     for ((state_target, _module), state_key) in states {

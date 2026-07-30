@@ -17,7 +17,9 @@ use jaq_json::Val;
 use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
-use crate::cli::{has_switch, resolve_workspace, CliResult, CommandSpec};
+use crate::cli::{
+    has_switch, resolve_workspace, switch, CliResult, CommandSpec, FlagSpec, WORKSPACE_FLAG,
+};
 use crate::document::build_document_view;
 use crate::error::Result;
 
@@ -63,13 +65,60 @@ pub(crate) const IMPURE_FUNS: [&str; 6] = [
 /// the surviving defs never reference a fun that is no longer registered.
 pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
+const Q_FLAGS: &[FlagSpec] = &[
+    switch("--working-tree", "read the working tree's prompts instead of the committed records"),
+    WORKSPACE_FLAG,
+];
+
+const PROMPT_FLAGS: &[FlagSpec] = &[
+    switch("--allow-stale", "materialize even where the mapping reads stale"),
+    switch("--bytes", "emit the selected bytes alone, without the surrounding prose"),
+    switch("--no-laws", "omit the module's standing laws from the materialized prompt"),
+    switch("--working-tree", "read the working tree's prompts instead of the committed records"),
+    WORKSPACE_FLAG,
+];
+
+const CHECK_FLAGS: &[FlagSpec] = &[WORKSPACE_FLAG];
+
 /// The command table the `query` module contributes to the derived registry.
+///
+/// Each entry declares its summary, exact usage line, and closed flag table, so
+/// the dispatch loop can answer help and refuse undeclared flags without the
+/// query commands parsing arguments of their own.
 pub fn commands() -> &'static [CommandSpec] {
     &[
-        CommandSpec { name: "q", run: run_q },
-        CommandSpec { name: "prompt", run: crate::promptbuild::run_prompt },
-        CommandSpec { name: "p", run: crate::promptbuild::run_prompt },
-        CommandSpec { name: "check", run: crate::check::run_check },
+        CommandSpec {
+            name: "q",
+            summary: "evaluate a jq expression over the canonical document",
+            usage: "napl q <expression> [<input-file>|-] [--working-tree]",
+            flags: Q_FLAGS,
+            passthrough: false,
+            run: run_q,
+        },
+        CommandSpec {
+            name: "prompt",
+            summary: "materialize the specification prose and pinned cases a selection names",
+            usage: "napl prompt [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
+            flags: PROMPT_FLAGS,
+            passthrough: false,
+            run: crate::promptbuild::run_prompt,
+        },
+        CommandSpec {
+            name: "p",
+            summary: "the short spelling of napl prompt",
+            usage: "napl p [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
+            flags: PROMPT_FLAGS,
+            passthrough: false,
+            run: crate::promptbuild::run_prompt,
+        },
+        CommandSpec {
+            name: "check",
+            summary: "report what would stop a prompt file from being added",
+            usage: "napl check <prompt-path>",
+            flags: CHECK_FLAGS,
+            passthrough: false,
+            run: crate::check::run_check,
+        },
     ]
 }
 
