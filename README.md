@@ -381,8 +381,8 @@ landed: the shipping `napl` is a native Rust binary that executes these same
 fixtures byte-for-byte, and its own `napl-core` and `napl-cli` logic is itself
 generated from `.napl` prompts. The prompts are the source, the generated crates
 ship, and what stays hand-written is a small glue inventory (binary entry, error
-and clock seams, I/O shells, facades, the JSON-RPC server). See
-[`docs/architecture.md`](docs/architecture.md) and [`docs/src-map.md`](docs/src-map.md).
+and clock seams, I/O shells, facades, the JSON-RPC server). The `.napl` prompts
+beside each crate are the authoritative description of every module.
 
 ## Development
 
