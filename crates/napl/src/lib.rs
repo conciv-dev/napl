@@ -1,8 +1,11 @@
+pub mod agent;
 pub mod attribution;
 pub mod authoring;
 pub mod blame;
 pub mod candidate;
 pub mod canon;
+pub mod capture;
+pub mod check;
 pub mod cli;
 pub mod commandset;
 pub mod commit;
@@ -34,6 +37,7 @@ pub mod surface;
 pub mod target;
 pub mod textdiff;
 pub mod transaction;
+pub mod transport;
 pub mod trees;
 pub mod version;
 pub mod watch;
@@ -41,6 +45,7 @@ pub mod workspace;
 
 pub fn registry() -> Vec<crate::cli::CommandSpec> {
     let mut specs: Vec<crate::cli::CommandSpec> = Vec::new();
+    specs.extend_from_slice(crate::agent::commands());
     specs.extend_from_slice(crate::commandset::commands());
     specs.extend_from_slice(crate::init::commands());
     specs.extend_from_slice(crate::query::commands());

@@ -111,10 +111,29 @@ pub fn rust_candidate_with_manifest(
 }
 
 /// Run one CLI invocation against a workspace.
+///
+/// `--workspace` is injected only for commands whose declared flag table names
+/// it. A command that declares no such flag (`init`, whose directory is the
+/// whole story) would refuse the invocation as a usage error, and the working
+/// directory already points at the workspace anyway.
 pub fn napl(workspace: &Path, args: &[&str]) -> CliResult {
-    let mut full: Vec<String> = vec!["--workspace".to_string(), display(workspace)];
+    let mut full: Vec<String> = Vec::new();
+    if takes_workspace_flag(args.first().copied()) {
+        full.push("--workspace".to_string());
+        full.push(display(workspace));
+    }
     full.extend(args.iter().map(|a| a.to_string()));
     run_cli(workspace, &full)
+}
+
+fn takes_workspace_flag(command: Option<&str>) -> bool {
+    let Some(command) = command else {
+        return false;
+    };
+    napl::registry()
+        .iter()
+        .find(|spec| spec.name == command)
+        .is_some_and(|spec| spec.flags.iter().any(|flag| flag.name == "--workspace"))
 }
 
 /// Run one CLI invocation and parse its stdout as JSON, asserting success.

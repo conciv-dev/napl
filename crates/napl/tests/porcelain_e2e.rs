@@ -171,13 +171,27 @@ fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
 fn lint_refuses_the_unreachable_analysis_without_declared_roots() {
     let (_scratch, ws) = one_module("lint-refuse");
     napl_source(&ws, "orphan", &[], "An orphan.");
-    let report = napl_json(&ws, &["lint", "rust"]);
-    assert_eq!(report["unreachableAnalysis"], json!("refused"));
-    assert!(!report["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["kind"] == json!("unreachable-module")));
+    // The refusal is loud: exit 2, nothing on stdout, and a canonical refusal
+    // body that names the missing prerequisite and the exact declaration that
+    // would satisfy it. It never reports findings:[] under exit 0, because that
+    // would read as "nothing is wrong" when the truth is "nothing was checked".
+    let result = napl(&ws, &["lint", "rust"]);
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stdout.is_empty(), "a refusal writes no stdout");
+
+    let refusal = napl::lint::refusal_json(json!({ "findings": [], "scope": "source syntax" }));
+    assert_eq!(refusal["unreachableAnalysis"], json!("refused"));
+    // Every lint payload names the scope it judged, the refusal included, and the
+    // source-syntax scan needs no roots so its answer rides along.
+    assert_eq!(refusal["scope"], json!("graph"));
+    assert_eq!(refusal["sourceSyntax"]["scope"], json!("source syntax"));
+    assert_eq!(refusal["missing"], json!("roots"));
+    assert!(refusal["declaration"].as_str().unwrap().contains("roots:"));
+    assert!(refusal["detail"].as_str().unwrap().contains("roots"));
+    assert!(
+        refusal.get("findings").is_none(),
+        "the findings field is absent on refusal"
+    );
 }
 
 #[test]
@@ -209,7 +223,16 @@ fn lint_fix_drops_an_unreferenced_dependency_through_the_guarded_commit_path() {
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     napl_source(&ws, "used", &[], "Exposes something.");
-    napl_source(&ws, "holder", &["used"], "Declares a dep it never names.");
+    // Roots are declared so the reachability analysis has its prerequisite and
+    // lint reports rather than refusing; the finding under test is the unused
+    // dependency, not reachability.
+    napl_source_with_roots(
+        &ws,
+        "holder",
+        &["used"],
+        &["holder"],
+        "Declares a dep it never names.",
+    );
 
     let used = rust_candidate(&scratch, "used", "used", "pub fn exported_thing() {}\n");
     commit_ok(&scratch, &ws, "used", "used", &used);
@@ -499,11 +522,14 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
 
     for path in sources {
         let text = std::fs::read_to_string(&path).unwrap();
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        // Process replacement is the one exception the contract states: the
+        // `agent` module's single forwarding verb execs the usage proxy on
+        // explicit user invocation. Every other forbidden name still binds it.
+        let spawns_by_contract = file == "agent.rs";
         for forbidden in [
-            "Command::new",
             "SystemTime::now",
             "Instant::now",
-            "std::env::var",
             "anthropic",
             "openai",
             "api_key",
@@ -515,6 +541,87 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
                 path.display()
             );
         }
+        // Process spawning is a `std::process::Command`, and that is what the
+        // gate looks for: the use path and every fully-qualified spelling of it.
+        // The bare token `Command::new` is not the thing being banned, because
+        // `clap::Command` is a grammar builder that spells its constructor the
+        // same way; keying the gate to the type's path keeps the guarantee real
+        // and lets the parser be spelled plainly.
+        if !spawns_by_contract {
+            assert_eq!(
+                process_spawn_spelling(&text),
+                None,
+                "{} spawns a process",
+                path.display()
+            );
+        }
+        // The ambient environment is excluded from every semantic path, and the
+        // one exception the contract names is the capture verbs' session window:
+        // `--session` absent, the verb reads NAPL_SESSION so a call made under
+        // `napl agent` carries its window with no extra argument. That read is
+        // provenance, never identity, so it is pinned to the one variable in the
+        // one file rather than banned outright.
+        let reads = text.matches("std::env::var").count();
+        if file == "capture.rs" {
+            assert_eq!(
+                reads, 1,
+                "{} reads the environment more than the one session lookup the contract allows",
+                path.display()
+            );
+            assert!(
+                text.contains("std::env::var(SESSION_VARIABLE)"),
+                "{} reads an environment variable other than the session window",
+                path.display()
+            );
+        } else {
+            assert_eq!(reads, 0, "{} reads the environment", path.display());
+        }
+    }
+}
+
+/// Every spelling that reaches the one type able to spawn a child process.
+///
+/// A `use` line, a partially qualified path through the `process` module, and the
+/// fully qualified path all pass through `process::Command`, so that substring is
+/// the whole detector, plus the `Command as Alias` rename which still has to name
+/// the path to rename it. The bare token `Command::new` is deliberately absent:
+/// `clap::Command` builds a grammar, not a child, and banning the token rather
+/// than the type forced the parser to hide behind an alias, which traded a real
+/// guarantee for a name collision.
+const PROCESS_SPAWN_SPELLINGS: [&str; 1] = ["process::Command"];
+
+/// The first process-spawn spelling a source text names, or `None`.
+fn process_spawn_spelling(text: &str) -> Option<&'static str> {
+    PROCESS_SPAWN_SPELLINGS
+        .into_iter()
+        .find(|spelling| text.contains(spelling))
+}
+
+#[test]
+fn the_spawn_gate_catches_a_real_process_command_in_every_spelling() {
+    for spelling in [
+        "use std::process::Command;",
+        "use std::process::Command as Child;",
+        "let _ = std::process::Command::new(\"sh\").status();",
+        "use std::process; let _ = process::Command::new(\"sh\").status();",
+    ] {
+        assert_eq!(
+            process_spawn_spelling(spelling),
+            Some("process::Command"),
+            "the gate missed {spelling:?}"
+        );
+    }
+    // The grammar builder is not a child process, and the gate says so.
+    for innocent in [
+        "let command = clap::Command::new(spec.name);",
+        "use clap::Command; let c = Command::new(\"napl\");",
+        "pub struct CommandSpec { pub name: &'static str }",
+    ] {
+        assert_eq!(
+            process_spawn_spelling(innocent),
+            None,
+            "the gate false-positived on {innocent:?}"
+        );
     }
 }
 

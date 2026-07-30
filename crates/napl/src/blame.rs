@@ -75,5 +75,18 @@ pub fn blame_json(path: &str, lines: &[BlameLine]) -> Value {
         "contractVersion": crate::version::CONTRACT_VERSION,
         "lines": entries,
         "path": path,
+        "tracked": true,
+    })
+}
+
+/// The answer for a path no committed module owns: an honest success shape that
+/// says so, naming the absent baseline, rather than an empty ancestry a reader
+/// would take for a file that exists and was never written.
+pub fn untracked_json(path: &str, reason: &str) -> Value {
+    json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "path": path,
+        "reason": reason,
+        "tracked": false,
     })
 }

@@ -11,8 +11,7 @@ use napl_store::store_hash::{verify_object, ObjectKind};
 use serde_json::{json, Value};
 
 use crate::error::Result;
-use crate::objects::{event_transition, snapshot_event, snapshot_states, walk_events};
-use crate::store_view::{get_json, load_tree_objects, ObjectSource};
+use crate::store_view::ObjectSource;
 
 // ------------------------------------------------------------------- gc
 
@@ -21,48 +20,113 @@ use crate::store_view::{get_json, load_tree_objects, ObjectSource};
 /// Reachability is the whole safety argument for `gc`: the sweep is the
 /// complement of this set, so an object this walk reaches is never a candidate
 /// for collection, whatever else is happening concurrently.
+///
+/// The closure is transitive and edge-agnostic. Starting at the named head it
+/// walks every object it reaches and follows *every* hash-shaped string that
+/// object carries, at whatever contract version wrote it: a snapshot's states, an
+/// event's parents and content, a transition's new state and receipt and surface
+/// and read set, a module state's output tree and surface and attribution record
+/// and prompt blob, a tree's entries, a receipt's evidence. Reading edges
+/// structurally rather than by a hard-coded key list is the point: an edge this
+/// version does not understand is a reason to keep the object, never to sweep it,
+/// so history recorded by an older or newer contract survives a sweep intact.
+///
+/// Past snapshots are named heads too. A snapshot is the addressable identity of
+/// the workspace at one commit, the thing `napl prompt` pins a ref to, but no
+/// object points *at* it, so a purely forward walk would sweep every head the
+/// repository ever had. Any snapshot whose event this walk already reached is
+/// therefore itself a root, and the closure runs to a fixpoint.
 pub fn reachable_from_head(source: &dyn ObjectSource, head: &str) -> Result<BTreeSet<String>> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    out.insert(head.to_string());
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    close_over(source, &[head.to_string()], &mut reached)?;
 
-    let head_event = snapshot_event(source, head)?;
-    for event in walk_events(source, &head_event, None)? {
-        out.insert(event.clone());
-        let transition = event_transition(source, &event)?;
-        out.insert(transition.clone());
-        let body = get_json(source, &transition, ObjectKind::Transition)?;
-        for key in ["newState", "receipt", "surface"] {
-            if let Some(name) = body[key].as_str() {
-                out.insert(name.to_string());
-            }
+    let snapshots = snapshot_events(source)?;
+    loop {
+        let roots: Vec<String> = snapshots
+            .iter()
+            .filter(|(snapshot, event)| {
+                !reached.contains(*snapshot) && reached.contains(*event)
+            })
+            .map(|(snapshot, _)| snapshot.clone())
+            .collect();
+        if roots.is_empty() {
+            return Ok(reached);
         }
+        close_over(source, &roots, &mut reached)?;
     }
+}
 
-    for state_hash in snapshot_states(source, head)?.values() {
-        out.insert(state_hash.clone());
-        let state = get_json(source, state_hash, ObjectKind::ModuleState)?;
-        if let Some(surface) = state["surfaceHash"].as_str() {
-            out.insert(surface.to_string());
+/// Grow `reached` with the transitive closure of `roots`.
+///
+/// An absent or unverifiable object contributes no edges and stops the walk
+/// there: `gc` reports what it can keep, and `fsck` is what reports damage.
+fn close_over(
+    source: &dyn ObjectSource,
+    roots: &[String],
+    reached: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut queue: Vec<String> = roots.to_vec();
+    while let Some(name) = queue.pop() {
+        if !crate::canon::is_object_name(&name) || !reached.insert(name.clone()) {
+            continue;
         }
-        // The attribution record blob and the committed prompt blob it names by
-        // hash both survive gc: the language server reads the record, and
-        // `napl prompt` reads the prompt bytes at their snapshot.
-        if let Some(record) = state["attribution"]["record"].as_str() {
-            out.insert(record.to_string());
-        }
-        if let Some(prompt) = state["attribution"]["promptHash"].as_str() {
-            out.insert(prompt.to_string());
-        }
-        let Some(tree) = state["outputTree"].as_str() else {
+        let Some(bytes) = source.envelope(&name)? else {
             continue;
         };
-        let mut trees = BTreeMap::new();
-        load_tree_objects(source, tree, &mut trees)?;
-        for (name, node) in &trees {
-            out.insert(name.clone());
-            for entry in &node.entries {
-                out.insert(entry.hash.clone());
+        let Ok(verified) = verify_object(&name, &bytes) else {
+            continue;
+        };
+        if verified.kind == ObjectKind::Blob {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&verified.payload) else {
+            continue;
+        };
+        collect_hashes(&value, &mut queue);
+    }
+    Ok(())
+}
+
+/// Every hash-shaped string anywhere inside a record, in document order.
+fn collect_hashes(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if crate::canon::is_object_name(text) {
+                out.push(text.clone());
             }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_hashes(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_hashes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every stored snapshot paired with the event it records, sorted by snapshot.
+fn snapshot_events(source: &dyn ObjectSource) -> Result<BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for name in source.names()? {
+        let Some(bytes) = source.envelope(&name)? else {
+            continue;
+        };
+        let Ok(verified) = verify_object(&name, &bytes) else {
+            continue;
+        };
+        if verified.kind != ObjectKind::Snapshot {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&verified.payload) else {
+            continue;
+        };
+        if let Some(event) = value["event"].as_str() {
+            out.insert(name, event.to_string());
         }
     }
     Ok(out)
@@ -174,6 +238,13 @@ fn structural_refs(kind: ObjectKind, value: &Value) -> BTreeSet<String> {
         ObjectKind::ModuleState => {
             take(value["outputTree"].as_str());
             take(value["surfaceHash"].as_str());
+            // The attribution record and the prompt blob it was proven against
+            // are deliberately absent here even though `gc` keeps both. Every
+            // reader of them already degrades to empty on an absent record, by
+            // the attribution contract, so demanding they resolve would report a
+            // store as broken over an object whose absence is a defined state.
+            // The law the amendment pins runs the other way and holds: what fsck
+            // demands, gc keeps.
         }
         ObjectKind::Transition => {
             for key in ["newState", "receipt", "surface"] {

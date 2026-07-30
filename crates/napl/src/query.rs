@@ -17,12 +17,21 @@ use jaq_json::Val;
 use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
-use crate::cli::{resolve_workspace, CliResult, CommandSpec};
-use crate::document::build_document;
+use crate::cli::{
+    has_switch, resolve_workspace, switch, switch_short, CliResult, CommandSpec, FlagSpec,
+    WORKSPACE_FLAG,
+};
+use crate::document::build_document_view;
 use crate::error::Result;
 
 /// The compiled-in output ceiling: exceeding it is `resource-limit`.
 pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
+
+/// Switches `napl q` accepts after the command word. They are not operands, so
+/// the argv grammar keeps its exactly-four forms and one-input rule. The short
+/// spelling `-r` normalizes to `--raw-output` before this body sees it, so only
+/// the long names appear here.
+const Q_SWITCHES: [&str; 2] = ["--raw-output", "--working-tree"];
 
 /// Impure builtins the argv pre-scan names explicitly, so a well-known name is
 /// refused with a message that names it. These mirror the prompt's enumerated
@@ -59,12 +68,69 @@ pub(crate) const IMPURE_FUNS: [&str; 6] = [
 /// the surviving defs never reference a fun that is no longer registered.
 pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
+const Q_FLAGS: &[FlagSpec] = &[
+    switch_short(
+        "--raw-output",
+        "-r",
+        "emit string results as their raw contents, exactly as jq does",
+    ),
+    switch("--working-tree", "read the working tree's prompts instead of the committed records"),
+    WORKSPACE_FLAG,
+];
+
+const PROMPT_FLAGS: &[FlagSpec] = &[
+    switch("--allow-stale", "materialize even where the mapping reads stale"),
+    switch("--bytes", "emit the selected bytes alone, without the surrounding prose"),
+    switch("--no-laws", "omit the module's standing laws from the materialized prompt"),
+    switch("--working-tree", "read the working tree's prompts instead of the committed records"),
+    WORKSPACE_FLAG,
+];
+
+const CHECK_FLAGS: &[FlagSpec] = &[WORKSPACE_FLAG];
+
 /// The command table the `query` module contributes to the derived registry.
+///
+/// Each entry declares its summary, exact usage line, and closed flag table, so
+/// the dispatch loop can answer help and refuse undeclared flags without the
+/// query commands parsing arguments of their own.
 pub fn commands() -> &'static [CommandSpec] {
     &[
-        CommandSpec { name: "q", run: run_q },
-        CommandSpec { name: "prompt", run: crate::promptbuild::run_prompt },
-        CommandSpec { name: "p", run: crate::promptbuild::run_prompt },
+        CommandSpec {
+            name: "q",
+            example: "napl q '.modules[].name'",
+            summary: "evaluate a jq expression over the canonical document",
+            usage: "napl q [<expression>] [<input-file>|-] [-r|--raw-output] [--working-tree]",
+            flags: Q_FLAGS,
+            passthrough: false,
+            run: run_q,
+        },
+        CommandSpec {
+            name: "prompt",
+            example: "napl q '.modules[] | select(.name==\"leaf\")' | napl prompt",
+            summary: "materialize the specification prose and pinned cases a selection names",
+            usage: "napl prompt [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
+            flags: PROMPT_FLAGS,
+            passthrough: false,
+            run: crate::promptbuild::run_prompt,
+        },
+        CommandSpec {
+            name: "p",
+            example: "napl q '.modules[] | select(.name==\"leaf\")' | napl p",
+            summary: "the short spelling of napl prompt",
+            usage: "napl p [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
+            flags: PROMPT_FLAGS,
+            passthrough: false,
+            run: crate::promptbuild::run_prompt,
+        },
+        CommandSpec {
+            name: "check",
+            example: "napl check crates/leaf/leaf.napl",
+            summary: "report what would stop a prompt file from being added",
+            usage: "napl check <prompt-path>",
+            flags: CHECK_FLAGS,
+            passthrough: false,
+            run: crate::check::run_check,
+        },
     ]
 }
 
@@ -89,7 +155,8 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let input_bytes = match &input {
         None => {
             let workspace = resolve_workspace(cwd, args)?;
-            canonical_bytes(&build_document(&workspace)?)
+            let working_tree = has_switch(args, "--working-tree");
+            canonical_bytes(&build_document_view(&workspace, working_tree)?)
         }
         Some(Input::Stdin) => {
             let mut buf = Vec::new();
@@ -103,7 +170,8 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
             Err(e) => return Ok(fail(4, "input", &format!("{}: {e}", path.display()))),
         },
     };
-    match evaluate(&expr, &input_bytes) {
+    let raw = has_switch(args, "--raw-output");
+    match evaluate(&expr, &input_bytes, raw) {
         Ok(out) => Ok(CliResult {
             stdout: out,
             exit_code: 0,
@@ -114,7 +182,11 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
 
 /// Evaluate the expression over one JSON value or a stream of values, emitting
 /// each result canonically, one per line, under the output ceiling.
-fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
+fn evaluate(
+    expr: &str,
+    input_bytes: &[u8],
+    raw: bool,
+) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
     let defs = jaq_core::defs()
         .chain(jaq_std::defs().filter(|d| !IMPURE_DEFS.contains(&d.name)))
         .chain(jaq_json::defs());
@@ -138,7 +210,7 @@ fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32
         for result in filter.id.run((ctx, input)).map(unwrap_valr) {
             let value =
                 result.map_err(|e| (5, "runtime", format!("runtime error: {e:?}")))?;
-            let line = serialize(&value);
+            let line = serialize(&value, raw);
             if out.len() + line.len() > OUTPUT_CEILING_BYTES {
                 return Err((23, "resource-limit", "output exceeds the 64 MiB ceiling".into()));
             }
@@ -151,10 +223,29 @@ fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32
 /// Canonically serialize one jaq value: sorted keys, one trailing newline. jaq's
 /// own writer emits valid JSON; re-parsing it and re-emitting canonically pins
 /// the bytes.
-fn serialize(value: &Val) -> Vec<u8> {
+///
+/// Under `--raw-output` a string result emits its contents instead of its JSON
+/// spelling, exactly as jq does, so a shell pipeline never needs a dequoting
+/// round trip. Every non-string result is unaffected, because there is no raw
+/// form of an object for the flag to invent.
+///
+/// The newline is a separator, not an appendix: exactly one between results and
+/// one at the end. A raw string that already ends in a newline supplies its own,
+/// so nothing is added, and a raw result diffs clean against the file it came
+/// from instead of gaining a blank line the source never had.
+fn serialize(value: &Val, raw: bool) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let _ = jaq_json::write::write(&mut buf, &jaq_json::write::Pp::default(), 0, value);
     let parsed: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    if raw {
+        if let Value::String(text) = &parsed {
+            let mut out = text.clone().into_bytes();
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            return out;
+        }
+    }
     canonical_bytes(&parsed)
 }
 
@@ -233,6 +324,17 @@ fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), S
         if arg == "--" && !past_dashdash {
             past_dashdash = true;
             i += 1;
+            continue;
+        }
+        if !past_dashdash && Q_SWITCHES.contains(&arg.as_str()) {
+            i += 1;
+            continue;
+        }
+        // A declared value flag and its value are never operands. The dispatch
+        // loop hands this body a normalized vector where every flag trails the
+        // operands in separated form, so skipping the pair here is exact.
+        if !past_dashdash && arg == "--workspace" {
+            i += 2;
             continue;
         }
         operands.push(arg.clone());

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::canon::json_hash;
 use crate::error::{error, OutcomeCode, Result};
-use crate::paths::is_under;
+use crate::paths::{is_under, join_root};
 use crate::source::SourceModule;
 
 /// A built-in target definition.
@@ -64,6 +64,12 @@ pub fn builtin_target(name: &str) -> Result<TargetDef> {
 /// directory that receives its code, so the placement root is that prompt's
 /// parent directory, workspace-relative. Several prompts sharing one directory
 /// therefore share one crate.
+///
+/// A prompt at the workspace root is legal and means the workspace root is the
+/// crate directory, exactly as git treats the directory it was initialized in.
+/// Its placement root is the empty workspace-relative path: every
+/// workspace-relative path is inside it, and every join against it produces a
+/// clean relative path rather than a fabricated leading separator.
 pub fn placement_root(source: &SourceModule) -> String {
     match source.path.rsplit_once('/') {
         Some((dir, _)) => dir.to_string(),
@@ -76,7 +82,7 @@ pub fn placement_root(source: &SourceModule) -> String {
 /// The manifest is a user-owned glue seam, not a module output, so it is not in
 /// the owned globs; a candidate carrying one is refused rather than installed.
 pub fn owned_globs(_target: &TargetDef, root: &str) -> Vec<String> {
-    vec![format!("{root}/{}/**", _target.source_dir)]
+    vec![join_root(root, &format!("{}/**", _target.source_dir))]
 }
 
 /// True when `path` is an output a crate rooted at `root` may own.
@@ -88,7 +94,7 @@ pub fn is_owned_path(target: &TargetDef, root: &str, path: &str) -> bool {
     if projection_owned_paths(target, root).iter().any(|p| p == path) {
         return false;
     }
-    let src = format!("{root}/{}", target.source_dir);
+    let src = join_root(root, &target.source_dir);
     is_under(path, &src) && path != src
 }
 
@@ -106,7 +112,7 @@ pub fn is_manifest_path(target: &TargetDef, path: &str) -> bool {
 /// owned and shared, guarded by a byte-identity check rather than derivation.
 pub fn projection_owned_paths(target: &TargetDef, root: &str) -> Vec<String> {
     match target.name.as_str() {
-        "rust" => vec![format!("{root}/{}/lib.rs", target.source_dir)],
+        "rust" => vec![join_root(root, &format!("{}/lib.rs", target.source_dir))],
         _ => Vec::new(),
     }
 }
@@ -115,7 +121,7 @@ pub fn projection_owned_paths(target: &TargetDef, root: &str) -> Vec<String> {
 /// path segment under `src/`, with a `.rs` file suffix removed. A nested file
 /// such as `store_blocks/mod.rs` contributes its top segment `store_blocks`.
 fn module_list_stem(target: &TargetDef, root: &str, path: &str) -> Option<String> {
-    let src_prefix = format!("{root}/{}/", target.source_dir);
+    let src_prefix = format!("{}/", join_root(root, &target.source_dir));
     let rest = path.strip_prefix(&src_prefix)?;
     let ext = format!(".{}", target.source_extension);
     if !rest.ends_with(&ext) {
@@ -171,7 +177,7 @@ pub fn derive_lib_projection(
         out.push_str("}\n");
     }
     (
-        format!("{root}/{}/lib.rs", target.source_dir),
+        join_root(root, &format!("{}/lib.rs", target.source_dir)),
         out.into_bytes(),
     )
 }

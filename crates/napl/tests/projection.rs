@@ -97,6 +97,7 @@ fn the_napl_crates_installed_lib_equals_its_derivation() {
         "crates/napl",
         &files,
         &[
+            "agent".to_string(),
             "commandset".to_string(),
             "init".to_string(),
             "query".to_string(),
@@ -154,10 +155,12 @@ fn an_unknown_command_names_itself_and_a_known_command_dispatches() {
     std::fs::create_dir_all(&ws).unwrap();
     napl_prompt(&ws, "crates/base", "base");
 
+    // An unknown command is a usage error: the pinned code 2, canonical JSON on
+    // stderr, nothing on stdout. The stderr body is asserted end to end in
+    // tests/command_line.rs against the real binary.
     let unknown = napl(&ws, &["frobnicate"]);
-    assert_ne!(unknown.exit_code, 0);
-    let payload: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
-    assert!(payload["detail"].as_str().unwrap().contains("frobnicate"));
+    assert_eq!(unknown.exit_code, 2);
+    assert!(unknown.stdout.is_empty());
 
     // A known command reaches its handler: status emits a report, proof the
     // registry dispatched rather than falling through to the unknown arm.

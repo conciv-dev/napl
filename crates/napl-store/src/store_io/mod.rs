@@ -5,7 +5,7 @@
 //! filesystem. It does the syscalls; it never decides policy the decision core
 //! owns.
 
-use crate::{store_hash, store_objects, store_reduce, store_tree, store_txn_core};
+use crate::{store_hash, store_objects, store_tree, store_txn_core};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write as _;

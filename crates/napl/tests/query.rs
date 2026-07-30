@@ -218,7 +218,16 @@ fn section_refs_are_self_contained() {
     let (_s, ws) = two_committed("q-refs");
     let doc = build_document(&ws).unwrap();
     let section = &doc["modules"][0]["sections"][0];
-    for field in ["head", "lines", "module", "promptPath"] {
+    for field in [
+        "direction",
+        "head",
+        "lines",
+        "module",
+        "promptPath",
+        "provenance",
+        "referenceStatus",
+        "staleEndpoints",
+    ] {
         assert!(section.get(field).is_some(), "section carries {field}: {section}");
     }
 }

@@ -19,6 +19,24 @@ pub const SOURCE_EXTENSION: &str = "napl";
 /// Largest source file discovery will accept, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
+/// The smallest prompt this reader accepts, complete and valid: both frontmatter
+/// fences, the three required keys, and one body line.
+///
+/// It lives here, beside the reader that judges it, because two commands teach
+/// with it and neither may drift from the grammar: `napl init` puts it in the
+/// success payload's next steps, and the missing-fence finding of `napl check`
+/// embeds it inline, so the first error a cold user sees carries the whole
+/// grammar they were missing. The module name is a placeholder the writer
+/// replaces; every other byte is the shape.
+///
+/// The frontmatter declares `roots` naming its own module, so the very first
+/// workspace is lint-ready: reachability analysis refuses without a roots
+/// declaration, and a minimal prompt that omits one hands the cold user a
+/// workspace that fails the first lint they run. Declaring it here turns lint's
+/// prerequisite into a reminder they have already met rather than a first
+/// encounter with a concept nothing introduced.
+pub const MINIMAL_PROMPT: &str = "---\nmodule: example\ndeps: []\nroots: [example]\ntargets: [rust]\n---\nOne sentence of specification prose.\n";
+
 /// One parsed `.napl` source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceModule {
@@ -70,22 +88,28 @@ pub fn normalize_body(raw: &str) -> String {
     out
 }
 
-/// Validate a module name: lowercase ASCII, starting with a letter.
+/// Validate a name in any position the parser reads one: the `module`
+/// frontmatter value, a `deps` entry, or a declared root.
+///
+/// A name is any non-empty single-line scalar. No character class, case, or
+/// identifier shape is required, so `todo-app` and a non-ascii name are as legal
+/// as `todo_app`. The empty string is the only rejection; a line break cannot
+/// reach here through the line-oriented frontmatter grammar, and is refused
+/// explicitly so the rule holds for every caller.
 pub fn check_module_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if ok {
-        Ok(())
-    } else {
-        Err(error(
+    if name.is_empty() {
+        return Err(error(
             OutcomeCode::MappingIntegrity,
-            format!("module name {name:?} is not [a-z][a-z0-9_]*"),
-        ))
+            "module name is empty",
+        ));
     }
+    if name.contains('\n') || name.contains('\r') {
+        return Err(error(
+            OutcomeCode::MappingIntegrity,
+            format!("module name {name:?} spans more than one line"),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse one `.napl` file already read into memory.
@@ -269,7 +293,12 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
                 if out.module.is_some() {
                     return Err("duplicate `module:` key".into());
                 }
-                out.module = Some(parse_item(value)?);
+                // The key rides the diagnostic so a reader can be pointed at the
+                // physical line it sits on rather than at the file's first line.
+                out.module = Some(
+                    parse_item(value)
+                        .map_err(|why| format!("the `module:` value is not a name: {why}"))?,
+                );
                 current = None;
             }
             "deps" | "targets" | "tests" | "roots" => {

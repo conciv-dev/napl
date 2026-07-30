@@ -161,16 +161,56 @@ pub fn is_auto_fixable(finding: &Finding) -> bool {
     matches!(finding, Finding::UnusedDependency { .. })
 }
 
+/// The scope word the graph analyses answer under.
+///
+/// Every lint payload names the scope it judged, because `napl lint` asks two
+/// different questions of one workspace: reachability and staleness over the
+/// module graph, and syntax over the target's source files. An empty findings
+/// list under one scope says nothing at all about the other, and a payload that
+/// did not name its scope would invite exactly that misreading.
+pub const GRAPH_SCOPE: &str = "graph";
+
 /// The canonical JSON body of a lint report.
 pub fn lint_json(report: &LintReport) -> Value {
     let findings: Vec<Value> = report.findings.iter().map(finding_json).collect();
     json!({
         "contractVersion": crate::version::CONTRACT_VERSION,
         "findings": findings,
+        "scope": GRAPH_SCOPE,
         "unreachableAnalysis": match report.unreachable_analysis {
             Analysis::Performed => "performed",
             Analysis::Refused => "refused",
         },
+    })
+}
+
+/// The declaration that would satisfy the missing prerequisite, stated exactly.
+pub const ROOTS_DECLARATION: &str =
+    "roots: [<module-name>, ...] in the frontmatter of a prompt in this workspace";
+
+/// The canonical JSON body of a lint refusal.
+///
+/// With no declared roots the unreachable-module analysis cannot run, and
+/// running the rest under exit 0 would report an empty findings list that reads
+/// as "nothing is wrong" when the truth is "nothing was checked". The refusal is
+/// loud instead: it names the missing prerequisite and the exact declaration
+/// that would satisfy it, carries no `findings` field at all, and exits with the
+/// pinned usage code.
+pub fn refusal_json(source_scan: Value) -> Value {
+    json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "declaration": ROOTS_DECLARATION,
+        "detail": "napl lint cannot judge reachability without declared roots: \
+                   \"unreachable\" would describe the guess, not the workspace",
+        "exitCode": 2,
+        "missing": "roots",
+        "outcome": "usage",
+        "scope": GRAPH_SCOPE,
+        // The source-language scan is a different question needing no roots, so
+        // its answer is served even here: refusing one scope never silently
+        // discards the other's findings.
+        "sourceSyntax": source_scan,
+        "unreachableAnalysis": "refused",
     })
 }
 

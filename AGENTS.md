@@ -47,7 +47,7 @@ Operational rules for agents and contributors in this repo. The product story li
 - `napl gen` runs strictly foreground (Bash timeout 600000), one module at a time. Never background a gen; never end a turn to "wait".
 - Prompt edits: `deps:` frontmatter is the single dependency declaration (gen-time enforced). Where deps exist, the body keeps the imperative "use its public API, do not reimplement its types or logic". Dep-enumeration prose is redundant; behavioral imperatives are load-bearing spec: know the difference before trimming.
 - Expected-no-op discipline: a regen after a prompt edit should produce 0 file patches with an honest mapl entry. A regen that produces real patches means the prompt lost or gained meaning: stop and investigate, do not plow on.
-- Escape-hatch list (docs/src-map.md) for modules that won't converge in 3 attempts, with the reason. Never force convergence.
+- Escape-hatch discipline for modules that won't converge in 3 attempts: record the module and reason in its prompt prose. Never force convergence.
 - Gate battery after toolchain changes: conformance byte-identical, `cargo test --workspace`, `cargo clippy --workspace --all-targets` clean, `src/equivalence` tests, generated-tree `cargo test`, `napl status` fully clean.
 
 ## Codebase analysis (fallow)

@@ -93,7 +93,8 @@ fn prepare(
     let old_root = derive_old_root(&files, &target)?;
     let relocated = relocate_files(&files, &old_root, dest)?;
 
-    let staging = store.root.join("tmp").join(format!("mv-{module}"));
+    let scratch = crate::paths::encode_name(module);
+    let staging = store.root.join("tmp").join(format!("mv-{scratch}"));
     if staging.exists() {
         std::fs::remove_dir_all(&staging).map_err(|e| disk::io(&staging, &e))?;
     }
@@ -102,7 +103,7 @@ fn prepare(
     }
 
     let receipt = draft_receipt(workspace, target_name, module, &staging, None)?;
-    let receipt_path = store.root.join("tmp").join(format!("mv-{module}.json"));
+    let receipt_path = store.root.join("tmp").join(format!("mv-{scratch}.json"));
     write_file(&receipt_path, &crate::canon::canonical_bytes(&receipt))?;
 
     // A relocation recomputes only the path prefix of a mapping, never its line
@@ -125,7 +126,7 @@ fn prepare(
                     )
                 })?;
                 crate::attribution::remap_prefix(&mut record, &old_root, dest);
-                let path = store.root.join("tmp").join(format!("mv-{module}.yaml"));
+                let path = store.root.join("tmp").join(format!("mv-{scratch}.yaml"));
                 write_file(&path, &crate::attribution::to_yaml(&record))?;
                 (Some(path), false)
             }

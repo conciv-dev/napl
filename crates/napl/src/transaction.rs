@@ -209,6 +209,11 @@ pub fn derive_commit(
     candidate: &Candidate,
     built: Option<&BuiltAttribution>,
 ) -> Result<DerivedCommit> {
+    // Commit re-runs the parse gate when it recomputes the staged record, so
+    // bytes that do not parse can never install through any door: not through a
+    // record staged before the gate existed, and not through a staged blob
+    // tampered with after add ingested it.
+    crate::surface::parse_gate(target, root, &candidate.files)?;
     let items = extract_surface(target, root, &candidate.files)?;
     // Extraction is claimed to be a pure function of the bytes; a second pass
     // over the same ingested bytes is the cheapest way to keep that claim honest.
@@ -443,7 +448,7 @@ fn crate_module_facts(
     states: &BTreeMap<(String, String), String>,
     root: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let src_root = format!("{root}/{}", target.source_dir);
+    let src_root = crate::paths::join_root(root, &target.source_dir);
     let mut files: Vec<String> = Vec::new();
     let mut providers: Vec<String> = Vec::new();
     for ((state_target, _module), state_key) in states {

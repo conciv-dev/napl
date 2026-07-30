@@ -1,0 +1,211 @@
+---
+module: usage_proxy
+deps: []
+targets: [rust]
+---
+# usage-proxy: napl agent, and the capture sidecar behind it
+
+One user-facing verb and one small binary behind it. `napl agent --
+<command> [args]` runs any LLM harness, interactive or not, with usage
+capture just there: it starts the workspace's capture proxy if none is
+running, injects the base-URL override into the child environment, and
+hands the terminal to the command unchanged. The user story is one line:
+run your agent through `napl agent` and provenance is captured, whatever
+the harness. No daemon to remember, no environment to edit, no config
+file.
+
+The sidecar, `napl-usage-proxy`, sits between the harness and the
+Anthropic API and does one thing: pass requests through untouched and
+append one usage record per completed call to a local JSONL log. It is
+not a gateway: no routing, no budgets, no multi-provider translation, no
+retries, no caching, no database.
+
+This crate is runtime I/O by nature: it listens on a socket, speaks TLS
+to one upstream, spawns the wrapped command, and stamps wall-clock
+timestamps into its log. That is legal here and stated plainly: the
+determinism contract governs compilation and the store, and this
+module's generation is as deterministic as any other; the running
+proxy produces telemetry, and telemetry never enters identity. The log
+is evidence in the sense of the usage-envelope seam: observed facts
+about calls, display and pricing metadata, never a semantic claim.
+
+## napl agent (the wrapper)
+
+`napl agent -- <command> [args]` resolves the workspace root (nearest
+ancestor with `.napl`, same rule as everything else), then:
+
+- reuses the workspace's running sidecar when one is alive, else starts
+  one on an ephemeral loopback port. Liveness and identity live in
+  `.napl/usage-proxy.state`, a single canonical JSON file holding the
+  port, the sidecar pid, and the log path; a stale state file (dead
+  pid) is replaced, never trusted. One sidecar per workspace: claiming
+  the state file is atomic, written whole and renamed into place, so
+  when several wrappers race from cold exactly one claim survives; a
+  loser detects the surviving claim, shuts down its own spawn, and uses
+  the winner's port. Concurrent runs in any number of terminals share
+  the one sidecar, each under its own session id.
+- injects `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` into the child
+  environment, leaving every other variable untouched. An
+  `ANTHROPIC_BASE_URL` already present in the parent environment wins
+  and is left alone, with a warning on stderr, so an outer proxy is
+  never silently displaced.
+- generates a fresh session id, injects it as `NAPL_SESSION` in the
+  child environment, and passes it to the sidecar so every log line
+  written while this child runs carries it. The session id is how an
+  edit or generation is later joined to its calls: a session window,
+  not a guess against a global log.
+- executes the command with the terminal fully inherited: stdin,
+  stdout, stderr, tty. Interactive TUIs run exactly as if invoked
+  directly. The wrapper adds nothing to the terminal.
+- exits with the child's exit code. The sidecar outlives the child and
+  keeps serving later `napl agent` runs; `napl agent --stop` shuts the
+  workspace's sidecar down and clears the state file.
+
+Absent `--`, or an empty command, is a usage error on stderr with exit
+code 2. The wrapper never modifies the workspace, the store, or any
+file except the state file and the log.
+
+## Passthrough
+
+The sidecar listens on its loopback port and forwards every request to
+one upstream origin, `https://api.anthropic.com` by default,
+overridable per workspace through `--upstream` on `napl agent` (stored
+in the state file so reuse keeps the same upstream). Method, path,
+query, headers, and body forward verbatim; the response streams back
+byte-for-byte as received, including SSE streams, status codes, and
+error bodies. The proxy never rewrites, buffers whole streams
+needlessly, or injects headers beyond what proxying itself requires.
+Authorization material (`x-api-key`, `authorization`, cookies) passes
+through and is never written to the log, never printed, and never held
+longer than the request. Request and response bodies are never logged.
+
+Capture must never break the call: any failure to parse or record usage
+is swallowed, the client still receives the upstream response
+unchanged, and the log line for that call says what could not be read.
+Fail open is the rule; observation never gates.
+
+## Capture
+
+The sidecar tees only what it needs to extract usage. A non-streaming
+JSON response carries `model` and `usage` at the top level. A streaming
+SSE response carries them in the `message_start` event and the final
+`message_delta` event; the proxy reads those two event types and
+ignores every other event. Responses with no usage shape (non message
+endpoints, upstream errors) log `usage` as `unavailable`.
+
+Each completed call appends exactly one line to
+`.napl/usage-proxy.jsonl` in the workspace, canonical JSON, sorted
+keys, one object per line:
+
+- `timestamp`: RFC 3339 UTC, recorded when the response completes.
+- `session`: the `NAPL_SESSION` id of the calling child, or
+  `unavailable` when the call carried none.
+- `model`: the model string the response named, or `unavailable`.
+- `requestId`: the upstream `request-id` header value, or
+  `unavailable`.
+- `endpoint`: the request path, query stripped.
+- `status`: the upstream HTTP status code.
+- `usage`: the usage object as the response reported it, with
+  `input_tokens`, `output_tokens`, and any cache token fields the
+  upstream included, or the string `unavailable` when no usage could
+  be read. Absent is `unavailable`, never zero, never invented.
+
+Session attribution rides a header, because one port serves every
+session. The wrapper arranges it: it sets
+`ANTHROPIC_CUSTOM_HEADERS` in the child environment to carry
+`x-napl-session: <id>` when the variable is unset, and the sidecar
+strips exactly that header before forwarding upstream and stamps its
+value into the line. A call arriving without the header logs `session`
+as `unavailable`; capture still happens. A pre-existing
+`ANTHROPIC_CUSTOM_HEADERS` in the parent environment is left alone
+with a stderr warning, and those sessions read `unavailable`.
+
+Appends are atomic per line: a line is written whole with a trailing
+newline or not at all, and concurrent calls never interleave bytes
+within a line. The log is append-only; the proxy never rewrites or
+truncates it. The media type of this log is
+`application/x-napl-usage-proxy-jsonl-v1`, named here so the evidence
+validator registry can adopt it as a validated envelope kind in a later
+amendment to the napl module; nothing in this crate registers anything.
+
+## Boundaries
+
+The crate depends on a minimal async HTTP stack and rustls, declared in
+the user-owned manifest like every other dependency. It never reads the
+store, never writes anything but the log and the state file, never
+spawns anything but the wrapped command and the sidecar, and never
+phones anywhere except the one configured upstream. The running
+sidecar exits nonzero only on startup failure (bind failure, unusable
+log path), never because of a bad request.
+
+::: test
+name: agent runs an interactive-style child with the terminal inherited and returns its exit code
+given: { child: exits_7_after_reading_stdin }
+expect: { exit_code: 7, stdio_inherited: true }
+:::
+
+::: test
+name: agent injects the base url and session id and leaves the rest of the environment alone
+given: { child: prints_env }
+expect: { anthropic_base_url_loopback: true, napl_session_present: true, other_env_untouched: true }
+:::
+
+::: test
+name: a pre-existing base url in the parent environment wins with a warning
+given: { parent_env: { ANTHROPIC_BASE_URL: preset }, child: prints_env }
+expect: { child_base_url: preset, stderr_warns: true }
+:::
+
+::: test
+name: two agent runs in one workspace reuse one sidecar and a stale state file is replaced
+given: { runs: 2, then: state_pid_killed, runs_after: 1 }
+expect: { sidecars_started: 2, state_file_replaced: true }
+:::
+
+::: test
+name: wrappers racing from cold converge on one surviving sidecar
+given: { concurrent_cold_starts: 4 }
+expect: { surviving_sidecars: 1, every_wrapper_usable_port: true, log_files: 1 }
+:::
+
+::: test
+name: passthrough returns upstream body and status byte for byte
+given: { upstream: stub_json_response, request: post_messages }
+expect: { body_identical: true, status_identical: true }
+:::
+
+::: test
+name: a non-streaming response appends one usage line carrying the session id and tokens
+given: { upstream: stub_json_with_usage, request: post_messages_with_session_header }
+expect: { log_lines: 1, log_session_matches: true, log_has_input_tokens: true, header_stripped_upstream: true }
+:::
+
+::: test
+name: an sse response yields usage from message_start and the final message_delta
+given: { upstream: stub_sse_stream_with_usage, request: post_messages_stream }
+expect: { log_lines: 1, usage_merged_from_start_and_delta: true, client_stream_unmodified: true }
+:::
+
+::: test
+name: an unparseable response still passes through and logs usage unavailable
+given: { upstream: stub_malformed_body, request: post_messages }
+expect: { body_identical: true, log_lines: 1, usage: unavailable }
+:::
+
+::: test
+name: authorization material never appears in the log
+given: { upstream: stub_json_with_usage, request: post_messages_with_api_key }
+expect: { log_contains_api_key: false, log_contains_authorization: false }
+:::
+
+::: test
+name: concurrent calls append whole lines that never interleave
+given: { upstream: stub_json_with_usage, concurrent_requests: 8 }
+expect: { log_lines: 8, every_line_parses: true }
+:::
+
+::: test
+name: an upstream error status passes through and logs its status with usage unavailable
+given: { upstream: stub_overloaded_529, request: post_messages }
+expect: { status_identical: true, log_lines: 1, logged_status: 529, usage: unavailable }
+:::
