@@ -30,7 +30,10 @@ Each module carries `name`, `promptPath`, `deps`, `targets`,
 `surfaceHash`, `pending`, `attribution` (an object whose `status` is
 `fresh`, `stale`, or `absent`), `sections`, `frontmatterCases` (cases
 declared in frontmatter `tests:`, which have no body position), and
-`files` (owned output paths). Sections are the module's attribution
+`files` (owned output paths), and `outline` — the prompt body's
+headings in order, each `{text, level, line}` with the line
+body-normalized and 1-based, so "which body line is this heading on"
+is a query, never a raw file read. Sections are the module's attribution
 entries, and every section is a SELF-CONTAINED REF: it carries `head`,
 `module`, `promptPath`, `lines` (body-normalized, 1-based, inclusive),
 `note`, `law` (true exactly when the entry owns no file), `files` (each
@@ -118,7 +121,9 @@ deliberately no shorthand for identity over a file or stdin (write `.`):
 
 Input may be a single JSON value or a stream of values (JSONL); the
 expression applies per value exactly as jq does. Each result value is
-canonically serialized, one per line. An empty result stream is exit 0
+canonically serialized, one per line; `-r`/`--raw-output` emits string
+results as their raw contents exactly as jq does, so shell pipelines
+never need a dequoting round trip. An empty result stream is exit 0
 with no output. Errors are canonical JSON on stderr with pinned exit
 codes: 2 usage, 3 expression parse or refused builtin, 4 input parse, 5
 runtime or type error. Evaluation carries a compiled-in output ceiling of
@@ -151,6 +156,18 @@ expect: { exit_code: 3, store_bytes_unchanged: true }
 name: q refuses impure builtins
 given: { workspace: fixture_two_modules, expr: "now" }
 expect: { exit_code: 3, error_names_builtin: true }
+:::
+
+::: test
+name: q raw output emits string contents without quotes exactly as jq dash r
+given: { workspace: fixture_two_modules, expr: ".modules[0].name", flags: [-r] }
+expect: { output: leaf_unquoted, trailing_newline: true }
+:::
+
+::: test
+name: the document serves a heading outline with body line numbers
+given: { workspace: fixture_two_modules }
+expect: { outline_present: true, outline_entry_fields: [level, line, text], lines_body_normalized: true }
 :::
 
 ## napl prompt
@@ -255,6 +272,15 @@ states, history, receipts. The top level carries `workingTree: true`,
 and each section carries `workingTree: true` in place of a committed
 `head` value, so a working-tree ref can never be mistaken for a
 committed one and no hash is ever invented for uncommitted bytes.
+Section file associations are the committed map's claims transported
+through the prompt's committed-to-pending diff, the same deterministic
+transport `add` uses: an association whose prompt range transports
+cleanly is served intact, and a section whose range lands in a
+rewritten or ambiguous region serves `files: []` with
+`associationUnproven: true`. The view never re-associates files by
+range arithmetic over the re-anchored body; an overlap that happens to
+exist in the pending text is not a claim, and serving it as one would
+be inventing a mapping nobody made.
 Section-to-file association under a stale attribution behaves exactly as
 today: sections carry their cases, `associationStale: true` marks the
 pairing untrustworthy, and nothing pretends freshness. Reference
@@ -311,6 +337,12 @@ expect: { section_working_tree: true, section_head_absent: true }
 name: the working-tree document is byte-stable across runs
 given: { workspace: fixture_two_modules, working_tree_edit: leaf_prompt_gains_section, runs: 2 }
 expect: { bytes_equal: true }
+:::
+
+::: test
+name: a transported section keeps its files and a rewritten one serves none unproven
+given: { workspace: fixture_two_modules, working_tree_edit: shift_one_section_rewrite_another, flags: [--working-tree] }
+expect: { shifted_section_files_intact: true, rewritten_section_files: [], rewritten_section_association_unproven: true, overlap_reassociation: 0 }
 :::
 
 ::: test
