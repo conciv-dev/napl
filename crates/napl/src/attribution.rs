@@ -186,6 +186,13 @@ fn or_unavailable(field: &Option<String>) -> String {
 /// range, a direction, a provenance block, and a human note. A law entry owns no
 /// file at all: it is contract-level prose that governs the module rather than
 /// any single path, so its `file` is `None` and its code line range is unused.
+///
+/// Either endpoint may instead be spelled whole. `whole_prompt` claims the entire
+/// normalized body and `whole_file` claims the entire file, and in both cases the
+/// numeric bounds are derived at validation time from the content itself rather
+/// than transcribed. A whole claim is stored whole, so it survives any growth of
+/// the thing it claims: retranscribing a line count is exactly the manual step
+/// the spelling exists to remove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     pub prompt_start: u32,
@@ -196,12 +203,79 @@ pub struct Entry {
     pub note: String,
     pub direction: Direction,
     pub provenance: Provenance,
+    /// The prompt endpoint claims the whole normalized body.
+    pub whole_prompt: bool,
+    /// The code endpoint claims the whole file. Meaningless on a law entry, which
+    /// has no file at all.
+    pub whole_file: bool,
 }
 
 impl Entry {
     /// True when the entry owns no file: a law governing the whole module.
     pub fn is_law(&self) -> bool {
         self.file.is_none()
+    }
+}
+
+/// The token a whole endpoint is spelled with, in the record and in a map an
+/// author hands to `--attribution`.
+pub const WHOLE: &str = "whole";
+
+/// Fill in every whole endpoint's numeric bounds from the content it claims.
+///
+/// A whole claim is honest about being coarse and stores no numbers, so any
+/// reader that serves line ranges resolves them here, once, against the bytes it
+/// is serving. Content the resolver was not given leaves the endpoint at its
+/// recorded bounds: the reader knows nothing about it, so it invents nothing.
+pub fn resolve_whole(
+    attribution: &mut Attribution,
+    prompt_body_lines: u32,
+    file_lines: &BTreeMap<String, u32>,
+) {
+    for entry in &mut attribution.entries {
+        if entry.whole_prompt && prompt_body_lines >= 1 {
+            entry.prompt_start = 1;
+            entry.prompt_end = prompt_body_lines;
+        }
+        if entry.whole_file {
+            if let Some(count) = entry.file.as_ref().and_then(|file| file_lines.get(file)) {
+                if *count >= 1 {
+                    entry.line_start = 1;
+                    entry.line_end = *count;
+                }
+            }
+        }
+    }
+}
+
+/// The trivial whole map a module's first add stages when no map is supplied and
+/// none is recorded to transport.
+///
+/// Every staged file is claimed in full by the whole prompt body. It is honestly
+/// coarse and says so in its note, and it is the reason the cold path to a
+/// verified first commit is write the prompt, write the code, `add`, `commit`,
+/// with attribution present and fresh rather than absent.
+pub fn whole_map(module: &str, target: &str, files: &BTreeMap<String, Vec<u8>>) -> Attribution {
+    let entries: Vec<Entry> = files
+        .keys()
+        .map(|file| Entry {
+            prompt_start: 1,
+            prompt_end: 1,
+            file: Some(file.clone()),
+            line_start: 1,
+            line_end: 1,
+            note: "the whole prompt body governs the whole file: the first map for this module, honestly coarse".to_string(),
+            direction: Direction::PromptToCode,
+            provenance: Provenance::default(),
+            whole_prompt: true,
+            whole_file: true,
+        })
+        .collect();
+    Attribution {
+        module: module.to_string(),
+        target: target.to_string(),
+        stale: false,
+        entries,
     }
 }
 
@@ -372,6 +446,10 @@ fn append_field(
 fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut prompt: Option<(u32, u32)> = None;
     let mut lines: Option<(u32, u32)> = None;
+    let mut whole_prompt = false;
+    let mut whole_file = false;
+    let mut saw_prompt_key = false;
+    let mut saw_lines_key = false;
     let mut file: Option<String> = None;
     let mut note = String::new();
     let mut law = false;
@@ -384,8 +462,25 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut window_line_end: Option<u32> = None;
     for (key, values) in fields {
         match key.as_str() {
-            "promptLines" => prompt = pair(values),
-            "lines" => lines = pair(values),
+            // An endpoint spelled `whole` carries no numbers at all, and an
+            // endpoint whose key is simply absent means the same thing: naming a
+            // file with no line numbers claims all of it.
+            "promptLines" => {
+                saw_prompt_key = true;
+                if is_whole(values) {
+                    whole_prompt = true;
+                } else {
+                    prompt = pair(values);
+                }
+            }
+            "lines" => {
+                saw_lines_key = true;
+                if is_whole(values) {
+                    whole_file = true;
+                } else {
+                    lines = pair(values);
+                }
+            }
             "file" => file = values.first().cloned(),
             "law" => law = values.first().map(|v| v == "true").unwrap_or(false),
             "note" => note = values.first().cloned().unwrap_or_default(),
@@ -429,7 +524,21 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             line_end: end,
         }));
     }
-    let (prompt_start, prompt_end) = prompt?;
+    // An absent key is the whole spelling written by omission, which is what
+    // "naming a file with no numbers claims all of it" means literally.
+    if !saw_prompt_key {
+        whole_prompt = true;
+    }
+    if !saw_lines_key && !law {
+        whole_file = true;
+    }
+    // A whole endpoint stores no numbers; the placeholder keeps the record's
+    // in-memory shape uniform until a reader resolves it against real content.
+    let (prompt_start, prompt_end) = match prompt {
+        Some(pair) => pair,
+        None if whole_prompt => (1, 1),
+        None => return None,
+    };
     if law {
         // A law entry owns no file and carries no code line range.
         return Some(Entry {
@@ -441,9 +550,15 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             note,
             direction,
             provenance,
+            whole_prompt,
+            whole_file: false,
         });
     }
-    let (line_start, line_end) = lines?;
+    let (line_start, line_end) = match lines {
+        Some(pair) => pair,
+        None if whole_file => (1, 1),
+        None => return None,
+    };
     Some(Entry {
         prompt_start,
         prompt_end,
@@ -453,7 +568,14 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
         note,
         direction,
         provenance,
+        whole_prompt,
+        whole_file,
     })
+}
+
+/// True when an endpoint was spelled `whole` rather than as a pair of numbers.
+fn is_whole(values: &[String]) -> bool {
+    matches!(values.first(), Some(only) if only.trim() == WHOLE) && values.len() == 1
 }
 
 fn pair(values: &[String]) -> Option<(u32, u32)> {
@@ -515,15 +637,25 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
     out.push_str(&format!("stale: {}\n", attribution.stale));
     out.push_str("entries:\n");
     for entry in &attribution.entries {
-        out.push_str("  - promptLines:\n");
-        out.push_str(&format!("      - {}\n", entry.prompt_start));
-        out.push_str(&format!("      - {}\n", entry.prompt_end));
+        // A whole endpoint is written whole, never resolved into the numbers it
+        // happens to mean today: that is what lets it survive the content growing.
+        if entry.whole_prompt {
+            out.push_str(&format!("  - promptLines: {WHOLE}\n"));
+        } else {
+            out.push_str("  - promptLines:\n");
+            out.push_str(&format!("      - {}\n", entry.prompt_start));
+            out.push_str(&format!("      - {}\n", entry.prompt_end));
+        }
         match &entry.file {
             Some(file) => {
                 out.push_str(&format!("    file: {}\n", quoted(file)));
-                out.push_str("    lines:\n");
-                out.push_str(&format!("      - {}\n", entry.line_start));
-                out.push_str(&format!("      - {}\n", entry.line_end));
+                if entry.whole_file {
+                    out.push_str(&format!("    lines: {WHOLE}\n"));
+                } else {
+                    out.push_str("    lines:\n");
+                    out.push_str(&format!("      - {}\n", entry.line_start));
+                    out.push_str(&format!("      - {}\n", entry.line_end));
+                }
             }
             None => out.push_str("    law: true\n"),
         }
@@ -645,29 +777,34 @@ pub fn validate(
         )));
     }
     for entry in &attribution.entries {
-        // Every entry, law or not, pins a prompt body range that must exist.
-        if entry.prompt_start == 0 || entry.prompt_start > entry.prompt_end {
-            return Err(bad(format!(
-                "attribution entry for {:?} has an empty prompt range {}-{}",
-                entry.file, entry.prompt_start, entry.prompt_end
-            )));
-        }
-        if entry.prompt_end > prompt_body_lines {
-            return Err(bad(format!(
-                "attribution entry for {:?} names prompt lines {}-{} but the body has {} lines",
-                entry.file, entry.prompt_start, entry.prompt_end, prompt_body_lines
-            )));
+        // The prompt endpoint. A whole claim has no numbers to check: its bound is
+        // derived from the body, so the only thing that can be wrong is that there
+        // is no body. A numeric claim is judged exactly as it always was.
+        if entry.whole_prompt {
+            if prompt_body_lines == 0 {
+                return Err(bad(format!(
+                    "attribution entry for {:?} claims the whole prompt body, but the normalized body of module {module:?} has no lines",
+                    entry.file
+                )));
+            }
+        } else {
+            if entry.prompt_start == 0 || entry.prompt_start > entry.prompt_end {
+                return Err(bad(format!(
+                    "attribution entry for {:?} has an empty prompt range {}-{}",
+                    entry.file, entry.prompt_start, entry.prompt_end
+                )));
+            }
+            if entry.prompt_end > prompt_body_lines {
+                return Err(bad(format!(
+                    "attribution entry for {:?} names prompt lines {}-{} but the body has {} lines",
+                    entry.file, entry.prompt_start, entry.prompt_end, prompt_body_lines
+                )));
+            }
         }
         // A law entry owns no file: its prompt range is the whole claim.
         let Some(file) = &entry.file else {
             continue;
         };
-        if entry.line_start == 0 || entry.line_start > entry.line_end {
-            return Err(bad(format!(
-                "attribution entry for {file:?} has an empty code range {}-{}",
-                entry.line_start, entry.line_end
-            )));
-        }
         if !is_under(file, root) || !is_owned_path(target, root, file) {
             return Err(bad(format!(
                 "attribution entry names {file:?}, which is not an owned output of the crate {root:?}"
@@ -679,6 +816,21 @@ pub fn validate(
             )));
         };
         let lines = line_count(&String::from_utf8_lossy(bytes));
+        // The code endpoint, under the same rule as the prompt endpoint.
+        if entry.whole_file {
+            if lines == 0 {
+                return Err(bad(format!(
+                    "attribution entry claims the whole of {file:?}, which has no lines"
+                )));
+            }
+            continue;
+        }
+        if entry.line_start == 0 || entry.line_start > entry.line_end {
+            return Err(bad(format!(
+                "attribution entry for {file:?} has an empty code range {}-{}",
+                entry.line_start, entry.line_end
+            )));
+        }
         if entry.line_end > lines {
             return Err(bad(format!(
                 "attribution entry names {file:?} lines {}-{} but the file has {} lines",

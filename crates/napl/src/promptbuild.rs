@@ -354,19 +354,26 @@ fn law_closure(store: &Store, head: &str, touched: &[String]) -> Result<String> 
     modules.dedup();
     let mut out = String::new();
     for module in modules {
-        let Some(record) = committed_attribution(store, head, &module)? else {
+        let Some(mut record) = committed_attribution(store, head, &module)? else {
             continue;
         };
-        let mut laws: Vec<&attribution::Entry> =
-            record.entries.iter().filter(|e| e.is_law()).collect();
-        laws.sort_by_key(|e| (e.prompt_start, e.prompt_end));
-        if laws.is_empty() {
+        if !record.entries.iter().any(|e| e.is_law()) {
             continue;
         }
         let Some(bytes) = prompt_bytes(store, head, Some(&module)) else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
+        // A law spelled whole claims the whole committed body, so its prose is
+        // resolved against those same bytes before any of it is sliced out.
+        attribution::resolve_whole(
+            &mut record,
+            text.lines().count() as u32,
+            &std::collections::BTreeMap::new(),
+        );
+        let mut laws: Vec<&attribution::Entry> =
+            record.entries.iter().filter(|e| e.is_law()).collect();
+        laws.sort_by_key(|e| (e.prompt_start, e.prompt_end));
         for law in laws {
             out.push_str(&format!("### law {module}:{}-{}\n", law.prompt_start, law.prompt_end));
             if !law.note.is_empty() {

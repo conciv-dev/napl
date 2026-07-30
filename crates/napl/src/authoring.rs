@@ -36,12 +36,28 @@ pub fn draft_receipt(
     candidate_dir: &Path,
     usage_path: Option<&Path>,
 ) -> Result<Value> {
+    let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
+    draft_receipt_for(workspace, target_name, module, &candidate, usage_path)
+}
+
+/// The same draft against bytes already ingested.
+///
+/// `add` has the candidate in hand before it decides whether anything is allowed
+/// to be written, and `--check` is the form where nothing is: drafting from the
+/// ingested copy rather than from a directory is what lets the dry run compute
+/// the entire verdict without materializing a staging directory first.
+pub fn draft_receipt_for(
+    workspace: &Path,
+    target_name: &str,
+    module: &str,
+    candidate: &crate::candidate::Candidate,
+    usage_path: Option<&Path>,
+) -> Result<Value> {
     builtin_target(target_name)?;
     let store = disk::open(workspace);
     let head = store.head()?;
     let sources = discover_sources(workspace)?;
     let slice = slice_at(&store, &sources, target_name, module, head.as_deref())?;
-    let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
     let entries: Vec<Value> = candidate
         .manifest
         .iter()

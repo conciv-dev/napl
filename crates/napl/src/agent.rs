@@ -18,6 +18,7 @@ pub const PROXY_BINARY: &str = "napl-usage-proxy";
 pub fn commands() -> &'static [CommandSpec] {
     &[CommandSpec {
         name: "agent",
+            example: "napl agent -- --help",
         summary: "forward a session to the usage proxy, which records what it costs",
         usage: "napl agent [arguments forwarded verbatim to napl-usage-proxy agent]",
         flags: &[],

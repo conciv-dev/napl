@@ -325,8 +325,74 @@ struct ResolvedReference {
     entry: Entry,
 }
 
+/// The whole `--ref` contract, carried by every refusal a ref payload earns.
+///
+/// A contract discovered one missing field per attempt is a contract reverse
+/// engineered, so the FIRST validation failure answers with all of it: every
+/// field with its meaning, the closed list of direction values, and one complete
+/// valid example. There is no second, more informative refusal to work towards.
+pub fn ref_contract() -> Value {
+    json!({
+        "directions": [
+            Direction::CodeToPrompt.as_str(),
+            Direction::PromptToCode.as_str(),
+        ],
+        "example": {
+            "direction": "code_to_prompt",
+            "file": "crates/example/src/greet.rs",
+            "lines": [12, 18],
+            "module": "example",
+            "note": "the greeting the prompt's second paragraph asks for",
+            "promptLines": [4, 9],
+        },
+        "fields": [
+            {
+                "meaning": "which way the reference was recorded, one of the direction values listed here",
+                "name": "direction",
+                "required": true,
+            },
+            {
+                "meaning": "the workspace-relative generated file the code endpoint names, inside the module's placement",
+                "name": "file",
+                "required": true,
+            },
+            {
+                "meaning": "the code endpoint as a pair of 1-based inclusive line numbers in that file",
+                "name": "lines",
+                "required": true,
+            },
+            {
+                "meaning": "the module the reference belongs to, by its name in the prompt frontmatter",
+                "name": "module",
+                "required": true,
+            },
+            {
+                "meaning": "free text recorded with the reference; absent reads as the empty note",
+                "name": "note",
+                "required": false,
+            },
+            {
+                "meaning": "the prompt endpoint as a pair of 1-based inclusive line numbers in the normalized body",
+                "name": "promptLines",
+                "required": true,
+            },
+        ],
+        "flag": "--ref",
+        "shape": "a single JSON object",
+    })
+}
+
+/// A ref refusal: the reason, and the whole contract beside it.
+fn ref_refusal(why: String) -> crate::error::CompilerError {
+    crate::error::error_with(
+        OutcomeCode::ReferenceUnresolvable,
+        why,
+        json!({ "refContract": ref_contract() }),
+    )
+}
+
 fn parse_reference(text: &str) -> Result<ReferenceClaim> {
-    let bad = |why: String| error(OutcomeCode::ReferenceUnresolvable, why);
+    let bad = ref_refusal;
     let value: Value = serde_json::from_str(text)
         .map_err(|e| bad(format!("--ref is not JSON: {e}")))?;
     if !value.is_object() {
@@ -389,7 +455,7 @@ fn resolve_reference(
     application: &Application,
     claim: &ReferenceClaim,
 ) -> Result<ResolvedReference> {
-    let bad = |why: String| error(OutcomeCode::ReferenceUnresolvable, why);
+    let bad = ref_refusal;
     let source = sources
         .iter()
         .find(|source| source.module == claim.module)
@@ -457,12 +523,16 @@ fn resolve_reference(
             note: claim.note.clone(),
             direction: claim.direction,
             provenance: Provenance::default(),
+            // A captured reference names both endpoints explicitly: the verbs
+            // record the bytes the caller pointed at, never a whole file.
+            whole_prompt: false,
+            whole_file: false,
         },
     })
 }
 
 fn check_range(start: u32, end: u32, available: u32, what: &str) -> Result<()> {
-    let bad = |why: String| error(OutcomeCode::ReferenceUnresolvable, why);
+    let bad = ref_refusal;
     if start == 0 || start > end {
         return Err(bad(format!("--ref names the empty range {start}-{end}")));
     }

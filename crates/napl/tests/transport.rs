@@ -643,3 +643,321 @@ fn notes_add_in_a_headless_workspace_answers_with_the_prerequisite_sequence() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(json(&out)["entries"], serde_json::json!([]));
 }
+
+// ------------------------------------------- the cold path and whole claims
+
+/// The whole cold path, from an empty directory to a verified first commit,
+/// through the real binary and nothing else.
+///
+/// This is the sequence a first-time user types, and every step of it has to
+/// work without the escape hatch: `init`, write a prompt, write the code,
+/// `add --module`, `commit`. The attribution that comes out is present and
+/// fresh, never absent, and `--no-verify` appears nowhere.
+#[test]
+fn a_cold_workspace_reaches_a_verified_first_commit_with_no_attribution_flag() {
+    let scratch = scratch("cold-first");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let (code, out, err) = run(&ws, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    let steps = json(&out)["nextSteps"].clone();
+    // init teaches this exact sequence, and the sequence ends by pointing at the
+    // one prerequisite lint will later refuse without.
+    let sequence: Vec<String> = steps["sequence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["command"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        sequence.last().unwrap().contains("lint"),
+        "the sequence ends with the lint forward pointer: {sequence:?}"
+    );
+    let forward = steps["sequence"].as_array().unwrap().last().unwrap();
+    assert_eq!(forward["forward"], serde_json::json!(true));
+    assert!(
+        forward["step"].as_str().unwrap().contains("roots"),
+        "the forward pointer names the roots declaration: {forward}"
+    );
+
+    write(&ws.join("crates/solo/solo.napl"), "---\nmodule: solo\ndeps: []\ntargets: [rust]\n---\n# solo\n\nSolo exposes one function.\n");
+    write(
+        &ws.join("crates/solo/Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("crates/solo/src/api.rs"), "pub fn solo() -> u32 {\n    1\n}\n");
+
+    let (code, out, err) = run(&ws, &["add", "--module", "solo"]);
+    assert_eq!(code, 0, "the cold add stages with no flags: {err}{out}");
+    let staged = json(&out);
+    assert_eq!(staged["outcome"], "staged");
+    let record = staged["record"].as_str().unwrap().to_string();
+
+    // The map is recorded as whole claims: no line count was ever transcribed.
+    let map = read(&ws.join(&record).join("attribution.yaml"));
+    assert!(map.contains("promptLines: whole"), "{map}");
+    assert!(map.contains("lines: whole"), "{map}");
+
+    let (code, out, err) = run(&ws, &["commit"]);
+    assert_eq!(code, 0, "the bare commit installs: {err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcomes"][0]["outcome"], "success");
+
+    let (code, out, err) = run(&ws, &["status"]);
+    assert_eq!(code, 0, "{err}");
+    let status = json(&out);
+    assert_eq!(status["pending"], serde_json::json!([]));
+    assert_eq!(status["modules"][0]["attribution"]["status"], "fresh");
+}
+
+/// A whole claim survives its file growing, because it stores no number that
+/// growth could invalidate. Re-adding after the file doubles needs no map and no
+/// retranscription.
+#[test]
+fn a_whole_claim_survives_the_file_growing() {
+    let scratch = scratch("whole-growth");
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_eq!(run(&ws, &["init"]).0, 0);
+    write(&ws.join("crates/solo/solo.napl"), "---\nmodule: solo\ndeps: []\ntargets: [rust]\n---\n# solo\n\nSolo exposes functions.\n");
+    write(
+        &ws.join("crates/solo/Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("crates/solo/src/api.rs"), "pub fn one() -> u32 {\n    1\n}\n");
+    let (code, out, err) = run(&ws, &["add", "--module", "solo"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let first = json(&out)["record"].as_str().unwrap().to_string();
+    assert_eq!(run(&ws, &["commit", "--staged", &first]).0, 0);
+
+    // The file more than doubles. A numeric claim would now be out of date; a
+    // whole claim is still exactly as true as it was.
+    write(
+        &ws.join("crates/solo/src/api.rs"),
+        "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n\npub fn three() -> u32 {\n    3\n}\n",
+    );
+    let (code, out, err) = run(&ws, &["add", "--module", "solo"]);
+    assert_eq!(code, 0, "the whole claim transports across growth: {err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    let map = read(&ws.join(&record).join("attribution.yaml"));
+    assert!(map.contains("lines: whole"), "still whole after growth: {map}");
+
+    let (code, out, err) = run(&ws, &["commit", "--staged", &record]);
+    assert_eq!(code, 0, "{err}{out}");
+    let (code, out, _) = run(&ws, &["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(json(&out)["modules"][0]["attribution"]["status"], "fresh");
+}
+
+/// `--check` runs the whole pipeline, transport verdict included, and writes
+/// nothing: no staged record, no staging directory entry, no store byte moved.
+#[test]
+fn add_check_reports_the_verdict_and_writes_nothing() {
+    let (_scratch, ws) = two_committed_modules("check-dry");
+    let before_store = footprint_of(&ws.join(".napl"));
+
+    // A clean transport: the dry run says it would stage, and stages nothing.
+    let (code, out, err) = run(&ws, &["add", "--module", "beta", "--check"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "would-stage");
+    assert_eq!(payload["staged"], serde_json::json!(false));
+    assert_eq!(footprint_of(&ws.join(".napl")), before_store, "the dry run wrote nothing");
+
+    // A refusing transport: the dry run reports the same listing the real add
+    // would, and still writes nothing.
+    write(
+        &ws.join("crates/alpha/alpha.napl"),
+        "---\nmodule: alpha\ndeps: []\ntargets: [rust]\n---\n# alpha rewritten\n\nCompletely different prose.\n\n## details\n\nMore prose about alpha.\n",
+    );
+    let (code, out, _) = run(&ws, &["add", "--module", "alpha", "--check"]);
+    assert_ne!(code, 0, "an unaffirmed rewrite refuses under --check too: {out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "invalid-candidate");
+    assert!(
+        !payload["listedClaims"].as_array().unwrap().is_empty(),
+        "the dry run lists the claims needing affirmation: {payload}"
+    );
+    assert_eq!(
+        footprint_of(&ws.join(".napl")),
+        before_store,
+        "a refusing dry run wrote nothing either"
+    );
+}
+
+/// A file that is new in a crate several modules share matches every one of
+/// their identical globs and is committed by none of them, so neither the
+/// manifest nor the globs can name an owner. `--module` is how the author says
+/// which one it is.
+#[test]
+fn an_explicit_module_stages_a_new_path_in_a_shared_crate() {
+    let (_scratch, ws) = shared_crate_two_modules("shared-explicit");
+
+    // Without `--module` the path is genuinely ambiguous and add says so.
+    write(&ws.join("crates/shared/src/fresh.rs"), "pub fn fresh() -> u32 {\n    3\n}\n");
+    let (code, _, err) = run(&ws, &["add", "crates/shared/src/fresh.rs"]);
+    assert_eq!(code, 2, "an unattributable path is a usage error");
+    assert!(
+        json(&err)["detail"].as_str().unwrap().contains("crates/shared"),
+        "the refusal names the owned globs that exist: {err}"
+    );
+
+    // Named explicitly, it stages under exactly that module.
+    let (code, out, err) = run(
+        &ws,
+        &["add", "crates/shared/src/fresh.rs", "--module", "two"],
+    );
+    assert_eq!(code, 0, "{err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "staged");
+    assert_eq!(payload["module"], "two");
+
+    let record = payload["record"].as_str().unwrap().to_string();
+    let staged: Vec<String> = staged_files(&ws, &record)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        staged.contains(&"crates/shared/src/fresh.rs".to_string()),
+        "the new file is in the staged tree: {staged:?}"
+    );
+
+    let (code, out, err) = run(&ws, &["commit", "--staged", &record]);
+    assert_eq!(code, 0, "{err}{out}");
+    assert_eq!(json(&out)["outcome"], "success");
+}
+
+/// A bare `napl commit` installs every staged record in dependency wave order,
+/// one outcome per record, with no hand sequencing.
+#[test]
+fn a_bare_commit_installs_every_staged_record_in_wave_order() {
+    let (_scratch, ws) = two_committed_modules("bare-commit");
+    // The fixture's own records are still staged: commit installs a record, it
+    // does not sweep it. Sweeping first is what makes this batch exactly the two
+    // records under test.
+    assert_eq!(run(&ws, &["gc", "--apply"]).0, 0);
+
+    write(&ws.join("crates/alpha/src/api.rs"), "pub fn one() -> u32 {\n    1\n}\n\n// tail, edited\n");
+    write(&ws.join("crates/beta/src/api.rs"), "pub fn beta() -> u32 {\n    9\n}\n\n// tail, edited\n");
+
+    // One add per module, then one commit for both.
+    for module in ["alpha", "beta"] {
+        let (code, out, err) = run(&ws, &["add", "--module", module]);
+        assert_eq!(code, 0, "{err}{out}");
+    }
+    let (code, out, err) = run(&ws, &["commit"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let payload = json(&out);
+    let outcomes = payload["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "one outcome per record: {payload}");
+    for outcome in outcomes {
+        assert_eq!(outcome["outcome"], "success", "{payload}");
+    }
+    let order: Vec<&str> = payload["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(order, vec!["alpha", "beta"], "wave order, not filesystem order: {payload}");
+
+    // Both are installed and nothing is left pending.
+    let (code, out, _) = run(&ws, &["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(json(&out)["pending"], serde_json::json!([]));
+}
+
+/// Staged records are disposable litter: `gc` reports them among the
+/// unreachable, and `gc --apply` sweeps the staging directory.
+#[test]
+fn gc_reports_staged_records_and_apply_sweeps_them() {
+    let (_scratch, ws) = two_committed_modules("gc-staging");
+    write(&ws.join("crates/beta/src/api.rs"), "pub fn beta() -> u32 {\n    9\n}\n\n// tail, swept\n");
+    let (code, out, err) = run(&ws, &["add", "--module", "beta"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    assert!(ws.join(&record).is_dir(), "the record is on disk");
+
+    let (code, out, err) = run(&ws, &["gc"]);
+    assert_eq!(code, 0, "{err}");
+    let listed: Vec<String> = json(&out)["stagedRecords"]
+        .as_array()
+        .expect("gc reports staged records")
+        .iter()
+        .map(|entry| entry.as_str().unwrap().to_string())
+        .collect();
+    assert!(listed.contains(&record), "gc lists the staged record: {listed:?}");
+    assert!(ws.join(&record).is_dir(), "reporting sweeps nothing");
+
+    let (code, _, err) = run(&ws, &["gc", "--apply"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!ws.join(&record).exists(), "--apply sweeps the staging directory");
+
+    // Nothing reachable was touched: the store is still healthy and the
+    // committed modules are still committed.
+    let (code, _, err) = run(&ws, &["fsck"]);
+    assert_eq!(code, 0, "the store stays healthy: {err}");
+    let (code, out, _) = run(&ws, &["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(json(&out)["modules"].as_array().unwrap().len(), 2);
+}
+
+/// Every entry under a directory, recursively, so "wrote nothing" is checked.
+fn footprint_of(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    walk_footprint(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_footprint(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        out.push(path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+        if path.is_dir() {
+            walk_footprint(root, &path, out);
+        }
+    }
+}
+
+/// A workspace whose one crate is described by two prompts, so both modules
+/// declare the identical owned globs and no new path under them is
+/// attributable by the globs alone.
+fn shared_crate_two_modules(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_eq!(run(&ws, &["init"]).0, 0);
+    write(
+        &ws.join("crates/shared/one.napl"),
+        "---\nmodule: one\ndeps: []\ntargets: [rust]\n---\n# one\n\nOne exposes a function.\n",
+    );
+    write(
+        &ws.join("crates/shared/two.napl"),
+        "---\nmodule: two\ndeps: []\ntargets: [rust]\n---\n# two\n\nTwo exposes a function.\n",
+    );
+    write(
+        &ws.join("crates/shared/Cargo.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+
+    let one = scratch.root.join("candidate-one");
+    write(&one.join("crates/shared/src/one.rs"), "pub fn one() -> u32 {\n    1\n}\n");
+    let (code, out, err) = run(&ws, &["add", one.to_str().unwrap(), "--module", "one"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    assert_eq!(run(&ws, &["commit", "--staged", &record]).0, 0);
+
+    let two = scratch.root.join("candidate-two");
+    write(&two.join("crates/shared/src/two.rs"), "pub fn two() -> u32 {\n    2\n}\n");
+    let (code, out, err) = run(&ws, &["add", two.to_str().unwrap(), "--module", "two"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    assert_eq!(run(&ws, &["commit", "--staged", &record]).0, 0);
+
+    (scratch, ws)
+}

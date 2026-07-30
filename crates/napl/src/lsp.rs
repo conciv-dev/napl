@@ -138,10 +138,34 @@ fn load_records(workspace: &Path) -> Vec<Attribution> {
         Err(_) => return Vec::new(),
     };
     names.sort();
+    let sources = crate::workspace::discover_sources(workspace).unwrap_or_default();
     let mut records: Vec<Attribution> = Vec::new();
     for name in names {
         if let Ok(text) = std::fs::read_to_string(dir.join(&name)) {
-            if let Some(record) = parse_attribution(&text) {
+            if let Some(mut record) = parse_attribution(&text) {
+                // A whole claim stores no line numbers, so the server resolves
+                // them against the bytes an editor is looking at: the prompt body
+                // and the files as they sit in the working tree. A file it cannot
+                // read contributes nothing rather than an invented bound.
+                let body_lines = sources
+                    .iter()
+                    .find(|source| source.module == record.module)
+                    .map(|source| source.normalized_body.lines().count() as u32)
+                    .unwrap_or(0);
+                let mut file_lines: BTreeMap<String, u32> = BTreeMap::new();
+                for entry in &record.entries {
+                    let Some(file) = &entry.file else { continue };
+                    if file_lines.contains_key(file) {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(workspace.join(file)) {
+                        file_lines.insert(
+                            file.clone(),
+                            String::from_utf8_lossy(&bytes).lines().count() as u32,
+                        );
+                    }
+                }
+                crate::attribution::resolve_whole(&mut record, body_lines, &file_lines);
                 records.push(record);
             }
         }

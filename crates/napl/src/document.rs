@@ -125,9 +125,23 @@ fn build_module(
     frontmatter_cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let status = attribution_status(name, source, state);
-    let record = committed_attribution(store, state)?;
+    let mut record = committed_attribution(store, state)?;
     let drift = working_drift(workspace, store, state)?;
     let committed_body = committed_body(store, state)?;
+    // A whole claim stores no numbers, so the reader that serves line ranges
+    // derives them here, against the bytes it is about to serve and nothing else.
+    if let Some(record) = record.as_mut() {
+        let body = if working_tree {
+            source.map(|s| s.normalized_body.clone()).unwrap_or_default()
+        } else {
+            committed_body.clone().unwrap_or_default()
+        };
+        attribution::resolve_whole(
+            record,
+            body.lines().count() as u32,
+            &served_file_lines(workspace, store, state, working_tree)?,
+        );
+    }
     let (sections, outline_body) = if working_tree {
         let cases = source.map(|s| s.directive_cases.clone()).unwrap_or_default();
         let body = source.map(|s| s.normalized_body.clone()).unwrap_or_default();
@@ -425,9 +439,15 @@ fn build_working_tree_sections(
     let map = line_map(committed_body, body);
     // Each recorded claim is carried once, up front, so every block reads the
     // same verdict and no block can disagree with another about one claim.
+    // A whole-prompt claim names no lines, so no diff can move it: it still
+    // claims the whole pending body, which is every block of it.
+    let body_lines = body.lines().count() as u32;
     let carried: Vec<(&Entry, Transported)> = entries
         .iter()
         .map(|entry| {
+            if entry.whole_prompt {
+                return (entry, Transported::Proven(Range::new(1, body_lines.max(1))));
+            }
             let range = Range::new(entry.prompt_start, entry.prompt_end);
             (entry, transport_range(&map, range))
         })
@@ -444,8 +464,10 @@ fn build_working_tree_sections(
 
         let proven: Vec<&Entry> = carried
             .iter()
-            .filter(|(_, outcome)| match outcome.proven() {
-                Some(range) => range.start >= start && range.end <= end,
+            .filter(|(entry, outcome)| match outcome.proven() {
+                // A whole-body claim covers this block because it covers every
+                // block; a numeric claim has to sit inside it.
+                Some(range) => entry.whole_prompt || (range.start >= start && range.end <= end),
                 None => false,
             })
             .map(|(entry, _)| *entry)
@@ -524,6 +546,37 @@ fn case_json(case: &DirectiveCase) -> Value {
 
 fn ranges_intersect(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
     a_start <= b_end && b_start <= a_end
+}
+
+/// The line count of every file a served section may name.
+///
+/// A whole-file claim is resolved against the bytes the reader serves: the
+/// committed blob for a committed read, the working-tree file for a working-tree
+/// read. A file the reader cannot read contributes nothing, so the claim keeps
+/// its recorded bounds rather than being handed invented ones.
+fn served_file_lines(
+    workspace: &Path,
+    store: &Store,
+    state: Option<&ModuleState>,
+    working_tree: bool,
+) -> Result<BTreeMap<String, u32>> {
+    let mut out: BTreeMap<String, u32> = BTreeMap::new();
+    let Some(state) = state else {
+        return Ok(out);
+    };
+    if !has_object(store, &state.output_tree) {
+        return Ok(out);
+    }
+    for (path, (blob, _mode)) in crate::store_view::flatten_tree(store, &state.output_tree)? {
+        let committed = get_blob(store, &blob)?;
+        let bytes = if working_tree {
+            std::fs::read(workspace.join(&path)).unwrap_or(committed)
+        } else {
+            committed
+        };
+        out.insert(path, String::from_utf8_lossy(&bytes).lines().count() as u32);
+    }
+    Ok(out)
 }
 
 /// The module's owned output paths, sorted.

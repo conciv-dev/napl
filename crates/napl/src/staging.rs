@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::attribution::{self, Attribution};
-use crate::authoring::draft_receipt;
+use crate::authoring::draft_receipt_for;
 use crate::candidate::{default_limits, ingest, Candidate, EntryKind, ScannedEntry};
 use crate::commit::{commit_with_mode, AttributionMode, CommitReport};
 use crate::disk::{self, Store};
@@ -65,6 +65,7 @@ pub enum AddSource {
 /// resolve attribution by transport or affirmation, attach usage evidence, then
 /// write the staged record. Validation failures surface here with the same
 /// outcome classes commit uses.
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     workspace: &Path,
     target_name: &str,
@@ -73,6 +74,7 @@ pub fn add(
     attribution_path: Option<&Path>,
     usage_path: Option<&Path>,
     no_verify: bool,
+    check: bool,
 ) -> Result<Value> {
     let target = builtin_target(target_name)?;
     let sources = discover_sources(workspace)?;
@@ -91,19 +93,11 @@ pub fn add(
     let candidate = ingest(&entries, default_limits())?;
     check_candidate_shape(&target, &root, &candidate)?;
 
-    // The staged bytes may or may not be a directory on disk. The receipt
-    // derivation wants a tree to hash, so a working-tree source materializes its
-    // ingested copy first and the receipt is drafted against that copy.
-    let record_dir = record_dir(workspace, module, &candidate.tree_hash);
-    if record_dir.exists() {
-        std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
-    }
-    let staged_dir = record_dir.join("candidate");
-    for (path, bytes) in &candidate.files {
-        write_file(&staged_dir.join(path), bytes)?;
-    }
-
-    let receipt = draft_receipt(workspace, target_name, module, &staged_dir, usage_path)?;
+    // The receipt is drafted against the ingested copy, not against files on
+    // disk, so the whole verdict is computable before anything is written. That
+    // is what makes `--check` a real dry run rather than a staged record deleted
+    // afterwards.
+    let receipt = draft_receipt_for(workspace, target_name, module, &candidate, usage_path)?;
 
     // Resolve the attribution update: transported where the diffs prove it,
     // affirmed where they do not, refused when neither.
@@ -118,6 +112,29 @@ pub fn add(
         attribution_path,
         no_verify,
     )?;
+
+    if check {
+        // The dry run has now run the entire pipeline, transport verdict and
+        // refusal listing included, and it writes nothing: no staged record, no
+        // entry in the staging directory, no store byte touched.
+        return Ok(json!({
+            "checked": true,
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "module": module,
+            "outcome": "would-stage",
+            "staged": false,
+            "target": target_name,
+        }));
+    }
+
+    let record_dir = record_dir(workspace, module, &candidate.tree_hash);
+    if record_dir.exists() {
+        std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
+    }
+    let staged_dir = record_dir.join("candidate");
+    for (path, bytes) in &candidate.files {
+        write_file(&staged_dir.join(path), bytes)?;
+    }
 
     write_file(
         &record_dir.join("receipt.json"),
@@ -159,14 +176,23 @@ pub fn add(
 /// so no `--module` is needed. A path no module owns is a usage error that names
 /// the owned globs which do exist, because the useful answer to "this is not
 /// owned" is "here is what is".
+///
+/// `napl add <path> --module <name>` is the same form with the resolution
+/// declared instead of derived: a file that is new in a crate several modules
+/// share matches every one of their identical globs and is committed by none of
+/// them, so neither the manifest nor the globs can name an owner. The author
+/// names it, and the form exists precisely so that answer is sayable.
+#[allow(clippy::too_many_arguments)]
 pub fn add_working_tree_paths(
     workspace: &Path,
     cwd: &Path,
     target_name: &str,
     given: &[String],
+    explicit_module: Option<&str>,
     attribution_path: Option<&Path>,
     usage_path: Option<&Path>,
     no_verify: bool,
+    check: bool,
 ) -> Result<Value> {
     let target = builtin_target(target_name)?;
     let sources = discover_sources(workspace)?;
@@ -176,9 +202,13 @@ pub fn add_working_tree_paths(
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for raw in given {
         let path = workspace_relative(workspace, cwd, raw);
-        let owner = ownership.get(&path).cloned().or_else(|| {
-            sole_glob_owner(&target, &sources, &path, &ownership)
-        });
+        let owner = match explicit_module {
+            Some(named) => Some(named.to_string()),
+            None => ownership
+                .get(&path)
+                .cloned()
+                .or_else(|| sole_glob_owner(&target, &sources, &path, &ownership)),
+        };
         let Some(owner) = owner else {
             return Err(unowned_path(&target, &sources, &path));
         };
@@ -195,6 +225,7 @@ pub fn add_working_tree_paths(
             attribution_path,
             usage_path,
             no_verify,
+            check,
         )?);
     }
     Ok(staged_payload(target_name, records))
@@ -211,11 +242,26 @@ pub fn staged_payload(target_name: &str, records: Vec<Value>) -> Value {
         "contractVersion".into(),
         json!(crate::version::CONTRACT_VERSION),
     );
-    payload.insert("outcome".into(), json!("staged"));
+    // A dry run reports the verdict it would have staged under, never `staged`,
+    // because nothing was.
+    let checked = records
+        .iter()
+        .all(|record| record["checked"].as_bool().unwrap_or(false));
+    payload.insert(
+        "outcome".into(),
+        json!(if checked && !records.is_empty() {
+            "would-stage"
+        } else {
+            "staged"
+        }),
+    );
+    payload.insert("staged".into(), json!(!checked || records.is_empty()));
     payload.insert("target".into(), json!(target_name));
     if records.len() == 1 {
         payload.insert("module".into(), records[0]["module"].clone());
-        payload.insert("record".into(), records[0]["record"].clone());
+        if let Some(record) = records[0].get("record") {
+            payload.insert("record".into(), record.clone());
+        }
     }
     payload.insert("records".into(), Value::Array(records));
     Value::Object(payload)
@@ -384,7 +430,7 @@ fn scan_source(
 
 /// Working-tree files under a module's owned globs that no module has committed
 /// and no other module's globs also match: files this module owns by elimination.
-fn unclaimed_working_paths(
+pub fn unclaimed_working_paths(
     workspace: &Path,
     store: &Store,
     target: &TargetDef,
@@ -541,12 +587,16 @@ fn resolve_attribution(
             attribution::validate(target, root, module, &candidate.files, body_lines, &map)?;
             Ok(Some(bytes))
         }
-        (None, None) => Err(error(
-            OutcomeCode::InvalidCandidate,
-            format!(
-                "add of module {module:?} carries no attribution update and has none recorded to transport; supply --attribution <file> or --no-verify"
-            ),
-        )),
+        // A module's first add has no committed map to transport, and it demands
+        // no hand-authored one either: the trivial whole map claims every staged
+        // file in full by the whole prompt body. It is honestly coarse, it is
+        // present and fresh rather than absent, and it is why the cold path to a
+        // verified first commit never needs `--no-verify`.
+        (None, None) => {
+            let whole = attribution::whole_map(module, &target.name, &candidate.files);
+            attribution::validate(target, root, module, &candidate.files, body_lines, &whole)?;
+            Ok(Some(attribution::to_yaml(&whole)))
+        }
         (Some(outcome), Some(bytes)) => {
             let map = parse_map(&bytes)?;
             let layered = layer_affirmations(module, &outcome, &map)?;
@@ -663,6 +713,114 @@ fn parse_map(bytes: &[u8]) -> Result<Attribution> {
             "attribution update is not a parseable record",
         )
     })
+}
+
+/// Every staged record currently sitting in the staging directory, workspace
+/// relative, with the module and target each one names.
+///
+/// This is a plain directory read: staged records are disposable litter by the
+/// git-state law, so what is there is the whole truth and nothing indexes them.
+pub fn staged_records(workspace: &Path) -> Result<Vec<StagedRecord>> {
+    let dir = workspace.join(STAGING_DIR);
+    let mut out: Vec<StagedRecord> = Vec::new();
+    let listing = match std::fs::read_dir(&dir) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(disk::io(&dir, &e)),
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|e| disk::io(&dir, &e))?;
+        if entry.path().join("record.json").is_file() {
+            paths.push(entry.path());
+        }
+    }
+    // The directory hands entries back in whatever order the filesystem holds
+    // them, which is exactly the ambient enumeration order the determinism
+    // contract excludes: sort before anything reads them.
+    paths.sort();
+    for path in paths {
+        let bytes = std::fs::read(path.join("record.json"))
+            .map_err(|e| disk::io(&path.join("record.json"), &e))?;
+        let meta: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        out.push(StagedRecord {
+            module: meta["module"].as_str().unwrap_or_default().to_string(),
+            target: meta["target"].as_str().unwrap_or("rust").to_string(),
+            relative: display_path(workspace, &path),
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// One staged record as the staging directory holds it.
+#[derive(Debug, Clone)]
+pub struct StagedRecord {
+    pub module: String,
+    pub target: String,
+    /// The workspace-relative spelling, which is what `--staged` accepts.
+    pub relative: String,
+    pub path: PathBuf,
+}
+
+/// `napl commit` with no arguments: install every staged record in dependency
+/// wave order, one outcome reported per record.
+///
+/// A multi-module add followed by a bare commit is one command each. The
+/// sequencing and the retry the decision table already defines belong to the
+/// tool, so nobody hand-loops over records in wave order and gets it subtly
+/// wrong. Each record still goes through exactly the same guarded transaction
+/// `--staged` runs, and each reports its own outcome whatever the others did.
+pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
+    let records = staged_records(workspace)?;
+    let ordered = in_wave_order(workspace, records)?;
+    let mut outcomes: Vec<Value> = Vec::new();
+    let mut exit_code = 0;
+    for record in &ordered {
+        let report = commit_staged(workspace, &record.path);
+        if report.outcome != OutcomeCode::Success && exit_code == 0 {
+            exit_code = crate::error::outcome_exit_code(report.outcome);
+        }
+        outcomes.push(json!({
+            "module": record.module,
+            "outcome": report.payload["outcome"].clone(),
+            "record": record.relative,
+            "report": report.payload,
+            "target": record.target,
+        }));
+    }
+    Ok((
+        json!({
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "installed": outcomes.len() as u64,
+            "order": ordered
+                .iter()
+                .map(|record| json!(record.module))
+                .collect::<Vec<Value>>(),
+            "outcomes": outcomes,
+        }),
+        exit_code,
+    ))
+}
+
+/// Sort staged records into dependency wave order, the order commit installs in.
+///
+/// A module the graph does not place sorts after every placed one rather than
+/// blocking the whole batch: its own commit will say what is wrong with it, and
+/// refusing to sequence is not the same as refusing to install.
+fn in_wave_order(workspace: &Path, records: Vec<StagedRecord>) -> Result<Vec<StagedRecord>> {
+    let sources = discover_sources(workspace)?;
+    let mut keyed: Vec<(usize, String, StagedRecord)> = Vec::new();
+    for record in records {
+        let wave = crate::compile::graph_for(&sources, &record.target)
+            .ok()
+            .and_then(|graph| crate::graph::topological_levels(&graph).ok())
+            .and_then(|levels| levels.get(&record.module).copied())
+            .unwrap_or(usize::MAX);
+        keyed.push((wave, record.relative.clone(), record));
+    }
+    keyed.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    Ok(keyed.into_iter().map(|(_, _, record)| record).collect())
 }
 
 /// Install what add staged: read the staged record and run the one guarded

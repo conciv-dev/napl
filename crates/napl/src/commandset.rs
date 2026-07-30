@@ -24,7 +24,14 @@ use crate::porcelain::{
 const WORKSPACE_ONLY: &[FlagSpec] = &[WORKSPACE_FLAG];
 
 const ADD_FLAGS: &[FlagSpec] = &[
-    value("--attribution", "path to the attribution map the candidate proves"),
+    value(
+        "--attribution",
+        "path to a map affirming the claims the transport listed; entries may spell an endpoint `whole`",
+    ),
+    switch(
+        "--check",
+        "run the whole pipeline including the transport verdict and write nothing at all",
+    ),
     value("--module", "the module the candidate is output for"),
     switch("--no-verify", "stage without the acceptance verification pass"),
     value("--target", "the target to stage for, default rust"),
@@ -33,12 +40,18 @@ const ADD_FLAGS: &[FlagSpec] = &[
 ];
 
 const COMMIT_FLAGS: &[FlagSpec] = &[
-    value("--staged", "path to the staged record `napl add` reported"),
+    value(
+        "--staged",
+        "path to one staged record `napl add` reported; without it every staged record installs in wave order",
+    ),
     WORKSPACE_FLAG,
 ];
 
 const STATUS_FLAGS: &[FlagSpec] = &[
-    value("--module", "report one module's generation plan instead of the workspace"),
+    value(
+        "--module",
+        "report one module's plan, live state, and derived entry-file projection instead of the workspace",
+    ),
     WORKSPACE_FLAG,
 ];
 
@@ -82,7 +95,10 @@ const MV_FLAGS: &[FlagSpec] = &[
 const EDIT_FLAGS: &[FlagSpec] = &[
     value("--new-string", "the replacement text"),
     value("--old-string", "the exact text to replace"),
-    value("--ref", "a reference to record for the edited bytes"),
+    value(
+        "--ref",
+        "a single JSON object recording one reference: direction (code_to_prompt or prompt_to_code), module, file, lines, promptLines, and an optional note",
+    ),
     switch("--replace-all", "replace every occurrence instead of requiring exactly one"),
     value("--session", "the session window recorded as provenance"),
     WORKSPACE_FLAG,
@@ -90,7 +106,10 @@ const EDIT_FLAGS: &[FlagSpec] = &[
 
 const WRITE_FLAGS: &[FlagSpec] = &[
     switch("--empty", "authorize writing a zero-byte file, which empty stdin alone never does"),
-    value("--ref", "a reference to record for the written bytes"),
+    value(
+        "--ref",
+        "a single JSON object recording one reference: direction (code_to_prompt or prompt_to_code), module, file, lines, promptLines, and an optional note",
+    ),
     value("--session", "the session window recorded as provenance"),
     WORKSPACE_FLAG,
 ];
@@ -108,14 +127,16 @@ pub fn commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
             name: "add",
+            example: "napl add --module leaf",
             summary: "stage working-tree files, a module's whole owned tree, or an explicit candidate directory",
-            usage: "napl add <path>... | napl add --module <name> | napl add <candidate-dir> --module <name> [--target <name>] [--attribution <path>] [--usage <path>] [--no-verify]",
+            usage: "napl add <path>... | napl add <path>... --module <name> | napl add --module <name> | napl add <candidate-dir> --module <name> [--check] [--target <name>] [--attribution <path>] [--usage <path>] [--no-verify]",
             flags: ADD_FLAGS,
             passthrough: false,
             run: run_add,
         },
         CommandSpec {
             name: "blame",
+            example: "napl blame crates/leaf/src/greet.rs",
             summary: "trace a generated file's lines back through the transitions that wrote them",
             usage: "napl blame <path>",
             flags: WORKSPACE_ONLY,
@@ -124,6 +145,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "cat-file",
+            example: "napl cat-file 3f1c0a7e5b2d49c8a1e6f0b3d7c25948e0a1b2c3d4e5f60718293a4b5c6d7e8f",
             summary: "print one stored object's raw bytes",
             usage: "napl cat-file <hash>",
             flags: WORKSPACE_ONLY,
@@ -132,14 +154,16 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "commit",
-            summary: "install what add staged, through the one guarded transaction",
-            usage: "napl commit --staged <record>",
+            example: "napl commit",
+            summary: "install every staged record in wave order, or one named record, through the one guarded transaction",
+            usage: "napl commit [--staged <record>]",
             flags: COMMIT_FLAGS,
             passthrough: false,
             run: run_commit,
         },
         CommandSpec {
             name: "completions",
+            example: "napl completions zsh",
             summary: "emit a shell completion script generated from the command registry",
             usage: "napl completions <shell>",
             flags: &[],
@@ -148,6 +172,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "cost",
+            example: "napl cost --session s1",
             summary: "price an explicit receipt set under a pinned pricing table",
             usage: "napl cost [<module>...] [--file <path>]... [--session <id>]...",
             flags: COST_FLAGS,
@@ -156,6 +181,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "diff",
+            example: "napl diff rust",
             summary: "render drift between committed outputs and the working tree",
             usage: "napl diff <target>",
             flags: WORKSPACE_ONLY,
@@ -164,14 +190,16 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "edit",
+            example: "napl edit crates/leaf/src/greet.rs --old-string 'let name' --new-string 'let who'",
             summary: "replace exact text in a file and capture the change as a record",
-            usage: "napl edit <path> --old-string <text> --new-string <text> [--replace-all] [--ref <reference>] [--session <id>]",
+            usage: "napl edit <path> --old-string <text> --new-string <text> [--replace-all] [--ref {direction, module, file, lines, promptLines, note}] [--session <id>]",
             flags: EDIT_FLAGS,
             passthrough: false,
             run: crate::capture::run_edit,
         },
         CommandSpec {
             name: "fsck",
+            example: "napl fsck",
             summary: "verify envelope hashes, kind validity, and causal parent links",
             usage: "napl fsck",
             flags: WORKSPACE_ONLY,
@@ -180,7 +208,8 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "gc",
-            summary: "report, or with --apply sweep, objects no named head reaches",
+            example: "napl gc --apply",
+            summary: "report, or with --apply sweep, objects no named head reaches and the staged records beside them",
             usage: "napl gc [--apply]",
             flags: APPLY_FLAGS,
             passthrough: false,
@@ -188,6 +217,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "lint",
+            example: "napl lint rust",
             summary: "diagnose unreachable modules, unconsumed surface entries, and staleness",
             usage: "napl lint <target> [--fix]",
             flags: LINT_FLAGS,
@@ -196,6 +226,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "log",
+            example: "napl log --module leaf",
             summary: "read the store's history, per module or workspace wide",
             usage: "napl log [--module <name>]",
             flags: LOG_FLAGS,
@@ -204,6 +235,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "lsp",
+            example: "napl lsp",
             summary: "serve the language server over stdio for editor extensions",
             usage: "napl lsp",
             flags: &[],
@@ -212,6 +244,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "mv",
+            example: "napl mv leaf crates/greeting",
             summary: "relocate a module's installed files through the guarded commit path",
             usage: "napl mv <module> <destination> [--target <name>]",
             flags: MV_FLAGS,
@@ -220,6 +253,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "notes",
+            example: "napl notes add --to <transition> --note 'reviewed by hand'",
             summary: "attach a note to a recorded transition",
             usage: "napl notes add --to <transition> --note <text>",
             flags: NOTES_FLAGS,
@@ -228,6 +262,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "recover",
+            example: "napl recover",
             summary: "replay the persisted markers a crash left, deterministically",
             usage: "napl recover",
             flags: WORKSPACE_ONLY,
@@ -236,6 +271,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "restore",
+            example: "napl restore rust --apply",
             summary: "derive, or with --apply install, a repair plan from persisted evidence",
             usage: "napl restore <target> [--apply]",
             flags: APPLY_FLAGS,
@@ -244,6 +280,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "show",
+            example: "napl show <transition>",
             summary: "inspect one stored object as canonical JSON",
             usage: "napl show <object>",
             flags: WORKSPACE_ONLY,
@@ -252,6 +289,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "status",
+            example: "napl status --module leaf",
             summary: "classify what needs doing, observationally and with zero mutation",
             usage: "napl status [<target>] [--module <name>]",
             flags: STATUS_FLAGS,
@@ -260,6 +298,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "surface",
+            example: "napl surface rust --module leaf",
             summary: "print a module's recorded public surface",
             usage: "napl surface <target> --module <name>",
             flags: MODULE_FLAGS,
@@ -268,8 +307,9 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "write",
+            example: "napl write crates/leaf/src/greet.rs < greet.rs",
             summary: "write a file's full content from stdin and capture it as a record",
-            usage: "napl write <path> [--empty] [--ref <reference>] [--session <id>] < content-on-stdin",
+            usage: "napl write <path> [--empty] [--ref {direction, module, file, lines, promptLines, note}] [--session <id>] < content-on-stdin",
             flags: WRITE_FLAGS,
             passthrough: false,
             run: crate::capture::run_write,
@@ -284,7 +324,12 @@ pub fn commands() -> &'static [CommandSpec] {
 /// A `--module` with no operand is that module's whole owned tree. A `--module`
 /// with one operand that is a directory is the explicit candidate form, which
 /// stays legal unchanged for the case where the bytes to stage are not the working
-/// tree.
+/// tree; a `--module` with operands that are files is the explicit-module path
+/// form, the spelling for a file that is new in a crate several modules share and
+/// that neither the committed manifest nor the identical globs can attribute.
+///
+/// `--check` composes with every form: the pipeline runs whole, the transport
+/// verdict and refusal listing included, and nothing is written.
 fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let operands = positionals_from(args, 1);
@@ -295,6 +340,7 @@ fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let attribution = attribution.as_deref().map(Path::new);
     let usage_path = usage_path.as_deref().map(Path::new);
     let no_verify = has_switch(args, "--no-verify");
+    let check = has_switch(args, "--check");
 
     let Some(module) = module else {
         if operands.is_empty() {
@@ -307,19 +353,36 @@ fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
             cwd,
             &target,
             &operands,
+            None,
             attribution,
             usage_path,
             no_verify,
+            check,
         )?);
     };
+    // One operand that is a directory is candidate bytes; anything else named
+    // beside `--module` is a working-tree path staged under the named module.
+    let candidate_dir = match operands.as_slice() {
+        [only] => resolve_operand(cwd, &workspace, only).is_dir(),
+        _ => false,
+    };
+    if !operands.is_empty() && !candidate_dir {
+        return ok(&crate::staging::add_working_tree_paths(
+            &workspace,
+            cwd,
+            &target,
+            &operands,
+            Some(&module),
+            attribution,
+            usage_path,
+            no_verify,
+            check,
+        )?);
+    }
     let source = match operands.as_slice() {
         [] => crate::staging::AddSource::WorkingTree,
         [only] => crate::staging::AddSource::CandidateDir(std::path::PathBuf::from(only)),
-        _ => {
-            return Err(usage(
-                "napl add takes at most one candidate directory beside --module; name working-tree paths without --module instead",
-            ))
-        }
+        _ => unreachable!("more than one operand never resolves to a candidate directory"),
     };
     let record = crate::staging::add(
         &workspace,
@@ -329,13 +392,31 @@ fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
         attribution,
         usage_path,
         no_verify,
+        check,
     )?;
     ok(&crate::staging::staged_payload(&target, vec![record]))
 }
 
+/// An operand as a path on disk, resolved the way `add` resolves working-tree
+/// paths: workspace-relative first, then relative to the working directory.
+fn resolve_operand(cwd: &Path, workspace: &Path, given: &str) -> std::path::PathBuf {
+    let direct = workspace.join(given);
+    if direct.exists() {
+        return direct;
+    }
+    cwd.join(given)
+}
+
+/// `napl commit`: every staged record in wave order, or one named by `--staged`.
 fn run_commit(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    let record = require_flag(args, "--staged")?;
+    let Some(record) = flag(args, "--staged")? else {
+        let (payload, exit_code) = crate::staging::commit_all(&workspace)?;
+        return Ok(CliResult {
+            stdout: canonical_bytes(&payload),
+            exit_code,
+        });
+    };
     // The record path `add` reports is workspace-relative; an absolute path is
     // honored as given.
     let record_path = if Path::new(&record).is_absolute() {

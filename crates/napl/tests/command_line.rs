@@ -260,17 +260,21 @@ fn an_unknown_command_exits_two_on_stderr_and_suggests_the_nearest() {
 
 /// A missing required flag is a usage error too, and it restates the exact
 /// usage line so the error teaches the grammar.
+///
+/// `surface` carries the example because `commit` no longer does: a bare
+/// `napl commit` installs every staged record in wave order, so `--staged` is
+/// optional and naming no flag is a complete invocation rather than a mistake.
 #[test]
 fn a_missing_required_flag_exits_two_and_restates_the_usage_line() {
     let (_scratch, ws) = workspace_with_committed_module("strict-missing");
-    let (code, out, err) = run(&ws, &["commit"]);
+    let (code, out, err) = run(&ws, &["surface", "rust"]);
     assert_eq!(code, 2);
     assert!(out.is_empty());
     let payload = json(&err);
     assert_eq!(payload["outcome"], "usage");
-    assert_eq!(payload["command"], "commit");
-    assert_eq!(payload["usage"], "napl commit --staged <record>");
-    assert!(payload["detail"].as_str().unwrap().contains("--staged"));
+    assert_eq!(payload["command"], "surface");
+    assert_eq!(payload["usage"], "napl surface <target> --module <name>");
+    assert!(payload["detail"].as_str().unwrap().contains("--module"));
 }
 
 /// The value of a declared flag is a value, never a flag to validate, so a
@@ -588,7 +592,7 @@ fn the_init_payload_carries_a_minimal_prompt_that_round_trips_through_check() {
         "the sequence names add: {sequence:?}"
     );
     assert!(
-        sequence.iter().any(|c| c.starts_with("napl commit ")),
+        sequence.iter().any(|c| c.starts_with("napl commit")),
         "the sequence names commit: {sequence:?}"
     );
     assert!(
@@ -814,4 +818,299 @@ fn workspace_with_committed_module(label: &str) -> (Scratch, PathBuf) {
         "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     (scratch, ws)
+}
+
+// ------------------------------------------------- help, human and machine
+
+/// Help speaks human on request and machine when piped. The test harness always
+/// pipes, so `--human` is what proves the text rendering exists at all, and the
+/// piped default is what proves nothing that parses napl output ever sees prose.
+#[test]
+fn help_renders_human_text_under_the_flag_and_canonical_json_when_piped() {
+    let (_scratch, dir) = empty_dir("help-render");
+
+    // Piped, with no flag: the canonical JSON registry, byte-stable.
+    let (code, first, err) = run(&dir, &["help"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, second, _) = run(&dir, &["help"]);
+    assert_eq!(first, second, "the piped rendering is byte-stable");
+    let payload = json(&first);
+    assert!(payload["commands"].as_array().unwrap().len() > 10);
+
+    // `--json` is the same bytes as piping, so the flag never changes a pipeline.
+    let (code, explicit, err) = run(&dir, &["help", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(explicit, first, "--json is exactly the piped rendering");
+
+    // `--human` is readable text, not JSON, and it lists the commands.
+    let (code, human, err) = run(&dir, &["help", "--human"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        serde_json::from_str::<Value>(&human).is_err(),
+        "the human rendering is not JSON: {human}"
+    );
+    assert!(human.contains("commands:"), "{human}");
+    assert!(human.contains("status"), "{human}");
+    assert_ne!(human, first);
+}
+
+/// Per-command help carries one worked example in the human rendering, built
+/// from the same registry entry the JSON rendering serves.
+#[test]
+fn per_command_human_help_carries_a_worked_example_and_the_flag_meanings() {
+    let (_scratch, dir) = empty_dir("help-command-human");
+
+    let (code, human, err) = run(&dir, &["help", "add", "--human"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(human.contains("usage:"), "{human}");
+    assert!(human.contains("flags:"), "{human}");
+    assert!(human.contains("example:"), "{human}");
+    assert!(human.contains("napl add"), "{human}");
+    // The flag meanings come from the registry, so the human rendering states
+    // them rather than only naming the flags.
+    assert!(human.contains("--check"), "{human}");
+    assert!(
+        human.contains("write nothing at all"),
+        "the flag table carries meanings: {human}"
+    );
+
+    // The JSON rendering of the same command still declares the same flags, so
+    // the two renderings derive from one registry and cannot disagree.
+    let (code, machine, err) = run(&dir, &["help", "add", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let declared: Vec<String> = json(&machine)["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| flag["name"].as_str().unwrap().to_string())
+        .collect();
+    for flag in &declared {
+        assert!(human.contains(flag.as_str()), "{flag} missing from {human}");
+    }
+}
+
+// ------------------------------------------------------ the ref contract
+
+/// The first validation failure of a `--ref` payload answers with the whole
+/// contract: every field, the closed list of direction values, and one complete
+/// valid example. There is no second, more informative refusal to work towards.
+#[test]
+fn the_first_bad_ref_payload_answers_with_the_whole_contract() {
+    let (_scratch, ws) = workspace_with_committed_module("ref-contract");
+    let file = ws.join("crates/base/base.napl");
+    let before = std::fs::read_to_string(&file).unwrap();
+
+    let (code, out, _) = run(
+        &ws,
+        &[
+            "edit",
+            "crates/base/base.napl",
+            "--old-string",
+            "A module",
+            "--new-string",
+            "One module",
+            "--ref",
+            "\"not an object\"",
+        ],
+    );
+    assert_ne!(code, 0, "a bare string is not a reference: {out}");
+    let payload = json(&out);
+    let contract = &payload["refContract"];
+    assert!(contract.is_object(), "the refusal carries the contract: {payload}");
+
+    let fields: Vec<String> = contract["fields"]
+        .as_array()
+        .expect("every field is listed")
+        .iter()
+        .map(|field| field["name"].as_str().unwrap().to_string())
+        .collect();
+    for expected in ["direction", "file", "lines", "module", "note", "promptLines"] {
+        assert!(fields.contains(&expected.to_string()), "{expected} missing: {fields:?}");
+    }
+    let directions: Vec<String> = contract["directions"]
+        .as_array()
+        .expect("the closed list of directions")
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(directions, vec!["code_to_prompt", "prompt_to_code"]);
+
+    let example = &contract["example"];
+    for expected in ["direction", "file", "lines", "module", "promptLines"] {
+        assert!(!example[expected].is_null(), "the example is complete: {example}");
+    }
+
+    // The refusal applied nothing.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+}
+
+// --------------------------------------------- status --module live state
+
+/// `napl status --module` answers with the module's live state beside its plan,
+/// and carries the derived entry-file projection so the line a new file needs is
+/// read from the tool rather than composed by hand.
+#[test]
+fn status_module_answers_live_state_and_the_derived_projection() {
+    let (_scratch, ws) = workspace_with_committed_module("status-live");
+    write(
+        &ws.join("crates/base/src/api.rs"),
+        "pub fn greet() -> u32 {\n    1\n}\n",
+    );
+    let (code, out, err) = run(&ws, &["add", "--module", "base"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    assert_eq!(run(&ws, &["commit", "--staged", &record]).0, 0);
+
+    // Clean: tracked, no drift, attribution fresh.
+    let (code, out, err) = run(&ws, &["status", "--module", "base"]);
+    assert_eq!(code, 0, "{err}");
+    let payload = json(&out);
+    let state = &payload["state"];
+    assert_eq!(state["tracked"], Value::Bool(true), "{payload}");
+    assert_eq!(state["drift"], Value::Bool(false), "{payload}");
+    assert_eq!(state["attribution"]["status"], "fresh", "{payload}");
+    assert!(state["pending"].is_boolean(), "{payload}");
+    assert!(state["staleReferences"].is_number(), "{payload}");
+    // The plan is still there, in the same payload.
+    assert!(payload["plan"]["ownedGlobs"].as_array().unwrap().len() >= 1);
+    assert!(payload["plan"]["wave"].is_number());
+
+    // The projection is served with its path and its exact content.
+    let projection = &payload["plan"]["projection"];
+    assert_eq!(projection["path"], "crates/base/src/lib.rs");
+    let content = projection["content"].as_str().expect("exact content");
+    assert!(content.contains("pub mod api;"), "{content}");
+    // It is the bytes commit installed, not a description of them.
+    assert_eq!(content, std::fs::read_to_string(ws.join("crates/base/src/lib.rs")).unwrap());
+
+    // A hand edit to a committed output reads as drift in the same payload.
+    write(
+        &ws.join("crates/base/src/api.rs"),
+        "pub fn greet() -> u32 {\n    2\n}\n",
+    );
+    let (code, out, err) = run(&ws, &["status", "--module", "base"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["state"]["drift"], Value::Bool(true), "{out}");
+
+    // A new working-tree file appears in the projection before it is committed,
+    // which is the whole reason the projection is served here.
+    write(&ws.join("crates/base/src/fresh.rs"), "pub fn fresh() {}\n");
+    let (code, out, err) = run(&ws, &["status", "--module", "base"]);
+    assert_eq!(code, 0, "{err}");
+    let content = json(&out)["plan"]["projection"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(content.contains("pub mod fresh;"), "{content}");
+}
+
+// ----------------------------------------------------- notes, log and show
+
+/// A note attached is a note findable: `log` counts them and `show` lists them
+/// inline with hash and text, so nobody has to know notes live behind an index.
+#[test]
+fn log_counts_attached_notes_and_show_lists_them_inline() {
+    let (_scratch, ws) = workspace_with_committed_module("notes-inline");
+    write(&ws.join("crates/base/src/api.rs"), "pub fn greet() {}\n");
+    let (code, out, err) = run(&ws, &["add", "--module", "base"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let record = json(&out)["record"].as_str().unwrap().to_string();
+    assert_eq!(run(&ws, &["commit", "--staged", &record]).0, 0);
+
+    let (code, out, err) = run(&ws, &["log"]);
+    assert_eq!(code, 0, "{err}");
+    let entry = json(&out)["entries"][0].clone();
+    assert_eq!(entry["noteCount"], Value::from(0), "no notes yet: {entry}");
+    let transition = entry["transition"].as_str().unwrap().to_string();
+
+    let (code, out, err) = run(
+        &ws,
+        &["notes", "add", "--to", &transition, "--note", "reviewed by hand"],
+    );
+    assert_eq!(code, 0, "{err}{out}");
+
+    let (code, out, err) = run(&ws, &["log"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["entries"][0]["noteCount"], Value::from(1), "{out}");
+
+    let (code, out, err) = run(&ws, &["show", &transition]);
+    assert_eq!(code, 0, "{err}");
+    let notes = json(&out)["notes"].as_array().cloned().expect("show lists notes");
+    assert_eq!(notes.len(), 1, "{out}");
+    assert_eq!(notes[0]["note"], "reviewed by hand");
+    assert!(
+        notes[0]["hash"].as_str().unwrap().len() == 64,
+        "the note is named by its object hash: {}",
+        notes[0]
+    );
+}
+
+// -------------------------------------------------- check: grammar and lines
+
+/// A module name YAML accepts but the name grammar can never carry is a finding
+/// at check time, never a surprise later.
+#[test]
+fn check_reports_a_module_name_the_grammar_forbids() {
+    let (_scratch, dir) = empty_dir("check-grammar");
+    let prompt = dir.join("broken.napl");
+    write(&prompt, "---\nmodule: [\ndeps: []\ntargets: [rust]\n---\n# broken\n\nProse.\n");
+
+    let (code, out, err) = run(&dir, &["check", "broken.napl"]);
+    assert_eq!(code, 1, "findings exist: {err}{out}");
+    let findings = json(&out)["findings"].as_array().cloned().unwrap();
+    let grammar: Vec<&Value> = findings
+        .iter()
+        .filter(|finding| finding["rule"] == "module-name-grammar")
+        .collect();
+    assert_eq!(grammar.len(), 1, "one grammar finding: {findings:?}");
+    // It names the `module:` line, which is physical file line 2.
+    assert_eq!(grammar[0]["line"], Value::from(2), "{}", grammar[0]);
+
+    // A path separator is the same kind of finding.
+    write(&prompt, "---\nmodule: a/b\ndeps: []\ntargets: [rust]\n---\n# broken\n\nProse.\n");
+    let (code, out, _) = run(&dir, &["check", "broken.napl"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        json(&out)["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule"] == "module-name-grammar"),
+        "{out}"
+    );
+}
+
+/// Every reported line is the physical 1-based line an editor counts,
+/// frontmatter included, never a body-normalized offset.
+#[test]
+fn check_findings_report_physical_file_lines() {
+    let (_scratch, dir) = empty_dir("check-lines");
+    let prompt = dir.join("empty-name.napl");
+    // `module:` sits on physical file line 2, under the opening fence.
+    write(&prompt, "---\nmodule:\ndeps: []\ntargets: [rust]\n---\n# x\n\nProse.\n");
+
+    let (code, out, err) = run(&dir, &["check", "empty-name.napl"]);
+    assert_eq!(code, 1, "{err}{out}");
+    let findings = json(&out)["findings"].as_array().cloned().unwrap();
+    assert!(!findings.is_empty(), "{out}");
+    for finding in &findings {
+        assert_eq!(
+            finding["line"],
+            Value::from(2),
+            "every finding names the physical module line: {finding}"
+        );
+    }
+
+    // A body directive fault is located past the frontmatter, not at its
+    // body-normalized offset: the closing fence is line 5, so body line 3 is
+    // file line 8.
+    let directive = dir.join("directive.napl");
+    write(
+        &directive,
+        "---\nmodule: ok\ndeps: []\ntargets: [rust]\n---\n# x\n\n::: test\nname: unclosed\n",
+    );
+    let (code, out, _) = run(&dir, &["check", "directive.napl"]);
+    assert_eq!(code, 1, "{out}");
+    let line = json(&out)["findings"][0]["line"].as_u64().unwrap();
+    assert!(line >= 6, "a body diagnostic is placed past the frontmatter: {out}");
 }

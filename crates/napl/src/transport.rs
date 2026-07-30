@@ -330,11 +330,27 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
     let mut refusals: Vec<ClaimRefusal> = Vec::new();
 
     for (index, entry) in record.entries.iter().enumerate() {
+        // A whole endpoint transports by construction: it names no lines, so no
+        // diff can move it. The whole body is still the whole body and the whole
+        // file is still the whole file, whatever the bytes between them did.
         let prompt_range = Range::new(entry.prompt_start, entry.prompt_end);
-        let prompt = transport_range(&prompt_map, prompt_range);
-        let Some(prompt_proven) = prompt.proven() else {
-            refusals.push(prompt_refusal(index, entry, prompt_range, &prompt, &prompt_map));
-            continue;
+        let prompt_proven = if entry.whole_prompt {
+            prompt_range
+        } else {
+            let prompt = transport_range(&prompt_map, prompt_range);
+            match prompt.proven() {
+                Some(proven) => proven,
+                None => {
+                    refusals.push(prompt_refusal(
+                        index,
+                        entry,
+                        prompt_range,
+                        &prompt,
+                        &prompt_map,
+                    ));
+                    continue;
+                }
+            }
         };
 
         let Some(file) = entry.file.clone() else {
@@ -343,6 +359,30 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
             carried.entries[index].prompt_end = prompt_proven.end;
             continue;
         };
+
+        // A whole-file claim needs the file to still be there and nothing more.
+        if entry.whole_file {
+            if inputs.staged_files.contains_key(&file) {
+                carried.entries[index].prompt_start = prompt_proven.start;
+                carried.entries[index].prompt_end = prompt_proven.end;
+                continue;
+            }
+            refusals.push(ClaimRefusal {
+                index,
+                prompt_lines: prompt_range,
+                file: Some(file.clone()),
+                code_lines: None,
+                side: "code",
+                reason: "file-absent",
+                detail: format!(
+                    "the claim names the whole of {file:?}, which the staged bytes do not contain"
+                ),
+                observed_line_count: 0,
+                observed_surviving: None,
+                observed_path: Some(file),
+            });
+            continue;
+        }
 
         let code_range = Range::new(entry.line_start, entry.line_end);
         let (Some(before), Some(after)) = (

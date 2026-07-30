@@ -97,6 +97,7 @@ pub fn commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
             name: "q",
+            example: "napl q '.modules[].name'",
             summary: "evaluate a jq expression over the canonical document",
             usage: "napl q [<expression>] [<input-file>|-] [-r|--raw-output] [--working-tree]",
             flags: Q_FLAGS,
@@ -105,6 +106,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "prompt",
+            example: "napl q '.modules[] | select(.name==\"leaf\")' | napl prompt",
             summary: "materialize the specification prose and pinned cases a selection names",
             usage: "napl prompt [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
             flags: PROMPT_FLAGS,
@@ -113,6 +115,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "p",
+            example: "napl q '.modules[] | select(.name==\"leaf\")' | napl p",
             summary: "the short spelling of napl prompt",
             usage: "napl p [--no-laws] [--allow-stale] [--working-tree] [--bytes] < selection",
             flags: PROMPT_FLAGS,
@@ -121,6 +124,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "check",
+            example: "napl check crates/leaf/leaf.napl",
             summary: "report what would stop a prompt file from being added",
             usage: "napl check <prompt-path>",
             flags: CHECK_FLAGS,

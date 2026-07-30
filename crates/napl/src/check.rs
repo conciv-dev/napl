@@ -52,6 +52,11 @@ pub(crate) fn run_check(cwd: &Path, args: &[String]) -> Result<CliResult> {
         Ok(_) => Vec::new(),
         Err(err) => vec![finding(&file, &text, &err.detail)],
     };
+    // The module-name rules are name grammar, not merely YAML. A value the
+    // frontmatter reader accepts as a string can still be a name no workspace can
+    // ever carry, and hearing that here is the whole point of a dry validation:
+    // never a surprise later.
+    findings.extend(module_grammar_findings(&file, &text));
     // A name finding is independent of content: a perfectly valid prompt under
     // the wrong extension is still a file discovery will never open, and saying
     // nothing about it would let a user chase a module that cannot exist.
@@ -137,11 +142,24 @@ fn extension_finding(file: &str, absolute: &Path) -> Option<Value> {
     }))
 }
 
-/// The file line a diagnostic names. A directive diagnostic names a
-/// body-normalized line, which the frontmatter offset turns back into a file
-/// line; a frontmatter diagnostic quotes the offending line, which is searched
-/// for verbatim. A diagnostic that names neither points at the file's first
-/// line, which is the only honest answer available.
+/// The frontmatter keys a diagnostic can be about, each with the words a
+/// diagnostic uses when it means that key. A diagnostic naming one of them is
+/// located at the key's own physical line, which is where an editor's cursor has
+/// to go.
+const FRONTMATTER_KEYS: [(&str, [&str; 2]); 3] = [
+    ("module", ["module name", "`module:`"]),
+    ("deps", ["dependency name", "`deps:`"]),
+    ("targets", ["targets", "`targets:`"]),
+];
+
+/// The file line a diagnostic names, always the physical 1-based line an editor
+/// counts, frontmatter included.
+///
+/// A directive diagnostic names a body-normalized line, which the frontmatter
+/// offset turns back into a file line; a diagnostic about a frontmatter key is
+/// located at that key's own line; a diagnostic quoting an offending line is
+/// searched for verbatim. A diagnostic that names none of these points at the
+/// file's first line, which is the only honest answer available.
 fn locate(text: &str, detail: &str) -> u32 {
     if let Some(body_line) = number_after(detail, "body line ") {
         return body_offset(text) + body_line;
@@ -151,7 +169,88 @@ fn locate(text: &str, detail: &str) -> u32 {
             return line;
         }
     }
+    for (key, phrases) in FRONTMATTER_KEYS {
+        if phrases.iter().any(|phrase| detail.contains(phrase)) {
+            if let Some(line) = frontmatter_key_line(text, key) {
+                return line;
+            }
+        }
+    }
     1
+}
+
+/// The physical 1-based line a frontmatter key sits on, counted from the top of
+/// the file with the opening fence as line 1.
+fn frontmatter_key_line(text: &str, key: &str) -> Option<u32> {
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let prefix = format!("{key}:");
+    let mut fences = 0usize;
+    for (index, line) in unified.split('\n').enumerate() {
+        if line == "---" {
+            fences += 1;
+            if fences == 2 {
+                return None;
+            }
+            continue;
+        }
+        if fences == 1 && line.trim_start().starts_with(&prefix) {
+            return Some((index + 1) as u32);
+        }
+    }
+    None
+}
+
+/// The raw `module:` value exactly as written, with its physical line.
+fn frontmatter_module_value(text: &str) -> Option<(u32, String)> {
+    let line = frontmatter_key_line(text, "module")?;
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let raw = unified.split('\n').nth((line - 1) as usize)?;
+    let value = raw.trim_start().strip_prefix("module:")?;
+    Some((line, value.to_string()))
+}
+
+/// Findings for a module name the frontmatter reader accepts as a string but the
+/// name grammar can never carry.
+///
+/// Three shapes earn one: a value that is empty once trimmed, so there is no name
+/// at all; a bare `[`, which is a reader writing a sequence it never closed and
+/// not a name anybody meant; and a value carrying a path metacharacter or spelled
+/// as a relative directory, which is a name that reads as a location. Every
+/// finding reports the physical line of the `module:` key.
+fn module_grammar_findings(file: &str, text: &str) -> Vec<Value> {
+    let Some((line, raw)) = frontmatter_module_value(text) else {
+        return Vec::new();
+    };
+    let name = raw.trim();
+    let complain = |detail: String| {
+        json!({
+            "detail": detail,
+            "file": file,
+            "line": line,
+            "rule": "module-name-grammar",
+        })
+    };
+    if name.is_empty() {
+        return vec![complain(
+            "the `module:` value is empty once trimmed, so the frontmatter declares no module name; a name is any non-empty single-line scalar".to_string(),
+        )];
+    }
+    if name == "[" || (name.starts_with('[') && !name.ends_with(']')) {
+        return vec![complain(format!(
+            "the `module:` value {name:?} opens a sequence it never closes, so it is not a module name; write the name as a plain or quoted scalar"
+        ))];
+    }
+    if name == "." || name == ".." {
+        return vec![complain(format!(
+            "the `module:` value {name:?} is a relative directory, not a module name"
+        ))];
+    }
+    if name.contains('/') || name.contains('\\') {
+        return vec![complain(format!(
+            "the `module:` value {name:?} carries a path separator, so it reads as a location rather than a module name"
+        ))];
+    }
+    Vec::new()
 }
 
 /// The count of file lines the frontmatter occupies, including both fences, so

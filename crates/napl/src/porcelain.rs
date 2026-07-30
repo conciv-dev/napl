@@ -59,7 +59,7 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             continue;
         }
         let state = read_module_state(&store, state_hash)?;
-        let freshness = attribution_freshness(&state, module, target, &sources);
+        let freshness = attribution_freshness(Some(&state), module, target, &sources);
         let prompt_stale = freshness["status"].as_str() != Some("fresh");
         let ends = both_ends(workspace, &store, &state, prompt_stale)?;
         modules.push(json!({
@@ -142,10 +142,19 @@ fn both_ends(
     })
 }
 
-/// The module PLAN: the invariant requirements a conforming implementation
-/// derives from the working tree's prompts alone. Owned globs, placement root,
-/// projection ownership, receipt requirements, and wave position — never any
-/// candidate-dependent fact, which is `add`'s job.
+/// The module PLAN beside the module's live STATE.
+///
+/// The plan is the invariant requirements a conforming implementation derives
+/// from the working tree's prompts alone: owned globs, placement root, projection
+/// ownership, receipt requirements, wave position, never a candidate-dependent
+/// fact, which is `add`'s job. The state is what is true of the module right now:
+/// tracked or pending, drift, stale reference count, attribution status. The
+/// command named status never answers with a plan alone.
+///
+/// The payload also carries the derived entry-file projection, path and exact
+/// content, computed the way commit computes it but over the working tree, so the
+/// line a new file needs in a shared entry file is read from the tool rather than
+/// composed by hand.
 pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<Value> {
     let sources = discover_sources(workspace)?;
     let target = builtin_target(target_name)?;
@@ -164,18 +173,153 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
         )
     })?;
     let root = placement_root(source);
+
+    let store = disk::open(workspace);
+    let artifact = compile(&store, &sources, target_name, None)?;
+    let pending = artifact.slices.iter().any(|slice| slice.module == module);
+    let committed = committed_state(&store, target_name, module)?;
+    let state = match &committed {
+        Some(state) => {
+            let freshness = attribution_freshness(Some(state), module, target_name, &sources);
+            let prompt_stale = freshness["status"].as_str() != Some("fresh");
+            let ends = both_ends(workspace, &store, state, prompt_stale)?;
+            json!({
+                "attribution": freshness,
+                "drift": ends.drift,
+                "pending": pending,
+                "staleReferences": ends.stale_references as u64,
+                "tracked": true,
+            })
+        }
+        // A module with no committed state is not tracked, and saying so is the
+        // honest answer: it has no baseline to drift from and no references to
+        // stale, so those read false and zero because they are, not because
+        // nothing was looked at.
+        None => json!({
+            "attribution": attribution_freshness(None, module, target_name, &sources),
+            "drift": false,
+            "pending": pending,
+            "staleReferences": 0,
+            "tracked": false,
+        }),
+    };
+
+    let (projection_path, projection_bytes) =
+        working_tree_projection(workspace, &store, &target, &sources, module, &root)?;
     Ok(json!({
         "contractVersion": crate::version::CONTRACT_VERSION,
         "module": module,
         "plan": {
             "ownedGlobs": owned_globs(&target, &root),
             "placementRoot": root,
+            "projection": {
+                "content": String::from_utf8_lossy(&projection_bytes),
+                "path": projection_path,
+            },
             "projectionOwned": projection_owned_paths(&target, &root),
             "receiptRequirements": receipt_requirements(),
             "wave": wave as u64,
         },
+        "state": state,
         "target": target_name,
     }))
+}
+
+/// The crate's entry-file projection as commit would derive it if this module
+/// were committed from the working tree right now.
+///
+/// The inputs are the other modules' committed file sets plus this module's
+/// working-tree files, and the command providers are read the same way: from the
+/// other modules' recorded surfaces plus this module's working-tree surface. That
+/// is what makes the answer useful for a file that is new: a projection derived
+/// from committed state alone could never name it, and naming it is the whole
+/// question a reader asks here.
+fn working_tree_projection(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
+    sources: &[crate::source::SourceModule],
+    module: &str,
+    root: &str,
+) -> Result<(String, Vec<u8>)> {
+    let src_root = crate::paths::join_root(root, &target.source_dir);
+    let mut files: Vec<String> = Vec::new();
+    let mut providers: Vec<String> = Vec::new();
+
+    let states = match store.head()? {
+        Some(head) => snapshot_states(store, &head)?,
+        None => BTreeMap::new(),
+    };
+    for ((state_target, other), hash) in &states {
+        if state_target != &target.name || other == module {
+            continue;
+        }
+        let state = read_module_state(store, hash)?;
+        if !has_object(store, &state.output_tree) {
+            continue;
+        }
+        let owned: Vec<String> = flatten_tree(store, &state.output_tree)?.into_keys().collect();
+        if !owned
+            .iter()
+            .any(|path| crate::paths::is_under(path, &src_root))
+        {
+            continue;
+        }
+        files.extend(owned);
+        for item in read_surface_items(store, &state.surface_hash)? {
+            if let Some(provider) = command_provider(&item.kind, &item.path) {
+                providers.push(provider);
+            }
+        }
+    }
+
+    let working = working_owned_files(workspace, store, target, sources, module)?;
+    for item in crate::surface::extract_surface(target, root, &working)? {
+        if let Some(provider) = command_provider(&item.kind, &item.path) {
+            providers.push(provider);
+        }
+    }
+    files.extend(working.into_keys());
+    Ok(crate::target::derive_lib_projection(
+        target, root, &files, &providers,
+    ))
+}
+
+/// The module stem a surface item declares a command table for, when it declares
+/// one: the convention is one `commands` function per module file.
+fn command_provider(kind: &str, path: &str) -> Option<String> {
+    if kind != "fn" {
+        return None;
+    }
+    let prefix = path.strip_suffix("::commands")?;
+    (!prefix.is_empty() && !prefix.contains(' ')).then(|| prefix.to_string())
+}
+
+/// A module's owned files as they sit in the working tree: the committed paths
+/// read from disk, plus the paths under its globs no module has committed.
+fn working_owned_files(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
+    sources: &[crate::source::SourceModule],
+    module: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if let Some(state) = committed_state(store, &target.name, module)? {
+        if has_object(store, &state.output_tree) {
+            for path in flatten_tree(store, &state.output_tree)?.into_keys() {
+                if let Ok(bytes) = std::fs::read(workspace.join(&path)) {
+                    out.insert(path, bytes);
+                }
+            }
+        }
+    }
+    for path in crate::staging::unclaimed_working_paths(workspace, store, target, module, sources)? {
+        if let Ok(bytes) = std::fs::read(workspace.join(&path)) {
+            out.insert(path, bytes);
+        }
+    }
+    Ok(out)
 }
 
 /// Observe, never mutate, the manifest/placement mismatches the toolchain now
@@ -273,7 +417,7 @@ fn workspace_members(workspace: &Path, target: &TargetDef) -> Option<Vec<String>
 /// matches the current normalized body all read as needing a fresh commit. A
 /// record proven against the body still on disk is fresh.
 fn attribution_freshness(
-    state: &ModuleState,
+    state: Option<&ModuleState>,
     module: &str,
     target: &str,
     sources: &[crate::source::SourceModule],
@@ -286,7 +430,7 @@ fn attribution_freshness(
         "module": module,
         "target": target,
     });
-    match &state.attribution {
+    match state.and_then(|state| state.attribution.as_ref()) {
         None => json!({ "fix": directive, "status": "absent" }),
         Some(attribution) => {
             let current = sources
@@ -338,6 +482,7 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
             "event": event,
             "module": transition["module"],
             "newState": transition["newState"],
+            "noteCount": attached_notes(&store, &transition_id)?.len() as u64,
             "ordinal": ordinal as u64,
             "target": transition["target"],
             "transition": transition_id,
@@ -352,6 +497,10 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
 }
 
 /// Describe any stored object: its kind and, for JSON kinds, its payload.
+///
+/// A transition also lists the notes attached to it inline, hash and text, so a
+/// note attached is a note findable: nobody should have to know that notes live
+/// behind an index and are stored as blobs in order to read one back.
 pub fn show(workspace: &Path, hash: &str) -> Result<Value> {
     let store = disk::open(workspace);
     let (kind, payload) = get_object(&store, hash)?;
@@ -365,12 +514,44 @@ pub fn show(workspace: &Path, hash: &str) -> Result<Value> {
             )
         })?
     };
-    Ok(json!({
+    let mut out = json!({
         "body": body,
         "contractVersion": crate::version::CONTRACT_VERSION,
         "hash": hash,
         "kind": kind.as_wire(),
-    }))
+    });
+    if kind == ObjectKind::Transition {
+        out["notes"] = Value::Array(attached_notes(&store, hash)?);
+    }
+    Ok(out)
+}
+
+/// The notes attached to one transition, each as its blob name and its text.
+///
+/// The index is a plain list of blob names beside the store, so a missing or
+/// unreadable index is simply no notes: a reader degrades to empty rather than
+/// erroring, exactly as every other read here does.
+fn attached_notes(store: &Store, transition: &str) -> Result<Vec<Value>> {
+    let index = store.root.join("notes").join(format!("{transition}.json"));
+    let bytes = match std::fs::read(&index) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(disk::io(&index, &e)),
+    };
+    let names: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut out: Vec<Value> = Vec::new();
+    for name in names {
+        if !has_object(store, &name) {
+            continue;
+        }
+        let body = get_blob(store, &name)?;
+        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        out.push(json!({
+            "hash": name,
+            "note": parsed["note"].as_str().unwrap_or_default(),
+        }));
+    }
+    Ok(out)
 }
 
 /// The raw payload bytes of an object, with the envelope stripped.
@@ -594,11 +775,16 @@ fn window_log(workspace: &Path, log_path: &str) -> Option<String> {
     std::fs::read_to_string(workspace.join(candidate)).ok()
 }
 
-/// Sweep every object no named head reaches.
+/// Sweep every object no named head reaches, and the staged records beside them.
 ///
 /// The sweep set is computed outside the lock; only the deletions run under it,
 /// and a writer publishing concurrently is never blocked because publication
 /// takes no lock at all.
+///
+/// Staged records belong in this report because they are exactly what the
+/// git-state law calls disposable litter: never promoted to history, re-creatable
+/// by re-running `add`, and reachable from no head. `--apply` sweeps them, so
+/// nobody ever hand-edits `.napl` to be rid of one.
 pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
     let store = disk::init(workspace)?;
     let all: BTreeSet<String> = store.names()?.into_iter().collect();
@@ -607,12 +793,26 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         None => BTreeSet::new(),
     };
     let swept = plan_sweep(&all, &reachable);
+    let staged: Vec<String> = crate::staging::staged_records(workspace)?
+        .into_iter()
+        .map(|record| record.relative)
+        .collect();
     if apply {
         for name in &swept {
             disk::remove_object(&store, name)?;
         }
+        for record in &staged {
+            let dir = workspace.join(record);
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(disk::io(&dir, &e)),
+            }
+        }
     }
-    Ok(gc_json(&swept, reachable.len()))
+    let mut payload = gc_json(&swept, reachable.len());
+    payload["stagedRecords"] = json!(staged);
+    Ok(payload)
 }
 
 /// Verify envelope hashes, kind validity, and causal parent links.

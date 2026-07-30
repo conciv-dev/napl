@@ -23,6 +23,7 @@ pub fn commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
             name: "init",
+            example: "napl init",
             summary: "bootstrap a workspace in this directory, creating the records skeleton",
             usage: "napl init",
             flags: &[],
@@ -31,6 +32,7 @@ pub fn commands() -> &'static [CommandSpec] {
         },
         CommandSpec {
             name: "watch",
+            example: "napl watch",
             summary: "re-derive the compile output whenever a prompt's content changes",
             usage: "napl watch [--workspace <path>]",
             flags: WATCH_FLAGS,
@@ -89,6 +91,10 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
 /// by construction rather than by resemblance; how discovery finds a prompt,
 /// which is the `.napl` extension and not a registry or a configuration file; and
 /// the exact commands from writing that prompt through `add` and `commit`.
+///
+/// The sequence ends with one forward pointer rather than a command: reachability
+/// analysis needs a `roots` declaration before it can judge anything, and naming
+/// that here makes lint's later refusal a reminder instead of a first encounter.
 fn next_steps() -> Value {
     json!({
         "discovery": format!(
@@ -111,12 +117,17 @@ fn next_steps() -> Value {
                 "step": "read the module's plan: owned globs, placement root, receipt requirements",
             },
             {
-                "command": "napl add <candidate-dir> --module example --attribution <map>",
-                "step": "stage the generated code as the module's output",
+                "command": "napl add --module example",
+                "step": "stage the generated code as the module's output; a first add needs no attribution map",
             },
             {
-                "command": "napl commit --staged <record>",
+                "command": "napl commit",
                 "step": "install what add staged, through the one guarded transaction",
+            },
+            {
+                "command": "napl lint rust",
+                "forward": true,
+                "step": "later: lint needs a `roots` declaration in a prompt's frontmatter before it can judge reachability, and refuses without one",
             },
         ],
     })

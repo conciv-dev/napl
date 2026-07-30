@@ -122,15 +122,36 @@ fn add_stages_a_valid_candidate_and_commit_installs_it() {
     );
 }
 
+/// A module's first add has no committed map to transport, and it demands no
+/// hand-authored one either: it stages the trivial whole map. This used to fail
+/// loudly, and the amendment repealed exactly that, because `--no-verify` should
+/// never be what gets a cold workspace to its first verified commit.
 #[test]
-fn add_without_an_attribution_update_fails_loudly() {
+fn a_first_add_without_an_attribution_update_stages_the_whole_map() {
     let (scratch, ws) = one_module("add-noattr");
     let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
     let result = napl(&ws, &["add", &display(&candidate), "--module", "base"]);
-    assert_eq!(result.exit_code, 20, "invalid-candidate exits 20: {}", String::from_utf8_lossy(&result.stdout));
+    assert_eq!(
+        result.exit_code,
+        0,
+        "a first add stages: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(payload["outcome"], json!("invalid-candidate"));
-    assert!(payload["detail"].as_str().unwrap().contains("attribution"));
+    assert_eq!(payload["outcome"], json!("staged"));
+
+    let record = payload["record"].as_str().expect("add names its record");
+    let map = common::read(&ws.join(record).join("attribution.yaml"));
+    assert!(
+        map.contains("promptLines: whole") && map.contains("lines: whole"),
+        "the first map is recorded as whole claims, not as transcribed numbers: {map}"
+    );
+
+    let result = napl(&ws, &["commit", "--staged", record]);
+    assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&result.stdout));
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(payload["outcome"], json!("success"));
+    assert_eq!(payload["attribution"], json!("fresh"));
 }
 
 #[test]

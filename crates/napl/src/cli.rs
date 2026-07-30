@@ -101,6 +101,102 @@ pub const WORKSPACE_FLAG: FlagSpec = value(
 /// The help flags the dispatch loop answers ahead of every command.
 pub const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
 
+/// Force the human rendering of help, whatever stdout is.
+pub const HUMAN_FLAG: &str = "--human";
+
+/// Force the canonical JSON rendering of help, whatever stdout is.
+pub const JSON_FLAG: &str = "--json";
+
+/// Which rendering a help answer takes.
+///
+/// Help speaks human by default and machine on request. A terminal reads the
+/// text; a pipe reads the canonical JSON registry byte for byte as it always
+/// has, so nothing that parses napl output ever sees prose. Both renderings are
+/// built from the one registry, so they can never disagree about a flag.
+fn wants_human(args: &[String]) -> bool {
+    if args.iter().any(|arg| arg == JSON_FLAG) {
+        return false;
+    }
+    if args.iter().any(|arg| arg == HUMAN_FLAG) {
+        return true;
+    }
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// Render one help answer under whichever rendering the invocation asks for.
+fn help_result(args: &[String], value: Value, human: String) -> CliResult {
+    if wants_human(args) {
+        return CliResult {
+            stdout: human.into_bytes(),
+            exit_code: 0,
+        };
+    }
+    ok_bytes(&value)
+}
+
+/// The human rendering of `napl help`: the binary's usage line and every
+/// registered command with its summary, aligned.
+pub fn render_help_all(registry: &[CommandSpec]) -> String {
+    let mut listed: Vec<&CommandSpec> = registry.iter().collect();
+    listed.sort_by_key(|spec| spec.name);
+    let width = listed
+        .iter()
+        .map(|spec| spec.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = format!("usage: {BINARY_USAGE}\n\ncommands:\n");
+    for spec in &listed {
+        out.push_str(&format!(
+            "  {:width$}  {}\n",
+            spec.name,
+            spec.summary,
+            width = width
+        ));
+    }
+    out.push_str("\nrun `napl help <command>` for one command's usage, flags, and a worked example.\n");
+    out
+}
+
+/// The human rendering of per-command help: the summary, the exact usage line,
+/// the flag table with meanings, and the one worked example.
+pub fn render_help_command(spec: &CommandSpec) -> String {
+    let mut flags: Vec<&FlagSpec> = spec.flags.iter().collect();
+    flags.sort_by_key(|flag| flag.name);
+    let spellings: Vec<String> = flags
+        .iter()
+        .map(|flag| {
+            let mut spelling = match flag.short {
+                Some(short) => format!("{}, {}", short, flag.name),
+                None => flag.name.to_string(),
+            };
+            if flag.arity == FlagArity::Value {
+                spelling.push_str(" <value>");
+            }
+            spelling
+        })
+        .collect();
+    let width = spellings
+        .iter()
+        .map(|spelling| spelling.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let mut out = format!("{}  {}\n\nusage:\n  {}\n", spec.name, spec.summary, spec.usage);
+    if !flags.is_empty() {
+        out.push_str("\nflags:\n");
+        for (flag, spelling) in flags.iter().zip(spellings.iter()) {
+            out.push_str(&format!(
+                "  {:width$}  {}\n",
+                spelling,
+                flag.meaning,
+                width = width
+            ));
+        }
+    }
+    out.push_str(&format!("\nexample:\n  {}\n", spec.example));
+    out
+}
+
 /// The exit code every usage error in the binary uses.
 pub const USAGE_EXIT_CODE: i32 = 2;
 
@@ -117,6 +213,10 @@ pub struct CommandSpec {
     pub usage: &'static str,
     /// The closed table of flags this command accepts.
     pub flags: &'static [FlagSpec],
+    /// One worked example: a complete command line a reader can run. It is part
+    /// of the declared grammar like everything else here, so the human help
+    /// rendering has an example to show without inventing one.
+    pub example: &'static str,
     /// True when the command forwards its arguments verbatim to another
     /// program, so its grammar is that program's and strict parsing does not
     /// apply. Help is still answered ahead of it.
@@ -147,7 +247,11 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let registry = crate::registry();
     let Some(command) = command_word(args) else {
         if args.iter().any(|arg| is_help_token(arg)) {
-            return Ok(ok_bytes(&help_all_json(&registry)));
+            return Ok(help_result(
+                args,
+                help_all_json(&registry),
+                render_help_all(&registry),
+            ));
         }
         return Ok(emit_usage(&usage_json(None, "no command given", None, None)));
     };
@@ -166,7 +270,11 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
     // Help is answered ahead of the command and is a pure read: no store
     // access, no filesystem write, no state change of any kind.
     if wants_help(&spec, args) {
-        return Ok(ok_bytes(&help_command_json(&spec)));
+        return Ok(help_result(
+            args,
+            help_command_json(&spec),
+            render_help_command(&spec),
+        ));
     }
     // A passthrough command's grammar is the program it forwards to, so its
     // arguments reach that program exactly as typed and neither strict parsing
@@ -533,10 +641,10 @@ fn command_names(registry: &[CommandSpec]) -> Vec<String> {
 fn help_command_or_all(registry: &[CommandSpec], args: &[String]) -> CliResult {
     let topic = positionals_from(args, 1).into_iter().next();
     let Some(topic) = topic else {
-        return ok_bytes(&help_all_json(registry));
+        return help_result(args, help_all_json(registry), render_help_all(registry));
     };
     match registry.iter().find(|spec| spec.name == topic) {
-        Some(spec) => ok_bytes(&help_command_json(spec)),
+        Some(spec) => help_result(args, help_command_json(spec), render_help_command(spec)),
         None => {
             let names = command_names(registry);
             emit_usage(&usage_json(
@@ -731,7 +839,9 @@ fn is_flag(arg: &str) -> bool {
 /// anywhere is a switch everywhere.
 fn is_switch(arg: &str) -> bool {
     let name = arg.split('=').next().unwrap_or(arg);
-    if HELP_FLAGS.contains(&name) {
+    // The help flags and the two help renderings take no value, so an argument
+    // walk never mistakes the token after one for its value.
+    if HELP_FLAGS.contains(&name) || name == HUMAN_FLAG || name == JSON_FLAG {
         return true;
     }
     crate::registry().iter().any(|spec| {

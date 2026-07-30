@@ -286,7 +286,12 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
                 if out.module.is_some() {
                     return Err("duplicate `module:` key".into());
                 }
-                out.module = Some(parse_item(value)?);
+                // The key rides the diagnostic so a reader can be pointed at the
+                // physical line it sits on rather than at the file's first line.
+                out.module = Some(
+                    parse_item(value)
+                        .map_err(|why| format!("the `module:` value is not a name: {why}"))?,
+                );
                 current = None;
             }
             "deps" | "targets" | "tests" | "roots" => {
