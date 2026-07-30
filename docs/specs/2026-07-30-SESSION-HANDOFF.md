@@ -240,3 +240,36 @@ parked (tty human rendering shipped for help only in wave 4).
   tokens, five codex audits, 836 → 913 tests, contract 4 unchanged,
   zero store corruption surviving (one caught, one healed, one
   scarred-and-documented).
+
+## Late-night addendum (2026-07-30, wave 6 landed)
+
+- Wave 6 approved and landed: parse gate at add/check/commit (tree-sitter,
+  syntax only), honest surface and lint scopes, edit-ref self-affirmation
+  via endpoint content hashes, flow-form attribution maps with located
+  parse errors, map contract taught in help add, log reference counts
+  naming show. Commits 9bf31ac (spec), 6e2a1dd (regen), 8b71545 (fix).
+  Battery 913 to 930. Agent spend 295k output (12k over the 280k band,
+  disclosed). Contract 4 unchanged, six modules fresh, fsck healthy.
+- Audit v6 caught a real wave-6 defect: three seats hand-interpolated the
+  placement-root prefix, so the empty root produced /src/ and the parse
+  gate, lint scan, and surface extractor were all blind at root
+  placement (root-placed modules had been recording empty surfaces
+  silently since before the wave). Fixed via one shared
+  surface::source_prefix through paths::join_root, three pinned
+  root-workspace tests. Standing lesson in the wave-6 friction log:
+  every new "does the target claim this path" question needs a
+  root-placement fixture.
+- Audit v7: 3 PASS out of 3, the first fully clean audit. Break-and-heal
+  worked on both sides: prompt diagnostic appeared and cleared, and lint
+  rust found source-parse-error at the exact line, then cleared.
+  Verdict: usable interactively by a careful technical user.
+- Audit v7 blocker list is now UX polish, wave 7 material: lint exits 0
+  on source parse errors (CI trap, the one operationally dangerous
+  item), bare commit after edit is a silent no-op with no add hint,
+  write/edit payloads name no next step, blame ignores drift without
+  saying so, JSON-only default output, normalized prompt coordinates
+  need a display command, lint mixes scopes without severity fields.
+  Plus the wave-6 friction item: transport refusal listings carry
+  neither claim index nor note.
+- Day totals: six waves, 210+241+300+328+279+295 = 1653k opus output
+  tokens, seven codex audits (v4 invalid), 836 to 930 tests.
