@@ -80,3 +80,36 @@ never run git; crates/*/tests/** are hand-maintained seams (until the
 generated-tests plan lands); intent-gate fallback pnpm dlx
 @tanstack/intent@latest load fallow#fallow is user-authorized; no
 comments, em dashes, or emoji in product artifacts.
+
+## Afternoon addendum (2026-07-30, pre-compaction)
+
+- agent module landed (ac33348): napl agent forwards to the usage proxy
+  through the derived registry, subcommand prepended on exec.
+- THE PROXY IS PARKED. Evidence of harm: usage capture reads unavailable
+  on every real call (compressed responses, no accept-encoding
+  handling), a hello-storm in the log shows client connectivity
+  distress, and the user observed a 700k-token burn in one minute
+  through it. Suspects: stream stalls (no TCP_NODELAY, pooled
+  connections on streaming), cache-TTL expiry under stalls. Do not
+  route real sessions through napl agent until a repair regen fixes
+  compression plus streaming hygiene with a trickle-stall test pinned.
+- Ambient edit capture: two designs examined and SCRAPPED (events
+  journal + sync verb; wire-scraping tool_use blocks). A third
+  (filesystem watcher in the sidecar, workspace-grain attribution,
+  explicit attributionBasis field, worktrees for N-session
+  concurrency) was discussed and left OPEN, no plan authored.
+- Doctrine: LLM sessions edit with native tools; napl edit/write are
+  deliberate human/script verbs.
+- COLD-START AUDIT (docs/specs/2026-07-30-cold-start-audit-codex.md):
+  codex, 132 commands, all three tasks failed. Headline: napl init
+  creates a workspace with an empty placement root that no candidate
+  can ever satisfy and no command can inspect or repair; a first-time
+  user is hard-blocked. Also: help flags execute their commands
+  (init --help initializes), unknown flags silently ignored, no help
+  surface, teaching-free errors, lint refuses analysis with exit 0 and
+  empty findings. The 16-item ranked blocker list in that doc is the
+  next work order; nothing from it is scheduled yet.
+- payzen plugin disabled globally in ~/.claude/settings.json (its
+  smart-context hook was injecting Payzen boilerplate into every
+  message in every repo). Re-enable per Payzen repo via project
+  settings when needed.
