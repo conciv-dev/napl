@@ -210,19 +210,72 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
         "contractVersion": crate::version::CONTRACT_VERSION,
         "module": module,
         "plan": {
+            "firstOutput": first_output(&target, &root, module),
             "ownedGlobs": owned_globs(&target, &root),
             "placementRoot": root,
             "projection": {
                 "content": String::from_utf8_lossy(&projection_bytes),
+                "ownership": PROJECTION_OWNERSHIP,
+                "owner": PROJECTION_OWNER,
                 "path": projection_path,
+                "userSupplied": false,
             },
             "projectionOwned": projection_owned_paths(&target, &root),
+            "projections": projection_labels(&target, &root),
             "receiptRequirements": receipt_requirements(),
             "wave": wave as u64,
         },
         "state": state,
         "target": target_name,
     }))
+}
+
+/// What a projection path is, said in the plan every time one is mentioned.
+///
+/// The obvious wrong first move in a cold module is to hand-write the crate's
+/// entry file, because it is the file that visibly has to change for a new
+/// source file to be reachable. It is derived, it is owned by no module, and a
+/// candidate carrying it is rejected. Saying so beside the path is cheaper than
+/// the rejection that would otherwise teach it.
+pub const PROJECTION_OWNERSHIP: &str = "tool-derived";
+pub const PROJECTION_OWNER: &str =
+    "no module: this path is recomputed by commit from the crate's committed module file sets and is never user-supplied; a candidate that carries it is rejected as invalid-candidate";
+
+/// Every projection path this module's crate has, each labeled for what it is.
+pub fn projection_labels(target: &TargetDef, root: &str) -> Vec<Value> {
+    projection_owned_paths(target, root)
+        .into_iter()
+        .map(|path| {
+            json!({
+                "ownership": PROJECTION_OWNERSHIP,
+                "owner": PROJECTION_OWNER,
+                "path": path,
+                "userSupplied": false,
+            })
+        })
+        .collect()
+}
+
+/// One concrete legal first output path for a module: the module's own name
+/// under the target's source directory, inside the placement root.
+///
+/// A plan that lists globs and a projection but no example leaves the author to
+/// pick a path and find out afterwards whether it was ownable. Naming one that
+/// certainly is turns the first move into a copy.
+pub fn first_output(target: &TargetDef, root: &str, module: &str) -> Value {
+    let path = crate::paths::join_root(
+        root,
+        &format!(
+            "{}/{}.{}",
+            target.source_dir,
+            crate::paths::encode_name(module),
+            target.source_extension
+        ),
+    );
+    json!({
+        "detail": "one concrete path this module may own: its own name under the target's source directory, inside the placement root; any path matching the owned globs that is not a projection or a manifest is equally legal",
+        "path": path,
+    })
 }
 
 /// The crate's entry-file projection as commit would derive it if this module
@@ -522,8 +575,57 @@ pub fn show(workspace: &Path, hash: &str) -> Result<Value> {
     });
     if kind == ObjectKind::Transition {
         out["notes"] = Value::Array(attached_notes(&store, hash)?);
+        out["references"] = Value::Array(transition_references(&store, &out["body"])?);
     }
     Ok(out)
+}
+
+/// The reference entries one transition introduced, served inline.
+///
+/// A reference attached to a transition is exactly as findable as a note
+/// attached to one: both are provenance riding a transition, and both are read
+/// here rather than through plumbing. What this transition introduced is the
+/// difference between its new state's attribution record and the record its base
+/// state carried, so a commit that merely carried the module's existing
+/// references forward lists none and a capture verb's transition lists the one it
+/// recorded. A base that cannot be resolved degrades to the whole new record
+/// rather than erroring, the way every other read here degrades.
+fn transition_references(store: &Store, body: &Value) -> Result<Vec<Value>> {
+    let Some(new_state) = body["newState"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let Some(record) = state_attribution_entries(store, new_state)? else {
+        return Ok(Vec::new());
+    };
+    let base = match body["baseStateKey"].as_str() {
+        Some(base) => state_attribution_entries(store, base)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(record
+        .into_iter()
+        .filter(|entry| !base.contains(entry))
+        .map(|entry| entry.as_json())
+        .collect())
+}
+
+/// The attribution entries a module state's record carries, or `None` when the
+/// state names no record or the record is not readable.
+fn state_attribution_entries(
+    store: &Store,
+    state_hash: &str,
+) -> Result<Option<Vec<crate::attribution::Entry>>> {
+    if !has_object(store, state_hash) {
+        return Ok(None);
+    }
+    let state = read_module_state(store, state_hash)?;
+    let Some(attribution) = state.attribution else {
+        return Ok(None);
+    };
+    if !has_object(store, &attribution.record) {
+        return Ok(None);
+    }
+    let bytes = get_blob(store, &attribution.record)?;
+    Ok(crate::attribution::parse(&String::from_utf8_lossy(&bytes)).map(|record| record.entries))
 }
 
 /// The notes attached to one transition, each as its blob name and its text.
@@ -810,7 +912,10 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
             }
         }
     }
-    let mut payload = gc_json(&swept, reachable.len());
+    // Kept counts objects the store actually holds. The reachable set may name a
+    // hash no object backs — a `readSet` identity, a derivation key — and keeping
+    // a name that resolves to nothing is not keeping an object.
+    let mut payload = gc_json(&swept, all.len() - swept.len());
     payload["stagedRecords"] = json!(staged);
     Ok(payload)
 }

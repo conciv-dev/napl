@@ -183,7 +183,7 @@ pub fn commands() -> &'static [CommandSpec] {
             name: "diff",
             example: "napl diff rust",
             summary: "render drift between committed outputs and the working tree",
-            usage: "napl diff <target>",
+            usage: "napl diff <target-name>",
             flags: WORKSPACE_ONLY,
             passthrough: false,
             run: run_diff,
@@ -503,12 +503,25 @@ fn run_completions(_cwd: &Path, args: &[String]) -> Result<CliResult> {
 /// against. A headless workspace gets the prerequisite sequence, and a target no
 /// committed module owns anything under answers `tracked: false` with its reason
 /// rather than the empty patch that would read as "no drift".
+///
+/// The operand is a target name and the usage line spells it `<target-name>`. An
+/// operand that is not one — a module name, a file path — is a usage error that
+/// names the target names which exist, so the argument teaches its own
+/// vocabulary instead of being reverse engineered from a store-integrity code.
 fn run_diff(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
+    let given = positional(args, 1)?;
+    let known = crate::target::builtin_target_names();
+    if !known.contains(&given) {
+        return Err(usage(&format!(
+            "{given:?} is not a target name; the target names that exist are {}",
+            known.join(", ")
+        )));
+    }
     if !crate::porcelain::has_committed_head(&workspace)? {
         return Ok(emit_prerequisite("napl diff"));
     }
-    ok(&diff(&workspace, &positional(args, 1)?)?)
+    ok(&diff(&workspace, &given)?)
 }
 
 /// `napl blame`, under the same rule: no head means the prerequisite sequence, and

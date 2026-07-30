@@ -228,6 +228,11 @@ fn evaluate(
 /// spelling, exactly as jq does, so a shell pipeline never needs a dequoting
 /// round trip. Every non-string result is unaffected, because there is no raw
 /// form of an object for the flag to invent.
+///
+/// The newline is a separator, not an appendix: exactly one between results and
+/// one at the end. A raw string that already ends in a newline supplies its own,
+/// so nothing is added, and a raw result diffs clean against the file it came
+/// from instead of gaining a blank line the source never had.
 fn serialize(value: &Val, raw: bool) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let _ = jaq_json::write::write(&mut buf, &jaq_json::write::Pp::default(), 0, value);
@@ -235,7 +240,9 @@ fn serialize(value: &Val, raw: bool) -> Vec<u8> {
     if raw {
         if let Value::String(text) = &parsed {
             let mut out = text.clone().into_bytes();
-            out.push(b'\n');
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
             return out;
         }
     }

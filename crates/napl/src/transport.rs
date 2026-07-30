@@ -251,50 +251,148 @@ pub struct TransportInputs<'a> {
     pub staged_files: &'a BTreeMap<String, String>,
 }
 
+/// What the transport made of ONE endpoint of one reference.
+///
+/// A reference has two ends and they are diffed against different content, so
+/// they get different answers and both answers are facts. Reporting only the
+/// failing one throws away work the transport already did and sends the author
+/// to re-derive a range the tool has in hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointVerdict {
+    /// The range as recorded, or `None` when the endpoint is spelled whole.
+    pub recorded: Option<Range>,
+    /// True when the endpoint claims the whole body or the whole file, which
+    /// transports by construction because it names no lines.
+    pub whole: bool,
+    /// Where the diff proves the range went, when it proves anything.
+    pub transported: Option<Range>,
+    /// The refusal word, or `None` when this endpoint transported.
+    pub reason: Option<&'static str>,
+    pub detail: Option<String>,
+    /// The line count of the content this endpoint was checked against.
+    pub observed_line_count: u32,
+    /// The largest run of the claim that provably survived, when any did.
+    pub observed_surviving: Option<Range>,
+    /// The path the bound was observed in; the code side only.
+    pub path: Option<String>,
+}
+
+impl EndpointVerdict {
+    /// True when this end of the reference needs a human.
+    pub fn refused(&self) -> bool {
+        self.reason.is_some()
+    }
+
+    fn as_json(&self) -> Value {
+        json!({
+            "detail": self.detail.clone().map_or(Value::Null, Value::String),
+            "observedBound": {
+                "lineCount": self.observed_line_count,
+                "path": self.path.clone().map_or(Value::Null, Value::String),
+                "survivingRange": self
+                    .observed_surviving
+                    .map_or(Value::Null, |range| json!([range.start, range.end])),
+            },
+            "reason": self.reason.map_or(Value::Null, |r| json!(r)),
+            "recorded": self
+                .recorded
+                .map_or(Value::Null, |range| json!([range.start, range.end])),
+            "transported": self
+                .transported
+                .map_or(Value::Null, |range| json!([range.start, range.end])),
+            "verdict": if self.refused() { "refused" } else { "transported" },
+            "whole": self.whole,
+        })
+    }
+}
+
 /// One claim the transport declined, beside the bound it was checked against.
 ///
 /// The bound is the point: a claim rejected without one costs the reader a
 /// manual line count, and the whole reason attribution is machine-checked is so
 /// nobody counts lines by hand.
+///
+/// Both endpoints are always reported, each with its own verdict. A claim whose
+/// prompt side was rewritten but whose code side never moved serves the
+/// transported code range beside the failed prompt range, and
+/// `affirmationNeeded` names only the side that actually needs a human: the
+/// other one is already proven, and asking for it again would be asking the
+/// author to re-type a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimRefusal {
     /// The claim's position in the recorded entry list, which is the order the
     /// refusal listing and any affirmation both use.
     pub index: usize,
-    pub prompt_lines: Range,
     pub file: Option<String>,
-    pub code_lines: Option<Range>,
-    /// Which end of the reference could not be carried.
-    pub side: &'static str,
-    pub reason: &'static str,
-    pub detail: String,
-    /// The line count of the content the claim was checked against.
-    pub observed_line_count: u32,
-    /// The largest run of the claim that provably survived, when any did.
-    pub observed_surviving: Option<Range>,
-    /// The path the bound was observed in, for a code-side refusal.
-    pub observed_path: Option<String>,
+    pub prompt: EndpointVerdict,
+    /// The code endpoint, absent on a law, which owns no file at all.
+    pub code: Option<EndpointVerdict>,
 }
 
 impl ClaimRefusal {
+    /// The recorded prompt range, or the whole-body range placeholder.
+    pub fn prompt_lines(&self) -> Range {
+        self.prompt.recorded.unwrap_or(Range::new(1, 1))
+    }
+
+    /// The sides that need a human, in canonical order.
+    pub fn affirmation_needed(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        if self.code.as_ref().is_some_and(EndpointVerdict::refused) {
+            out.push("code");
+        }
+        if self.prompt.refused() {
+            out.push("prompt");
+        }
+        out
+    }
+
+    /// The side named at the top level: the failing one, and the prompt when
+    /// both failed, because a prompt rewrite is the cause a reader looks at
+    /// first.
+    pub fn side(&self) -> &'static str {
+        if self.prompt.refused() {
+            "prompt"
+        } else {
+            "code"
+        }
+    }
+
+    fn failing(&self) -> &EndpointVerdict {
+        if self.prompt.refused() {
+            &self.prompt
+        } else {
+            self.code.as_ref().unwrap_or(&self.prompt)
+        }
+    }
+
     /// The canonical JSON one listed claim is served as.
     pub fn as_json(&self) -> Value {
+        let failing = self.failing();
+        let prompt_lines = self.prompt_lines();
         json!({
-            "detail": self.detail,
+            "affirmationNeeded": self.affirmation_needed(),
+            "detail": failing.detail.clone().unwrap_or_default(),
+            "endpoints": {
+                "code": self.code.as_ref().map_or(Value::Null, EndpointVerdict::as_json),
+                "prompt": self.prompt.as_json(),
+            },
             "file": self.file.clone().map_or(Value::Null, Value::String),
             "lines": self
-                .code_lines
+                .code
+                .as_ref()
+                .and_then(|code| code.recorded)
                 .map_or(Value::Null, |range| json!([range.start, range.end])),
             "observedBound": {
-                "lineCount": self.observed_line_count,
-                "path": self.observed_path.clone().map_or(Value::Null, Value::String),
-                "survivingRange": self
+                "lineCount": failing.observed_line_count,
+                "path": failing.path.clone().map_or(Value::Null, Value::String),
+                "survivingRange": failing
                     .observed_surviving
                     .map_or(Value::Null, |range| json!([range.start, range.end])),
             },
-            "promptLines": [self.prompt_lines.start, self.prompt_lines.end],
-            "reason": self.reason,
-            "side": self.side,
+            "promptLines": [prompt_lines.start, prompt_lines.end],
+            "reason": failing.reason.unwrap_or("region-rewritten"),
+            "side": self.side(),
         })
     }
 }
@@ -330,98 +428,31 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
     let mut refusals: Vec<ClaimRefusal> = Vec::new();
 
     for (index, entry) in record.entries.iter().enumerate() {
-        // A whole endpoint transports by construction: it names no lines, so no
-        // diff can move it. The whole body is still the whole body and the whole
-        // file is still the whole file, whatever the bytes between them did.
-        let prompt_range = Range::new(entry.prompt_start, entry.prompt_end);
-        let prompt_proven = if entry.whole_prompt {
-            prompt_range
-        } else {
-            let prompt = transport_range(&prompt_map, prompt_range);
-            match prompt.proven() {
-                Some(proven) => proven,
-                None => {
-                    refusals.push(prompt_refusal(
-                        index,
-                        entry,
-                        prompt_range,
-                        &prompt,
-                        &prompt_map,
-                    ));
-                    continue;
-                }
-            }
-        };
+        // Both ends are judged, always and independently. Stopping at the first
+        // refusal would throw away a verdict the transport is about to compute
+        // anyway and would send the author to re-derive a range already proven.
+        let prompt = prompt_endpoint(entry, &prompt_map);
+        let code = code_endpoint(entry, inputs);
 
-        let Some(file) = entry.file.clone() else {
-            // A law owns no file, so its prompt range is the whole claim.
-            carried.entries[index].prompt_start = prompt_proven.start;
-            carried.entries[index].prompt_end = prompt_proven.end;
-            continue;
-        };
-
-        // A whole-file claim needs the file to still be there and nothing more.
-        if entry.whole_file {
-            if inputs.staged_files.contains_key(&file) {
-                carried.entries[index].prompt_start = prompt_proven.start;
-                carried.entries[index].prompt_end = prompt_proven.end;
-                continue;
-            }
+        let refused = prompt.refused() || code.as_ref().is_some_and(EndpointVerdict::refused);
+        if refused {
             refusals.push(ClaimRefusal {
                 index,
-                prompt_lines: prompt_range,
-                file: Some(file.clone()),
-                code_lines: None,
-                side: "code",
-                reason: "file-absent",
-                detail: format!(
-                    "the claim names the whole of {file:?}, which the staged bytes do not contain"
-                ),
-                observed_line_count: 0,
-                observed_surviving: None,
-                observed_path: Some(file),
+                file: entry.file.clone(),
+                prompt,
+                code,
             });
             continue;
         }
 
-        let code_range = Range::new(entry.line_start, entry.line_end);
-        let (Some(before), Some(after)) = (
-            inputs.committed_files.get(&file),
-            inputs.staged_files.get(&file),
-        ) else {
-            refusals.push(ClaimRefusal {
-                index,
-                prompt_lines: prompt_range,
-                file: Some(file.clone()),
-                code_lines: Some(code_range),
-                side: "code",
-                reason: "file-absent",
-                detail: format!(
-                    "the claim names {file:?}, which is not present in both the committed output and the staged bytes, so nothing proves where its lines went"
-                ),
-                observed_line_count: inputs
-                    .staged_files
-                    .get(&file)
-                    .map(|text| lines(text).len() as u32)
-                    .unwrap_or(0),
-                observed_surviving: None,
-                observed_path: Some(file),
-            });
-            continue;
-        };
-        let code_map = line_map(before, after);
-        let code = transport_range(&code_map, code_range);
-        let Some(code_proven) = code.proven() else {
-            refusals.push(code_refusal(
-                index, entry, prompt_range, code_range, &code, &code_map, &file,
-            ));
-            continue;
-        };
-
-        carried.entries[index].prompt_start = prompt_proven.start;
-        carried.entries[index].prompt_end = prompt_proven.end;
-        carried.entries[index].line_start = code_proven.start;
-        carried.entries[index].line_end = code_proven.end;
+        if let Some(proven) = prompt.transported {
+            carried.entries[index].prompt_start = proven.start;
+            carried.entries[index].prompt_end = proven.end;
+        }
+        if let Some(proven) = code.as_ref().and_then(|verdict| verdict.transported) {
+            carried.entries[index].line_start = proven.start;
+            carried.entries[index].line_end = proven.end;
+        }
     }
 
     TransportOutcome {
@@ -430,63 +461,120 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
     }
 }
 
-fn prompt_refusal(
-    index: usize,
-    entry: &Entry,
-    prompt_range: Range,
-    outcome: &Transported,
-    map: &LineMap,
-) -> ClaimRefusal {
-    let (refusal, surviving) = unproven_parts(outcome);
-    ClaimRefusal {
-        index,
-        prompt_lines: prompt_range,
-        file: entry.file.clone(),
-        code_lines: entry
-            .file
-            .as_ref()
-            .map(|_| Range::new(entry.line_start, entry.line_end)),
-        side: "prompt",
-        reason: refusal.as_str(),
-        detail: refusal.detail().to_string(),
-        observed_line_count: map.new_line_count(),
-        observed_surviving: surviving,
-        observed_path: None,
+/// Judge the prompt end of one entry against the prompt's own diff.
+///
+/// A whole endpoint transports by construction: it names no lines, so no diff
+/// can move it. The whole body is still the whole body whatever the bytes
+/// between its ends did.
+fn prompt_endpoint(entry: &Entry, map: &LineMap) -> EndpointVerdict {
+    let recorded = Range::new(entry.prompt_start, entry.prompt_end);
+    if entry.whole_prompt {
+        return EndpointVerdict {
+            recorded: None,
+            whole: true,
+            transported: None,
+            reason: None,
+            detail: None,
+            observed_line_count: map.new_line_count(),
+            observed_surviving: None,
+            path: None,
+        };
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn code_refusal(
-    index: usize,
-    entry: &Entry,
-    prompt_range: Range,
-    code_range: Range,
-    outcome: &Transported,
-    map: &LineMap,
-    file: &str,
-) -> ClaimRefusal {
-    let (refusal, surviving) = unproven_parts(outcome);
-    ClaimRefusal {
-        index,
-        prompt_lines: prompt_range,
-        file: entry.file.clone(),
-        code_lines: Some(code_range),
-        side: "code",
-        reason: refusal.as_str(),
-        detail: refusal.detail().to_string(),
-        observed_line_count: map.new_line_count(),
-        observed_surviving: surviving,
-        observed_path: Some(file.to_string()),
-    }
-}
-
-fn unproven_parts(outcome: &Transported) -> (Refusal, Option<Range>) {
-    match outcome {
+    match transport_range(map, recorded) {
+        Transported::Proven(proven) => EndpointVerdict {
+            recorded: Some(recorded),
+            whole: false,
+            transported: Some(proven),
+            reason: None,
+            detail: None,
+            observed_line_count: map.new_line_count(),
+            observed_surviving: None,
+            path: None,
+        },
         Transported::Unproven {
             refusal, surviving, ..
-        } => (*refusal, *surviving),
-        Transported::Proven(_) => (Refusal::RegionRewritten, None),
+        } => EndpointVerdict {
+            recorded: Some(recorded),
+            whole: false,
+            transported: None,
+            reason: Some(refusal.as_str()),
+            detail: Some(refusal.detail().to_string()),
+            observed_line_count: map.new_line_count(),
+            observed_surviving: surviving,
+            path: None,
+        },
     }
+}
+
+/// Judge the code end of one entry against its file's diff, or `None` for a law,
+/// which owns no file at all.
+fn code_endpoint(entry: &Entry, inputs: &TransportInputs) -> Option<EndpointVerdict> {
+    let file = entry.file.clone()?;
+    let staged_len = inputs
+        .staged_files
+        .get(&file)
+        .map(|text| lines(text).len() as u32)
+        .unwrap_or(0);
+
+    if entry.whole_file {
+        let present = inputs.staged_files.contains_key(&file);
+        return Some(EndpointVerdict {
+            recorded: None,
+            whole: true,
+            transported: None,
+            reason: (!present).then_some("file-absent"),
+            detail: (!present).then(|| {
+                format!("the claim names the whole of {file:?}, which the staged bytes do not contain")
+            }),
+            observed_line_count: staged_len,
+            observed_surviving: None,
+            path: Some(file),
+        });
+    }
+
+    let recorded = Range::new(entry.line_start, entry.line_end);
+    let (Some(before), Some(after)) = (
+        inputs.committed_files.get(&file),
+        inputs.staged_files.get(&file),
+    ) else {
+        return Some(EndpointVerdict {
+            recorded: Some(recorded),
+            whole: false,
+            transported: None,
+            reason: Some("file-absent"),
+            detail: Some(format!(
+                "the claim names {file:?}, which is not present in both the committed output and the staged bytes, so nothing proves where its lines went"
+            )),
+            observed_line_count: staged_len,
+            observed_surviving: None,
+            path: Some(file),
+        });
+    };
+    let map = line_map(before, after);
+    Some(match transport_range(&map, recorded) {
+        Transported::Proven(proven) => EndpointVerdict {
+            recorded: Some(recorded),
+            whole: false,
+            transported: Some(proven),
+            reason: None,
+            detail: None,
+            observed_line_count: map.new_line_count(),
+            observed_surviving: None,
+            path: Some(file),
+        },
+        Transported::Unproven {
+            refusal, surviving, ..
+        } => EndpointVerdict {
+            recorded: Some(recorded),
+            whole: false,
+            transported: None,
+            reason: Some(refusal.as_str()),
+            detail: Some(refusal.detail().to_string()),
+            observed_line_count: map.new_line_count(),
+            observed_surviving: surviving,
+            path: Some(file),
+        },
+    })
 }
 
 /// The structured facts an incomplete transport refuses with: every listed claim
@@ -502,7 +590,7 @@ pub fn refusal_payload(module: &str, refusals: &[ClaimRefusal]) -> Value {
 /// The one sentence an incomplete transport says beside its listing.
 pub fn refusal_detail(module: &str, refusals: &[ClaimRefusal]) -> String {
     format!(
-        "{} recorded attribution claim(s) of module {module:?} could not be transported through the diff, so each is listed with the bound it was checked against; affirm exactly those with --attribution",
+        "{} recorded attribution claim(s) of module {module:?} could not be transported through the diff, so each is listed with both endpoints' verdicts and the bound each was checked against; affirm only the sides named in affirmationNeeded, with --attribution",
         refusals.len()
     )
 }

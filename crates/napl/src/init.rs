@@ -70,6 +70,10 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
         });
     }
     disk::init(&dir)?;
+    // The records skeleton is what init created; the scaffold is reported under
+    // its own key because those files are the user's, not records, and the
+    // pinned contract for `created` names the store alone.
+    let scaffold = scaffold_agent_glue(&dir)?;
     Ok(CliResult {
         stdout: canonical_bytes(&json!({
             "contractVersion": crate::version::CONTRACT_VERSION,
@@ -77,11 +81,130 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
             "head": Value::Null,
             "nextSteps": next_steps(),
             "outcome": "initialized",
+            "scaffold": scaffold,
             "workspaceRoot": display_path(&dir),
         })),
         exit_code: 0,
     })
 }
+
+/// The agent-teaching glue, written wrangler-style: only what is absent, never
+/// over an existing file.
+///
+/// Whichever harness opens the repository finds its own native entry file
+/// already pointing at the one doctrine, so nothing sniffs an environment and
+/// nothing detects a harness: every entry file is written, each tiny and inert,
+/// and the result is the same bytes on every machine. A file that already exists
+/// is left exactly as it is and the payload prints the one reference line its
+/// owner may add by hand, because the alternative — merging into a file the user
+/// owns — is a rewrite nobody asked for.
+///
+/// Everything written here is user-owned from the moment it exists: ordinary
+/// files, never records, never rewritten by any later command.
+fn scaffold_agent_glue(dir: &Path) -> Result<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for (path, content, reference) in [
+        (AGENT_DOCTRINE_PATH, AGENT_DOCTRINE, AGENT_DOCTRINE_PATH),
+        (CLAUDE_ENTRY_PATH, CLAUDE_ENTRY, CLAUDE_ENTRY_REFERENCE),
+        (AGENTS_ENTRY_PATH, AGENTS_ENTRY, AGENTS_ENTRY_REFERENCE),
+    ] {
+        let target = dir.join(path);
+        let exists = target.exists();
+        if !exists {
+            std::fs::write(&target, content).map_err(|e| disk::io(&target, &e))?;
+        }
+        out.push(json!({
+            "detail": if exists {
+                "left exactly as it was; add the reference line by hand if you want it"
+            } else {
+                "written because it was absent; it is yours from now on and no later command rewrites it"
+            },
+            "path": path,
+            "referenceLine": reference,
+            "userOwned": true,
+            "written": !exists,
+        }));
+    }
+    Ok(out)
+}
+
+/// The one doctrine file, and the two entry files that point at it.
+const AGENT_DOCTRINE_PATH: &str = "napl-agents.md";
+const CLAUDE_ENTRY_PATH: &str = "CLAUDE.md";
+const AGENTS_ENTRY_PATH: &str = "AGENTS.md";
+
+/// The line a user adds by hand when their entry file already exists.
+const CLAUDE_ENTRY_REFERENCE: &str = "@napl-agents.md";
+const AGENTS_ENTRY_REFERENCE: &str = "Read napl-agents.md before working in this repository.";
+
+const CLAUDE_ENTRY: &str = "@napl-agents.md\n";
+
+const AGENTS_ENTRY: &str =
+    "Read napl-agents.md before working in this repository.\n";
+
+/// The working doctrine for an LLM session in a napl workspace.
+///
+/// Compiled in as a constant, so the bytes are the same on every machine and
+/// nothing about the environment can change them.
+const AGENT_DOCTRINE: &str = "\
+# Working in this napl workspace
+
+This repository keeps its specifications in `.napl` prompt files and its records
+in `.napl/`. The napl toolchain is the only writer of `.napl/`. Everything below
+is how a session works here.
+
+## Edit with your native tools
+
+Open files and edit them the way you normally would. A hand edit to a generated
+file is legal. So is a hand edit to a prompt. Nothing polices either one.
+
+## Drift is legal, and the diagnostics mark it
+
+When a generated file no longer matches what was committed, that is drift. Drift
+is a state, not a failure: `napl status` reports it per module, `napl diff`
+renders it as a patch, and the language server publishes a warning on each end of
+every stale reference. Nothing repairs a reference automatically and nothing
+blocks you for having one.
+
+## The loop
+
+    napl status                 what needs doing, per module
+    napl status --module <m>    that module's plan: owned globs, placement root,
+                                projections, receipt requirements, wave position
+    napl add --module <m>       stage the module's owned tree from the working tree
+    napl add <path> [<path>...] stage named working-tree files under their owners
+    napl add --check ...        run the whole pipeline and write nothing
+    napl commit                 install every staged record, in wave order
+
+`add` stages and `commit` installs, exactly as in git. Attribution transports
+itself across a diff; you supply a map only for the claims the diff cannot prove,
+and a claim may be spelled `whole` so no line count is ever transcribed by hand.
+
+## The query surface
+
+    napl q '<jq expression>'    the whole canonical document as JSON
+    napl q --working-tree       the same, with prompt facts read from disk
+    napl q '<selection>' | napl prompt
+                                materialize the specification prose for a selection
+    napl check <prompt>         validate a prompt before anything stages
+
+Ask the toolchain rather than reading records by hand. `napl q` is jq, and any
+command's JSON pipes back into it: `napl status | napl q '.pending' -`.
+
+## The capture verbs are deliberate acts
+
+`napl edit` and `napl write` apply a change and, when given `--ref`, record a
+reference through the same guarded door `commit` uses. They never invoke a model,
+never decide placement, and never repair anything. Use them when you mean to
+record a reference; use your ordinary editor otherwise.
+
+## What is not yours
+
+`.napl/` is the toolchain's. Every `Cargo.toml` and package manifest is the
+user's, edited by hand, never owned by a module. A crate's shared entry file is a
+derived projection owned by no module: the tool computes it, and a candidate that
+carries it is rejected.
+";
 
 /// The first mile, carried in the success payload so a cold user never reverse
 /// engineers the grammar one validation error at a time.

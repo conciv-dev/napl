@@ -215,6 +215,35 @@ impl Entry {
     pub fn is_law(&self) -> bool {
         self.file.is_none()
     }
+
+    /// The reference object exactly as recorded, in the vocabulary the `--ref`
+    /// contract uses.
+    ///
+    /// Verbatim is the point. A caller that just recorded a reference should be
+    /// able to read back what went into the record without re-deriving it from
+    /// the flag it passed, and a whole endpoint is served as the token `whole`
+    /// rather than the numbers it happens to mean today.
+    pub fn as_json(&self) -> Value {
+        json!({
+            "direction": self.direction.as_str(),
+            "file": self.file.clone().map_or(Value::Null, Value::String),
+            "law": self.is_law(),
+            "lines": if self.file.is_none() {
+                Value::Null
+            } else if self.whole_file {
+                Value::String(WHOLE.to_string())
+            } else {
+                json!([self.line_start, self.line_end])
+            },
+            "note": self.note,
+            "promptLines": if self.whole_prompt {
+                Value::String(WHOLE.to_string())
+            } else {
+                json!([self.prompt_start, self.prompt_end])
+            },
+            "provenance": self.provenance.served_json(),
+        })
+    }
 }
 
 /// The token a whole endpoint is spelled with, in the record and in a map an
@@ -337,6 +366,85 @@ pub struct Attribution {
     /// and therefore was never proven against the content it points at.
     pub stale: bool,
     pub entries: Vec<Entry>,
+}
+
+/// The whole `--attribution` map contract, carried by every refusal a supplied
+/// map earns.
+///
+/// A map file that does not parse, or parses into the wrong shape, is answered
+/// the way a bad `--ref` payload is answered: with all of it at once. Every
+/// field with its meaning, the closed vocabularies, and one complete valid
+/// example whose bytes can be written to a file and passed straight back. A bare
+/// "not parseable" makes the author reverse engineer a grammar the tool already
+/// knows, one attempt at a time.
+pub fn map_contract() -> Value {
+    json!({
+        "directions": [
+            Direction::CodeToPrompt.as_str(),
+            Direction::PromptToCode.as_str(),
+        ],
+        "example": "module: \"example\"\ntarget: \"rust\"\nstale: false\nentries:\n  - promptLines:\n      - 4\n      - 9\n    file: \"crates/example/src/greet.rs\"\n    lines:\n      - 12\n      - 18\n    note: \"the greeting the second paragraph asks for\"\n  - promptLines: whole\n    file: \"crates/example/src/all.rs\"\n    lines: whole\n    note: \"claimed whole, so no line count is ever transcribed\"\n  - promptLines:\n      - 1\n      - 3\n    law: true\n    note: \"a law: contract prose governing the module rather than any one path\"\n",
+        "fields": [
+            {
+                "meaning": "the module the map belongs to, by its name in the prompt frontmatter",
+                "name": "module",
+                "required": true,
+            },
+            {
+                "meaning": "the target name the map is recorded under",
+                "name": "target",
+                "required": true,
+            },
+            {
+                "meaning": "whether the record was installed unproven through --no-verify; a hand-written map says false",
+                "name": "stale",
+                "required": true,
+            },
+            {
+                "meaning": "the sequence of claims; each item is one reference entry",
+                "name": "entries",
+                "required": true,
+            },
+            {
+                "meaning": "entry: the prompt endpoint, either a two-item sequence of 1-based inclusive body line numbers or the token \"whole\" for the entire body",
+                "name": "entries[].promptLines",
+                "required": true,
+            },
+            {
+                "meaning": "entry: the workspace-relative generated file the code endpoint names, inside the module's owned globs; omit it and set law: true instead for an entry that owns no file",
+                "name": "entries[].file",
+                "required": false,
+            },
+            {
+                "meaning": "entry: the code endpoint, either a two-item sequence of 1-based inclusive line numbers in that file or the token \"whole\" for the entire file; required whenever file is present",
+                "name": "entries[].lines",
+                "required": false,
+            },
+            {
+                "meaning": "entry: true for a law, an entry that owns no file and governs the module as contract-level prose; mutually exclusive with file and lines",
+                "name": "entries[].law",
+                "required": false,
+            },
+            {
+                "meaning": "entry: free text recorded with the reference; absent reads as the empty note",
+                "name": "entries[].note",
+                "required": false,
+            },
+            {
+                "meaning": "entry: which way the reference was recorded, one of the direction values listed here; absent reads as prompt_to_code",
+                "name": "entries[].direction",
+                "required": false,
+            },
+            {
+                "meaning": "entry: recorded model, timestamp, tool version, and usage reference; every absent field reads \"unavailable\" and none of it enters an identity",
+                "name": "entries[].provenance",
+                "required": false,
+            },
+        ],
+        "flag": "--attribution",
+        "shape": "a YAML document: module, target, stale, and an entries sequence",
+        "wholeToken": WHOLE,
+    })
 }
 
 /// Parse an attribution record from its YAML view.

@@ -28,7 +28,14 @@ pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 /// embeds it inline, so the first error a cold user sees carries the whole
 /// grammar they were missing. The module name is a placeholder the writer
 /// replaces; every other byte is the shape.
-pub const MINIMAL_PROMPT: &str = "---\nmodule: example\ndeps: []\ntargets: [rust]\n---\nOne sentence of specification prose.\n";
+///
+/// The frontmatter declares `roots` naming its own module, so the very first
+/// workspace is lint-ready: reachability analysis refuses without a roots
+/// declaration, and a minimal prompt that omits one hands the cold user a
+/// workspace that fails the first lint they run. Declaring it here turns lint's
+/// prerequisite into a reminder they have already met rather than a first
+/// encounter with a concept nothing introduced.
+pub const MINIMAL_PROMPT: &str = "---\nmodule: example\ndeps: []\nroots: [example]\ntargets: [rust]\n---\nOne sentence of specification prose.\n";
 
 /// One parsed `.napl` source file.
 #[derive(Debug, Clone, PartialEq, Eq)]

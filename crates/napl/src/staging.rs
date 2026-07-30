@@ -117,13 +117,21 @@ pub fn add(
         // The dry run has now run the entire pipeline, transport verdict and
         // refusal listing included, and it writes nothing: no staged record, no
         // entry in the staging directory, no store byte touched.
+        //
+        // And it says exactly what it judged. `would-stage` is a verdict about a
+        // record, not about code: the staged bytes could be a file that does not
+        // parse in the target language and this command would still, correctly,
+        // answer would-stage. Enumerating the validations that ran beside the one
+        // that deliberately did not is what keeps the two from being confused.
         return Ok(json!({
             "checked": true,
             "contractVersion": crate::version::CONTRACT_VERSION,
             "module": module,
+            "notJudged": not_judged(),
             "outcome": "would-stage",
             "staged": false,
             "target": target_name,
+            "validations": validations_run(attribution_path.is_some()),
         }));
     }
 
@@ -167,6 +175,57 @@ pub fn add(
         "record": display_path(workspace, &record_dir),
         "target": target_name,
     }))
+}
+
+/// The validations `--check` actually ran, in the order the pipeline runs them.
+///
+/// Every one of these is a fact about the record: where the bytes may live, what
+/// shape the ingest accepts, whether the recorded claims still point at
+/// something, and whether the supplied evidence validates. None of them is a
+/// fact about whether the code works.
+fn validations_run(attribution_supplied: bool) -> Value {
+    json!([
+        {
+            "detail": "every staged path lies inside the module's placement root and its owned globs, no path is a user-owned manifest, and no path is a derived entry-file projection",
+            "judged": true,
+            "name": "placement",
+        },
+        {
+            "detail": "the staged bytes ingest into content-addressed blobs: no links or devices, no duplicate normalized paths, no absolute or parent-escaping path, nothing over the compiled-in size bounds",
+            "judged": true,
+            "name": "ingest",
+        },
+        {
+            "detail": if attribution_supplied {
+                "every recorded claim was carried through the committed-to-staged and committed-to-pending diffs, and the supplied --attribution map was layered over the transported remainder and revalidated"
+            } else {
+                "every recorded claim was carried through the committed-to-staged and committed-to-pending diffs, and any claim the diffs do not prove is listed with both endpoints' verdicts"
+            },
+            "judged": true,
+            "name": "attribution transport",
+        },
+        {
+            "detail": "any supplied usage envelope was validated by its media type's registered validator and checked against the compiled-in evidence bounds",
+            "judged": true,
+            "name": "evidence",
+        },
+    ])
+}
+
+/// What `--check` deliberately did not judge.
+///
+/// The dry run answers a question about staging. Whether the code compiles, type
+/// checks, or passes its tests is the acceptance battery's question, and this
+/// command never ran it, so `would-stage` can never be read as "the code is
+/// correct".
+fn not_judged() -> Value {
+    json!([
+        {
+            "detail": "whether the staged bytes are valid in the target language, compile, or pass their tests is the acceptance battery's job and nothing here ran it; would-stage means the record would stage, never that the code is correct",
+            "judged": false,
+            "name": "target-language validity",
+        },
+    ])
 }
 
 /// `napl add <path> [<path>...]`: stage one record per owning module.
@@ -261,6 +320,13 @@ pub fn staged_payload(target_name: &str, records: Vec<Value>) -> Value {
         payload.insert("module".into(), records[0]["module"].clone());
         if let Some(record) = records[0].get("record") {
             payload.insert("record".into(), record.clone());
+        }
+        // A dry run's verdict is the whole point of the invocation, so it is
+        // read at the top level and never dug out of the array.
+        for key in ["validations", "notJudged"] {
+            if let Some(value) = records[0].get(key) {
+                payload.insert(key.into(), value.clone());
+            }
         }
     }
     payload.insert("records".into(), Value::Array(records));
@@ -416,16 +482,59 @@ fn scan_source(
                 staged.insert(path, bytes);
             }
             if staged.is_empty() {
-                return Err(error(
-                    OutcomeCode::InvalidCandidate,
-                    format!(
-                        "module {module:?} owns nothing in the working tree yet, so there is no tree to stage; write its files or stage an explicit candidate directory"
-                    ),
-                ));
+                return Err(nothing_stageable(workspace, target, module, sources));
             }
             Ok(entries_from(&staged))
         }
     }
+}
+
+/// The refusal for a module whose owned tree holds nothing stageable.
+///
+/// The usual cause is that the only file under the crate's source directory is
+/// the entry file, which is a derived projection this module may not own. A
+/// refusal that says "owns nothing" while a file plainly sits there reads as a
+/// bug, so it names which present paths are projections and what the first legal
+/// file would be. The obvious wrong next move, hand-writing the entry file, is
+/// warned against here rather than one rejection later.
+fn nothing_stageable(
+    workspace: &Path,
+    target: &TargetDef,
+    module: &str,
+    sources: &[SourceModule],
+) -> crate::error::CompilerError {
+    let root = sources
+        .iter()
+        .find(|s| s.module == module)
+        .map(placement_root)
+        .unwrap_or_default();
+    let present: Vec<Value> = crate::porcelain::projection_labels(target, &root)
+        .into_iter()
+        .filter(|label| {
+            label["path"]
+                .as_str()
+                .is_some_and(|path| workspace.join(path).is_file())
+        })
+        .collect();
+    let first = crate::porcelain::first_output(target, &root, module);
+    let hint = match first["path"].as_str() {
+        Some(path) => format!(
+            "; the first legal file would be {path:?}, and the crate's entry file is not one of this module's to write"
+        ),
+        None => String::new(),
+    };
+    crate::error::error_with(
+        OutcomeCode::InvalidCandidate,
+        format!(
+            "module {module:?} owns nothing stageable in the working tree yet{hint}. Write an owned file, or stage an explicit candidate directory"
+        ),
+        json!({
+            "firstOutput": first,
+            "ownedGlobs": owned_globs(target, &root),
+            "placementRoot": root,
+            "projectionsPresent": present,
+        }),
+    )
 }
 
 /// Working-tree files under a module's owned globs that no module has committed
@@ -700,19 +809,35 @@ fn layer_affirmations(
     Ok(layered)
 }
 
+/// Read a supplied `--attribution` map, answering a bad one with the whole
+/// contract rather than a bare "not parseable".
+///
+/// The first refusal is the only one the author gets before they go rewrite the
+/// file, so it carries every field, the closed vocabularies, and one complete
+/// valid example. This is the same law the `--ref` payload already follows.
 fn parse_map(bytes: &[u8]) -> Result<Attribution> {
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        error(
+    let bad = |why: String| {
+        crate::error::error_with(
             OutcomeCode::InvalidCandidate,
-            "attribution update is not valid UTF-8",
+            why,
+            json!({ "mapContract": attribution::map_contract() }),
         )
-    })?;
-    attribution::parse(text).ok_or_else(|| {
-        error(
-            OutcomeCode::InvalidCandidate,
-            "attribution update is not a parseable record",
-        )
-    })
+    };
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| bad("the --attribution file is not valid UTF-8".to_string()))?;
+    let parsed = attribution::parse(text)
+        .ok_or_else(|| bad("the --attribution file is not a parseable attribution map".to_string()))?;
+    if parsed.module.is_empty() || parsed.target.is_empty() {
+        return Err(bad(
+            "the --attribution file names no module or no target".to_string(),
+        ));
+    }
+    if parsed.entries.is_empty() {
+        return Err(bad(
+            "the --attribution file carries no entries, so it affirms nothing".to_string(),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Every staged record currently sitting in the staging directory, workspace
@@ -776,16 +901,39 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
     let ordered = in_wave_order(workspace, records)?;
     let mut outcomes: Vec<Value> = Vec::new();
     let mut exit_code = 0;
+    // Set once an earlier record in this invocation has moved the head. Only
+    // then is a later record's write-conflict or stale-input this invocation's
+    // own doing, and only then is re-deriving it the tool's job rather than a
+    // report the caller has to act on.
+    let mut head_moved = false;
     for record in &ordered {
-        let report = commit_staged(workspace, &record.path);
+        let mut report = commit_staged(workspace, &record.path);
+        let mut retried = false;
+        if head_moved && retryable_against_a_moved_head(report.outcome) {
+            // Re-derive exactly what re-running `add` would produce now: the
+            // record's own ingested bytes, re-drafted against the head this
+            // invocation just advanced, with its resolved attribution carried
+            // back in as affirmations. Modules sharing one crate overlap on the
+            // crate's ownership write key, so the second one always arrives
+            // against a head the first one moved; the retry is what makes that
+            // pair one invocation instead of a hand-ordered sequence.
+            if rederive_against_head(workspace, record).is_ok() {
+                retried = true;
+                report = commit_staged(workspace, &record.path);
+            }
+        }
         if report.outcome != OutcomeCode::Success && exit_code == 0 {
             exit_code = crate::error::outcome_exit_code(report.outcome);
+        }
+        if report.outcome == OutcomeCode::Success {
+            head_moved = true;
         }
         outcomes.push(json!({
             "module": record.module,
             "outcome": report.payload["outcome"].clone(),
             "record": record.relative,
             "report": report.payload,
+            "retried": retried,
             "target": record.target,
         }));
     }
@@ -801,6 +949,62 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
         }),
         exit_code,
     ))
+}
+
+/// The two outcomes an earlier record in the same invocation can cause: the
+/// head moved under this record, and moving it is what this invocation did.
+///
+/// `base-output-changed` is deliberately not here. It says the module's *own*
+/// committed output moved, which no other module's commit can do, so it is a
+/// genuine report to the caller rather than self-inflicted sequencing.
+fn retryable_against_a_moved_head(outcome: OutcomeCode) -> bool {
+    matches!(outcome, OutcomeCode::WriteConflict | OutcomeCode::StaleInput)
+}
+
+/// Re-derive a staged record against the current head, in place.
+///
+/// The record's ingested candidate bytes are the immutable truth of what was
+/// staged, whichever of the three sources produced them, so re-running the add
+/// pipeline over them is exactly re-running add: the receipt is re-drafted
+/// against the head that just moved, the attribution transport is recomputed,
+/// and the resolved map already in the record rides back in as affirmations.
+/// The record directory is keyed by the candidate tree hash, which the bytes did
+/// not change, so the record rewrites itself at the same path.
+fn rederive_against_head(workspace: &Path, record: &StagedRecord) -> Result<()> {
+    let (_, candidate_dir, attribution_path, mode) = resolve(&record.path)?;
+    add(
+        workspace,
+        &record.target,
+        &record.module,
+        &AddSource::CandidateDir(candidate_dir),
+        attribution_path.as_deref(),
+        None,
+        mode == AttributionMode::Escape,
+        false,
+    )?;
+    Ok(())
+}
+
+/// Remove one staged record directory.
+fn sweep_record(workspace: &Path, record: &Path) -> Result<()> {
+    let dir = if record.join("record.json").is_file() {
+        record.to_path_buf()
+    } else if record.file_name().and_then(|n| n.to_str()) == Some("record.json") {
+        match record.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return Ok(()),
+        }
+    } else {
+        return Ok(());
+    };
+    if !dir.starts_with(workspace.join(STAGING_DIR)) {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(disk::io(&dir, &e)),
+    }
 }
 
 /// Sort staged records into dependency wave order, the order commit installs in.
@@ -825,8 +1029,13 @@ fn in_wave_order(workspace: &Path, records: Vec<StagedRecord>) -> Result<Vec<Sta
 
 /// Install what add staged: read the staged record and run the one guarded
 /// commit over the immutable staged copy.
+///
+/// A record that installs is swept. It has become history, and leaving it in the
+/// staging directory would make the next bare commit re-attempt an installed
+/// transition against a head that has already moved past it. Nobody should ever
+/// hand-edit `.napl` to be rid of one, and nobody should have to.
 pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
-    match resolve(record) {
+    let report = match resolve(record) {
         Ok((receipt_path, candidate_dir, attribution_path, mode)) => commit_with_mode(
             workspace,
             &receipt_path,
@@ -838,7 +1047,16 @@ pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
             outcome: err.code,
             payload: error_payload(&err, false, false),
         },
+    };
+    if report.outcome == OutcomeCode::Success {
+        if let Err(err) = sweep_record(workspace, record) {
+            return CommitReport {
+                outcome: err.code,
+                payload: error_payload(&err, true, true),
+            };
+        }
     }
+    report
 }
 
 fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, AttributionMode)> {

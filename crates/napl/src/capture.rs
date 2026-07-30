@@ -666,10 +666,33 @@ fn record_reference(
     )?;
 
     let report = crate::staging::commit_staged(workspace, &record_dir);
+    let recorded_entry = record
+        .entries
+        .last()
+        .cloned()
+        .unwrap_or_default();
     let mut payload = report.payload;
     if let Some(object) = payload.as_object_mut() {
         object.insert("applied".to_string(), Value::Bool(true));
         object.insert("recorded".to_string(), Value::Bool(true));
+        // Recording a reference and advancing the committed baseline are
+        // different acts. The transition installed here carries the reference and
+        // no output-tree change at all, so the file the caller just edited is
+        // still working-tree drift. Saying it in the payload is what stops
+        // `recorded: true` from being read as "committed".
+        object.insert(
+            "editedPathState".to_string(),
+            Value::String("working-tree drift".to_string()),
+        );
+        object.insert(
+            "driftUntil".to_string(),
+            Value::String(format!(
+                "the edited file remains working-tree drift until module {:?} is committed; this transition recorded a reference and changed no output tree",
+                resolved.module
+            )),
+        );
+        object.insert("outputTreeChanged".to_string(), Value::Bool(false));
+        object.insert("reference".to_string(), recorded_entry.as_json());
         object.insert(
             "staged".to_string(),
             Value::String(crate::staging::relative_record(workspace, &record_dir)),
