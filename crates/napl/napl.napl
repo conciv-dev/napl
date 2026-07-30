@@ -1326,7 +1326,16 @@ The dry `napl gc` reports what a repack would write. Every read
 answers identically before and after a repack, fsck is healthy after
 exactly when it was healthy before, and publication keeps writing
 loose objects, so a store is always the sum of its packs plus its
-loose files. Reachable means the transitive closure:
+loose files. Nobody is required to know any of this: exactly as git
+packs itself, a successful commit whose store holds more loose
+objects than a compiled-in threshold runs the same repack
+automatically, after the critical section and outside every lock,
+and reports what it packed under a `repack` key in the commit
+payload; the threshold is a count, never a clock, so when the repack
+fires is a function of store content alone, and the pack it writes
+is byte-identical to the one gc would have written. A user who never
+types gc keeps a small store; gc remains the explicit verb for doing
+it now. Reachable means the transitive closure:
 from every named head, through every event in its chain, through every
 object any reachable object references by hash, output trees,
 surfaces, attribution records, prompt blobs, receipts, at every
@@ -1352,6 +1361,24 @@ expect: { packs: 1, loose_reachable_remaining: 0, all_commands_answer_identicall
 name: a commit after a repack writes loose objects beside the pack
 given: { workspace: fixture_with_multi_commit_history, gc: apply, then: valid_commit }
 expect: { commit_outcome: installed, new_objects_loose: true, pack_untouched: true }
+:::
+
+::: test
+name: a commit crossing the loose threshold repacks automatically and says so
+given: { workspace: fixture_with_multi_commit_history, loose_objects: above_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: true, packs: 1, loose_reachable_remaining: 0 }
+:::
+
+::: test
+name: a commit below the loose threshold never repacks
+given: { workspace: fixture_with_multi_commit_history, loose_objects: below_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: false, packs_unchanged: true }
+:::
+
+::: test
+name: the automatic repack writes the byte-identical pack gc would have written
+given: { workspace: fixture_with_multi_commit_history, compare: [auto_repack_at_commit, explicit_gc_apply] }
+expect: { pack_bytes_equal: true, pack_names_equal: true }
 :::
 
 `napl fsck` envelope hashes, kind validity,
