@@ -208,6 +208,36 @@ pub struct Entry {
     /// The code endpoint claims the whole file. Meaningless on a law entry, which
     /// has no file at all.
     pub whole_file: bool,
+    /// The content hash of the code endpoint's bytes as the recorder wrote them:
+    /// the file exactly as a capture verb left it. Present only on a reference a
+    /// verb recorded, because only that recorder owns the bytes it is a claim
+    /// about.
+    pub code_hash: Option<String>,
+    /// The content hash of the prompt endpoint's normalized body as the recorder
+    /// validated it against.
+    pub prompt_hash: Option<String>,
+}
+
+impl Entry {
+    /// True when this reference carries the evidence a capture verb records:
+    /// content hashes of both endpoints' post-edit bytes.
+    pub fn self_affirming(&self) -> bool {
+        self.code_hash.is_some() && self.prompt_hash.is_some()
+    }
+
+    /// Whether the working tree still holds exactly the bytes this reference
+    /// names. A reference with no recorded hashes answers `false`: it carries no
+    /// evidence, so it proves nothing either way.
+    pub fn hashes_match(&self, code_bytes: Option<&[u8]>, prompt_body: &str) -> bool {
+        let (Some(code_hash), Some(prompt_hash)) = (&self.code_hash, &self.prompt_hash) else {
+            return false;
+        };
+        let Some(code_bytes) = code_bytes else {
+            return false;
+        };
+        object_name(ObjectKind::Blob, code_bytes) == *code_hash
+            && object_name(ObjectKind::Blob, prompt_body.as_bytes()) == *prompt_hash
+    }
 }
 
 impl Entry {
@@ -225,6 +255,10 @@ impl Entry {
     /// rather than the numbers it happens to mean today.
     pub fn as_json(&self) -> Value {
         json!({
+            "codeHash": self
+                .code_hash
+                .clone()
+                .unwrap_or_else(|| UNAVAILABLE.to_string()),
             "direction": self.direction.as_str(),
             "file": self.file.clone().map_or(Value::Null, Value::String),
             "law": self.is_law(),
@@ -236,6 +270,10 @@ impl Entry {
                 json!([self.line_start, self.line_end])
             },
             "note": self.note,
+            "promptHash": self
+                .prompt_hash
+                .clone()
+                .unwrap_or_else(|| UNAVAILABLE.to_string()),
             "promptLines": if self.whole_prompt {
                 Value::String(WHOLE.to_string())
             } else {
@@ -298,6 +336,8 @@ pub fn whole_map(module: &str, target: &str, files: &BTreeMap<String, Vec<u8>>) 
             provenance: Provenance::default(),
             whole_prompt: true,
             whole_file: true,
+            code_hash: None,
+            prompt_hash: None,
         })
         .collect();
     Attribution {
@@ -440,54 +480,127 @@ pub fn map_contract() -> Value {
                 "name": "entries[].provenance",
                 "required": false,
             },
+            {
+                "meaning": "entry: the content hash of the code endpoint's bytes as a capture verb wrote them; written only by a recorder that owned those bytes, and it is what lets a later add affirm this region without a hand-authored map",
+                "name": "entries[].codeHash",
+                "required": false,
+            },
+            {
+                "meaning": "entry: the content hash of the normalized prompt body the reference was validated against, recorded beside codeHash by the same recorder",
+                "name": "entries[].promptHash",
+                "required": false,
+            },
         ],
+        "spellings": "block and flow spell the same map: `lines: [4, 9]` and its two-line block form are one value, and an entry may be written `- {promptLines: [4, 9], file: \"...\", lines: [12, 18]}` or as an indented block",
         "flag": "--attribution",
         "shape": "a YAML document: module, target, stale, and an entries sequence",
         "wholeToken": WHOLE,
     })
 }
 
+/// Why a map stopped being readable, located exactly.
+///
+/// A reader that answers "carries no entries" over a file whose third line has a
+/// broken construct sends the author to bisect their own document. The line and
+/// the construct are what turn the refusal into an edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapParseError {
+    /// One-based line of the map file the reader stopped at, or 0 when the
+    /// document as a whole is what is wrong.
+    pub line: u32,
+    /// The construct the reader was reading when it stopped.
+    pub construct: String,
+    pub detail: String,
+}
+
+impl MapParseError {
+    fn at(line: u32, construct: &str, detail: String) -> MapParseError {
+        MapParseError {
+            line,
+            construct: construct.to_string(),
+            detail,
+        }
+    }
+}
+
 /// Parse an attribution record from its YAML view.
 ///
 /// A record the parser cannot make sense of yields `None` rather than an error,
-/// so a reader degrades to empty instead of blocking on a malformed byte.
+/// so a reader degrades to empty instead of blocking on a malformed byte. The
+/// seat that has an author to answer, `--attribution`, reads through
+/// `parse_detailed` instead and serves the exact line and construct.
 pub fn parse(text: &str) -> Option<Attribution> {
+    parse_detailed(text).ok()
+}
+
+/// Parse an attribution map, locating the exact construct that stopped the
+/// reader.
+///
+/// The value grammar is the body directives' grammar, so block and flow
+/// spellings of one map are one map: `lines: [4, 9]` and its two-line block form
+/// parse identically, and an entry may be written as a flow mapping or as an
+/// indented block. Two spellings of the same document can never disagree,
+/// because they reduce to the same values here.
+pub fn parse_detailed(text: &str) -> std::result::Result<Attribution, MapParseError> {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut module: Option<String> = None;
     let mut target: Option<String> = None;
     let mut stale = false;
     let mut entries: Vec<Entry> = Vec::new();
     let mut in_entries = false;
+    let mut entries_line = 0u32;
     let mut entry_indent: Option<usize> = None;
     let mut current: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current_line = 0u32;
     let mut pending_key: Option<String> = None;
 
-    let flush = |current: &mut Vec<(String, Vec<String>)>, entries: &mut Vec<Entry>| {
-        if let Some(entry) = build_entry(current) {
-            entries.push(entry);
-        }
-        current.clear();
-    };
-
-    for raw in unified.split('\n') {
+    for (index, raw) in unified.split('\n').enumerate() {
+        let line = index as u32 + 1;
         if raw.trim().is_empty() {
             continue;
         }
         let indent = raw.len() - raw.trim_start().len();
         if indent == 0 {
             if in_entries {
-                flush(&mut current, &mut entries);
+                flush_entry(&mut current, current_line, &mut entries)?;
                 in_entries = false;
             }
-            let (key, value) = raw.split_once(':')?;
+            let Some((key, value)) = raw.split_once(':') else {
+                return Err(MapParseError::at(
+                    line,
+                    "top-level key",
+                    format!("{raw:?} is not a `key: value` line"),
+                ));
+            };
             match key.trim() {
                 "module" => module = Some(unquote(value.trim())),
                 "target" => target = Some(unquote(value.trim())),
                 "stale" => stale = value.trim() == "true",
                 "entries" => {
                     in_entries = true;
+                    entries_line = line;
                     entry_indent = None;
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        // The whole sequence in flow form: one line, the same map.
+                        for item in flow_items(value).ok_or_else(|| {
+                            MapParseError::at(
+                                line,
+                                "flow sequence",
+                                format!("{value:?} does not close as a flow sequence"),
+                            )
+                        })? {
+                            let mut fields: Vec<(String, Vec<String>)> = Vec::new();
+                            read_flow_mapping(&mut fields, &item, line)?;
+                            flush_entry(&mut fields, line, &mut entries)?;
+                        }
+                        in_entries = false;
+                    }
                 }
+                // A key this reader does not know is not a construct it failed
+                // on: records carry producer-supplied blocks beside the map, and
+                // ignoring them is how a record written by a later writer still
+                // reads here.
                 _ => {}
             }
             pending_key = None;
@@ -500,55 +613,244 @@ pub fn parse(text: &str) -> Option<Attribution> {
         let is_item = trimmed == "-" || trimmed.starts_with("- ");
         let starts_entry = is_item && entry_indent.map(|width| indent <= width).unwrap_or(true);
         if starts_entry {
-            flush(&mut current, &mut entries);
+            flush_entry(&mut current, current_line, &mut entries)?;
             entry_indent = Some(indent);
+            current_line = line;
             pending_key = None;
             let rest = trimmed.strip_prefix("- ").unwrap_or("").trim();
             if !rest.is_empty() {
-                append_field(&mut current, &mut pending_key, rest);
+                append_field(&mut current, &mut pending_key, rest, line)?;
             }
             continue;
         }
         if is_item {
             let value = trimmed.strip_prefix("- ").unwrap_or("").trim();
-            if let Some(key) = &pending_key {
-                if let Some(slot) = current.iter_mut().find(|(field, _)| field == key) {
-                    slot.1.push(unquote(value));
-                }
+            let Some(key) = pending_key.clone() else {
+                return Err(MapParseError::at(
+                    line,
+                    "sequence item",
+                    format!("{value:?} is a sequence item under no key"),
+                ));
+            };
+            if let Some(slot) = current.iter_mut().find(|(field, _)| field == &key) {
+                slot.1.push(unquote(value));
             }
             continue;
         }
-        append_field(&mut current, &mut pending_key, trimmed);
+        append_field(&mut current, &mut pending_key, trimmed, line)?;
     }
     if in_entries {
-        flush(&mut current, &mut entries);
+        flush_entry(&mut current, current_line, &mut entries)?;
     }
 
-    Some(Attribution {
-        module: module?,
+    let module = module.ok_or_else(|| {
+        MapParseError::at(0, "document", "the map names no `module:`".to_string())
+    })?;
+    if entries.is_empty() {
+        return Err(MapParseError::at(
+            entries_line,
+            "entries sequence",
+            "the `entries:` sequence yielded no readable entry".to_string(),
+        ));
+    }
+    Ok(Attribution {
+        module,
         target: target.unwrap_or_default(),
         stale,
         entries,
     })
 }
 
+/// Turn the fields read so far into an entry, or say which entry refused.
+fn flush_entry(
+    current: &mut Vec<(String, Vec<String>)>,
+    line: u32,
+    entries: &mut Vec<Entry>,
+) -> std::result::Result<(), MapParseError> {
+    if current.is_empty() {
+        current.clear();
+        return Ok(());
+    }
+    match build_entry(current) {
+        Some(entry) => entries.push(entry),
+        None => {
+            return Err(MapParseError::at(
+                line,
+                "entry",
+                "the entry names neither a readable file with lines nor a law with a prompt range"
+                    .to_string(),
+            ))
+        }
+    }
+    current.clear();
+    Ok(())
+}
+
 fn append_field(
     current: &mut Vec<(String, Vec<String>)>,
     pending_key: &mut Option<String>,
     text: &str,
-) {
+    line: u32,
+) -> std::result::Result<(), MapParseError> {
+    if text.starts_with('{') {
+        return read_flow_mapping(current, text, line);
+    }
     let Some((key, value)) = text.split_once(':') else {
-        return;
+        return Err(MapParseError::at(
+            line,
+            "entry field",
+            format!("{text:?} is not a `key: value` field"),
+        ));
     };
     let key = key.trim().to_string();
     let value = value.trim();
     if value.is_empty() {
         current.push((key.clone(), Vec::new()));
         *pending_key = Some(key);
-    } else {
-        current.push((key, vec![unquote(value)]));
-        *pending_key = None;
+        return Ok(());
     }
+    if value.starts_with('[') {
+        // The flow spelling of a sequence, which is the block spelling's equal.
+        let items = flow_items(value).ok_or_else(|| {
+            MapParseError::at(
+                line,
+                "flow sequence",
+                format!("{value:?} does not close as a flow sequence"),
+            )
+        })?;
+        current.push((key, items.iter().map(|item| unquote(item)).collect()));
+        *pending_key = None;
+        return Ok(());
+    }
+    current.push((key, vec![unquote(value)]));
+    *pending_key = None;
+    Ok(())
+}
+
+/// Read one entry written as a flow mapping into the same field list a block
+/// entry produces, so the two spellings reduce to identical values.
+fn read_flow_mapping(
+    current: &mut Vec<(String, Vec<String>)>,
+    text: &str,
+    line: u32,
+) -> std::result::Result<(), MapParseError> {
+    let inner = text
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or_else(|| {
+            MapParseError::at(
+                line,
+                "flow mapping",
+                format!("{text:?} does not close as a flow mapping"),
+            )
+        })?;
+    for field in split_top_level(inner) {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = split_key(field) else {
+            return Err(MapParseError::at(
+                line,
+                "flow mapping field",
+                format!("{field:?} is not a `key: value` field"),
+            ));
+        };
+        let value = value.trim();
+        if value.starts_with('[') {
+            let items = flow_items(value).ok_or_else(|| {
+                MapParseError::at(
+                    line,
+                    "flow sequence",
+                    format!("{value:?} does not close as a flow sequence"),
+                )
+            })?;
+            current.push((
+                key.trim().to_string(),
+                items.iter().map(|item| unquote(item)).collect(),
+            ));
+            continue;
+        }
+        current.push((key.trim().to_string(), vec![unquote(value)]));
+    }
+    Ok(())
+}
+
+/// The key of a `key: value` field, split at the first colon outside a quoted
+/// scalar or a nested flow construct.
+fn split_key(field: &str) -> Option<(&str, &str)> {
+    let bytes = field.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(open) => {
+                if *byte == open {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(*byte),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                b':' if depth == 0 => return Some((&field[..index], &field[index + 1..])),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// The items of a flow sequence, or `None` when it does not close.
+fn flow_items(value: &str) -> Option<Vec<String>> {
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        split_top_level(inner)
+            .into_iter()
+            .map(|item| item.trim().to_string())
+            .collect(),
+    )
+}
+
+/// Split on commas that sit outside quotes and outside nested flow constructs.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut current = String::new();
+    for c in text.chars() {
+        match quote {
+            Some(open) => {
+                current.push(c);
+                if c == open {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    current.push(c);
+                }
+                ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    current.push(c);
+                }
+                ',' if depth == 0 => {
+                    out.push(std::mem::take(&mut current));
+                }
+                _ => current.push(c),
+            },
+        }
+    }
+    out.push(current);
+    out
 }
 
 fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
@@ -561,6 +863,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut file: Option<String> = None;
     let mut note = String::new();
     let mut law = false;
+    let mut code_hash: Option<String> = None;
+    let mut prompt_hash: Option<String> = None;
     let mut direction = Direction::default();
     let mut provenance = Provenance::default();
     let mut window_media_type: Option<String> = None;
@@ -592,6 +896,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             "file" => file = values.first().cloned(),
             "law" => law = values.first().map(|v| v == "true").unwrap_or(false),
             "note" => note = values.first().cloned().unwrap_or_default(),
+            "codeHash" => code_hash = values.first().cloned(),
+            "promptHash" => prompt_hash = values.first().cloned(),
             "direction" => {
                 direction = values
                     .first()
@@ -660,6 +966,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             provenance,
             whole_prompt,
             whole_file: false,
+            code_hash,
+            prompt_hash,
         });
     }
     let (line_start, line_end) = match lines {
@@ -678,6 +986,8 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
         provenance,
         whole_prompt,
         whole_file,
+        code_hash,
+        prompt_hash,
     })
 }
 
@@ -768,6 +1078,15 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
             None => out.push_str("    law: true\n"),
         }
         out.push_str(&format!("    note: {}\n", quoted(&sanitize_note(&entry.note))));
+        // The self-affirming evidence a capture verb records: the content hash of
+        // each endpoint's post-edit bytes. Written only when a recorder actually
+        // owned the bytes, so a hand-authored map never carries an invented one.
+        if let Some(code_hash) = &entry.code_hash {
+            out.push_str(&format!("    codeHash: {}\n", quoted(code_hash)));
+        }
+        if let Some(prompt_hash) = &entry.prompt_hash {
+            out.push_str(&format!("    promptHash: {}\n", quoted(prompt_hash)));
+        }
         if entry.direction != Direction::PromptToCode {
             out.push_str(&format!("    direction: {}\n", entry.direction.as_str()));
         }

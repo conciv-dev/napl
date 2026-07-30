@@ -225,11 +225,14 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
         "pub fn ( this is not rust at all {{{\n",
     );
 
+    // Under the parse gate the dry run refuses this file rather than answering
+    // would-stage over it: a surface extracted from a broken tree is not a fact
+    // worth recording, so syntax is judged and named among the validations.
     let (code, out, err) = run(&ws, &["add", "--module", "alpha", "--check"]);
-    assert_eq!(code, 0, "the dry run answers rather than refusing: {err}{out}");
+    assert_eq!(code, 20, "an unparseable staged file refuses: {err}{out}");
     let payload = json(&out);
-    assert_eq!(payload["outcome"], "would-stage");
-    assert_eq!(payload["staged"], false);
+    assert_eq!(payload["outcome"], "invalid-candidate");
+    assert_eq!(payload["semanticStatePublished"], false);
 
     let ran: Vec<&str> = payload["validations"]
         .as_array()
@@ -237,18 +240,36 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
         .iter()
         .map(|entry| entry["name"].as_str().unwrap())
         .collect();
-    for expected in ["placement", "ingest", "attribution transport", "evidence"] {
+    for expected in [
+        "placement",
+        "ingest",
+        "parse gate",
+        "attribution transport",
+        "evidence",
+    ] {
         assert!(ran.contains(&expected), "{expected} is enumerated: {out}");
     }
     for entry in payload["validations"].as_array().unwrap() {
         assert_eq!(entry["judged"], true);
     }
 
+    // The refusal names the file and the first error's line, so nobody bisects.
+    assert_eq!(
+        payload["parseFailure"]["file"],
+        "crates/alpha/src/broken.rs"
+    );
+    assert!(payload["parseFailure"]["line"].as_u64().unwrap() >= 1);
+    assert!(payload["detail"]
+        .as_str()
+        .unwrap()
+        .contains("crates/alpha/src/broken.rs"));
+
+    // And what stays unjudged is everything past syntax, never syntax itself.
     let not_judged = payload["notJudged"]
         .as_array()
         .expect("the verdict names what it did not judge");
     assert_eq!(not_judged.len(), 1, "{out}");
-    assert_eq!(not_judged[0]["name"], "target-language validity");
+    assert_eq!(not_judged[0]["name"], "everything past syntax");
     assert_eq!(not_judged[0]["judged"], false);
     assert!(
         not_judged[0]["detail"]
@@ -264,6 +285,22 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
             || std::fs::read_dir(ws.join(".napl/staging")).unwrap().count() == 0,
         "the dry run stages no record"
     );
+
+    // With the broken file gone the same dry run answers would-stage, and the
+    // parse gate is still enumerated as a validation that ran.
+    std::fs::remove_file(ws.join("crates/alpha/src/broken.rs")).unwrap();
+    let (code, out, err) = run(&ws, &["add", "--module", "alpha", "--check"]);
+    assert_eq!(code, 0, "a clean tree answers: {err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "would-stage");
+    assert_eq!(payload["staged"], false);
+    let ran: Vec<&str> = payload["validations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert!(ran.contains(&"parse gate"), "{out}");
 }
 
 // ------------------------------------------------ 4. per-side transport verdicts

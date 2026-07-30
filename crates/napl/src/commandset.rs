@@ -218,8 +218,8 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec {
             name: "lint",
             example: "napl lint rust",
-            summary: "diagnose unreachable modules, unconsumed surface entries, and staleness",
-            usage: "napl lint <target> [--fix]",
+            summary: "diagnose the module graph and scan the target's source files for syntax the pinned grammar cannot parse",
+            usage: "napl lint <target-name> [--fix]",
             flags: LINT_FLAGS,
             passthrough: false,
             run: run_lint,
@@ -543,9 +543,20 @@ fn run_blame(cwd: &Path, args: &[String]) -> Result<CliResult> {
 fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let target = positional(args, 1)?;
-    let (_, report, value) = lint_workspace(&workspace, &target)?;
+    // The source-language scan runs first and always: it is a different question,
+    // it needs no roots, and it must not be lost behind the graph scope's
+    // prerequisite. Both scopes name themselves in whatever payload is served.
+    let source_scan = crate::porcelain::source_syntax_scan(&workspace, &target)?;
+    let (_, report, mut value) = lint_workspace(&workspace, &target)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("sourceSyntax".to_string(), source_scan.clone());
+        object.insert(
+            "scopes".to_string(),
+            json!([crate::lint::GRAPH_SCOPE, crate::surface::SOURCE_SYNTAX_SCOPE]),
+        );
+    }
     if report.unreachable_analysis == Analysis::Refused {
-        let bytes = canonical_bytes(&refusal_json());
+        let bytes = canonical_bytes(&refusal_json(source_scan));
         let stderr = std::io::stderr();
         let mut lock = stderr.lock();
         let _ = lock.write_all(&bytes);

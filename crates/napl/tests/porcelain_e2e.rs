@@ -179,8 +179,12 @@ fn lint_refuses_the_unreachable_analysis_without_declared_roots() {
     assert_eq!(result.exit_code, 2);
     assert!(result.stdout.is_empty(), "a refusal writes no stdout");
 
-    let refusal = napl::lint::refusal_json();
+    let refusal = napl::lint::refusal_json(json!({ "findings": [], "scope": "source syntax" }));
     assert_eq!(refusal["unreachableAnalysis"], json!("refused"));
+    // Every lint payload names the scope it judged, the refusal included, and the
+    // source-syntax scan needs no roots so its answer rides along.
+    assert_eq!(refusal["scope"], json!("graph"));
+    assert_eq!(refusal["sourceSyntax"]["scope"], json!("source syntax"));
     assert_eq!(refusal["missing"], json!("roots"));
     assert!(refusal["declaration"].as_str().unwrap().contains("roots:"));
     assert!(refusal["detail"].as_str().unwrap().contains("roots"));

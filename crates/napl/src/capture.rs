@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::attribution::{self, Attribution, Direction, Entry, Provenance, UsageRef, UsageWindow};
+use napl_store::store_hash::{object_name, ObjectKind};
+
 use crate::canon::canonical_bytes;
 use crate::cli::{flag, has_switch, positional, require_flag, resolve_workspace, CliResult};
 use crate::commit::AttributionMode;
@@ -511,6 +513,14 @@ fn resolve_reference(
         &format!("the post-edit bytes of {:?}", claim.file),
     )?;
 
+    // A reference the verb records is evidence, and evidence serves itself: the
+    // record names the content hash of each endpoint's post-edit bytes, the file
+    // as this verb wrote it and the normalized body it validated against. Every
+    // later reader judges freshness from these first, and the next add affirms
+    // this region from them instead of demanding a hand-authored map.
+    let code_hash = object_name(ObjectKind::Blob, &code_bytes);
+    let prompt_hash = object_name(ObjectKind::Blob, body.as_bytes());
+
     Ok(ResolvedReference {
         module: claim.module.clone(),
         target,
@@ -527,6 +537,8 @@ fn resolve_reference(
             // record the bytes the caller pointed at, never a whole file.
             whole_prompt: false,
             whole_file: false,
+            code_hash: Some(code_hash),
+            prompt_hash: Some(prompt_hash),
         },
     })
 }

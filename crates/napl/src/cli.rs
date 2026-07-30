@@ -194,6 +194,9 @@ pub fn render_help_command(spec: &CommandSpec) -> String {
         }
     }
     out.push_str(&format!("\nexample:\n  {}\n", spec.example));
+    for (name, contract) in command_contracts(spec.name) {
+        out.push_str(&render_contract(name, &contract));
+    }
     out
 }
 
@@ -680,15 +683,73 @@ pub fn help_all_json(registry: &[CommandSpec]) -> Value {
 }
 
 /// The canonical body per-command help prints: the summary, the exact usage
-/// line, and the closed flag table with arity and meaning.
+/// line, the closed flag table with arity and meaning, and any structured
+/// contract the command's flags carry.
 pub fn help_command_json(spec: &CommandSpec) -> Value {
-    json!({
+    let mut out = json!({
         "command": spec.name,
         "contractVersion": crate::version::CONTRACT_VERSION,
         "flags": flag_table_json(spec),
         "summary": spec.summary,
         "usage": spec.usage,
-    })
+    });
+    if let Some(object) = out.as_object_mut() {
+        for (name, contract) in command_contracts(spec.name) {
+            object.insert(name.to_string(), contract);
+        }
+    }
+    out
+}
+
+/// The structured contracts a command's flags carry, served by help exactly as a
+/// refusal serves them.
+///
+/// A contract learnable only from a refusal is a contract learned by trial and
+/// error. `help add` serves the same complete attribution map contract and worked
+/// example a bad `--attribution` file earns, and the capture verbs serve the
+/// `--ref` contract the same way, so the grammar is readable before the first
+/// attempt rather than after it.
+fn command_contracts(name: &str) -> Vec<(&'static str, Value)> {
+    match name {
+        "add" => vec![("attributionMap", crate::attribution::map_contract())],
+        "edit" | "write" => vec![("reference", crate::capture::ref_contract())],
+        _ => Vec::new(),
+    }
+}
+
+/// The human rendering of a structured contract: every field with its meaning
+/// and the one complete worked example, so the two renderings teach the same
+/// grammar from the same source.
+fn render_contract(title: &str, contract: &Value) -> String {
+    let mut out = format!("\n{title}:\n");
+    if let Some(shape) = contract["shape"].as_str() {
+        out.push_str(&format!("  shape: {shape}\n"));
+    }
+    if let Some(spellings) = contract["spellings"].as_str() {
+        out.push_str(&format!("  spellings: {spellings}\n"));
+    }
+    for field in contract["fields"].as_array().into_iter().flatten() {
+        let required = if field["required"].as_bool().unwrap_or(false) {
+            "required"
+        } else {
+            "optional"
+        };
+        out.push_str(&format!(
+            "  {} ({})  {}\n",
+            field["name"].as_str().unwrap_or_default(),
+            required,
+            field["meaning"].as_str().unwrap_or_default()
+        ));
+    }
+    let example = match &contract["example"] {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    out.push_str("\n  example:\n");
+    for line in example.lines() {
+        out.push_str(&format!("    {line}\n"));
+    }
+    out
 }
 
 fn flag_table_json(spec: &CommandSpec) -> Vec<Value> {

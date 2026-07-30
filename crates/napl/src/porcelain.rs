@@ -61,7 +61,13 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         let state = read_module_state(&store, state_hash)?;
         let freshness = attribution_freshness(Some(&state), module, target, &sources);
         let prompt_stale = freshness["status"].as_str() != Some("fresh");
-        let ends = both_ends(workspace, &store, &state, prompt_stale)?;
+        let ends = both_ends(
+            workspace,
+            &store,
+            &state,
+            prompt_stale,
+            &pending_body(&sources, module),
+        )?;
         modules.push(json!({
             "attribution": freshness,
             "baseStateKey": state_hash,
@@ -102,6 +108,7 @@ fn both_ends(
     store: &Store,
     state: &ModuleState,
     prompt_stale: bool,
+    pending_body: &str,
 ) -> Result<BothEnds> {
     let mut drift = false;
     let mut drifted_paths: BTreeSet<String> = BTreeSet::new();
@@ -125,21 +132,48 @@ fn both_ends(
         }
         _ => Vec::new(),
     };
-    let stale_references = entries
-        .iter()
-        .filter(|entry| {
-            let code_drift = entry
+    let mut stale_references = 0usize;
+    for entry in &entries {
+        // A reference a capture verb recorded carries the content hash of each
+        // endpoint's post-edit bytes, and freshness reads those first. While the
+        // working tree still holds exactly those bytes the reference is fresh,
+        // whatever the committed baseline says: recording a reference and
+        // advancing the baseline are different acts, and the verb's own edit must
+        // never be counted as debt the verb created.
+        if entry.self_affirming() {
+            let working = entry
                 .file
                 .as_ref()
-                .map(|file| drifted_paths.contains(file))
-                .unwrap_or(false);
-            crate::attribution::reference_status(prompt_stale, false, code_drift).stale
-        })
-        .count();
+                .and_then(|file| std::fs::read(workspace.join(file)).ok());
+            if entry.hashes_match(working.as_deref(), pending_body) {
+                continue;
+            }
+            stale_references += 1;
+            continue;
+        }
+        let code_drift = entry
+            .file
+            .as_ref()
+            .map(|file| drifted_paths.contains(file))
+            .unwrap_or(false);
+        if crate::attribution::reference_status(prompt_stale, false, code_drift).stale {
+            stale_references += 1;
+        }
+    }
     Ok(BothEnds {
         drift,
         stale_references,
     })
+}
+
+/// The module's pending normalized prompt body, or the empty body when the
+/// workspace no longer has a prompt for it.
+fn pending_body(sources: &[crate::source::SourceModule], module: &str) -> String {
+    sources
+        .iter()
+        .find(|source| source.module == module)
+        .map(|source| source.normalized_body.clone())
+        .unwrap_or_default()
 }
 
 /// The module PLAN beside the module's live STATE.
@@ -182,7 +216,13 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
         Some(state) => {
             let freshness = attribution_freshness(Some(state), module, target_name, &sources);
             let prompt_stale = freshness["status"].as_str() != Some("fresh");
-            let ends = both_ends(workspace, &store, state, prompt_stale)?;
+            let ends = both_ends(
+                workspace,
+                &store,
+                state,
+                prompt_stale,
+                &pending_body(&sources, module),
+            )?;
             json!({
                 "attribution": freshness,
                 "drift": ends.drift,
@@ -537,6 +577,11 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
             "newState": transition["newState"],
             "noteCount": attached_notes(&store, &transition_id)?.len() as u64,
             "ordinal": ordinal as u64,
+            // A reference riding a transition is provenance exactly as a note is,
+            // so the log counts both and names the one hop that serves their full
+            // text. Provenance a reader cannot find is provenance that may as well
+            // not be recorded.
+            "referenceCount": transition_references(&store, &transition)?.len() as u64,
             "target": transition["target"],
             "transition": transition_id,
             "writeSet": transition["writeSet"],
@@ -546,6 +591,10 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
         "contractVersion": crate::version::CONTRACT_VERSION,
         "entries": entries,
         "head": head,
+        "inspect": {
+            "command": "napl show <transition>",
+            "detail": "the full text of a transition's notes and reference entries is served by `napl show <transition>`, one named hop from any entry's transition hash",
+        },
     }))
 }
 
@@ -662,13 +711,30 @@ pub fn cat_file(workspace: &Path, hash: &str) -> Result<Vec<u8>> {
 }
 
 /// The recorded surface of a module as of HEAD.
+///
+/// A module with no committed state under this target has no recorded surface at
+/// all, and an empty item list would read as a real surface with nothing public.
+/// The honest answer names the absent baseline and carries no items, exactly as
+/// `diff` and `blame` answer for a missing baseline.
 pub fn surface_of(workspace: &Path, target: &str, module: &str) -> Result<Value> {
     let store = disk::open(workspace);
     let Some(state) = committed_state(&store, target, module)? else {
-        return Ok(surface_json(module, target, &[]));
+        return Ok(json!({
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "module": module,
+            "reason": format!(
+                "module {module:?} has no committed state under target {target:?}, so there is no recorded surface to serve and no baseline to read one from"
+            ),
+            "target": target,
+            "tracked": false,
+        }));
     };
     let items = read_surface_items(&store, &state.surface_hash)?;
-    Ok(surface_json(module, target, &items))
+    let mut out = surface_json(module, target, &items);
+    if let Some(object) = out.as_object_mut() {
+        object.insert("tracked".to_string(), Value::Bool(true));
+    }
+    Ok(out)
 }
 
 /// Whether this workspace has a committed head at all.
@@ -754,6 +820,65 @@ pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
         });
     }
     Ok(blame_json(path, &blame(&revisions)))
+}
+
+/// The source-language scan `napl lint <target-name>` performs: parse every
+/// committed module's owned working-tree file under that target with the pinned
+/// grammar and report one finding per file that fails.
+///
+/// This is a different question from the graph analyses beside it and it needs no
+/// roots declaration to answer, because nothing about reachability is involved.
+/// The payload names its scope, so an empty findings list is never read wider
+/// than the scan that produced it.
+pub fn source_syntax_scan(workspace: &Path, target_name: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let target = builtin_target(target_name)?;
+    let sources = discover_sources(workspace)?;
+    let roots: BTreeSet<String> = sources
+        .iter()
+        .filter(|source| source.targets.iter().any(|t| t == target_name))
+        .map(placement_root)
+        .collect();
+    let mut findings: Vec<Value> = Vec::new();
+    let mut scanned = 0u64;
+    for path in committed_manifest(&store, target_name)?.into_keys() {
+        if !roots
+            .iter()
+            .any(|root| crate::surface::is_target_source(&target, root, &path))
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(workspace.join(&path)) else {
+            // A committed path the working tree no longer holds is drift, which
+            // `diff` and `status` already report; the syntax scan judges bytes it
+            // can read and claims nothing about bytes it cannot.
+            continue;
+        };
+        scanned += 1;
+        if let Some(failure) = crate::surface::parse_check(&target, &path, &bytes)? {
+            findings.push(json!({
+                "autoFixable": false,
+                "file": failure.path,
+                "kind": "source-parse-error",
+                "line": failure.line,
+                "parseFailure": failure.as_json(),
+                "proposal": format!(
+                    "fix the syntax at line {} of {:?}; the pinned grammar cannot parse it, so no surface can be extracted from it",
+                    failure.line, failure.path
+                ),
+                "scope": crate::surface::SOURCE_SYNTAX_SCOPE,
+            }));
+        }
+    }
+    Ok(json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "detail": "every committed module's owned working-tree file under this target was parsed with the target's pinned grammar; this scan judges syntax and nothing else, and it needs no roots declaration",
+        "filesScanned": scanned,
+        "findings": findings,
+        "rootsRequired": false,
+        "scope": crate::surface::SOURCE_SYNTAX_SCOPE,
+        "target": target_name,
+    }))
 }
 
 /// Diagnose a workspace.

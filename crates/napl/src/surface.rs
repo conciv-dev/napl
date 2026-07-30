@@ -151,7 +151,79 @@ fn rust_prefix(stem: &str) -> String {
     }
 }
 
-fn parse(language: &tree_sitter::Language, file: &SourceFile) -> Result<tree_sitter::Tree> {
+/// A file the pinned grammar could not parse: which file, where the first error
+/// is, and the region that is malformed.
+///
+/// This is the shape both the parse gate and every extracting seat answer with.
+/// An extractor that returned an empty item list over bytes that do not parse
+/// would publish a lie the store then pins, so the failure is loud and carries
+/// the line a reader needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseFailure {
+    pub path: String,
+    /// One-based line of the first error node.
+    pub line: u32,
+    /// One-based column of the first error node.
+    pub column: u32,
+    /// One-based inclusive line span of the malformed region.
+    pub region_start: u32,
+    pub region_end: u32,
+    /// The malformed region's own bytes, truncated so a payload stays readable.
+    pub region: String,
+}
+
+/// How much of a malformed region a payload carries before it is truncated.
+const MAX_REGION_BYTES: usize = 240;
+
+impl ParseFailure {
+    /// The one sentence a refusal states.
+    pub fn detail(&self) -> String {
+        format!(
+            "{}: the pinned grammar reports a parse error at line {}, column {}; the malformed region is lines {}-{}",
+            self.path, self.line, self.column, self.region_start, self.region_end
+        )
+    }
+
+    /// The structured facts beside that sentence.
+    pub fn as_json(&self) -> Value {
+        json!({
+            "column": self.column,
+            "file": self.path,
+            "line": self.line,
+            "malformedRegion": {
+                "lineEnd": self.region_end,
+                "lineStart": self.region_start,
+                "text": self.region,
+            },
+        })
+    }
+}
+
+/// The refusal a parse failure earns under one outcome code.
+///
+/// The gate refuses a candidate as `invalid-candidate`; the extractor refuses a
+/// recorded surface as `mapping-integrity`. The payload is identical either way,
+/// because the fact is identical: these bytes do not parse, here.
+pub fn parse_failure_error(
+    code: OutcomeCode,
+    failure: &ParseFailure,
+) -> crate::error::CompilerError {
+    crate::error::error_with(
+        code,
+        failure.detail(),
+        json!({
+            "parseFailure": failure.as_json(),
+            "scope": "source syntax",
+        }),
+    )
+}
+
+/// Parse one file with a pinned grammar, or describe the first error.
+fn parse_tree(
+    language: &tree_sitter::Language,
+    path: &str,
+    text: &str,
+) -> Result<std::result::Result<tree_sitter::Tree, ParseFailure>> {
     let mut parser = Parser::new();
     parser.set_language(language).map_err(|e| {
         error(
@@ -159,19 +231,136 @@ fn parse(language: &tree_sitter::Language, file: &SourceFile) -> Result<tree_sit
             format!("pinned grammar rejected: {e}"),
         )
     })?;
-    let tree = parser.parse(file.text.as_bytes(), None).ok_or_else(|| {
+    let tree = parser.parse(text.as_bytes(), None).ok_or_else(|| {
         error(
             OutcomeCode::MappingIntegrity,
-            format!("{}: parser produced no tree", file.path),
+            format!("{path}: parser produced no tree"),
         )
     })?;
-    if tree.root_node().has_error() {
-        return Err(error(
-            OutcomeCode::MappingIntegrity,
-            format!("{}: file-global parse error", file.path),
-        ));
+    if !tree.root_node().has_error() {
+        return Ok(Ok(tree));
     }
-    Ok(tree)
+    let node = first_error_node(tree.root_node()).unwrap_or_else(|| tree.root_node());
+    let start = node.start_position();
+    let end = node.end_position();
+    let raw = &text[node.byte_range()];
+    let region = if raw.len() > MAX_REGION_BYTES {
+        let mut cut = MAX_REGION_BYTES;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &raw[..cut])
+    } else {
+        raw.to_string()
+    };
+    Ok(Err(ParseFailure {
+        path: path.to_string(),
+        line: start.row as u32 + 1,
+        column: start.column as u32 + 1,
+        region_start: start.row as u32 + 1,
+        region_end: end.row as u32 + 1,
+        region,
+    }))
+}
+
+/// The first node the grammar marks erroneous or missing, in source order.
+fn first_error_node(node: Node) -> Option<Node> {
+    if node.is_error() || node.is_missing() {
+        return Some(node);
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    for child in children {
+        if let Some(found) = first_error_node(child) {
+            return Some(found);
+        }
+    }
+    Some(node)
+}
+
+/// The parse gate: every staged file the target claims as source must parse
+/// under the target's pinned grammar.
+///
+/// This is syntax and nothing else, judged by the same grammar the surface
+/// extractor uses, because a surface extracted from a broken tree is not a fact
+/// worth recording. Everything past syntax, types, borrows, semantics, stays the
+/// acceptance battery's job, and the gate says so rather than implying it judged
+/// more than it did.
+pub fn parse_gate(
+    target: &TargetDef,
+    root: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let language: tree_sitter::Language = match target.name.as_str() {
+        "rust" => tree_sitter_rust::LANGUAGE.into(),
+        _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    };
+    let src_root = format!("{}/{}/", root, target.source_dir);
+    let ext = format!(".{}", target.source_extension);
+    for (path, bytes) in files {
+        if !path.starts_with(&src_root) || !path.ends_with(&ext) {
+            continue;
+        }
+        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+            error(
+                OutcomeCode::InvalidCandidate,
+                format!("{path}: source file is not valid UTF-8"),
+            )
+        })?;
+        if let Err(failure) = parse_tree(&language, path, &text)? {
+            return Err(parse_failure_error(OutcomeCode::InvalidCandidate, &failure));
+        }
+    }
+    Ok(())
+}
+
+/// The scope word every parse-gate payload names, so a verdict is never read
+/// wider than the scan that produced it.
+pub const SOURCE_SYNTAX_SCOPE: &str = "source syntax";
+
+/// True when this path is one the target claims as source, so the gate and the
+/// source-language scan agree on exactly which files they judge.
+pub fn is_target_source(target: &TargetDef, root: &str, path: &str) -> bool {
+    path.starts_with(&format!("{}/{}/", root, target.source_dir))
+        && path.ends_with(&format!(".{}", target.source_extension))
+}
+
+/// Parse one file with the target's pinned grammar and report the failure rather
+/// than raising it: the seat a scan uses, where one bad file is a finding and not
+/// the end of the scan.
+pub fn parse_check(
+    target: &TargetDef,
+    path: &str,
+    bytes: &[u8],
+) -> Result<Option<ParseFailure>> {
+    let language: tree_sitter::Language = match target.name.as_str() {
+        "rust" => tree_sitter_rust::LANGUAGE.into(),
+        _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    };
+    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+        return Ok(Some(ParseFailure {
+            path: path.to_string(),
+            line: 1,
+            column: 1,
+            region_start: 1,
+            region_end: 1,
+            region: "the file is not valid UTF-8".to_string(),
+        }));
+    };
+    Ok(parse_tree(&language, path, &text)?.err())
+}
+
+fn parse(language: &tree_sitter::Language, file: &SourceFile) -> Result<tree_sitter::Tree> {
+    match parse_tree(language, &file.path, &file.text)? {
+        Ok(tree) => Ok(tree),
+        Err(failure) => Err(parse_failure_error(
+            OutcomeCode::MappingIntegrity,
+            &failure,
+        )),
+    }
 }
 
 /// The declaration text of a node, normalized to its token sequence.

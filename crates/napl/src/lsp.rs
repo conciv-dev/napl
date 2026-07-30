@@ -727,6 +727,21 @@ fn diagnostic(message: String, range: Value) -> Value {
     })
 }
 
+/// The normalized prompt body a reference's recorded prompt hash is compared
+/// against. A prompt that cannot be read or parsed yields the empty body, which
+/// matches no recorded hash, so the reader claims nothing it cannot see.
+fn pending_body(workspace: &Path, prompt_rel: Option<&str>) -> String {
+    let Some(rel) = prompt_rel else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(workspace.join(rel)) else {
+        return String::new();
+    };
+    crate::source::parse_source(rel, &text)
+        .map(|source| source.normalized_body)
+        .unwrap_or_default()
+}
+
 /// Every stale-reference diagnostic that belongs to one workspace-relative
 /// document. A stale reference is stale at both of its endpoints, so the prompt
 /// document receives the marker over the sentence whose code moved and the code
@@ -751,11 +766,26 @@ fn document_diagnostics(
             0
         };
         let drifted_prompt = prompt_drift.get(&record.module).copied().unwrap_or(false);
+        // A verb-recorded reference carries the content hash of each endpoint's
+        // post-edit bytes, and freshness reads those first here exactly as status
+        // reads them: one derivation, so the editor can never mark stale what the
+        // command line calls fresh.
+        let pending = pending_body(workspace, prompt_rel.map(String::as_str));
         for entry in &record.entries {
             let drifted_code = entry_code_drift(entry, code_drift);
-            let status = reference_status(record.stale, drifted_prompt, drifted_code);
-            if !status.stale {
-                continue;
+            if entry.self_affirming() {
+                let working = entry
+                    .file
+                    .as_ref()
+                    .and_then(|file| std::fs::read(workspace.join(file)).ok());
+                if entry.hashes_match(working.as_deref(), &pending) {
+                    continue;
+                }
+            } else {
+                let status = reference_status(record.stale, drifted_prompt, drifted_code);
+                if !status.stale {
+                    continue;
+                }
             }
             if is_prompt {
                 out.push(diagnostic(

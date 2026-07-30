@@ -92,6 +92,31 @@ pub fn add(
     let entries = scan_source(workspace, &store, &target, module, &sources, source)?;
     let candidate = ingest(&entries, default_limits())?;
     check_candidate_shape(&target, &root, &candidate)?;
+    // The parse gate, before anything reads the bytes as a surface: every staged
+    // file the target claims as source has to parse under the target's pinned
+    // grammar, or the record refuses naming the file, the first error's line, and
+    // the malformed region. Syntax only; everything past it is the battery's job.
+    //
+    // The refusal enumerates the same validations a passing `--check` verdict
+    // enumerates, so the reader learns which gate stopped them in the same
+    // vocabulary that would have told them everything passed.
+    if let Err(err) = crate::surface::parse_gate(&target, &root, &candidate.files) {
+        let mut data = match err.data {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        data.insert("module".into(), json!(module));
+        data.insert("notJudged".into(), not_judged());
+        data.insert(
+            "validations".into(),
+            validations_run(attribution_path.is_some()),
+        );
+        return Err(crate::error::error_with(
+            err.code,
+            err.detail,
+            Value::Object(data),
+        ));
+    }
 
     // The receipt is drafted against the ingested copy, not against files on
     // disk, so the whole verdict is computable before anything is written. That
@@ -196,6 +221,12 @@ fn validations_run(attribution_supplied: bool) -> Value {
             "name": "ingest",
         },
         {
+            "detail": "every staged file the target claims as source parsed under the target's pinned tree-sitter grammar; a parse tree carrying an error node refuses as invalid-candidate naming the file, the first error's line, and the malformed region",
+            "judged": true,
+            "name": "parse gate",
+            "scope": crate::surface::SOURCE_SYNTAX_SCOPE,
+        },
+        {
             "detail": if attribution_supplied {
                 "every recorded claim was carried through the committed-to-staged and committed-to-pending diffs, and the supplied --attribution map was layered over the transported remainder and revalidated"
             } else {
@@ -214,16 +245,16 @@ fn validations_run(attribution_supplied: bool) -> Value {
 
 /// What `--check` deliberately did not judge.
 ///
-/// The dry run answers a question about staging. Whether the code compiles, type
-/// checks, or passes its tests is the acceptance battery's question, and this
-/// command never ran it, so `would-stage` can never be read as "the code is
-/// correct".
+/// The dry run answers a question about staging and about syntax. Whether the
+/// code type checks, borrow checks, or passes its tests is the acceptance
+/// battery's question, and this command never ran it, so `would-stage` means the
+/// record is sound and the syntax parses, never that the code is correct.
 fn not_judged() -> Value {
     json!([
         {
-            "detail": "whether the staged bytes are valid in the target language, compile, or pass their tests is the acceptance battery's job and nothing here ran it; would-stage means the record would stage, never that the code is correct",
+            "detail": "whether the staged bytes compile, type check, borrow check, or pass their tests is the acceptance battery's job and nothing here ran it; the parse gate judged syntax and only syntax, so would-stage means the record is sound and the syntax parses, never that the code is correct",
             "judged": false,
-            "name": "target-language validity",
+            "name": "everything past syntax",
         },
     ])
 }
@@ -713,11 +744,23 @@ fn resolve_attribution(
             Ok(Some(attribution::to_yaml(&layered)))
         }
         (Some(outcome), None) => {
+            // Transport seeds from the evidence a capture verb already recorded:
+            // a claim refusing in a rewritten region is affirmed automatically
+            // when a reference covering that region carries endpoint hashes that
+            // still match the staged bytes, because the tool that applied the
+            // edit owns its diff. A recorded reference whose hashes no longer
+            // match affirms nothing and stays listed.
+            let (outcome, affirmed) =
+                self_affirm(outcome, &candidate.files, &prompt.normalized_body);
             if !outcome.complete() {
+                let mut payload = refusal_payload(module, &outcome.refusals);
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("affirmedFromReferenceRecord".into(), json!(affirmed));
+                }
                 return Err(crate::error::error_with(
                     OutcomeCode::InvalidCandidate,
                     refusal_detail(module, &outcome.refusals),
-                    refusal_payload(module, &outcome.refusals),
+                    payload,
                 ));
             }
             let carried = outcome.record;
@@ -776,6 +819,83 @@ fn transport_for(
     )))
 }
 
+/// Affirm refused claims from the evidence a capture verb recorded.
+///
+/// A reference the verbs record carries the content hash of each endpoint's
+/// post-edit bytes. When those hashes still match the staged bytes and the
+/// pending body, the reference proves the current content is exactly what its
+/// recorder wrote, so a claim landing in that region needs no hand-authored
+/// affirmation: the record IS the affirmation. The claim keeps its recorded
+/// coordinates, which the hashes prove are coordinates in these bytes.
+///
+/// Nothing here guesses. A reference whose hashes no longer match proves
+/// nothing, affirms nothing, and its claim stays in the refusal list beside
+/// every other.
+fn self_affirm(
+    outcome: TransportOutcome,
+    staged_files: &BTreeMap<String, Vec<u8>>,
+    pending_body: &str,
+) -> (TransportOutcome, usize) {
+    let body_lines = pending_body.lines().count() as u32;
+    // The references whose evidence still holds, by the file they name.
+    let mut evidence: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    for entry in &outcome.record.entries {
+        let Some(file) = &entry.file else { continue };
+        if !entry.self_affirming() {
+            continue;
+        }
+        if !entry.hashes_match(staged_files.get(file).map(Vec::as_slice), pending_body) {
+            continue;
+        }
+        evidence
+            .entry(file.clone())
+            .or_default()
+            .push((entry.line_start, entry.line_end));
+    }
+    if evidence.is_empty() {
+        return (outcome, 0);
+    }
+
+    let TransportOutcome { record, refusals } = outcome;
+    let mut kept: Vec<crate::transport::ClaimRefusal> = Vec::new();
+    let mut affirmed = 0usize;
+    for refusal in refusals {
+        let entry = &record.entries[refusal.index];
+        let covered = entry
+            .file
+            .as_ref()
+            .and_then(|file| evidence.get(file).map(|spans| (file.clone(), spans)))
+            .map(|(file, spans)| {
+                let lines = staged_files
+                    .get(&file)
+                    .map(|bytes| String::from_utf8_lossy(bytes).lines().count() as u32)
+                    .unwrap_or(0);
+                let in_bounds = entry.whole_file
+                    || (entry.line_start >= 1 && entry.line_end <= lines);
+                let prompt_in_bounds =
+                    entry.whole_prompt || (entry.prompt_start >= 1 && entry.prompt_end <= body_lines);
+                let overlaps = entry.whole_file
+                    || spans.iter().any(|(start, end)| {
+                        entry.line_start <= *end && *start <= entry.line_end
+                    });
+                in_bounds && prompt_in_bounds && overlaps
+            })
+            .unwrap_or(false);
+        if covered {
+            affirmed += 1;
+            continue;
+        }
+        kept.push(refusal);
+    }
+    (
+        TransportOutcome {
+            record,
+            refusals: kept,
+        },
+        affirmed,
+    )
+}
+
 /// Layer affirmations over the transported remainder.
 ///
 /// A map with one entry per listed claim affirms exactly those, in the order the
@@ -815,26 +935,43 @@ fn layer_affirmations(
 /// The first refusal is the only one the author gets before they go rewrite the
 /// file, so it carries every field, the closed vocabularies, and one complete
 /// valid example. This is the same law the `--ref` payload already follows.
+/// A map that fails mid-parse, or parses into no entries at all, is refused
+/// naming the exact line and the construct that stopped the reader, beside the
+/// full contract. A bare count of zero would describe the reader's outcome
+/// rather than the author's document.
 fn parse_map(bytes: &[u8]) -> Result<Attribution> {
-    let bad = |why: String| {
+    let bad = |why: String, located: Option<&attribution::MapParseError>| {
         crate::error::error_with(
             OutcomeCode::InvalidCandidate,
             why,
-            json!({ "mapContract": attribution::map_contract() }),
+            json!({
+                "mapContract": attribution::map_contract(),
+                "stoppedAt": match located {
+                    Some(err) => json!({
+                        "construct": err.construct,
+                        "detail": err.detail,
+                        "line": err.line,
+                    }),
+                    None => Value::Null,
+                },
+            }),
         )
     };
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| bad("the --attribution file is not valid UTF-8".to_string()))?;
-    let parsed = attribution::parse(text)
-        .ok_or_else(|| bad("the --attribution file is not a parseable attribution map".to_string()))?;
+        .map_err(|_| bad("the --attribution file is not valid UTF-8".to_string(), None))?;
+    let parsed = attribution::parse_detailed(text).map_err(|err| {
+        bad(
+            format!(
+                "the --attribution file stopped being readable at line {}, reading a {}: {}",
+                err.line, err.construct, err.detail
+            ),
+            Some(&err),
+        )
+    })?;
     if parsed.module.is_empty() || parsed.target.is_empty() {
         return Err(bad(
             "the --attribution file names no module or no target".to_string(),
-        ));
-    }
-    if parsed.entries.is_empty() {
-        return Err(bad(
-            "the --attribution file carries no entries, so it affirms nothing".to_string(),
+            None,
         ));
     }
     Ok(parsed)
