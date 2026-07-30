@@ -228,6 +228,132 @@ fn commit_recomputation_refuses_staged_bytes_that_do_not_parse() {
     assert_eq!(payload["semanticStatePublished"], false);
 }
 
+// ------------------------------------- 1b. the gate at the empty placement root
+
+/// A prompt beside `.napl` places at the workspace root, and the placement root
+/// is the EMPTY workspace-relative path. Every seat that resolves "the files the
+/// target claims as source" has to join through the path grammar there, because
+/// interpolating a separator produces `/src/`, which matches nothing: the gate
+/// would then answer would-stage over a file that does not parse, and the scan
+/// would report a file count of zero with a committed module present.
+fn root_workspace(label: &str) -> (Scratch, PathBuf) {
+    let (scratch, ws) = fresh(label);
+    write(
+        &ws.join("tiny.napl"),
+        "---\nmodule: tiny\ndeps: []\nroots: [tiny]\ntargets: [rust]\n---\nImplement pub fn add_one.\n",
+    );
+    (scratch, ws)
+}
+
+#[test]
+fn the_parse_gate_judges_a_root_level_workspaces_source_files() {
+    let (_scratch, ws) = root_workspace("root-gate");
+    write(&ws.join("src/tiny.rs"), "pub fn {");
+
+    // The dry run refuses rather than claiming it judged a file it never found.
+    let (code, out, err) = run(&ws, &["add", "--module", "tiny", "--check"]);
+    assert_eq!(
+        code, 20,
+        "the gate resolves source files at the empty placement root: {err}{out}"
+    );
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "invalid-candidate");
+    assert_eq!(payload["parseFailure"]["file"], "src/tiny.rs");
+    assert_eq!(payload["parseFailure"]["line"], 1);
+    assert!(
+        !payload["parseFailure"]["malformedRegion"]["text"]
+            .as_str()
+            .unwrap()
+            .is_empty(),
+        "{out}"
+    );
+    // The path it names carries no fabricated leading separator.
+    assert!(
+        !payload["parseFailure"]["file"]
+            .as_str()
+            .unwrap()
+            .starts_with('/'),
+        "a root-level path is relative: {out}"
+    );
+
+    // And the real add refuses the same way, publishing nothing.
+    let (code, out, err) = run(&ws, &["add", "--module", "tiny"]);
+    assert_eq!(code, 20, "{err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], "invalid-candidate");
+    assert_eq!(payload["parseFailure"]["file"], "src/tiny.rs");
+    assert_eq!(payload["semanticStatePublished"], false);
+    let staging = ws.join(".napl/staging");
+    assert!(
+        !staging.exists() || std::fs::read_dir(&staging).unwrap().count() == 0,
+        "nothing staged at the root placement either"
+    );
+}
+
+#[test]
+fn the_source_scan_reads_a_root_level_workspaces_files() {
+    let (_scratch, ws) = root_workspace("root-scan");
+    write(
+        &ws.join("src/tiny.rs"),
+        "pub fn add_one(n: u32) -> u32 {\n    n + 1\n}\n",
+    );
+    add_and_commit(&ws, "tiny");
+
+    // A committed module means the scan has something to read, and it reads it.
+    let (code, out, err) = run(&ws, &["lint", "rust"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let scan = &json(&out)["sourceSyntax"];
+    assert!(
+        scan["filesScanned"].as_u64().unwrap() >= 1,
+        "a committed module at the workspace root is scanned, not skipped: {out}"
+    );
+    assert_eq!(scan["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(scan["scope"], "source syntax");
+    assert_eq!(scan["rootsRequired"], false);
+
+    // Break it, and the scan reports the finding with file and first error line.
+    write(
+        &ws.join("src/tiny.rs"),
+        "pub fn add_one(n: u32) -> u32 {\n    n + 1\n}\n\npub fn {",
+    );
+    let (_, out, err) = run(&ws, &["lint", "rust"]);
+    let scan = &json(&out)["sourceSyntax"];
+    assert!(scan["filesScanned"].as_u64().unwrap() >= 1, "{err}{out}");
+    let findings = scan["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "one finding per failing file: {out}");
+    assert_eq!(findings[0]["file"], "src/tiny.rs");
+    assert_eq!(findings[0]["line"], 5);
+}
+
+/// The extractor resolves the same file set as the gate, so a root-level module's
+/// public API is recorded rather than silently read as empty.
+#[test]
+fn extraction_resolves_source_files_at_the_empty_placement_root() {
+    let target = napl::target::builtin_target("rust").expect("the rust target exists");
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    files.insert(
+        "src/tiny.rs".to_string(),
+        b"pub fn add_one(n: u32) -> u32 {\n    n + 1\n}\n".to_vec(),
+    );
+    let items =
+        napl::surface::extract_surface(&target, "", &files).expect("root placement extracts");
+    assert_eq!(
+        items.len(),
+        1,
+        "the empty placement root is a real root, not a prefix that matches nothing"
+    );
+    assert_eq!(items[0].path, "tiny::add_one");
+
+    // And the gate agrees about which files it judges.
+    assert!(napl::surface::is_target_source(&target, "", "src/tiny.rs"));
+    assert!(!napl::surface::is_target_source(&target, "", "/src/tiny.rs"));
+    assert!(napl::surface::is_target_source(
+        &target,
+        "crates/base",
+        "crates/base/src/api.rs"
+    ));
+}
+
 // --------------------------------------------------- 2. surface honesty
 
 /// A module with no committed state under the target has no recorded surface.

@@ -103,12 +103,25 @@ struct SourceFile {
     text: String,
 }
 
+/// The path prefix every file the target claims as source sits under.
+///
+/// It is one function because three seats have to agree on exactly which files
+/// they judge: the extractor, the parse gate, and the source-language scan. It
+/// joins through the canonical path grammar rather than interpolating a
+/// separator, because a prompt at the workspace root has the EMPTY placement
+/// root, and `format!("{root}/{dir}/")` would produce a fabricated leading
+/// separator that matches nothing. A cold root-level workspace would then have
+/// every one of its source files silently invisible to the gate.
+fn source_prefix(target: &TargetDef, root: &str) -> String {
+    format!("{}/", crate::paths::join_root(root, &target.source_dir))
+}
+
 fn collect_sources(
     target: &TargetDef,
     root: &str,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<SourceFile>> {
-    let src_root = format!("{}/{}/", root, target.source_dir);
+    let src_root = source_prefix(target, root);
     let ext = format!(".{}", target.source_extension);
     let mut out: Vec<SourceFile> = Vec::new();
     for (path, bytes) in files {
@@ -298,10 +311,8 @@ pub fn parse_gate(
         "rust" => tree_sitter_rust::LANGUAGE.into(),
         _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
     };
-    let src_root = format!("{}/{}/", root, target.source_dir);
-    let ext = format!(".{}", target.source_extension);
     for (path, bytes) in files {
-        if !path.starts_with(&src_root) || !path.ends_with(&ext) {
+        if !is_target_source(target, root, path) {
             continue;
         }
         let text = String::from_utf8(bytes.clone()).map_err(|_| {
@@ -324,7 +335,7 @@ pub const SOURCE_SYNTAX_SCOPE: &str = "source syntax";
 /// True when this path is one the target claims as source, so the gate and the
 /// source-language scan agree on exactly which files they judge.
 pub fn is_target_source(target: &TargetDef, root: &str, path: &str) -> bool {
-    path.starts_with(&format!("{}/{}/", root, target.source_dir))
+    path.starts_with(&source_prefix(target, root))
         && path.ends_with(&format!(".{}", target.source_extension))
 }
 

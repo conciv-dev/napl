@@ -188,3 +188,93 @@ three extra no-op regens.
 - End state: `pending: []`, six modules attribution fresh, drift false, zero stale
   references, `napl diff rust` empty, `napl fsck` healthy, staging empty,
   `CONTRACT_VERSION` unchanged at 4.
+
+---
+
+# Addendum: the empty-placement-root defect (codex cold-start audit v6)
+
+## The defect
+
+In a workspace whose prompt sits beside `.napl` the placement root is the EMPTY
+workspace-relative path. `surface.rs` resolved "the files the target claims as
+source" by interpolating a separator:
+
+    let src_root = format!("{}/{}/", root, target.source_dir);
+
+With `root == ""` that is `/src/`, an absolute-looking prefix no
+workspace-relative path ever starts with. Three seats shared the mistake, two of
+them wave-6 code and one of them older:
+
+- `parse_gate` matched no file, so `add --module tiny --check` over a `src/tiny.rs`
+  containing exactly `pub fn {` answered `would-stage` with the parse gate listed
+  as `judged: true`. The gate did not judge; it found nothing to judge and said
+  nothing about that. `add` staged it and `commit` installed it.
+- `is_target_source`, and through it `source_syntax_scan`, matched no file, so
+  `napl lint rust` reported `filesScanned: 0` with a committed module present.
+- `collect_sources`, the surface extractor, had carried the same interpolation
+  since before this wave: a root-placed module's public API extracted as the empty
+  surface rather than as its items.
+
+This is the wave-1 empty-placement-root glob bug repeated in a new file. The
+repo's six modules all live under `crates/<name>/`, so nothing in the 927-test
+battery ever passed an empty root to any of the three.
+
+## Root cause
+
+A raw `format!` where the canonical path grammar's `paths::join_root` was
+required. `join_root` exists precisely because the empty root is legal and every
+join against it must produce a clean relative path, never a fabricated leading
+separator. The prompt says so in the Layout section; the code did not.
+
+The deeper cause is that the prefix was computed three times in three functions
+rather than once. Two of the copies were mine, written this wave by pattern-
+matching the third.
+
+## The fix
+
+One private `surface::source_prefix(target, root)` that joins through
+`paths::join_root`, and all three seats now call it: `collect_sources`,
+`parse_gate` (through `is_target_source`), and `is_target_source` itself. The
+extractor and the gate are now provably reading the same file set, which is what
+the prompt already claimed when it said the gate is "judged by the same grammar
+the surface extractor uses".
+
+Behavior change worth flagging: a root-placed module's recorded surface now
+carries its items instead of being empty. No module in this repo is root-placed,
+so no recorded surface moved and no dependent re-keyed. A workspace that HAD a
+root-placed committed module would see its `surfaceHash` change on the next
+commit, correctly.
+
+## What proves it
+
+Three new real-binary cases in `crates/napl/tests/wave6.rs`, all of which fail
+against the old prefix:
+
+- `the_parse_gate_judges_a_root_level_workspaces_source_files` — `add --check` and
+  `add` both refuse `pub fn {` in a fresh root-level workspace, naming
+  `src/tiny.rs` line 1 and the malformed region, and asserting the named path
+  carries no fabricated leading separator; nothing stages.
+- `the_source_scan_reads_a_root_level_workspaces_files` — `napl lint rust` scans a
+  nonzero file count with a committed root-level module, answers zero findings
+  clean, and reports exactly one finding naming file and first error line when the
+  file is broken.
+- `extraction_resolves_source_files_at_the_empty_placement_root` — the extractor
+  records `tiny::add_one` at the empty root, and `is_target_source` accepts
+  `src/tiny.rs` while rejecting `/src/tiny.rs`.
+
+## Standing lesson
+
+Any new code that asks "is this path one the target owns/claims/scans" must go
+through the path grammar, and the battery needs a root-placement fixture for each
+such question. The two pinned root-level cases the prompt already carries
+(`a root-level prompt places at the workspace root and its module commits`, and
+the root-level plan case) covered placement and globs but not source-file
+resolution, which is why this class recurred.
+
+## Counts after the fix
+
+Battery 927 -> 930 green. One further store transition for module `napl` alone
+(head `06e3f065` -> `987584cd`); `napl`'s public surface did not move, so
+`agent`, `commands`, and `query` did not re-key. `pending: []`, six modules
+attribution fresh, drift false, zero stale references, `napl diff rust` empty,
+`napl fsck` healthy, staging empty, `CONTRACT_VERSION` 4.
