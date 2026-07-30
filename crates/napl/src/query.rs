@@ -29,9 +29,9 @@ pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Switches `napl q` accepts after the command word. They are not operands, so
 /// the argv grammar keeps its exactly-four forms and one-input rule. The short
-/// spelling `-r` normalizes to `--raw-output` before this body sees it, so only
-/// the long names appear here.
-const Q_SWITCHES: [&str; 2] = ["--raw-output", "--working-tree"];
+/// spellings `-r` and `-c` normalize to `--raw-output` and `--compact-output`
+/// before this body sees it, so only the long names appear here.
+const Q_SWITCHES: [&str; 3] = ["--compact-output", "--raw-output", "--working-tree"];
 
 /// Impure builtins the argv pre-scan names explicitly, so a well-known name is
 /// refused with a message that names it. These mirror the prompt's enumerated
@@ -70,6 +70,11 @@ pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
 const Q_FLAGS: &[FlagSpec] = &[
     switch_short(
+        "--compact-output",
+        "-c",
+        "accepted as a synonym of the default output, which is already one compact value per line",
+    ),
+    switch_short(
         "--raw-output",
         "-r",
         "emit string results as their raw contents, exactly as jq does",
@@ -99,7 +104,7 @@ pub fn commands() -> &'static [CommandSpec] {
             name: "q",
             example: "napl q '.modules[].name'",
             summary: "evaluate a jq expression over the canonical document",
-            usage: "napl q [<expression>] [<input-file>|-] [-r|--raw-output] [--working-tree]",
+            usage: "napl q [<expression>] [<input-file>|-] [-c|--compact-output] [-r|--raw-output] [--working-tree]",
             flags: Q_FLAGS,
             passthrough: false,
             run: run_q,

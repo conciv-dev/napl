@@ -86,6 +86,32 @@ fn q_evaluates_an_expression_over_the_document() {
 }
 
 #[test]
+fn q_accepts_the_compact_flag_as_a_synonym_of_the_default_output() {
+    let (_s, ws) = two_committed("q-compact");
+    let (plain_code, plain, _) = run(&ws, &["q", ".pending"], None);
+    let (short_code, short, _) = run(&ws, &["q", "-c", ".pending"], None);
+    let (long_code, long, _) = run(&ws, &["q", "--compact-output", ".pending"], None);
+    assert_eq!(
+        vec![plain_code, short_code, long_code],
+        vec![0, 0, 0],
+        "the compact flag never errors"
+    );
+    assert_eq!(plain, short, "-c leaves the default output unchanged");
+    assert_eq!(plain, long, "--compact-output leaves the default output unchanged");
+}
+
+#[test]
+fn q_compact_composes_with_raw_output_changing_nothing() {
+    let (_s, ws) = two_committed("q-compact-raw");
+    let (raw_code, raw, _) = run(&ws, &["q", "-r", ".a", "-"], Some("{\"a\":\"x\"}"));
+    let (both_code, both, _) = run(&ws, &["q", "-c", "-r", ".a", "-"], Some("{\"a\":\"x\"}"));
+    assert_eq!(raw_code, 0);
+    assert_eq!(both_code, 0);
+    assert_eq!(raw, "x\n", "raw string output is unquoted");
+    assert_eq!(raw, both, "raw output ignores the compact flag exactly as jq does");
+}
+
+#[test]
 fn q_evaluates_an_expression_over_stdin_dash() {
     let (_s, ws) = two_committed("q-stdin");
     let (code, out, _) = run(&ws, &["q", ".pending", "-"], Some("{\"pending\":[\"m\"]}"));
