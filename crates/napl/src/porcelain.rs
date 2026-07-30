@@ -1054,6 +1054,14 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         .into_iter()
         .map(|record| record.relative)
         .collect();
+    // The repack is the apply path's whole sweep: it packs the reachable closure
+    // and removes every loose file it enumerated, unreachable ones included, so
+    // packing the reachable and removing the rest is one operation.
+    let repacked = if apply {
+        disk::repack(&store, &reachable, "gc")?
+    } else {
+        disk::plan_repack(&store, &reachable)?
+    };
     if apply {
         for name in &swept {
             disk::remove_object(&store, name)?;
@@ -1072,14 +1080,59 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
     // a name that resolves to nothing is not keeping an object.
     let mut payload = gc_json(&swept, all.len() - swept.len());
     payload["stagedRecords"] = json!(staged);
+    let mut repack = crate::maintenance::repack_json(&repacked);
+    repack["applied"] = json!(apply);
+    payload["repack"] = repack;
     Ok(payload)
 }
 
-/// Verify envelope hashes, kind validity, and causal parent links.
+/// Verify envelope hashes, kind validity, causal parent links, and every pack's
+/// name, index, and members.
 pub fn fsck_store(workspace: &Path) -> Result<(bool, Value)> {
     let store = disk::open(workspace);
-    let findings = fsck(&store)?;
+    let mut findings = fsck(&store)?;
+    findings.extend(disk::verify_packs(&store)?.into_iter().map(pack_finding));
+    findings.sort();
+    findings.dedup();
     Ok((findings.is_empty(), fsck_json(&findings)))
+}
+
+/// Translate one store-level pack finding into the compiler's fsck vocabulary.
+fn pack_finding(finding: napl_store::store_io::PackFinding) -> crate::maintenance::FsckFinding {
+    use napl_store::store_io::PackFinding as Pack;
+    let (pack, detail) = match finding {
+        Pack::NameMismatch { pack } => {
+            let detail = "the pack's bytes do not hash to its name".to_string();
+            (pack, detail)
+        }
+        Pack::IndexDisagrees { pack, detail } => (pack, detail),
+        Pack::MemberCorrupt { pack, object } => {
+            let detail = format!("packed object {object} does not verify against its name");
+            (pack, detail)
+        }
+    };
+    crate::maintenance::FsckFinding::PackDamaged { pack, detail }
+}
+
+/// Repack the store when its loose-object count crosses the compiled-in bound.
+///
+/// Called after a successful commit's critical section and outside every lock:
+/// the pointer has already moved, so a repack here never lengthens the bounded
+/// section and never blocks a writer. It packs the same reachable closure `gc
+/// --apply` packs, so the pack it writes is byte-identical to gc's.
+pub fn repack_if_loose(store: &Store) -> Result<Option<Value>> {
+    if disk::loose_object_count(store)? <= crate::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD {
+        return Ok(None);
+    }
+    let reachable = match store.head()? {
+        Some(head) => reachable_from_head(store, &head)?,
+        None => return Ok(None),
+    };
+    let outcome = disk::repack(store, &reachable, "gc")?;
+    if outcome.pack.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::maintenance::repack_json(&outcome)))
 }
 
 /// Derive a repair plan for a target's committed outputs, and optionally apply
