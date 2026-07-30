@@ -62,11 +62,13 @@ fn two_committed(label: &str) -> (Scratch, PathBuf) {
     (scratch, ws)
 }
 
+/// The pinned document case, spelled the only way the amended grammar allows:
+/// identity is explicit, so the whole document comes from `napl q .`.
 #[test]
-fn q_with_no_arguments_emits_the_document_byte_stably() {
+fn q_with_the_identity_expression_emits_the_document_byte_stably() {
     let (_s, ws) = two_committed("q-doc");
-    let (c1, first, _) = run(&ws, &["q"], None);
-    let (_c2, second, _) = run(&ws, &["q"], None);
+    let (c1, first, _) = run(&ws, &["q", "."], None);
+    let (_c2, second, _) = run(&ws, &["q", "."], None);
     assert_eq!(c1, 0);
     assert_eq!(first, second, "the document is byte stable");
     let doc: Value = serde_json::from_str(&first).unwrap();
@@ -98,6 +100,27 @@ fn q_accepts_the_compact_flag_as_a_synonym_of_the_default_output() {
     );
     assert_eq!(plain, short, "-c leaves the default output unchanged");
     assert_eq!(plain, long, "--compact-output leaves the default output unchanged");
+}
+
+#[test]
+fn q_without_an_expression_is_a_usage_error_teaching_the_explicit_dot() {
+    let (_s, ws) = two_committed("q-bare");
+    for args in [vec!["q"], vec!["q", "-c"], vec!["q", "-r"]] {
+        let (code, out, err) = run(&ws, &args, None);
+        assert_eq!(code, 2, "a bare {args:?} is a usage error: {err}");
+        assert!(out.is_empty(), "nothing is dumped for {args:?}: {out}");
+        let payload: Value = serde_json::from_str(&err).expect("the error is canonical JSON");
+        assert_eq!(payload["kind"], json!("usage"));
+        let detail = payload["detail"].as_str().expect("the detail is a string");
+        assert!(
+            detail.contains("napl q '.'"),
+            "the error teaches the explicit dot: {detail}"
+        );
+        assert!(
+            !err.contains("docVersion"),
+            "the document never leaks into the refusal: {err}"
+        );
+    }
 }
 
 #[test]

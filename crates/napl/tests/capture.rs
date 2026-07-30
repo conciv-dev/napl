@@ -109,7 +109,7 @@ fn base_state(ws: &Path) -> Value {
 
 /// The document section carrying the reference whose note the verb recorded.
 fn recorded_section(ws: &Path) -> Value {
-    napl_json(ws, &["q"])["modules"]
+    napl_json(ws, &["q", "."])["modules"]
         .as_array()
         .and_then(|modules| modules.iter().find(|module| module["name"] == json!("base")))
         .and_then(|module| module["sections"].as_array().cloned())

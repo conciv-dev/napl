@@ -41,7 +41,7 @@ fn attribution_file(scratch: &Scratch, label: &str, text: &str) -> PathBuf {
 }
 
 fn base_sections(ws: &Path) -> Vec<Value> {
-    let document = napl_json(ws, &["q"]);
+    let document = napl_json(ws, &["q", "."]);
     document["modules"]
         .as_array()
         .and_then(|modules| modules.iter().find(|module| module["name"] == json!("base")))

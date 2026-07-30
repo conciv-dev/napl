@@ -28,7 +28,7 @@ use crate::error::Result;
 pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Switches `napl q` accepts after the command word. They are not operands, so
-/// the argv grammar keeps its exactly-four forms and one-input rule. The short
+/// the argv grammar keeps its exactly-three forms and one-input rule. The short
 /// spellings `-r` and `-c` normalize to `--raw-output` and `--compact-output`
 /// before this body sees it, so only the long names appear here.
 const Q_SWITCHES: [&str; 3] = ["--compact-output", "--raw-output", "--working-tree"];
@@ -104,7 +104,7 @@ pub fn commands() -> &'static [CommandSpec] {
             name: "q",
             example: "napl q '.modules[].name'",
             summary: "evaluate a jq expression over the canonical document",
-            usage: "napl q [<expression>] [<input-file>|-] [-c|--compact-output] [-r|--raw-output] [--working-tree]",
+            usage: "napl q <expression> [<input-file>|-] [-c|--compact-output] [-r|--raw-output] [--working-tree]",
             flags: Q_FLAGS,
             passthrough: false,
             run: run_q,
@@ -302,10 +302,18 @@ fn refused_builtin(expr: &str) -> Option<String> {
     None
 }
 
-/// Parse the jq-style argv: `q [expr] [--] [input]`. More than one input is a
-/// usage error; `--` is accepted before a path starting with a dash; there is
-/// no shorthand for identity over a file or stdin, so a missing expression means
-/// identity over the canonical document.
+/// The usage detail a missing expression reports. It teaches `.` as the explicit
+/// spelling of identity rather than accepting a bare invocation, because the
+/// primary caller is a language-model session and a whole-document dump is a
+/// context bomb; jq demands its filter the same way.
+const MISSING_EXPRESSION: &str =
+    "no expression given: napl q takes a filter exactly as jq does, so identity is spelled explicitly, as in napl q '.' or napl q '.modules[].name'";
+
+/// Parse the jq-style argv: `q <expr> [--] [input]`. More than one input is a
+/// usage error; `--` is accepted before a path starting with a dash; the
+/// expression is always required and there is deliberately no shorthand for
+/// identity anywhere, so a bare `napl q`, with or without switches, is a usage
+/// error rather than a whole-document dump into a model's context.
 fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), String> {
     let mut operands: Vec<String> = Vec::new();
     let mut seen_command = false;
@@ -345,12 +353,10 @@ fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), S
         operands.push(arg.clone());
         i += 1;
     }
-    let expr = operands.first().cloned().unwrap_or_else(|| ".".to_string());
-    let inputs = if operands.is_empty() {
-        &operands[..]
-    } else {
-        &operands[1..]
+    let Some(expr) = operands.first().cloned() else {
+        return Err(MISSING_EXPRESSION.to_string());
     };
+    let inputs = &operands[1..];
     if inputs.len() > 1 {
         return Err("more than one input given".to_string());
     }
