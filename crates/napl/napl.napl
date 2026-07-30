@@ -126,7 +126,15 @@ dispatch loop owns two behaviors ahead of every command, so no command
 can get them wrong. First, help: `napl help` lists every registered
 command with its summary, `napl help <command>` and `--help` or `-h`
 anywhere in a command's arguments print that command's usage line, flag
-table, and summary, exit 0, and never invoke the command. Help is a pure
+table, and summary, exit 0, and never invoke the command. Help speaks
+human by default and machine on request: when stdout is a terminal or
+`--human` is passed, help renders readable text from the registry,
+usage line, summary, flag table with meanings, and one worked example
+per command; when stdout is piped or `--json` is passed, help emits
+the canonical JSON registry exactly as today, byte-stable. Help is
+the only command with a human rendering; every other command speaks
+canonical JSON everywhere, and the two help renderings derive from
+the one registry so they can never disagree. Help is a pure
 read: no store access, no filesystem write, no state change of any kind,
 and this holds for every command including `init` and `watch`. Second,
 strict parsing: an argument beginning with `--` that the command's flag
@@ -214,6 +222,12 @@ expect: { exit_code: 2, error_names_unknown: "--modul", suggested: "--module", e
 name: help lists every registered command and per-command help states exact usage
 given: { workspace: fixture_two_modules, invocations: ["help", "help add"] }
 expect: { all_commands_listed: true, add_usage_line_present: true, exit_code: 0, store_bytes_unchanged: true }
+:::
+
+::: test
+name: help renders human text under the human flag and identical json when piped
+given: { workspace: fixture_two_modules, invocations: ["help --human", "help --json"] }
+expect: { human_not_json: true, human_carries_example: true, json_byte_stable: true }
 :::
 
 Manifests are user-owned glue seams, not records: `Cargo.toml` at the
@@ -398,6 +412,18 @@ given: { workspace: fixture_two_modules, flag: module_leaf }
 expect: { plan_fields: [owned_globs, placement_root, receipt_requirements, wave_position], candidate_dependent_fields: absent }
 :::
 
+::: test
+name: status module answers live state and the derived projection beside the plan
+given: { workspace: fixture_two_modules, flag: module_leaf, working_tree_edit: leaf_output_touched }
+expect: { state_fields: [attribution, drift, pending, stale_references, tracked], drift: true, projection_path_present: true, projection_content_present: true }
+:::
+
+::: test
+name: show lists attached notes inline and log counts them
+given: { workspace: fixture_two_modules, history: [commit, note_attached] }
+expect: { show_notes_listed: 1, show_note_text_present: true, log_note_count: 1 }
+:::
+
 ## Body directives
 
 The prompt body grammar reserves directive blocks, `directiveVersion 1`,
@@ -492,6 +518,15 @@ expect: { reextraction_equal: true }
 
 Git parity is the mental model: `add` stages, `commit` installs. The
 receipt is an internal record between them, never a user-facing noun.
+`napl commit` with no arguments installs every staged record in
+dependency-wave order, rebasing where the decision table allows, one
+outcome reported per record; `--staged <record>` installs one. A
+multi-module add followed by a bare commit is therefore one command
+each, with the sequencing and retry the table already defines owned by
+the tool, never hand-looped. `napl gc` reports staged records among
+the unreachable, and `napl gc --apply` sweeps them: they are
+disposable litter by the git-state law, re-creatable by re-running
+add, and no one should ever hand-edit `.napl` to be rid of them.
 
 `napl add` stages a module state from any of three sources, and the
 working tree is the default one, exactly as in git:
@@ -542,6 +577,51 @@ affirmations for the listed claims only, layered over the transported
 remainder. Any attribution refusal, transport or explicit, names the
 observed bound (the actual line count or surviving range) next to the
 rejected claim, so a wrong range never costs a manual count.
+
+A module's first add has no committed map to transport, and it demands
+no hand-authored one either: absent `--attribution`, add stages the
+trivial whole map, every staged file claimed in full by the whole
+prompt body, recorded as whole-file claims and honestly coarse. The
+cold path to a verified first commit is therefore write the prompt,
+write the code, `add --module`, `commit`, with attribution present and
+fresh, never `absent`, and `--no-verify` never required to get started.
+A claim, in any map, may be spelled whole: naming a file with no
+numbers claims all of it, and naming a prompt range as whole claims
+the whole body; bounds are derived at validation time from the staged
+blob and the pending body, so no line count is ever transcribed by
+hand and a whole-file claim survives any growth of its file.
+
+Two more spellings close the remaining gaps: `napl add <path>
+--module <name>` stages a path under a module explicitly, for the file
+that is new in a crate several modules share, where neither the
+committed manifest nor the globs can disambiguate it alone; and
+`napl add --check` with any form runs the entire pipeline, transport
+verdict and refusal listing included, and writes nothing, not even a
+staged record, the dry run that answers before anything lands.
+
+::: test
+name: a first add with no flag stages the whole map and commits verified
+given: { workspace: fresh_init_root_prompt, candidate: valid_root_level, attribution_flag: absent }
+expect: { add_outcome: staged, map_kind: whole_file_claims, commit_outcome: success, attribution: fresh, no_verify_used: false }
+:::
+
+::: test
+name: a whole spelling claims the entire file and survives file growth
+given: { workspace: fixture_two_modules, map_entry: whole_file_no_numbers, then: file_grows }
+expect: { claim_valid: true, bounds_derived: true, retranscription_needed: false }
+:::
+
+::: test
+name: add check reports the full verdict and writes nothing
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, add: module_form_with_check }
+expect: { verdict_listed_claims: 1, staged_records: 0, staging_dir_untouched: true, store_bytes_unchanged: true }
+:::
+
+::: test
+name: an explicit module stages a new path in a shared crate
+given: { workspace: fixture_shared_crate_two_modules, working_tree: new_uncommitted_file_in_shared_glob, add_path_with_module: true }
+expect: { add_outcome: staged, module_as_named: true }
+:::
 
 ::: test
 name: add of one working-tree path stages the committed state with that file overlaid
@@ -650,6 +730,18 @@ absent telemetry is `unavailable`, never zero. `napl notes add --to
 name: commit installs a valid candidate against an unmoved head
 given: { workspace: fixture_two_modules, candidate: valid_for_consumer, head: unmoved }
 expect: { outcome: installed, head_advanced: true, surface_recorded: true }
+:::
+
+::: test
+name: a bare commit installs every staged record in wave order
+given: { workspace: fixture_two_modules, staged: [record_for_leaf, record_for_consumer], commit_args: none }
+expect: { outcomes: [success, success], order: wave_order, hand_sequencing_needed: false }
+:::
+
+::: test
+name: gc apply sweeps staged records and touches nothing reachable
+given: { workspace: fixture_two_modules, staged: [stale_record], gc: apply }
+expect: { staging_empty: true, reachable_objects_untouched: true, store_healthy: true }
 :::
 
 ::: test
@@ -802,6 +894,12 @@ every refusal leaves every file byte-identical.
 A call may carry one reference: `--ref <json>`, a single object naming
 a direction and both endpoints, prompt body line range and generated
 file line range, in either direction per the reference contract above.
+The contract is taught, never reverse engineered: the verbs' usage
+lines and flag meanings name the object's fields, and the FIRST
+validation failure of a ref payload answers with the complete
+contract in one refusal, every field, the closed list of valid
+`direction` values, and one complete valid example, never one missing
+field per attempt.
 The reference is validated referentially only, exactly as strong as
 attribution validation and no stronger: the file path inside the
 owning module's placement, both line ranges present in the
@@ -870,6 +968,12 @@ expect: { outcome: edit_mismatch, exit_code: 27, files_byte_identical: true }
 :::
 
 ::: test
+name: the first bad ref payload answers with the whole contract at once
+given: { workspace: fixture_two_modules, edit: ref_payload_bare_string }
+expect: { error_lists_all_fields: true, error_lists_direction_values: true, error_carries_valid_example: true, files_byte_identical: true }
+:::
+
+::: test
 name: a prose-only edit needs no reference and touches no store state
 given: { workspace: fixture_two_modules, edit: plain_prompt_edit_valid }
 expect: { applied: true, store_bytes_unchanged: true }
@@ -907,7 +1011,16 @@ committed output differs from the working tree, and the module's stale
 reference count, the same derivations diff and the lsp already serve,
 so status can never read clean while the query surface reads stale.
 A module fresh on the prompt side and drifted on the code side says
-so in one payload. `napl log`
+so in one payload. `napl status --module <name>` answers with the
+module's live state beside its plan, tracked or pending, drift, stale
+reference count, attribution status, in the same payload as the owned
+globs and wave position, so the command named status never answers
+with a plan alone; and the payload carries the derived entry-file
+projection, path and exact content, so the line a new file needs in a
+shared entry file is read from the tool, never composed by hand.
+`napl log` entries carry each transition's note count, and
+`napl show <transition>` lists its attached notes inline, hash and
+text, so a note attached is a note findable without plumbing. `napl log`
 per-module or store-wide history. `napl show <object>` inspect one object.
 `napl diff` drift between committed outputs and working tree as a canonical
 byte-stable patch. `napl blame <path>` derived ancestry: surviving lines
