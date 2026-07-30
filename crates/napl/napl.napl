@@ -71,7 +71,8 @@ may adjust if the design genuinely wants another boundary:
    formatting.
 
 The crates depend on `napl-store` by path, `serde_json`, `sha2`,
-`tree-sitter`, `tree-sitter-rust`, `tree-sitter-typescript`, and nothing
+`tree-sitter`, `tree-sitter-rust`, `tree-sitter-typescript`, `clap`
+(builder API only, driving the command line contract below), and nothing
 that talks to a network, spawns a process, or reads clocks; those
 declarations live in the user-owned manifests, not in any module's
 output. Ensure `cargo test` passes for both crates and `napl-store` from
@@ -134,6 +135,53 @@ flag, missing required flag or positional, malformed flag value. A
 usage error always restates the command's exact usage line, so the
 error itself teaches the grammar.
 
+The parser behind this contract is clap's builder API, constructed at
+dispatch from the CommandSpec registry, never derive macros and never
+per-command clap declarations: the registry stays the single source of
+grammar and clap is its execution engine. clap's own renderings are
+never emitted; every parse failure is caught and served as the
+canonical JSON usage error above, byte-shaped by this contract alone.
+The conventional spellings clap understands are all legal:
+`--flag value`, `--flag=value`, and clustered short switches parse
+identically. `napl completions <shell>` emits a completion script for
+`bash`, `zsh`, or `fish`, generated from the same registry, a pure
+read on stdout; an unknown shell name is a usage error.
+
+Commands whose meaning requires a committed head answer a workspace
+that has none with a prerequisite error, never an empty success shape:
+the payload names what is missing and the exact sequence that creates
+it, from `napl init` through writing a prompt beside `.napl`, `add`,
+and `commit`. `napl diff` and `napl blame` on a path no committed
+module owns say so: the payload carries `tracked: false` and a reason
+naming the absent baseline, never an empty patch or empty ancestry
+that reads as success. The `napl notes add` refusal for a working path
+that is not an object name states how an object name is obtained,
+naming `napl log` and `napl show` with a one-line example.
+
+::: test
+name: flag equals value and separated value parse identically
+given: { workspace: fixture_two_modules, invocations: ["status --module leaf", "status --module=leaf"] }
+expect: { outputs_byte_identical: true }
+:::
+
+::: test
+name: completions emits a script for a known shell and refuses an unknown one
+given: { workspace: fixture_two_modules, invocations: ["completions zsh", "completions tcsh"] }
+expect: { zsh_exit_code: 0, zsh_output_nonempty: true, tcsh_exit_code: 2, store_bytes_unchanged: true }
+:::
+
+::: test
+name: diff and blame on an untracked path say untracked instead of an empty success
+given: { workspace: fixture_two_modules, path: file_no_module_owns }
+expect: { tracked: false, reason_names_baseline: true, exit_code: 0 }
+:::
+
+::: test
+name: a headless workspace answers baseline commands with the prerequisite sequence
+given: { workspace: fresh_init_no_commits, invocation: "blame some/file.rs" }
+expect: { error_names_missing_head: true, sequence_named: [init, prompt, add, commit] }
+:::
+
 ::: test
 name: init with a help flag prints usage and mutates nothing
 given: { directory: empty, invocation: "init --help" }
@@ -161,7 +209,9 @@ owned output includes one; nothing in the store records manifest bytes.
 The toolchain's only relationship to manifests is diagnosis: `status`
 reports, as observations never as writes, a module placed in a crate the
 workspace manifest does not list, or a crate directory missing a
-manifest. A dependency needed by generated code is added by editing the
+manifest. Every manifest diagnostic names the exact workspace-relative
+manifest path it means and says the file is the user's to edit, so the
+manifest is never a thing status alludes to without locating. A dependency needed by generated code is added by editing the
 manifest, and the build battery is what proves it correct.
 
 ::: test
@@ -639,7 +689,11 @@ expect: { outcome: invalid_candidate, published_semantic_state: false }
 front of the same guarded door. They carry the familiar tool
 signatures: `napl edit <path> --old-string <bytes> --new-string <bytes>
 [--replace-all]` replaces an exact occurrence in a file, and
-`napl write <path>` writes stdin as the file's full content. Either
+`napl write <path>` writes stdin as the file's full content; its usage
+line says the content comes from stdin, and an empty stdin refuses as
+a usage error naming `--empty`, the explicit flag that authorizes
+writing a zero-byte file, so a forgotten pipe can never silently
+truncate. Either
 side is editable, a prompt or a generated file, by a human or an LLM;
 a hand edit through an ordinary editor stays equally legal, and the
 verbs add capture, never exclusivity. The verbs never synthesize or
@@ -731,6 +785,12 @@ expect: { outcome: edit_mismatch, exit_code: 27, files_byte_identical: true }
 name: a prose-only edit needs no reference and touches no store state
 given: { workspace: fixture_two_modules, edit: plain_prompt_edit_valid }
 expect: { applied: true, store_bytes_unchanged: true }
+:::
+
+::: test
+name: write with empty stdin refuses naming the empty flag and writes nothing
+given: { workspace: fixture_two_modules, write: target_with_empty_stdin }
+expect: { exit_code: 2, error_names_flag: "--empty", files_byte_identical: true }
 :::
 
 ::: test
