@@ -14,11 +14,16 @@
 //! is only its execution engine. There are no derive macros and no per-command
 //! clap declarations anywhere. clap's own renderings are never emitted: every
 //! parse failure is caught and served as the canonical JSON usage error below,
-//! byte-shaped by this contract alone. Because clap does the parsing, all the
-//! conventional spellings it understands are legal, and `--flag value`,
-//! `--flag=value`, and clustered short switches reduce to the same normalized
-//! argument vector before any command body reads an argument, so they cannot
-//! produce different output.
+//! byte-shaped by this contract alone. `--flag value` and `--flag=value` reduce
+//! to the same normalized argument vector before any command body reads an
+//! argument, so the two spellings cannot produce different output. A flag may
+//! also declare one short spelling, which normalizes to the same long name;
+//! clustering several short flags into one token is outside the contract, so a
+//! clustered token is simply an undeclared flag.
+//!
+//! The registry pre-pass, not clap, is what refuses an undeclared flag: the
+//! canonical JSON payload with its nearest-name suggestion is pinned by this
+//! contract, and clap normalizes spellings and values behind it.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -45,6 +50,10 @@ pub struct FlagSpec {
     pub name: &'static str,
     pub arity: FlagArity,
     pub meaning: &'static str,
+    /// The one short spelling this flag also answers to, written with its single
+    /// dash, or `None`. A flag has at most one, and clustering several short
+    /// flags into a single token is outside the contract.
+    pub short: Option<&'static str>,
 }
 
 /// A switch flag: present or absent.
@@ -53,6 +62,23 @@ pub const fn switch(name: &'static str, meaning: &'static str) -> FlagSpec {
         name,
         arity: FlagArity::Switch,
         meaning,
+        short: None,
+    }
+}
+
+/// A switch flag that also answers to one short spelling, as `-r` does for
+/// `--raw-output`. The short form normalizes to the long name before any command
+/// body reads an argument, so the two spellings cannot behave differently.
+pub const fn switch_short(
+    name: &'static str,
+    short: &'static str,
+    meaning: &'static str,
+) -> FlagSpec {
+    FlagSpec {
+        name,
+        arity: FlagArity::Switch,
+        meaning,
+        short: Some(short),
     }
 }
 
@@ -62,6 +88,7 @@ pub const fn value(name: &'static str, meaning: &'static str) -> FlagSpec {
         name,
         arity: FlagArity::Value,
         meaning,
+        short: None,
     }
 }
 
@@ -196,10 +223,13 @@ fn wants_help(spec: &CommandSpec, args: &[String]) -> bool {
     false
 }
 
-/// The flag table entry an argument names, if the command declares it.
+/// The flag table entry an argument names, if the command declares it, under
+/// either its long spelling or its one short spelling.
 fn declared_flag(spec: &CommandSpec, arg: &str) -> Option<&'static FlagSpec> {
     let name = arg.split('=').next().unwrap_or(arg);
-    spec.flags.iter().find(|flag| flag.name == name)
+    spec.flags
+        .iter()
+        .find(|flag| flag.name == name || flag.short == Some(name))
 }
 
 /// Refuse any `--flag` the command's table does not name, before it executes.
@@ -214,7 +244,15 @@ fn strict_parse(spec: &CommandSpec, args: &[String]) -> Option<Value> {
         if arg == "--" {
             return None;
         }
-        if !arg.starts_with("--") {
+        // A lone `-` is the stdin operand, never a flag. Anything else that
+        // leads with a dash is a flag spelling, long or short, and the pre-pass
+        // owns the refusal either way: clustering is outside the contract, so a
+        // clustered short token is simply undeclared.
+        if !arg.starts_with('-') || arg == "-" {
+            index += 1;
+            continue;
+        }
+        if is_help_token(arg.split('=').next().unwrap_or(arg)) {
             index += 1;
             continue;
         }
@@ -261,17 +299,6 @@ fn strict_parse(spec: &CommandSpec, args: &[String]) -> Option<Value> {
     None
 }
 
-/// clap's command builder under the name it has here: the grammar of one
-/// registered command, derived from that command's `CommandSpec`.
-///
-/// The alias earns its keep twice. It says at every use site that what is being
-/// built is a grammar rather than a process, and it keeps the P1 boundary scan
-/// exact: constructing a `std::process::Command` in this crate means spawning a
-/// process, which only the agent module's exec is allowed to do, and a parser
-/// type whose constructor shares that spelling would turn a real guarantee into
-/// a name collision.
-type Grammar = clap::Command;
-
 /// The clap argument id the operands of a command collect under. It is not a
 /// spelling any user types; the leading underscores keep it out of the flag
 /// namespace the registry declares.
@@ -288,8 +315,8 @@ const OPERANDS: &str = "__operands";
 /// spelling that must parse as a flag, so `-` for stdin stays an operand by being
 /// a value clap already accepts, and anything genuinely hyphen-leading is written
 /// after `--`, which the grammar takes as the operand escape.
-pub fn clap_command_for(spec: &CommandSpec) -> Grammar {
-    let mut command = Grammar::new(spec.name)
+pub fn clap_command_for(spec: &CommandSpec) -> clap::Command {
+    let mut command = clap::Command::new(spec.name)
         .no_binary_name(true)
         .disable_help_flag(true)
         .disable_help_subcommand(true)
@@ -298,7 +325,10 @@ pub fn clap_command_for(spec: &CommandSpec) -> Grammar {
         .override_usage(spec.usage);
     for flag in spec.flags {
         let id = flag_id(flag.name);
-        let arg = Arg::new(id).long(id).help(flag.meaning);
+        let mut arg = Arg::new(id).long(id).help(flag.meaning);
+        if let Some(letter) = flag.short.and_then(|short| short.chars().nth(1)) {
+            arg = arg.short(letter);
+        }
         command = command.arg(match flag.arity {
             FlagArity::Switch => arg.action(ArgAction::SetTrue),
             FlagArity::Value => arg
@@ -319,10 +349,10 @@ pub fn clap_command_for(spec: &CommandSpec) -> Grammar {
 /// per registered command. This is what `napl completions` generates from, so a
 /// completion script is derived from the same declarations help and parsing use
 /// and can never drift from them.
-pub fn clap_root(registry: &[CommandSpec]) -> Grammar {
+pub fn clap_root(registry: &[CommandSpec]) -> clap::Command {
     let mut listed: Vec<&CommandSpec> = registry.iter().collect();
     listed.sort_by_key(|spec| spec.name);
-    let mut root = Grammar::new("napl")
+    let mut root = clap::Command::new("napl")
         .disable_help_flag(true)
         .disable_help_subcommand(true)
         .disable_version_flag(true)
@@ -566,6 +596,7 @@ fn flag_table_json(spec: &CommandSpec) -> Vec<Value> {
                 },
                 "meaning": flag.meaning,
                 "name": flag.name,
+                "short": flag.short.map_or(Value::Null, |short| json!(short)),
             })
         })
         .collect()
@@ -648,7 +679,7 @@ pub fn prerequisite_json(command: &str) -> Value {
                 "step": "prompt",
             },
             {
-                "command": "napl add <candidate-dir> --module <name> --attribution <map>",
+                "command": "napl add --module <name>",
                 "step": "add",
             },
             {

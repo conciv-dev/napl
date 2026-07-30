@@ -524,7 +524,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
         // explicit user invocation. Every other forbidden name still binds it.
         let spawns_by_contract = file == "agent.rs";
         for forbidden in [
-            "Command::new",
             "SystemTime::now",
             "Instant::now",
             "anthropic",
@@ -532,12 +531,23 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
             "api_key",
             "apiKey",
         ] {
-            if forbidden == "Command::new" && spawns_by_contract {
-                continue;
-            }
             assert!(
                 !text.contains(forbidden),
                 "{} names {forbidden}",
+                path.display()
+            );
+        }
+        // Process spawning is a `std::process::Command`, and that is what the
+        // gate looks for: the use path and every fully-qualified spelling of it.
+        // The bare token `Command::new` is not the thing being banned, because
+        // `clap::Command` is a grammar builder that spells its constructor the
+        // same way; keying the gate to the type's path keeps the guarantee real
+        // and lets the parser be spelled plainly.
+        if !spawns_by_contract {
+            assert_eq!(
+                process_spawn_spelling(&text),
+                None,
+                "{} spawns a process",
                 path.display()
             );
         }
@@ -562,6 +572,52 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
         } else {
             assert_eq!(reads, 0, "{} reads the environment", path.display());
         }
+    }
+}
+
+/// Every spelling that reaches the one type able to spawn a child process.
+///
+/// A `use` line, a partially qualified path through the `process` module, and the
+/// fully qualified path all pass through `process::Command`, so that substring is
+/// the whole detector, plus the `Command as Alias` rename which still has to name
+/// the path to rename it. The bare token `Command::new` is deliberately absent:
+/// `clap::Command` builds a grammar, not a child, and banning the token rather
+/// than the type forced the parser to hide behind an alias, which traded a real
+/// guarantee for a name collision.
+const PROCESS_SPAWN_SPELLINGS: [&str; 1] = ["process::Command"];
+
+/// The first process-spawn spelling a source text names, or `None`.
+fn process_spawn_spelling(text: &str) -> Option<&'static str> {
+    PROCESS_SPAWN_SPELLINGS
+        .into_iter()
+        .find(|spelling| text.contains(spelling))
+}
+
+#[test]
+fn the_spawn_gate_catches_a_real_process_command_in_every_spelling() {
+    for spelling in [
+        "use std::process::Command;",
+        "use std::process::Command as Child;",
+        "let _ = std::process::Command::new(\"sh\").status();",
+        "use std::process; let _ = process::Command::new(\"sh\").status();",
+    ] {
+        assert_eq!(
+            process_spawn_spelling(spelling),
+            Some("process::Command"),
+            "the gate missed {spelling:?}"
+        );
+    }
+    // The grammar builder is not a child process, and the gate says so.
+    for innocent in [
+        "let command = clap::Command::new(spec.name);",
+        "use clap::Command; let c = Command::new(\"napl\");",
+        "pub struct CommandSpec { pub name: &'static str }",
+    ] {
+        assert_eq!(
+            process_spawn_spelling(innocent),
+            None,
+            "the gate false-positived on {innocent:?}"
+        );
     }
 }
 

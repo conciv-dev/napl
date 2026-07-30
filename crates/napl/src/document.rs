@@ -35,6 +35,7 @@ use crate::porcelain::{causal_order, status};
 use crate::receipt::{parse_receipt, receipt_semantic_hash};
 use crate::source::SourceModule;
 use crate::store_view::{get_blob, get_json, get_object, has_object, ObjectSource};
+use crate::transport::{line_map, transport_range, Range, Transported};
 use crate::workspace::discover_sources;
 
 /// The document schema version. Bumped only when the shape changes.
@@ -126,22 +127,27 @@ fn build_module(
     let status = attribution_status(name, source, state);
     let record = committed_attribution(store, state)?;
     let drift = working_drift(workspace, store, state)?;
-    let sections = if working_tree {
+    let committed_body = committed_body(store, state)?;
+    let (sections, outline_body) = if working_tree {
         let cases = source.map(|s| s.directive_cases.clone()).unwrap_or_default();
-        let body = source.map(|s| s.normalized_body.as_str()).unwrap_or("");
-        build_working_tree_sections(
-            head,
+        let body = source.map(|s| s.normalized_body.clone()).unwrap_or_default();
+        let sections = build_working_tree_sections(
             name,
             prompt_path.as_deref(),
-            body,
+            committed_body.as_deref().unwrap_or(""),
+            &body,
             record.as_ref(),
             status == "stale",
             &cases,
             &drift,
-        )
+        );
+        (sections, body)
     } else {
-        let cases = committed_cases(store, state)?;
-        build_sections(
+        let cases = committed_body
+            .as_deref()
+            .and_then(|body| extract_cases(body).ok())
+            .unwrap_or_default();
+        let sections = build_sections(
             head,
             name,
             prompt_path.as_deref(),
@@ -149,7 +155,8 @@ fn build_module(
             status == "stale",
             &cases,
             &drift,
-        )
+        );
+        (sections, committed_body.clone().unwrap_or_default())
     };
     let files = owned_files(store, state)?;
 
@@ -159,12 +166,39 @@ fn build_module(
         "files": files,
         "frontmatterCases": frontmatter_cases,
         "name": name,
+        "outline": outline(&outline_body),
         "pending": pending,
         "promptPath": prompt_path,
         "sections": sections,
         "surfaceHash": surface_hash,
         "targets": targets,
     }))
+}
+
+/// The prompt body's headings in body order, each with its level and its
+/// body-normalized 1-based line.
+///
+/// This exists so "which body line is this heading on" is a query rather than a
+/// raw file read: the whole point of the query surface is that nobody has to open
+/// a prompt and count. A heading is an ATX heading, one to six `#` followed by a
+/// space; nothing else in markdown names a section.
+fn outline(body: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for (index, line) in body.lines().enumerate() {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if hashes == 0 || hashes > 6 {
+            continue;
+        }
+        let Some(text) = line[hashes..].strip_prefix(' ') else {
+            continue;
+        };
+        out.push(json!({
+            "level": hashes as u64,
+            "line": (index + 1) as u64,
+            "text": text.trim_end(),
+        }));
+    }
+    out
 }
 
 /// A module's attribution freshness, a pure observation over committed content
@@ -193,18 +227,18 @@ fn committed_attribution(store: &Store, state: Option<&ModuleState>) -> Result<O
     Ok(attribution::parse(&String::from_utf8_lossy(&bytes)))
 }
 
-/// The directive cases extracted from the module's committed prompt bytes at the
-/// snapshot. Cases derive from prompt bytes, not attribution, so a stale module
-/// still carries them.
-fn committed_cases(store: &Store, state: Option<&ModuleState>) -> Result<Vec<DirectiveCase>> {
+/// The module's committed normalized prompt body, as the bytes the attribution
+/// was proven against. Cases and the heading outline both derive from it, and so
+/// does the diff a working-tree read transports claims through.
+fn committed_body(store: &Store, state: Option<&ModuleState>) -> Result<Option<String>> {
     let Some(attribution) = state.and_then(|s| s.attribution.as_ref()) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !has_object(store, &attribution.prompt_hash) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let bytes = get_blob(store, &attribution.prompt_hash)?;
-    Ok(extract_cases(&String::from_utf8_lossy(&bytes)).unwrap_or_default())
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Working-tree drift per owned path: true when the bytes on disk no longer hash
@@ -360,26 +394,46 @@ fn body_blocks(body: &str) -> Vec<(u32, u32)> {
     blocks
 }
 
-/// Sections enumerated from the on-disk prompt body. Each block carries the
-/// working-tree cases whose range it contains and the committed attribution
-/// entries whose prompt range it intersects, which is where its files, note,
-/// direction, and provenance come from. A block no entry intersects is a section
-/// that exists only in the working tree: it owns no file and invents no hash.
+/// Sections enumerated from the on-disk prompt body, with file associations
+/// transported rather than re-derived.
+///
+/// Each block carries the working-tree cases whose range it contains, so a
+/// section typed a moment ago is a section. Its files come from the committed
+/// map's claims transported through the committed-to-pending prompt diff, the same
+/// deterministic transport `add` uses, and a claim only lands in the block that
+/// contains the range the transport proved. A claim the transport could not carry
+/// serves no files at all and marks its block `associationUnproven: true`, located
+/// at the last line the diff proves survived at or before it.
+///
+/// What this deliberately does not do is attach files by range arithmetic over the
+/// re-anchored body. An overlap that happens to exist between a stale recorded
+/// range and a shifted block is not a claim anybody made, and serving it as one
+/// would invent a mapping: that is exactly how a view once attached a watcher's
+/// file to an `init` section after the ranges moved underneath it.
 #[allow(clippy::too_many_arguments)]
 fn build_working_tree_sections(
-    head: Option<&str>,
     module: &str,
     prompt_path: Option<&str>,
+    committed_body: &str,
     body: &str,
     record: Option<&Attribution>,
     stale: bool,
     cases: &[DirectiveCase],
     drift: &BTreeMap<String, bool>,
 ) -> Vec<Value> {
-    let head_v = head.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null);
     let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
-    let mut sections: Vec<Value> = Vec::new();
+    let map = line_map(committed_body, body);
+    // Each recorded claim is carried once, up front, so every block reads the
+    // same verdict and no block can disagree with another about one claim.
+    let carried: Vec<(&Entry, Transported)> = entries
+        .iter()
+        .map(|entry| {
+            let range = Range::new(entry.prompt_start, entry.prompt_end);
+            (entry, transport_range(&map, range))
+        })
+        .collect();
 
+    let mut sections: Vec<Value> = Vec::new();
     for (start, end) in body_blocks(body) {
         let mut section_cases: Vec<Value> = cases
             .iter()
@@ -388,30 +442,45 @@ fn build_working_tree_sections(
             .collect();
         section_cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
-        let matched: Vec<&Entry> = entries
+        let proven: Vec<&Entry> = carried
             .iter()
-            .filter(|entry| ranges_intersect(entry.prompt_start, entry.prompt_end, start, end))
-            .collect();
-        let mut files: Vec<(String, u32, Value)> = matched
-            .iter()
-            .filter_map(|entry| {
-                entry.file.as_ref().map(|file| {
-                    (
-                        file.clone(),
-                        entry.line_start,
-                        json!({
-                            "head": head_v,
-                            "lines": [entry.line_start, entry.line_end],
-                            "path": file,
-                        }),
-                    )
-                })
+            .filter(|(_, outcome)| match outcome.proven() {
+                Some(range) => range.start >= start && range.end <= end,
+                None => false,
             })
+            .map(|(entry, _)| *entry)
             .collect();
+        let unproven = carried.iter().any(|(_, outcome)| match outcome {
+            Transported::Unproven { anchor, .. } => {
+                anchor.map(|line| line >= start && line <= end).unwrap_or(false)
+            }
+            Transported::Proven(_) => false,
+        });
+
+        let mut files: Vec<(String, u32, Value)> = if unproven {
+            Vec::new()
+        } else {
+            proven
+                .iter()
+                .filter_map(|entry| {
+                    entry.file.as_ref().map(|file| {
+                        (
+                            file.clone(),
+                            entry.line_start,
+                            json!({
+                                "lines": [entry.line_start, entry.line_end],
+                                "path": file,
+                                "workingTree": true,
+                            }),
+                        )
+                    })
+                })
+                .collect()
+        };
         files.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let files: Vec<Value> = files.into_iter().map(|(_, _, value)| value).collect();
 
-        let code_drift = matched.iter().any(|entry| {
+        let code_drift = proven.iter().any(|entry| {
             entry
                 .file
                 .as_ref()
@@ -419,12 +488,13 @@ fn build_working_tree_sections(
                 .unwrap_or(false)
         });
         let reference = reference_status(stale, false, code_drift);
-        let law = !matched.is_empty() && matched.iter().all(|entry| entry.file.is_none());
+        let law = !proven.is_empty() && proven.iter().all(|entry| entry.file.is_none());
         let fallback = Entry::default();
-        let representative = matched.first().copied().unwrap_or(&fallback);
+        let representative = proven.first().copied().unwrap_or(&fallback);
 
         sections.push(json!({
             "associationStale": stale,
+            "associationUnproven": unproven,
             "cases": section_cases,
             "direction": representative.direction.as_str(),
             "files": files,

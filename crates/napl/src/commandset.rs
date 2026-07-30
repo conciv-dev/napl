@@ -108,8 +108,8 @@ pub fn commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
             name: "add",
-            summary: "stage a candidate as a module's output, validating every claim it makes",
-            usage: "napl add <candidate-dir> --module <name> [--target <name>] [--attribution <path>] [--usage <path>] [--no-verify]",
+            summary: "stage working-tree files, a module's whole owned tree, or an explicit candidate directory",
+            usage: "napl add <path>... | napl add --module <name> | napl add <candidate-dir> --module <name> [--target <name>] [--attribution <path>] [--usage <path>] [--no-verify]",
             flags: ADD_FLAGS,
             passthrough: false,
             run: run_add,
@@ -277,23 +277,60 @@ pub fn commands() -> &'static [CommandSpec] {
     ]
 }
 
+/// `napl add`, whose default source is the working tree exactly as in git.
+///
+/// The three forms are told apart by what they name, not by a mode flag. Operands
+/// with no `--module` are working-tree paths, each resolving to its owning module.
+/// A `--module` with no operand is that module's whole owned tree. A `--module`
+/// with one operand that is a directory is the explicit candidate form, which
+/// stays legal unchanged for the case where the bytes to stage are not the working
+/// tree.
 fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    let candidate = positional(args, 1)?;
-    let module = require_flag(args, "--module")?;
+    let operands = positionals_from(args, 1);
+    let module = flag(args, "--module")?;
     let target = flag(args, "--target")?.unwrap_or_else(|| "rust".to_string());
     let attribution = flag(args, "--attribution")?;
-    let usage = flag(args, "--usage")?;
+    let usage_path = flag(args, "--usage")?;
+    let attribution = attribution.as_deref().map(Path::new);
+    let usage_path = usage_path.as_deref().map(Path::new);
     let no_verify = has_switch(args, "--no-verify");
-    ok(&crate::staging::add(
+
+    let Some(module) = module else {
+        if operands.is_empty() {
+            return Err(usage(
+                "napl add needs working-tree paths, or --module <name> to stage a module's whole owned tree",
+            ));
+        }
+        return ok(&crate::staging::add_working_tree_paths(
+            &workspace,
+            cwd,
+            &target,
+            &operands,
+            attribution,
+            usage_path,
+            no_verify,
+        )?);
+    };
+    let source = match operands.as_slice() {
+        [] => crate::staging::AddSource::WorkingTree,
+        [only] => crate::staging::AddSource::CandidateDir(std::path::PathBuf::from(only)),
+        _ => {
+            return Err(usage(
+                "napl add takes at most one candidate directory beside --module; name working-tree paths without --module instead",
+            ))
+        }
+    };
+    let record = crate::staging::add(
         &workspace,
         &target,
         &module,
-        Path::new(&candidate),
-        attribution.as_deref().map(Path::new),
-        usage.as_deref().map(Path::new),
+        &source,
+        attribution,
+        usage_path,
         no_verify,
-    )?)
+    )?;
+    ok(&crate::staging::staged_payload(&target, vec![record]))
 }
 
 fn run_commit(cwd: &Path, args: &[String]) -> Result<CliResult> {
@@ -488,10 +525,18 @@ fn run_recover(cwd: &Path, args: &[String]) -> Result<CliResult> {
     }))
 }
 
+/// `napl notes add`, the third command whose meaning requires a committed head:
+/// a note attaches to a recorded transition, and a workspace with no head has
+/// none to attach to. The headless-prerequisite set is exactly `diff`, `blame`,
+/// and `notes add`; `log` and `show` keep their committed contracts and answer
+/// empty honestly.
 fn run_notes(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     if positional(args, 1)? != "add" {
         return Err(usage("notes takes the subcommand `add`"));
+    }
+    if !crate::porcelain::has_committed_head(&workspace)? {
+        return Ok(emit_prerequisite("napl notes add"));
     }
     let transition = require_flag(args, "--to")?;
     let note = require_flag(args, "--note")?;

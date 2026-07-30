@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
 use crate::cli::{
-    has_switch, resolve_workspace, switch, CliResult, CommandSpec, FlagSpec, WORKSPACE_FLAG,
+    has_switch, resolve_workspace, switch, switch_short, CliResult, CommandSpec, FlagSpec,
+    WORKSPACE_FLAG,
 };
 use crate::document::build_document_view;
 use crate::error::Result;
@@ -27,8 +28,10 @@ use crate::error::Result;
 pub const OUTPUT_CEILING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Switches `napl q` accepts after the command word. They are not operands, so
-/// the argv grammar keeps its exactly-four forms and one-input rule.
-const Q_SWITCHES: [&str; 1] = ["--working-tree"];
+/// the argv grammar keeps its exactly-four forms and one-input rule. The short
+/// spelling `-r` normalizes to `--raw-output` before this body sees it, so only
+/// the long names appear here.
+const Q_SWITCHES: [&str; 2] = ["--raw-output", "--working-tree"];
 
 /// Impure builtins the argv pre-scan names explicitly, so a well-known name is
 /// refused with a message that names it. These mirror the prompt's enumerated
@@ -66,6 +69,11 @@ pub(crate) const IMPURE_FUNS: [&str; 6] = [
 pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
 const Q_FLAGS: &[FlagSpec] = &[
+    switch_short(
+        "--raw-output",
+        "-r",
+        "emit string results as their raw contents, exactly as jq does",
+    ),
     switch("--working-tree", "read the working tree's prompts instead of the committed records"),
     WORKSPACE_FLAG,
 ];
@@ -90,7 +98,7 @@ pub fn commands() -> &'static [CommandSpec] {
         CommandSpec {
             name: "q",
             summary: "evaluate a jq expression over the canonical document",
-            usage: "napl q <expression> [<input-file>|-] [--working-tree]",
+            usage: "napl q [<expression>] [<input-file>|-] [-r|--raw-output] [--working-tree]",
             flags: Q_FLAGS,
             passthrough: false,
             run: run_q,
@@ -158,7 +166,8 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
             Err(e) => return Ok(fail(4, "input", &format!("{}: {e}", path.display()))),
         },
     };
-    match evaluate(&expr, &input_bytes) {
+    let raw = has_switch(args, "--raw-output");
+    match evaluate(&expr, &input_bytes, raw) {
         Ok(out) => Ok(CliResult {
             stdout: out,
             exit_code: 0,
@@ -169,7 +178,11 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
 
 /// Evaluate the expression over one JSON value or a stream of values, emitting
 /// each result canonically, one per line, under the output ceiling.
-fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
+fn evaluate(
+    expr: &str,
+    input_bytes: &[u8],
+    raw: bool,
+) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
     let defs = jaq_core::defs()
         .chain(jaq_std::defs().filter(|d| !IMPURE_DEFS.contains(&d.name)))
         .chain(jaq_json::defs());
@@ -193,7 +206,7 @@ fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32
         for result in filter.id.run((ctx, input)).map(unwrap_valr) {
             let value =
                 result.map_err(|e| (5, "runtime", format!("runtime error: {e:?}")))?;
-            let line = serialize(&value);
+            let line = serialize(&value, raw);
             if out.len() + line.len() > OUTPUT_CEILING_BYTES {
                 return Err((23, "resource-limit", "output exceeds the 64 MiB ceiling".into()));
             }
@@ -206,10 +219,22 @@ fn evaluate(expr: &str, input_bytes: &[u8]) -> std::result::Result<Vec<u8>, (i32
 /// Canonically serialize one jaq value: sorted keys, one trailing newline. jaq's
 /// own writer emits valid JSON; re-parsing it and re-emitting canonically pins
 /// the bytes.
-fn serialize(value: &Val) -> Vec<u8> {
+///
+/// Under `--raw-output` a string result emits its contents instead of its JSON
+/// spelling, exactly as jq does, so a shell pipeline never needs a dequoting
+/// round trip. Every non-string result is unaffected, because there is no raw
+/// form of an object for the flag to invent.
+fn serialize(value: &Val, raw: bool) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let _ = jaq_json::write::write(&mut buf, &jaq_json::write::Pp::default(), 0, value);
     let parsed: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    if raw {
+        if let Value::String(text) = &parsed {
+            let mut out = text.clone().into_bytes();
+            out.push(b'\n');
+            return out;
+        }
+    }
     canonical_bytes(&parsed)
 }
 

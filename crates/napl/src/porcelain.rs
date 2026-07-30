@@ -59,14 +59,19 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             continue;
         }
         let state = read_module_state(&store, state_hash)?;
+        let freshness = attribution_freshness(&state, module, target, &sources);
+        let prompt_stale = freshness["status"].as_str() != Some("fresh");
+        let ends = both_ends(workspace, &store, &state, prompt_stale)?;
         modules.push(json!({
-            "attribution": attribution_freshness(&state, module, target, &sources),
+            "attribution": freshness,
             "baseStateKey": state_hash,
+            "drift": ends.drift,
             "inputKey": state.input_key,
             "module": module,
             "outputTree": state.output_tree,
             "pending": pending.contains(module),
             "sliceHash": state.slice_hash,
+            "staleReferences": ends.stale_references as u64,
             "surfaceHash": state.surface_hash,
         }));
     }
@@ -78,6 +83,63 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         "pending": pending,
         "target": target,
     }))
+}
+
+/// What status observes about a module's code side, so status judges both ends.
+///
+/// `drift` is true when the committed output differs from the working tree, and
+/// `stale_references` counts the module's references reading stale right now. Both
+/// come from the derivations `diff` and the language server already serve, which
+/// is the whole point: status can never read clean while the query surface reads
+/// stale, because there is one derivation and not two.
+struct BothEnds {
+    drift: bool,
+    stale_references: usize,
+}
+
+fn both_ends(
+    workspace: &Path,
+    store: &Store,
+    state: &ModuleState,
+    prompt_stale: bool,
+) -> Result<BothEnds> {
+    let mut drift = false;
+    let mut drifted_paths: BTreeSet<String> = BTreeSet::new();
+    if has_object(store, &state.output_tree) {
+        for (path, (blob, _mode)) in flatten_tree(store, &state.output_tree)? {
+            let bytes = std::fs::read(workspace.join(&path)).ok();
+            // An unreadable working file is not drift: the reader knows nothing
+            // about it, so it claims nothing, exactly as the query surface does.
+            if crate::attribution::code_drifted(Some(blob.as_str()), bytes.as_deref()) {
+                drift = true;
+                drifted_paths.insert(path);
+            }
+        }
+    }
+    let entries = match &state.attribution {
+        Some(recorded) if has_object(store, &recorded.record) => {
+            let bytes = get_blob(store, &recorded.record)?;
+            crate::attribution::parse(&String::from_utf8_lossy(&bytes))
+                .map(|record| record.entries)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let stale_references = entries
+        .iter()
+        .filter(|entry| {
+            let code_drift = entry
+                .file
+                .as_ref()
+                .map(|file| drifted_paths.contains(file))
+                .unwrap_or(false);
+            crate::attribution::reference_status(prompt_stale, false, code_drift).stale
+        })
+        .count();
+    Ok(BothEnds {
+        drift,
+        stale_references,
+    })
 }
 
 /// The module PLAN: the invariant requirements a conforming implementation

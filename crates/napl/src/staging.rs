@@ -1,85 +1,124 @@
-//! `napl add`: stage a candidate; `napl commit --staged`: install what add staged.
+//! `napl add`: stage a module state; `napl commit --staged`: install what add staged.
 //!
 //! Git parity is the mental model: add stages, commit installs. The staged
 //! record is the internal receipt between them, never a user-facing noun. It is
 //! transient coordination state, disposable litter by the git-state law: never
 //! promoted to history, safely deletable, and re-creatable by re-running add.
-//! Add ingests the candidate into an immutable staged copy and every later step
-//! reads that copy, so tampering with the original candidate directory after add
-//! cannot change what commit installs.
+//! Add ingests the staged bytes into an immutable copy and every later step
+//! reads that copy, so tampering with the source files after add cannot change
+//! what commit installs. That holds for all three sources equally, because all
+//! three become a list of scanned entries before ingestion sees them.
+//!
+//! The working tree is the default source, exactly as in git. `napl add <path>`
+//! names files and stages the owning module's committed output with those files
+//! overlaid; `napl add --module <name>` stages the module's whole owned tree as
+//! it sits on disk; `napl add <candidate-dir> --module <name>` stages explicit
+//! bytes, for the rare case where what must be staged is not the working tree.
+//!
+//! Attribution transports rather than being demanded. Add diffs the committed
+//! output against the staged bytes and the committed prompt body against the
+//! pending one, and carries every recorded claim through those diffs. A claim the
+//! diff proves survives; a claim it does not prove is asked for, never invented.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::attribution;
+use crate::attribution::{self, Attribution};
 use crate::authoring::draft_receipt;
-use crate::candidate::{default_limits, ingest, Candidate};
+use crate::candidate::{default_limits, ingest, Candidate, EntryKind, ScannedEntry};
 use crate::commit::{commit_with_mode, AttributionMode, CommitReport};
-use crate::disk;
+use crate::disk::{self, Store};
 use crate::error::{error, error_payload, OutcomeCode, Result};
-use crate::target::{builtin_target, placement_root};
+use crate::objects::{read_module_state, snapshot_states};
+use crate::source::SourceModule;
+use crate::store_view::{flatten_tree, get_blob, ObjectSource};
+use crate::target::{builtin_target, is_owned_path, owned_globs, placement_root, TargetDef};
 use crate::transaction::check_candidate_shape;
+use crate::transport::{
+    refusal_detail, refusal_payload, transport_attribution, TransportInputs, TransportOutcome,
+};
 use crate::workspace::{discover_sources, scan_candidate, write_file};
 
 /// The disposable staging area for `add`, workspace-relative.
 pub const STAGING_DIR: &str = ".napl/staging";
 
-/// Stage a candidate: ingest, validate against the slice and the attribution
-/// map, attach usage evidence, and write the staged record. Validation failures
-/// surface here with the same outcome classes commit uses.
+/// Where the bytes `add` stages come from.
+///
+/// Three sources, one pipeline: each resolves to a list of scanned entries, and
+/// from ingestion onward nothing downstream can tell them apart.
+#[derive(Debug, Clone)]
+pub enum AddSource {
+    /// Explicit candidate bytes in a directory: the exception, not the routine.
+    CandidateDir(PathBuf),
+    /// The module's whole owned tree, as it sits in the working tree.
+    WorkingTree,
+    /// The module's committed output with exactly these workspace-relative paths
+    /// overlaid from the working tree.
+    Overlay(Vec<String>),
+}
+
+/// Stage one module state from any of the three sources.
+///
+/// Ingest the staged bytes into immutable blobs, validate against the slice,
+/// resolve attribution by transport or affirmation, attach usage evidence, then
+/// write the staged record. Validation failures surface here with the same
+/// outcome classes commit uses.
 pub fn add(
     workspace: &Path,
     target_name: &str,
     module: &str,
-    candidate_dir: &Path,
+    source: &AddSource,
     attribution_path: Option<&Path>,
     usage_path: Option<&Path>,
     no_verify: bool,
 ) -> Result<Value> {
     let target = builtin_target(target_name)?;
     let sources = discover_sources(workspace)?;
-    let source = sources
-        .iter()
-        .find(|s| s.module == module)
-        .ok_or_else(|| {
-            error(
-                OutcomeCode::MappingIntegrity,
-                format!("module {module:?} has no prompt file in the workspace"),
-            )
-        })?;
-    let root = placement_root(source);
+    let prompt = sources.iter().find(|s| s.module == module).ok_or_else(|| {
+        error(
+            OutcomeCode::MappingIntegrity,
+            format!("module {module:?} has no prompt file in the workspace"),
+        )
+    })?;
+    let root = placement_root(prompt);
+    let store = disk::open(workspace);
 
-    // Ingest once into immutable bytes; every later step reads these, never the
-    // candidate directory again.
-    let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
+    // Resolve the source to entries, then ingest once into immutable bytes;
+    // every later step reads these, never the files they came from.
+    let entries = scan_source(workspace, &store, &target, module, &sources, source)?;
+    let candidate = ingest(&entries, default_limits())?;
     check_candidate_shape(&target, &root, &candidate)?;
 
-    // Build the internal receipt against the module's slice at the current head,
-    // folding validated usage evidence when supplied.
-    let receipt = draft_receipt(workspace, target_name, module, candidate_dir, usage_path)?;
-
-    // Prove the attribution update, or refuse to stage without one. The escape
-    // hatch stages anyway and records the attribution stale on install.
-    let attribution_bytes = validate_attribution(
-        &target,
-        &root,
-        module,
-        &candidate,
-        source.normalized_body.lines().count() as u32,
-        attribution_path,
-        no_verify,
-    )?;
-
-    // Write the staged record: a content-addressed, re-creatable directory of
-    // the ingested candidate copy, the receipt, and the attribution map.
+    // The staged bytes may or may not be a directory on disk. The receipt
+    // derivation wants a tree to hash, so a working-tree source materializes its
+    // ingested copy first and the receipt is drafted against that copy.
     let record_dir = record_dir(workspace, module, &candidate.tree_hash);
     if record_dir.exists() {
         std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
     }
+    let staged_dir = record_dir.join("candidate");
     for (path, bytes) in &candidate.files {
-        write_file(&record_dir.join("candidate").join(path), bytes)?;
+        write_file(&staged_dir.join(path), bytes)?;
     }
+
+    let receipt = draft_receipt(workspace, target_name, module, &staged_dir, usage_path)?;
+
+    // Resolve the attribution update: transported where the diffs prove it,
+    // affirmed where they do not, refused when neither.
+    let attribution_bytes = resolve_attribution(
+        workspace,
+        &store,
+        &target,
+        &root,
+        module,
+        prompt,
+        &candidate,
+        attribution_path,
+        no_verify,
+    )?;
+
     write_file(
         &record_dir.join("receipt.json"),
         &crate::canon::canonical_bytes(&receipt),
@@ -111,6 +150,301 @@ pub fn add(
         "record": display_path(workspace, &record_dir),
         "target": target_name,
     }))
+}
+
+/// `napl add <path> [<path>...]`: stage one record per owning module.
+///
+/// Each path resolves to its owning module through the committed output manifest,
+/// which is unique by the commit invariant that two modules never claim one path,
+/// so no `--module` is needed. A path no module owns is a usage error that names
+/// the owned globs which do exist, because the useful answer to "this is not
+/// owned" is "here is what is".
+pub fn add_working_tree_paths(
+    workspace: &Path,
+    cwd: &Path,
+    target_name: &str,
+    given: &[String],
+    attribution_path: Option<&Path>,
+    usage_path: Option<&Path>,
+    no_verify: bool,
+) -> Result<Value> {
+    let target = builtin_target(target_name)?;
+    let sources = discover_sources(workspace)?;
+    let store = disk::open(workspace);
+    let ownership = committed_ownership(&store, target_name)?;
+
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for raw in given {
+        let path = workspace_relative(workspace, cwd, raw);
+        let owner = ownership.get(&path).cloned().or_else(|| {
+            sole_glob_owner(&target, &sources, &path, &ownership)
+        });
+        let Some(owner) = owner else {
+            return Err(unowned_path(&target, &sources, &path));
+        };
+        grouped.entry(owner).or_default().push(path);
+    }
+
+    let mut records: Vec<Value> = Vec::new();
+    for (module, paths) in grouped {
+        records.push(add(
+            workspace,
+            target_name,
+            &module,
+            &AddSource::Overlay(paths),
+            attribution_path,
+            usage_path,
+            no_verify,
+        )?);
+    }
+    Ok(staged_payload(target_name, records))
+}
+
+/// The payload every `add` form reports.
+///
+/// `records` is the whole truth, one entry per staged module. A single-record
+/// invocation also states its module and record at the top level, because that is
+/// what a caller pipes straight into `commit --staged`.
+pub fn staged_payload(target_name: &str, records: Vec<Value>) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "contractVersion".into(),
+        json!(crate::version::CONTRACT_VERSION),
+    );
+    payload.insert("outcome".into(), json!("staged"));
+    payload.insert("target".into(), json!(target_name));
+    if records.len() == 1 {
+        payload.insert("module".into(), records[0]["module"].clone());
+        payload.insert("record".into(), records[0]["record"].clone());
+    }
+    payload.insert("records".into(), Value::Array(records));
+    Value::Object(payload)
+}
+
+/// Resolve a path as the caller spelled it to a workspace-relative path.
+///
+/// A path already spelled relative to the workspace wins, so the spelling every
+/// napl payload uses round-trips. Otherwise it is resolved against the working
+/// directory, which is what a shell completion produces.
+fn workspace_relative(workspace: &Path, cwd: &Path, given: &str) -> String {
+    let normalized = given.replace('\\', "/");
+    let direct = normalized.trim_start_matches("./").to_string();
+    if workspace.join(&direct).exists() {
+        return direct;
+    }
+    let absolute = if Path::new(given).is_absolute() {
+        PathBuf::from(given)
+    } else {
+        cwd.join(given)
+    };
+    match absolute.strip_prefix(workspace) {
+        Ok(rest) => rest.to_string_lossy().replace('\\', "/"),
+        Err(_) => direct,
+    }
+}
+
+/// The committed `path -> module` ownership map for one target.
+fn committed_ownership(store: &Store, target_name: &str) -> Result<BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let Some(head) = store.head()? else {
+        return Ok(out);
+    };
+    for ((state_target, module), hash) in snapshot_states(store, &head)? {
+        if state_target != target_name {
+            continue;
+        }
+        let state = read_module_state(store, &hash)?;
+        if !crate::store_view::has_object(store, &state.output_tree) {
+            continue;
+        }
+        for path in flatten_tree(store, &state.output_tree)?.into_keys() {
+            out.insert(path, module.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The module a not-yet-committed path belongs to, when exactly one module's
+/// owned globs match it and no module has committed it.
+///
+/// Where several prompts share one crate their owned globs are identical, so this
+/// answers `None` rather than picking one: a new file in a shared crate is a
+/// declaration the author has to make, through `--module` or an explicit
+/// candidate directory.
+fn sole_glob_owner(
+    target: &TargetDef,
+    sources: &[SourceModule],
+    path: &str,
+    ownership: &BTreeMap<String, String>,
+) -> Option<String> {
+    if ownership.contains_key(path) {
+        return None;
+    }
+    let mut matched: Vec<&SourceModule> = sources
+        .iter()
+        .filter(|source| source.targets.iter().any(|t| t == &target.name))
+        .filter(|source| is_owned_path(target, &placement_root(source), path))
+        .collect();
+    matched.dedup_by(|a, b| a.module == b.module);
+    match matched.as_slice() {
+        [only] => Some(only.module.clone()),
+        _ => None,
+    }
+}
+
+/// The refusal a path no module owns earns: a usage error that lists the owned
+/// globs which do exist, so the reader learns the shape of what is ownable
+/// instead of only that this was not.
+fn unowned_path(
+    target: &TargetDef,
+    sources: &[SourceModule],
+    path: &str,
+) -> crate::error::CompilerError {
+    let mut globs: BTreeSet<String> = BTreeSet::new();
+    for source in sources {
+        if !source.targets.iter().any(|t| t == &target.name) {
+            continue;
+        }
+        for glob in owned_globs(target, &placement_root(source)) {
+            globs.insert(glob);
+        }
+    }
+    let listed: Vec<String> = globs.into_iter().collect();
+    crate::cli::usage(&format!(
+        "no module owns {path:?}, so there is nothing to stage it as. The owned globs that exist are: {}",
+        listed.join(", ")
+    ))
+}
+
+/// Turn one add source into the entry list ingestion judges.
+fn scan_source(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
+    module: &str,
+    sources: &[SourceModule],
+    source: &AddSource,
+) -> Result<Vec<ScannedEntry>> {
+    match source {
+        AddSource::CandidateDir(dir) => scan_candidate(dir),
+        AddSource::Overlay(paths) => {
+            let mut staged = committed_output(store, &target.name, module)?;
+            if staged.is_empty() {
+                return Err(error(
+                    OutcomeCode::InvalidCandidate,
+                    format!(
+                        "module {module:?} has no committed output to overlay onto; stage the whole tree with --module {module} or an explicit candidate directory"
+                    ),
+                ));
+            }
+            for path in paths {
+                match std::fs::read(workspace.join(path)) {
+                    Ok(bytes) => {
+                        staged.insert(path.clone(), bytes);
+                    }
+                    // A named path that is gone is a deletion, which is a real
+                    // staged state and not an error.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        staged.remove(path);
+                    }
+                    Err(e) => return Err(disk::io(&workspace.join(path), &e)),
+                }
+            }
+            Ok(entries_from(&staged))
+        }
+        AddSource::WorkingTree => {
+            let committed = committed_output(store, &target.name, module)?;
+            let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            for path in committed.keys() {
+                match std::fs::read(workspace.join(path)) {
+                    Ok(bytes) => {
+                        staged.insert(path.clone(), bytes);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(disk::io(&workspace.join(path), &e)),
+                }
+            }
+            for path in unclaimed_working_paths(workspace, store, target, module, sources)? {
+                let bytes = std::fs::read(workspace.join(&path))
+                    .map_err(|e| disk::io(&workspace.join(&path), &e))?;
+                staged.insert(path, bytes);
+            }
+            if staged.is_empty() {
+                return Err(error(
+                    OutcomeCode::InvalidCandidate,
+                    format!(
+                        "module {module:?} owns nothing in the working tree yet, so there is no tree to stage; write its files or stage an explicit candidate directory"
+                    ),
+                ));
+            }
+            Ok(entries_from(&staged))
+        }
+    }
+}
+
+/// Working-tree files under a module's owned globs that no module has committed
+/// and no other module's globs also match: files this module owns by elimination.
+fn unclaimed_working_paths(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
+    module: &str,
+    sources: &[SourceModule],
+) -> Result<Vec<String>> {
+    let ownership = committed_ownership(store, &target.name)?;
+    let Some(source) = sources.iter().find(|s| s.module == module) else {
+        return Ok(Vec::new());
+    };
+    let root = placement_root(source);
+    let src_dir = crate::paths::join_root(&root, &target.source_dir);
+    let dir = workspace.join(&src_dir);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for entry in scan_candidate(&dir)? {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let path = crate::paths::join_root(&src_dir, &entry.path);
+        if !is_owned_path(target, &root, &path) {
+            continue;
+        }
+        if sole_glob_owner(target, sources, &path, &ownership).as_deref() == Some(module) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+fn entries_from(files: &BTreeMap<String, Vec<u8>>) -> Vec<ScannedEntry> {
+    files
+        .iter()
+        .map(|(path, bytes)| ScannedEntry {
+            path: path.clone(),
+            kind: EntryKind::File,
+            bytes: bytes.clone(),
+        })
+        .collect()
+}
+
+/// A module's committed output as `path -> bytes`.
+fn committed_output(
+    store: &Store,
+    target_name: &str,
+    module: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let Some(state) = crate::porcelain::committed_state(store, target_name, module)? else {
+        return Ok(out);
+    };
+    if !crate::store_view::has_object(store, &state.output_tree) {
+        return Ok(out);
+    }
+    for (path, (blob, _mode)) in flatten_tree(store, &state.output_tree)? {
+        out.insert(path, get_blob(store, &blob)?);
+    }
+    Ok(out)
 }
 
 /// The wire spelling of an attribution mode on a staged record.
@@ -166,45 +500,169 @@ pub fn relative_record(workspace: &Path, path: &Path) -> String {
     display_path(workspace, path)
 }
 
-/// Read, parse, and validate the attribution map the candidate carries, or
-/// refuse the stage when one is required and missing.
-fn validate_attribution(
-    target: &crate::target::TargetDef,
+/// Resolve the attribution update that rides this stage.
+///
+/// The order is transport first, affirmation second, refusal last. When the
+/// diffs carry every recorded claim, nothing is asked for: the paperwork updates
+/// itself as a consequence of the diff already being content-addressed on both
+/// sides. When they do not, the listed claims are what `--attribution` affirms,
+/// and an explicit map that covers the whole record still wins whole, because an
+/// author reshaping a mapping is allowed to say so outright.
+#[allow(clippy::too_many_arguments)]
+fn resolve_attribution(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
     root: &str,
     module: &str,
+    prompt: &SourceModule,
     candidate: &Candidate,
-    body_lines: u32,
     attribution_path: Option<&Path>,
     no_verify: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(path) = attribution_path else {
-        if no_verify {
-            return Ok(None);
+    let body_lines = prompt.normalized_body.lines().count() as u32;
+    let supplied = match attribution_path {
+        Some(path) => Some(std::fs::read(path).map_err(|e| disk::io(path, &e))?),
+        None => None,
+    };
+    if no_verify {
+        // The escape hatch proves nothing and says so: the record installs
+        // marked stale, and an absent map stays absent.
+        return Ok(supplied);
+    }
+
+    let transported = transport_for(workspace, store, target, module, prompt, candidate)?;
+
+    match (transported, supplied) {
+        // Nothing recorded to carry: the map is the author's to supply, exactly
+        // as it was before transport existed.
+        (None, Some(bytes)) => {
+            let map = parse_map(&bytes)?;
+            attribution::validate(target, root, module, &candidate.files, body_lines, &map)?;
+            Ok(Some(bytes))
         }
+        (None, None) => Err(error(
+            OutcomeCode::InvalidCandidate,
+            format!(
+                "add of module {module:?} carries no attribution update and has none recorded to transport; supply --attribution <file> or --no-verify"
+            ),
+        )),
+        (Some(outcome), Some(bytes)) => {
+            let map = parse_map(&bytes)?;
+            let layered = layer_affirmations(module, &outcome, &map)?;
+            attribution::validate(target, root, module, &candidate.files, body_lines, &layered)?;
+            Ok(Some(attribution::to_yaml(&layered)))
+        }
+        (Some(outcome), None) => {
+            if !outcome.complete() {
+                return Err(crate::error::error_with(
+                    OutcomeCode::InvalidCandidate,
+                    refusal_detail(module, &outcome.refusals),
+                    refusal_payload(module, &outcome.refusals),
+                ));
+            }
+            let carried = outcome.record;
+            attribution::validate(target, root, module, &candidate.files, body_lines, &carried)?;
+            Ok(Some(attribution::to_yaml(&carried)))
+        }
+    }
+}
+
+/// Transport the module's recorded attribution onto the staged bytes and the
+/// pending prompt body, or `None` when nothing is recorded yet.
+fn transport_for(
+    workspace: &Path,
+    store: &Store,
+    target: &TargetDef,
+    module: &str,
+    prompt: &SourceModule,
+    candidate: &Candidate,
+) -> Result<Option<TransportOutcome>> {
+    let Some(state) = crate::porcelain::committed_state(store, &target.name, module)? else {
+        return Ok(None);
+    };
+    let Some(recorded) = state.attribution.as_ref() else {
+        return Ok(None);
+    };
+    if !crate::store_view::has_object(store, &recorded.record)
+        || !crate::store_view::has_object(store, &recorded.prompt_hash)
+    {
+        return Ok(None);
+    }
+    let record_bytes = get_blob(store, &recorded.record)?;
+    let Some(record) = attribution::parse(&String::from_utf8_lossy(&record_bytes)) else {
+        return Ok(None);
+    };
+    let committed_body = String::from_utf8_lossy(&get_blob(store, &recorded.prompt_hash)?)
+        .into_owned();
+    let committed_files: BTreeMap<String, String> =
+        committed_output(store, &target.name, module)?
+            .into_iter()
+            .map(|(path, bytes)| (path, String::from_utf8_lossy(&bytes).into_owned()))
+            .collect();
+    let staged_files: BTreeMap<String, String> = candidate
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), String::from_utf8_lossy(bytes).into_owned()))
+        .collect();
+    let _ = workspace;
+    Ok(Some(transport_attribution(
+        &record,
+        &TransportInputs {
+            committed_body: &committed_body,
+            pending_body: &prompt.normalized_body,
+            committed_files: &committed_files,
+            staged_files: &staged_files,
+        },
+    )))
+}
+
+/// Layer affirmations over the transported remainder.
+///
+/// A map with one entry per listed claim affirms exactly those, in the order the
+/// refusal listed them, and every carried claim is kept. A map covering the whole
+/// record replaces it outright. Anything between is refused rather than guessed
+/// at, because a partial map whose entries cannot be matched to claims is not an
+/// affirmation of anything in particular.
+fn layer_affirmations(
+    module: &str,
+    outcome: &TransportOutcome,
+    supplied: &Attribution,
+) -> Result<Attribution> {
+    if outcome.complete() || supplied.entries.len() == outcome.record.entries.len() {
+        return Ok(supplied.clone());
+    }
+    if supplied.entries.len() != outcome.refusals.len() {
         return Err(error(
             OutcomeCode::InvalidCandidate,
             format!(
-                "add of module {module:?} carries no attribution update; supply --attribution <file> or --no-verify"
+                "the attribution update for module {module:?} carries {} entries, but the transport listed {} claims needing affirmation and the record holds {} in all; supply one entry per listed claim, in the order they were listed, or a complete map",
+                supplied.entries.len(),
+                outcome.refusals.len(),
+                outcome.record.entries.len()
             ),
         ));
-    };
-    let bytes = std::fs::read(path).map_err(|e| disk::io(path, &e))?;
-    if !no_verify {
-        let text = String::from_utf8(bytes.clone()).map_err(|_| {
-            error(
-                OutcomeCode::InvalidCandidate,
-                "attribution update is not valid UTF-8",
-            )
-        })?;
-        let map = attribution::parse(&text).ok_or_else(|| {
-            error(
-                OutcomeCode::InvalidCandidate,
-                "attribution update is not a parseable record",
-            )
-        })?;
-        attribution::validate(target, root, module, &candidate.files, body_lines, &map)?;
     }
-    Ok(Some(bytes))
+    let mut layered = outcome.record.clone();
+    for (affirmation, refusal) in supplied.entries.iter().zip(outcome.refusals.iter()) {
+        layered.entries[refusal.index] = affirmation.clone();
+    }
+    Ok(layered)
+}
+
+fn parse_map(bytes: &[u8]) -> Result<Attribution> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        error(
+            OutcomeCode::InvalidCandidate,
+            "attribution update is not valid UTF-8",
+        )
+    })?;
+    attribution::parse(text).ok_or_else(|| {
+        error(
+            OutcomeCode::InvalidCandidate,
+            "attribution update is not a parseable record",
+        )
+    })
 }
 
 /// Install what add staged: read the staged record and run the one guarded

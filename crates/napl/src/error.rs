@@ -100,11 +100,19 @@ pub fn outcome_is_retryable(code: OutcomeCode) -> bool {
     )
 }
 
-/// A failure carrying the outcome it maps to and a human-readable detail.
+/// A failure carrying the outcome it maps to, a human-readable detail, and the
+/// structured facts a caller needs to act on it.
+///
+/// `data` exists because some refusals are lists rather than sentences: an
+/// attribution transport that cannot carry three claims has to name those three
+/// and the bound each was checked against, and folding that into prose would make
+/// a machine reader parse English. Its keys merge into the outcome payload
+/// alongside the shared ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompilerError {
     pub code: OutcomeCode,
     pub detail: String,
+    pub data: Option<Value>,
 }
 
 pub type Result<T> = std::result::Result<T, CompilerError>;
@@ -114,22 +122,47 @@ pub fn error(code: OutcomeCode, detail: impl Into<String>) -> CompilerError {
     CompilerError {
         code,
         detail: detail.into(),
+        data: None,
+    }
+}
+
+/// Build a [`CompilerError`] that also carries structured facts.
+pub fn error_with(code: OutcomeCode, detail: impl Into<String>, data: Value) -> CompilerError {
+    CompilerError {
+        code,
+        detail: detail.into(),
+        data: Some(data),
     }
 }
 
 /// The canonical JSON body shared by every failing outcome payload.
+///
+/// A structured detail merges in, and never over: a shared key always wins, so no
+/// refusal can restate its own outcome or publication facts.
 pub fn error_payload(
     err: &CompilerError,
     blobs_published: bool,
     provenance_published: bool,
 ) -> Value {
-    json!({
-        "blobsPublished": blobs_published,
-        "contractVersion": crate::version::CONTRACT_VERSION,
-        "detail": err.detail,
-        "outcome": outcome_slug(err.code),
-        "provenancePublished": provenance_published,
-        "retryable": outcome_is_retryable(err.code),
-        "semanticStatePublished": false,
-    })
+    let mut payload = serde_json::Map::new();
+    if let Some(Value::Object(extra)) = &err.data {
+        for (key, value) in extra {
+            payload.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in [
+        ("blobsPublished", json!(blobs_published)),
+        (
+            "contractVersion",
+            json!(crate::version::CONTRACT_VERSION),
+        ),
+        ("detail", json!(err.detail)),
+        ("outcome", json!(outcome_slug(err.code))),
+        ("provenancePublished", json!(provenance_published)),
+        ("retryable", json!(outcome_is_retryable(err.code))),
+        ("semanticStatePublished", json!(false)),
+    ] {
+        payload.insert(key.to_string(), value);
+    }
+    Value::Object(payload)
 }

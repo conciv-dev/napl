@@ -37,6 +37,7 @@ pub mod surface;
 pub mod target;
 pub mod textdiff;
 pub mod transaction;
+pub mod transport;
 pub mod trees;
 pub mod version;
 pub mod watch;
