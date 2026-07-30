@@ -496,8 +496,30 @@ declarations at statically visible paths, no glob re-exports, no
 macro-generated `pub` items; a named `pub use` is allowed and is recorded
 as the unresolved written binding, never a resolved signature. For
 TypeScript: explicit named exports only, no `export *`. Extraction is
-syntactic, deterministic, and loud on malformed input. Re-extraction from
+syntactic, deterministic, and loud on malformed input. Loud means a
+payload, never silence: extraction over bytes that do not parse
+answers a parse failure naming the file and the first error's line,
+distinct from a genuinely empty surface, in every seat that extracts,
+the commit recorder, the `surface` read, and the query layer, so an
+empty item list always means parsed and nothing public. Re-extraction from
 committed output must reproduce the recorded surface byte-identically.
+
+The `surface` read is honest about absence the same way: a module with
+no committed state under the target answers `tracked: false` naming
+the absent baseline, never an empty item list that reads as a real
+surface with nothing public.
+
+::: test
+name: extraction over unparseable bytes answers parse-failed never an empty surface
+given: { source_bytes: syntactically_invalid_rust, extraction: rust_surface }
+expect: { outcome: parse_failed, error_names_line: true, served_as_empty_surface: false }
+:::
+
+::: test
+name: surface for an uncommitted module says untracked never an empty list
+given: { workspace: fixture_two_modules, module: pending_never_committed, read: surface_for_target }
+expect: { tracked: false, reason_names_baseline: true, empty_item_list_served: false }
+:::
 
 ::: test
 name: a candidate with a glob re-export is rejected as mapping-integrity
@@ -559,8 +581,17 @@ All three forms feed one pipeline with `[--attribution <map>]
 [--usage <envelope>]`: ingest the staged bytes into immutable content
 addressed blobs (reject links, devices, duplicate normalized paths,
 absolute or parent-escaping paths, oversized entries or totals; all
-later steps read ingested blobs, never the source files); compute the
-slice and validate against it; resolve attribution as below; validate
+later steps read ingested blobs, never the source files); parse every
+staged file the target claims as source with the target's pinned
+tree-sitter grammar, and refuse as `invalid-candidate` when any parse
+tree carries an error node, naming the file, the first error's line,
+and the malformed region, because a surface extracted from a broken
+tree is not a fact worth recording; the gate is syntax only, judged by
+the same grammar the surface extractor uses, and everything past
+syntax, types, borrows, semantics, stays the acceptance battery's job;
+commit re-runs the same gate when it recomputes the staged record, so
+bytes that do not parse can never install through any door; compute
+the slice and validate against it; resolve attribution as below; validate
 and attach usage evidence when supplied; then write the staged record —
 the internal receipt: identities generated against, base snapshot
 hashes, candidate tree hash, output manifest, attribution, optional
@@ -611,9 +642,10 @@ verdict and refusal listing included, and writes nothing, not even a
 staged record, the dry run that answers before anything lands. The
 check verdict says exactly what it judged and what it did not: the
 payload enumerates the validations that ran (placement, ingest rules,
-attribution transport, evidence) and names target-language validity
-as not judged here, the acceptance battery's job, so `would-stage`
-can never be read as "the code is correct". A transport refusal
+the parse gate, attribution transport, evidence) and names what stays
+unjudged, everything past syntax, the acceptance battery's job, so
+`would-stage` means the record is sound and the syntax parses, never
+that the code is correct. A transport refusal
 reports each endpoint's verdict separately: a claim whose prompt side
 failed but whose code side transported serves the transported code
 range beside the failed prompt range, and the affirmation supplies
@@ -621,7 +653,34 @@ only the side that actually needs a human, never both because one
 refused. An unparseable or wrong-shaped `--attribution` file is
 answered like a bad ref payload: the refusal carries the complete map
 contract, every field and one complete valid example, never a bare
-"not parseable".
+"not parseable". The map reader speaks the same value grammar as body
+directives, so block and flow spellings of one map are one map:
+`lines: [4, 9]` and its two-line block form parse identically. A map
+that parses but yields no entries, or that fails at any construct, is
+refused naming the exact line and the construct that stopped the
+reader, beside the full contract, never a bare count of zero. The
+contract is also taught before any failure: `help add` and
+`add --help` serve the same complete map contract and worked example
+the refusal carries, so the map is learnable from help instead of
+from trial and error.
+
+::: test
+name: flow and block spellings of one attribution map parse identically
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, maps: [flow_sequences, block_sequences] }
+expect: { parsed_entries_equal: true, both_stage: true }
+:::
+
+::: test
+name: a map failing mid-parse names the line and construct beside the contract
+given: { workspace: fixture_two_modules, attribution_file: bad_construct_on_line_3 }
+expect: { error_names_line: 3, error_names_construct: true, error_carries_valid_example: true }
+:::
+
+::: test
+name: add help carries the complete attribution map contract and example
+given: { workspace: fixture_two_modules, invocation: "help add" }
+expect: { map_fields_listed: true, map_example_present: true, exit_code: 0, store_bytes_unchanged: true }
+:::
 
 ::: test
 name: a first add with no flag stages the whole map and commits verified
@@ -781,9 +840,21 @@ expect: { prompt_side: refused, code_side: transported, transported_code_range_s
 :::
 
 ::: test
-name: check names what it judged and that code validity is not judged
+name: check enumerates the parse gate and refuses a file that does not parse
 given: { workspace: fixture_two_modules, working_tree: syntactically_invalid_owned_file, add: module_form_with_check }
-expect: { validations_enumerated: true, code_validity_named_not_judged: true, would_stage: true }
+expect: { validations_enumerated: true, parse_gate_listed: true, outcome: invalid_candidate, error_names_file_and_line: true, staged_records: 0 }
+:::
+
+::: test
+name: add refuses a candidate whose source does not parse naming file and line
+given: { workspace: fixture_two_modules, candidate: syntactically_invalid_rust }
+expect: { outcome: invalid_candidate, error_names_file_and_line: true, published_semantic_state: false }
+:::
+
+::: test
+name: commit recomputation refuses staged bytes that do not parse
+given: { workspace: fixture_two_modules, staged: record_with_tampered_unparseable_blob }
+expect: { outcome_in: [invalid_candidate, store_integrity], installed: false }
 :::
 
 ::: test
@@ -983,6 +1054,42 @@ moved needs no marking, because both-ends staleness is already
 computed at read time from the working tree; the verbs store nothing
 about it.
 
+A reference the verb records is evidence, and evidence serves itself.
+The record carries the content hash of each endpoint's post-edit
+bytes, the file as the verb wrote it and the normalized prompt body it
+validated against. Freshness reads those hashes first: a verb-recorded
+reference whose endpoint bytes still match the working tree reads
+fresh, and it goes stale only when the tree moves off the bytes the
+record names, never merely because the committed baseline lags the
+edit, so `recorded: true` is never followed by a stale count the verb
+itself caused. At the next add, transport seeds from the same
+evidence: a committed claim refusing in a rewritten region is affirmed
+automatically when a reference transition recorded since the module's
+committed output covers that region and its endpoint hashes match the
+staged bytes, because the tool that applied the edit owns its diff;
+the affirmation is the record, and no hand-authored map is ever
+demanded for a range a capture verb already recorded. A recorded
+reference whose hashes no longer match affirms nothing and is listed
+in the refusal like any other claim, so the shortcut never guesses.
+
+::: test
+name: a verb-recorded reference reads fresh until the tree moves off its bytes
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, then: status_module }
+expect: { stale_reference_count: 0, drift: true }
+:::
+
+::: test
+name: add after a referenced edit self-affirms the rewritten region and stages without a map
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, add: module_form_without_attribution }
+expect: { add_outcome: staged, affirmed_from_reference_record: true, attribution_flag_needed: false }
+:::
+
+::: test
+name: a recorded reference whose bytes moved again affirms nothing
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, then: hand_edit_same_region, add: module_form_without_attribution }
+expect: { outcome: invalid_candidate, listed_claims_present: true, affirmed_from_reference_record: false }
+:::
+
 Provenance rides the session window: `--session <id>` names the
 usage-proxy session whose log lines are this call's evidence, and when
 the flag is absent the verb reads the `NAPL_SESSION` environment
@@ -1099,9 +1206,20 @@ is warned against before it is made. The add refusal for a module
 whose owned tree holds nothing stageable says the same thing: which
 paths present are projections, and what the first legal file would
 be.
-`napl log` entries carry each transition's note count, and
-`napl show <transition>` lists its attached notes inline, hash and
-text, so a note attached is a note findable without plumbing. `napl log`
+`napl log` entries carry each transition's note count and reference
+count, and the log payload names `napl show <transition>` as where
+the full note and reference text is served, so provenance is one
+named hop away, never a secret; `napl show <transition>` lists its
+attached notes inline, hash and text, so a note attached is a note
+findable without plumbing.
+
+::: test
+name: log counts references and names show as the inspection verb
+given: { workspace: fixture_two_modules, history: [commit, referenced_edit] }
+expect: { log_reference_count: 1, show_named_in_payload: true }
+:::
+
+`napl log`
 per-module or store-wide history. `napl show <object>` inspect one object.
 `napl diff` drift between committed outputs and working tree as a canonical
 byte-stable patch. `napl blame <path>` derived ancestry: surviving lines
@@ -1113,7 +1231,27 @@ the exact declaration that would satisfy it, never an empty findings
 list under exit 0; unconsumed surface entries (diagnosis only), module staleness;
 findings are proposals with cascade previews; `napl lint --fix` applies
 only complete deterministic mapping-safe edits through the guarded commit
-path and never removes lines. `napl cost` pure calculation over an explicit
+path and never removes lines. `napl lint <target-name>` is the
+source-language scan, a different question needing no roots: it parses
+every committed module's owned working-tree file under that target
+with the pinned grammar and reports one finding per file that fails,
+naming the file and the first error's line. Every lint payload names
+the scope it judged, graph or source syntax, so an empty findings
+list is never read wider than the scan that produced it.
+
+::: test
+name: lint of a target reports a parse finding per malformed working-tree file
+given: { workspace: fixture_two_modules, working_tree: syntactically_invalid_owned_file, lint: target_form }
+expect: { findings: 1, error_names_file_and_line: true, scope_named: source_syntax, roots_required: false }
+:::
+
+::: test
+name: lint of a target over a clean tree answers empty and names its scope
+given: { workspace: fixture_two_modules, lint: target_form }
+expect: { findings: 0, scope_named: source_syntax, exit_code: 0 }
+:::
+
+`napl cost` pure calculation over an explicit
 receipt set and a pinned pricing-table provenance object; unknown is
 unknown, never zero. Edits price the way generations price: records the
 capture verbs staged enter the same receipt set, their session-window
