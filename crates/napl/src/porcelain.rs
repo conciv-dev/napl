@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::blame::{blame, blame_json, untracked_json, Revision};
-use crate::compile::{compile, graph_for, read_surface_items, state_of};
+use crate::compile::{
+    compile, graph_for, install_index, read_surface_items, state_of, verdict as pending_verdict,
+};
 use crate::cost::{cost_report, line_from_reported, CostLine};
 use crate::error::{error, OutcomeCode, Result};
 use crate::graph::{topological_levels, Graph};
@@ -52,6 +54,9 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         .iter()
         .map(|slice| slice.module.clone())
         .collect();
+    let frontier: BTreeSet<String> = pending.iter().cloned().collect();
+    let target_def = builtin_target(target)?;
+    let installs = install_index(&store, head.as_deref())?;
 
     let mut modules: Vec<Value> = Vec::new();
     for ((state_target, module), state_hash) in &states {
@@ -68,6 +73,18 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             prompt_stale,
             &pending_body(&sources, module),
         )?;
+        let is_pending = pending.contains(module);
+        let verdict = pending_verdict(
+            &store,
+            &sources,
+            &target_def,
+            module,
+            &states,
+            &installs,
+            &frontier,
+            ends.drift,
+        )?;
+        let (reason, reasons, reland) = verdict.json_fields(is_pending);
         modules.push(json!({
             "attribution": freshness,
             "baseStateKey": state_hash,
@@ -75,7 +92,10 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             "inputKey": state.input_key,
             "module": module,
             "outputTree": state.output_tree,
-            "pending": pending.contains(module),
+            "pending": is_pending,
+            "pendingReason": reason,
+            "pendingReasons": reasons,
+            "relandIdenticalBytes": reland,
             "sliceHash": state.slice_hash,
             "staleReferences": ends.stale_references as u64,
             "surfaceHash": state.surface_hash,
@@ -211,6 +231,14 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
     let store = disk::open(workspace);
     let artifact = compile(&store, &sources, target_name, None)?;
     let pending = artifact.slices.iter().any(|slice| slice.module == module);
+    let frontier: BTreeSet<String> = artifact
+        .slices
+        .iter()
+        .map(|slice| slice.module.clone())
+        .collect();
+    let head = store.head()?;
+    let head_states = crate::compile::head_states(&store, head.as_deref())?;
+    let installs = install_index(&store, head.as_deref())?;
     let committed = committed_state(&store, target_name, module)?;
     let state = match &committed {
         Some(state) => {
@@ -223,10 +251,24 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
                 prompt_stale,
                 &pending_body(&sources, module),
             )?;
+            let verdict = pending_verdict(
+                &store,
+                &sources,
+                &target,
+                module,
+                &head_states,
+                &installs,
+                &frontier,
+                ends.drift,
+            )?;
+            let (reason, reasons, reland) = verdict.json_fields(pending);
             json!({
                 "attribution": freshness,
                 "drift": ends.drift,
                 "pending": pending,
+                "pendingReason": reason,
+                "pendingReasons": reasons,
+                "relandIdenticalBytes": reland,
                 "staleReferences": ends.stale_references as u64,
                 "tracked": true,
             })
@@ -235,13 +277,29 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
         // honest answer: it has no baseline to drift from and no references to
         // stale, so those read false and zero because they are, not because
         // nothing was looked at.
-        None => json!({
-            "attribution": attribution_freshness(None, module, target_name, &sources),
-            "drift": false,
-            "pending": pending,
-            "staleReferences": 0,
-            "tracked": false,
-        }),
+        None => {
+            let verdict = pending_verdict(
+                &store,
+                &sources,
+                &target,
+                module,
+                &head_states,
+                &installs,
+                &frontier,
+                false,
+            )?;
+            let (reason, reasons, reland) = verdict.json_fields(pending);
+            json!({
+                "attribution": attribution_freshness(None, module, target_name, &sources),
+                "drift": false,
+                "pending": pending,
+                "pendingReason": reason,
+                "pendingReasons": reasons,
+                "relandIdenticalBytes": reland,
+                "staleReferences": 0,
+                "tracked": false,
+            })
+        }
     };
 
     let (projection_path, projection_bytes) =
