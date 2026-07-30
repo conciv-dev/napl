@@ -780,6 +780,10 @@ pub fn diff(workspace: &Path, target: &str) -> Result<Value> {
 /// A path no committed module owns has no ancestry to replay, and empty ancestry
 /// would read as a file that exists and was never written. It answers
 /// `tracked: false` naming the absent baseline instead, an honest success shape.
+///
+/// Blame reads committed bytes only. When the working tree has moved away from
+/// them the report carries a drift notice naming `napl diff` as where the
+/// uncommitted change lives, so ancestry is never mistaken for the present file.
 pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
     let store = disk::open(workspace);
     let Some(head) = store.head()? else {
@@ -819,7 +823,33 @@ pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
             content: String::from_utf8_lossy(&bytes).into_owned(),
         });
     }
-    Ok(blame_json(path, &blame(&revisions)))
+    let mut value = blame_json(path, &blame(&revisions));
+    // Blame reads committed bytes only, and says so when it matters. A path
+    // whose working tree has moved away from the committed output carries a
+    // notice naming `napl diff` as where the uncommitted change lives, so
+    // ancestry over committed bytes is never mistaken for the present file.
+    let committed = revisions.last().map(|revision| revision.content.clone());
+    let working = std::fs::read(workspace.join(path)).ok();
+    let working_text = working
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let drifted = match (&committed, &working_text) {
+        (Some(committed), Some(working)) => committed != working,
+        _ => false,
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("drift".to_string(), Value::Bool(drifted));
+        if drifted {
+            object.insert(
+                "driftNotice".to_string(),
+                Value::String(format!(
+                    "the working tree of {path:?} differs from the committed output; this ancestry is over the committed bytes only, and the uncommitted change lives in `napl diff`"
+                )),
+            );
+            object.insert("driftInspect".to_string(), Value::String("napl diff".to_string()));
+        }
+    }
+    Ok(value)
 }
 
 /// The source-language scan `napl lint <target-name>` performs: parse every

@@ -540,6 +540,11 @@ fn run_blame(cwd: &Path, args: &[String]) -> Result<CliResult> {
 /// missing prerequisite and the exact declaration that satisfies it, exit 2, and
 /// no `findings` field at all, because an empty findings list under exit 0 would
 /// read as "nothing is wrong" when the truth is "nothing was checked".
+///
+/// The source-syntax scope sets the exit code of a target lint: any finding is a
+/// fact about bytes that do not parse, so it exits 1 and a clean scan exits 0.
+/// The graph scope stays advisory, its findings being proposals rather than
+/// facts.
 fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let target = positional(args, 1)?;
@@ -547,6 +552,14 @@ fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
     // it needs no roots, and it must not be lost behind the graph scope's
     // prerequisite. Both scopes name themselves in whatever payload is served.
     let source_scan = crate::porcelain::source_syntax_scan(&workspace, &target)?;
+    // Source syntax findings are facts, not proposals. A scan that carries any
+    // finding exits 1 so automation can never read broken source as success; a
+    // clean scan exits 0, and the graph scope keeps its advisory exit.
+    let source_findings = source_scan["findings"]
+        .as_array()
+        .map(|findings| findings.len())
+        .unwrap_or(0);
+    let source_exit_code = if source_findings > 0 { 1 } else { 0 };
     let (_, report, mut value) = lint_workspace(&workspace, &target)?;
     if let Some(object) = value.as_object_mut() {
         object.insert("sourceSyntax".to_string(), source_scan.clone());
@@ -567,10 +580,13 @@ fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
         });
     }
     if !has_switch(args, "--fix") {
-        return ok(&value);
+        return Ok(CliResult {
+            stdout: canonical_bytes(&value),
+            exit_code: source_exit_code,
+        });
     }
     let mut applied: Vec<Value> = Vec::new();
-    let mut exit_code = 0;
+    let mut exit_code = source_exit_code;
     for finding in report.findings.iter().filter(|f| is_auto_fixable(f)) {
         let outcome = apply_fix(&workspace, &target, finding)?;
         if outcome.outcome != OutcomeCode::Success {

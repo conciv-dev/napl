@@ -1074,18 +1074,80 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
             "target": record.target,
         }));
     }
-    Ok((
-        json!({
-            "contractVersion": crate::version::CONTRACT_VERSION,
-            "installed": outcomes.len() as u64,
-            "order": ordered
-                .iter()
-                .map(|record| json!(record.module))
-                .collect::<Vec<Value>>(),
-            "outcomes": outcomes,
-        }),
-        exit_code,
-    ))
+    let mut payload = json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "installed": outcomes.len() as u64,
+        "order": ordered
+            .iter()
+            .map(|record| json!(record.module))
+            .collect::<Vec<Value>>(),
+        "outcomes": outcomes,
+    });
+    // A bare commit that found nothing staged says so instead of dressing
+    // emptiness as success, and it names the work that is actually waiting: every
+    // module carrying working-tree drift, beside the exact `napl add` invocation
+    // that would stage it. The empty commit is the teacher, never the trap.
+    if ordered.is_empty() {
+        let drifted = drifted_modules(workspace)?;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("stagedRecords".to_string(), json!(0));
+            object.insert(
+                "detail".to_string(),
+                json!(if drifted.is_empty() {
+                    "zero records were staged and no module carries working-tree drift, so there was nothing to install".to_string()
+                } else {
+                    format!(
+                        "zero records were staged; {} module(s) carry working-tree drift and are listed with the exact `napl add` invocation that would stage each",
+                        drifted.len()
+                    )
+                }),
+            );
+            object.insert(
+                "driftedModules".to_string(),
+                Value::Array(drifted),
+            );
+        }
+    }
+    Ok((payload, exit_code))
+}
+
+/// Every module whose committed output the working tree has moved away from,
+/// beside the exact `napl add` invocation that stages it.
+///
+/// This is the same drift `status` and `diff` report, read straight off the
+/// committed output trees, so the empty bare commit can never disagree with the
+/// query surface about what is waiting.
+fn drifted_modules(workspace: &Path) -> Result<Vec<Value>> {
+    let store = disk::open(workspace);
+    let Some(head) = store.head()? else {
+        return Ok(Vec::new());
+    };
+    let mut listed: Vec<Value> = Vec::new();
+    for ((target, module), state_hash) in snapshot_states(&store, &head)? {
+        let state = read_module_state(&store, &state_hash)?;
+        if !crate::store_view::has_object(&store, &state.output_tree) {
+            continue;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for (path, (blob, _mode)) in flatten_tree(&store, &state.output_tree)? {
+            let bytes = std::fs::read(workspace.join(&path)).ok();
+            // An unreadable working file is not drift: the reader knows nothing
+            // about it, so it claims nothing, exactly as status does.
+            if attribution::code_drifted(Some(blob.as_str()), bytes.as_deref()) {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        listed.push(json!({
+            "addCommand": format!("napl add --module {module}"),
+            "driftedPaths": paths,
+            "module": module,
+            "target": target,
+        }));
+    }
+    Ok(listed)
 }
 
 /// The two outcomes an earlier record in the same invocation can cause: the

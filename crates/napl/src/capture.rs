@@ -204,13 +204,20 @@ fn capture(
         // A call without a reference is a plain edit: apply, no record, no store
         // touch. Any existing reference whose endpoint this moved needs no
         // marking, because both-ends staleness is computed at read time.
+        // A written or edited file is working-tree drift until it is staged and
+        // committed, so the success payload spells the sequence that performs
+        // the second act: `napl add` for the module, then `napl commit`.
+        let sequence = add_then_commit(&sources, &application.path);
         return Ok(ok_payload(json!({
             "applied": true,
             "contractVersion": crate::version::CONTRACT_VERSION,
+            "editedPathState": "working-tree drift",
+            "nextSteps": sequence.steps,
             "outcome": "applied",
             "path": application.path,
             "recorded": false,
             "semanticStatePublished": false,
+            "sequence": sequence.detail,
         })));
     };
 
@@ -704,6 +711,11 @@ fn record_reference(
             )),
         );
         object.insert("outputTreeChanged".to_string(), Value::Bool(false));
+        // The payload spells the act that advances the baseline, so nobody reads
+        // `recorded: true` as committed and nobody feeds a bare commit nothing.
+        let sequence = sequence_for_module(&resolved.module);
+        object.insert("nextSteps".to_string(), Value::Array(sequence.steps));
+        object.insert("sequence".to_string(), Value::String(sequence.detail));
         object.insert("reference".to_string(), recorded_entry.as_json());
         object.insert(
             "staged".to_string(),
@@ -848,6 +860,63 @@ fn relative_target(workspace: &Path, cwd: &Path, given: &str) -> Result<String> 
         }
     }
     Ok(parts.join("/"))
+}
+
+/// The sequence that advances the committed baseline past bytes a capture verb
+/// just wrote: `napl add` for the module, then `napl commit`.
+///
+/// Applying a file and committing it are different acts. Spelling the second one
+/// in every success payload is what stops `applied: true` from being read as
+/// committed and what stops anyone from feeding a bare commit nothing.
+struct AddThenCommit {
+    steps: Vec<Value>,
+    detail: String,
+}
+
+fn add_then_commit(sources: &[SourceModule], path: &str) -> AddThenCommit {
+    match owning_module(sources, path) {
+        Some(module) => sequence_from(format!("napl add --module {module}")),
+        // A path no single module owns is still stageable by name, and the path
+        // form resolves the owner the same way add does, so that is the honest
+        // spelling here rather than a guessed module.
+        None => sequence_from(format!("napl add {path}")),
+    }
+}
+
+fn sequence_for_module(module: &str) -> AddThenCommit {
+    sequence_from(format!("napl add --module {module}"))
+}
+
+fn sequence_from(add: String) -> AddThenCommit {
+    let detail = format!(
+        "the file this verb wrote is working-tree drift until it is staged and committed; run `{add}` then `napl commit`"
+    );
+    AddThenCommit {
+        steps: vec![Value::String(add), Value::String("napl commit".to_string())],
+        detail,
+    }
+}
+
+/// The single module that owns a working-tree path, when exactly one does.
+///
+/// A prompt is owned by the module it declares. A code path is owned by the
+/// module whose placement and owned globs cover it, and a path several modules
+/// sharing one crate all match is owned by none of them here, because naming one
+/// would be a guess.
+fn owning_module(sources: &[SourceModule], path: &str) -> Option<String> {
+    if let Some(source) = sources.iter().find(|source| source.path == path) {
+        return Some(source.module.clone());
+    }
+    let target = builtin_target("rust").ok()?;
+    let mut owners = sources.iter().filter(|source| {
+        let root = placement_root(source);
+        is_under(path, &root) && is_owned_path(&target, &root, path)
+    });
+    let first = owners.next()?;
+    match owners.next() {
+        Some(_) => None,
+        None => Some(first.module.clone()),
+    }
 }
 
 fn ok_payload(value: Value) -> CliResult {

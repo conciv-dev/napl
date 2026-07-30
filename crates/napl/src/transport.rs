@@ -323,6 +323,9 @@ pub struct ClaimRefusal {
     /// The claim's position in the recorded entry list, which is the order the
     /// refusal listing and any affirmation both use.
     pub index: usize,
+    /// The claim's recorded note, carried verbatim so an affirmation is written
+    /// against named prose rather than positional trust or a separate query.
+    pub note: String,
     pub file: Option<String>,
     pub prompt: EndpointVerdict,
     /// The code endpoint, absent on a law, which owns no file at all.
@@ -378,6 +381,7 @@ impl ClaimRefusal {
                 "prompt": self.prompt.as_json(),
             },
             "file": self.file.clone().map_or(Value::Null, Value::String),
+            "index": self.index as u64,
             "lines": self
                 .code
                 .as_ref()
@@ -390,6 +394,7 @@ impl ClaimRefusal {
                     .observed_surviving
                     .map_or(Value::Null, |range| json!([range.start, range.end])),
             },
+            "note": self.note.clone(),
             "promptLines": [prompt_lines.start, prompt_lines.end],
             "reason": failing.reason.unwrap_or("region-rewritten"),
             "side": self.side(),
@@ -438,6 +443,7 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
         if refused {
             refusals.push(ClaimRefusal {
                 index,
+                note: entry.note.clone(),
                 file: entry.file.clone(),
                 prompt,
                 code,
@@ -578,7 +584,8 @@ fn code_endpoint(entry: &Entry, inputs: &TransportInputs) -> Option<EndpointVerd
 }
 
 /// The structured facts an incomplete transport refuses with: every listed claim
-/// beside its observed bound, and the flag that affirms them.
+/// beside its index in the recorded map, its note verbatim, its observed bound,
+/// and the flag that affirms them.
 pub fn refusal_payload(module: &str, refusals: &[ClaimRefusal]) -> Value {
     json!({
         "affirmationFlag": "--attribution",
@@ -590,7 +597,7 @@ pub fn refusal_payload(module: &str, refusals: &[ClaimRefusal]) -> Value {
 /// The one sentence an incomplete transport says beside its listing.
 pub fn refusal_detail(module: &str, refusals: &[ClaimRefusal]) -> String {
     format!(
-        "{} recorded attribution claim(s) of module {module:?} could not be transported through the diff, so each is listed with both endpoints' verdicts and the bound each was checked against; affirm only the sides named in affirmationNeeded, with --attribution",
+        "{} recorded attribution claim(s) of module {module:?} could not be transported through the diff, so each is listed with its index in the recorded map, its note verbatim, both endpoints' verdicts and the bound each was checked against; affirm only the sides named in affirmationNeeded, with --attribution",
         refusals.len()
     )
 }

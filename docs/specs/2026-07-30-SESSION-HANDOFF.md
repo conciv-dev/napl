@@ -273,3 +273,26 @@ parked (tty human rendering shipped for help only in wave 4).
   neither claim index nor note.
 - Day totals: six waves, 210+241+300+328+279+295 = 1653k opus output
   tokens, seven codex audits (v4 invalid), 836 to 930 tests.
+
+## Wave 7 addendum (2026-07-30, cold start declared done)
+
+- Wave 7 (final cold-start batch) landed: lint target scan exits 1 on
+  source findings, empty bare commit names drifted modules with exact
+  add commands, capture verb payloads spell add then commit, blame
+  discloses drift naming diff, transport refusals carry claim index
+  and note verbatim. Commits a2a524d (spec) + regen. Battery 930 to
+  937. Agent spend 131k, inside the 120-180k band. Heads 987584cd to
+  9ca97ad2. Six modules fresh, fsck healthy, contract 4.
+- Ruling: NO audit v8. The audit loop is closed at v7's 3 of 3 PASS;
+  cold start is declared done and ships on pinned tests.
+- Wave-7 friction log carries the next real insight: the wave-6
+  self-affirming refs removed zero map work this wave because every
+  refusal was prompt-side (spec sections moved, code untouched). The
+  wave-8 leverage, if ever wanted, is prompt-side transport proving a
+  range through an unchanged heading anchor: 28 affirmations to zero.
+  Parked, not approved.
+- Also noted: the napl on PATH was a stale wave-6 build during the
+  agent's first add; nothing warns about a stale installed binary.
+  Parked idea: version or head stamp in every payload already exists
+  as contractVersion; a build stamp would close it.
+- Day totals: seven waves, 1784k opus output tokens, 836 to 937 tests.
