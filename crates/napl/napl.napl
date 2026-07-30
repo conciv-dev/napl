@@ -91,6 +91,67 @@ therefore never includes the shared entry files, two modules can never
 claim the same path, and a commit that would write a projection-owned
 path is rejected as invalid-candidate.
 
+A prompt at the workspace root is legal and means the workspace root is
+the crate directory, exactly as git treats the directory it was
+initialized in: the placement root is the empty workspace-relative path,
+every workspace-relative path is inside it, and every join against it
+produces clean relative paths, never a fabricated leading separator. A
+cold workspace whose first prompt sits beside `.napl` therefore commits
+its first module with no configuration; placement never needs declaring
+because the prompt's location is the declaration.
+
+::: test
+name: a root-level prompt places at the workspace root and its module commits
+given: { workspace: fresh_init_root_prompt, candidate: valid_root_level }
+expect: { placement_root: "", owned_globs_relative: true, outcome: installed }
+:::
+
+::: test
+name: status for a root-level module reports a workspace-root plan with clean globs
+given: { workspace: fresh_init_root_prompt, flag: module_root }
+expect: { plan_placement_root: "", owned_globs_leading_separator: false }
+:::
+
+## The command line contract
+
+Every command the registry serves declares its full grammar in its
+`CommandSpec`: name, a one-line summary, the exact usage line, and the
+closed table of flags it accepts, each with arity and meaning. The
+dispatch loop owns two behaviors ahead of every command, so no command
+can get them wrong. First, help: `napl help` lists every registered
+command with its summary, `napl help <command>` and `--help` or `-h`
+anywhere in a command's arguments print that command's usage line, flag
+table, and summary, exit 0, and never invoke the command. Help is a pure
+read: no store access, no filesystem write, no state change of any kind,
+and this holds for every command including `init` and `watch`. Second,
+strict parsing: an argument beginning with `--` that the command's flag
+table does not name is a usage error, never ignored; the error goes to
+stderr as canonical JSON naming the unknown flag, listing the command's
+valid flags, and suggesting the nearest declared flag by edit distance
+when one is close, and the command does not execute. Exit 2 is the
+pinned usage-error code for the whole binary: unknown command, unknown
+flag, missing required flag or positional, malformed flag value. A
+usage error always restates the command's exact usage line, so the
+error itself teaches the grammar.
+
+::: test
+name: init with a help flag prints usage and mutates nothing
+given: { directory: empty, invocation: "init --help" }
+expect: { exit_code: 0, created: [], usage_printed: true }
+:::
+
+::: test
+name: an unknown flag is a usage error naming the flag and suggesting the nearest
+given: { workspace: fixture_two_modules, invocation: "add cand --modul m" }
+expect: { exit_code: 2, error_names_unknown: "--modul", suggested: "--module", executed: false }
+:::
+
+::: test
+name: help lists every registered command and per-command help states exact usage
+given: { workspace: fixture_two_modules, invocations: ["help", "help add"] }
+expect: { all_commands_listed: true, add_usage_line_present: true, exit_code: 0, store_bytes_unchanged: true }
+:::
+
 Manifests are user-owned glue seams, not records: `Cargo.toml` at the
 workspace root and in every crate belongs to the user, edited by hand
 like any Rust project, tracked by git, consumed by cargo, and NEVER
@@ -698,8 +759,10 @@ per-module or store-wide history. `napl show <object>` inspect one object.
 byte-stable patch. `napl blame <path>` derived ancestry: surviving lines
 trace through accepted patches by canonical replay; rewritten regions blame
 the rewriting transition, honestly coarse. `napl lint` unreachable modules
-under an explicit `roots` declaration (refuse the analysis when roots are
-absent), unconsumed surface entries (diagnosis only), module staleness;
+under an explicit `roots` declaration; when roots are absent the refusal
+is loud, exit 2 with canonical JSON naming the missing prerequisite and
+the exact declaration that would satisfy it, never an empty findings
+list under exit 0; unconsumed surface entries (diagnosis only), module staleness;
 findings are proposals with cascade previews; `napl lint --fix` applies
 only complete deterministic mapping-safe edits through the guarded commit
 path and never removes lines. `napl cost` pure calculation over an explicit
@@ -827,7 +890,7 @@ expect: { patched_lines_trace_to_patch: true, rewritten_region_blames_transition
 ::: test
 name: lint reports an unreachable module only under declared roots and refuses without them
 given: { workspace: fixture_orphan_module, roots: absent }
-expect: { unreachable_analysis: refused }
+expect: { unreachable_analysis: refused, exit_code: 2, reason_names_roots: true, findings_field_absent: true }
 :::
 
 ::: test
