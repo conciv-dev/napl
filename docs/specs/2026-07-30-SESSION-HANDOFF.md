@@ -187,9 +187,56 @@ transcript, zero loss every time. Band accounting is OUTPUT tokens
 (UI shows input+cache too). Whole-day agent spend: waves 1-5 approx
 210+241+300+328+(wave5) plus codex runs.
 
-Parked/next beyond wave 5: audit v4; the proxy repair regen (still
+Parked/next beyond wave 5: the proxy repair regen (still
 parked, unchanged); filesystem-watcher ambient capture (open, no
 plan); generated-tests plan Phase 1; references-first Phase 5 (lint
 tier); wrangler-style scaffold shipped in wave 5 covers the
 init-agents idea (user-driven); ratatui/opentui dashboard discussion
 parked (tty human rendering shipped for help only in wave 4).
+
+## Night addendum (2026-07-30, pre-compaction 2): wave 5 landed, audits done
+
+- Wave 5 regen COMPLETE (efc74cf, 279k in band): all ten items. Bare
+  commit landed all four modules in ONE invocation (three re-derived
+  against the moved head). Transitive gc proven: old binary reproduces
+  the corruption on scratch, fixed binary heals it; two gc --apply
+  runs on this repo swept 1846 unreachable objects, fsck 0 findings,
+  blame identical. Whole spellings measured: 32/32 code endpoints
+  transported free, map re-anchoring collapsed to four outline
+  lookups. 913 tests green. Friction log:
+  2026-07-30-wave5-friction-log.md.
+- PERMANENT SCAR documented: four contract-1/2 prompt blobs
+  (ae56a56f, 8b4c65d8, 4b6cbfc7, c66706e6) swept by a pre-fix gc in a
+  prior session, never in any git commit, unrecoverable. Heads intact,
+  fsck clean by a deliberate reading (fsck does not demand
+  attribution-edge blobs; no republish verb exists). Four ancient
+  snapshots serve empty prose.
+- Audit v4 (8c9214e) RAN ON A STALE BINARY (release not rebuilt after
+  regen; annotated in the doc; process rule now: always rebuild
+  release before shipping a binary to audit). Its binary-independent
+  finding stands: invalid Rust blessed end to end.
+- Audit v5 (316618f) is the true wave-5 measure: 2 PASS 1 FAIL, 39
+  commands. Front door FIXED: cold first module via firstOutput +
+  add --module + bare commit, zero candidate dirs, zero errors; ref
+  contract teaches before failure; show renders references; blame
+  attributes edits. Verdict: "a stranger could probably bootstrap and
+  track a first module today". Remaining 12 blockers in two clusters:
+  (a) NO CODE-LANGUAGE GATE: lint rust silent, add/commit accept
+  malformed Rust, surface returns empty instead of parse-failed;
+  tree-sitter is already in the binary so an ERROR-node gate is cheap;
+  (b) EDIT-REF LOOP CIRCULAR: edit --ref records a reference that
+  immediately reads stale and blocks the next add with a transport
+  refusal demanding hand YAML for the range the verb itself just
+  recorded; also the map parser rejects inline YAML sequences with a
+  misleading "carries no entries", add --help lacks the map schema,
+  log does not hint show.
+- WAVE 6 PROPOSED, NOT APPROVED (est. 200-280k): tree-sitter parse
+  gate at add/check/commit + honest surface/lint naming;
+  edit-recorded references bind post-edit ranges and self-affirm at
+  the next add; flow-sequence YAML in maps or a precise parse error;
+  add --help documents the map contract; log hints show. Covers v5
+  blockers 2 and 4-12.
+- Day totals: five waves 210+241+300+328+279 = 1358k opus output
+  tokens, five codex audits, 836 → 913 tests, contract 4 unchanged,
+  zero store corruption surviving (one caught, one healed, one
+  scarred-and-documented).
