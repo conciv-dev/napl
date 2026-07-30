@@ -6693,6 +6693,10 @@ A store root is a directory holding, exactly as the design fixes it:
   its bytes the object's full envelope, committed to git. The object's name is the
   hex SHA-256 of those envelope bytes; the two-character prefix is the fan-out
   directory and the remaining sixty-two characters are the file name.
+- `objects/pack/pack-<hex>.naplpack` and `objects/pack/pack-<hex>.idx`: packed
+  objects and their index, committed to git, produced only by the repack
+  operation below. Loose files are the only write path; packs are immutable
+  once written and named by their own content hash.
 - `HEAD`: a single line, the current snapshot hash followed by one newline. The only
   mutable committed file in the store.
 - `INSTALLED`: a single line, the snapshot hash the live tree was last fully
@@ -6714,9 +6718,13 @@ public `DiskProvider::open(root: &std::path::Path) -> DiskProvider` that records
 root and performs no I/O. Implement `store_reduce::ObjectProvider` for it:
 
 - `object_bytes(&self, hash: &str)` reads the file at `objects/<hash[..2]>/<hash[2..]>`
-  under the root and returns its raw bytes as `Some(Vec<u8>)`, or `None` when that
-  file does not exist. The bytes are returned exactly as they sit on disk, never
-  re-framed and never verified here; the reducer verifies them.
+  under the root and returns its raw bytes as `Some(Vec<u8>)`; when that file does
+  not exist it consults each pack index under `objects/pack/` in lexicographic
+  pack-name order and returns the envelope bytes sliced from the first pack whose
+  index names the hash, or `None` when neither a loose file nor any pack holds it.
+  Loose always wins over packed, so a reader racing a repack sees the object in
+  one place or the other, never in neither. The bytes are returned exactly as they
+  sit on disk, never re-framed and never verified here; the reducer verifies them.
 - `head_snapshot_hash(&self)` reads the `HEAD` file, strips a single trailing
   newline if present, and returns `Some(String)` of the remaining hash, or `None`
   when `HEAD` does not exist. It trims exactly the trailing newline and returns the
@@ -6760,6 +6768,81 @@ expect: { head_hash: none }
 name: the disk provider and an in-memory provider answer identically over the fixture store
 given: { fixture: PARITY }
 expect: { providers_agree: true }
+:::
+
+## Packed objects and the repack operation
+
+A pack is many objects in one file, exactly git's answer to a store of
+thousands of loose files, kept radically simpler: one pack holds the
+world. The pack file's bytes are a header line `napl-store pack v1
+<count>\n` followed by every member object's envelope bytes
+concatenated in ascending object-name order, nothing between them, no
+compression, no timestamps. The pack's name is the hex SHA-256 of the
+pack file's own bytes, so a pack is self-addressing exactly as an
+object is, and two repacks over the same object set produce
+byte-identical packs with the same name. Beside every pack sits its
+index `pack-<name>.idx`, canonical JSON mapping each member's object
+name to `[offset, length]` of its envelope inside the pack, keys
+sorted; the index is a pure derivation of the pack and is regenerable
+from it, so a missing or corrupt index is repaired by rereading the
+pack, never a data loss.
+
+Repack is one operation with two callers, the toolchain's gc verb and
+the toolchain's automatic threshold below; the store exposes the
+operation and holds no policy: it enumerates the
+reachable closure (gc's own definition), writes one new pack holding
+every reachable object, links it in through the same tmp-then-no-replace
+protocol publication uses, and only after the new pack and index are
+durable deletes the loose files it packed and every older pack.
+Ordering makes the race benign: an object is always readable loose or
+packed at every instant, and a crash between link and cleanup leaves
+duplicates, never absence; the next repack or fsck reconciles.
+Publication after a repack keeps writing loose files, the only write
+path; packs are immutable and never appended to. Unreachable objects
+are never packed: repack subsumes sweeping, so gc with apply is one
+operation, pack the reachable, remove the rest.
+
+fsck counts an object present when it is loose or when a pack's index
+names it and the sliced bytes verify against the object name; it
+verifies each pack's own name against the pack bytes and each index
+against its pack, and reports a pack and index that disagree loudly.
+An object present both loose and packed is healthy duplication, not a
+finding.
+
+::: test
+name: a repacked store answers every reachable object identically to before
+given: { fixture: REPACK_PARITY }
+expect: { all_reachable_object_bytes_equal: true, loose_files_remaining: 0, packs: 1 }
+:::
+
+::: test
+name: two repacks over the same object set produce byte-identical packs
+given: { fixture: REPACK_DETERMINISM, runs: 2 }
+expect: { pack_bytes_equal: true, pack_names_equal: true }
+:::
+
+::: test
+name: a reader mid-repack finds every object loose or packed never absent
+given: { fixture: REPACK_RACE, read_at: after_pack_link_before_loose_cleanup }
+expect: { all_objects_readable: true, duplicates_tolerated: true }
+:::
+
+::: test
+name: a corrupt or missing index is regenerated from its pack
+given: { fixture: PACK_INDEX_CORRUPT }
+expect: { index_regenerated: true, reads_succeed: true, data_loss: false }
+:::
+
+::: test
+name: fsck verifies pack and index and counts packed objects present
+given: { fixture: FSCK_PACKED }
+expect: { packed_objects_present: true, pack_name_verified: true, findings_on_healthy: 0 }
+:::
+
+::: test
+name: unreachable objects are not packed and are removed by repack
+given: { fixture: REPACK_SWEEPS }
+expect: { unreachable_in_pack: 0, unreachable_loose_remaining: 0, reachable_kept: true }
 :::
 
 ## Object publication

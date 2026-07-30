@@ -6,8 +6,17 @@
 //! produce the same bytes, whatever the working directory, locale, timezone, or
 //! filesystem enumeration order — none of which this function can even observe,
 //! because everything it uses arrives as an argument.
+//!
+//! Pending is derived here too, and it is never a bare boolean. A module in the
+//! frontier names its reason from a closed vocabulary, and every name is read
+//! off an identity the committed record already holds: the attribution's
+//! promptHash for the source, the installing transition's installPaths for the
+//! placement, its readSet for the target definition, its contractVersion for
+//! the contract, and the recorded `inputKey` itself as the arbiter for the one
+//! component nothing writes down separately, the dependency surfaces. Nothing
+//! here guesses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use napl_store::store_hash::ObjectKind;
 use serde_json::{json, Map, Value};
@@ -16,13 +25,14 @@ use crate::canon::json_hash;
 use crate::error::{error, OutcomeCode, Result};
 use crate::graph::{build_graph, changed_frontier, topological_levels, Graph};
 use crate::objects::{
-    empty_module_state, module_state_hash, read_module_state, snapshot_states, ModuleState,
+    empty_module_state, event_transition, module_state_hash, read_module_state, snapshot_event,
+    snapshot_states, walk_events, ModuleState,
 };
-use crate::slice::{build_slice, input_key, CompileSlice, DepSurface};
+use crate::slice::{build_slice, closure_manifest, input_key, CompileSlice, DepSurface};
 use crate::source::SourceModule;
 use crate::store_view::{flatten_tree, get_json, has_object, ObjectSource};
 use crate::surface::{surface_items_from_json, SurfaceItem};
-use crate::target::{builtin_target, TargetDef};
+use crate::target::{builtin_target, placement_facts, placement_root, target_def_hash, TargetDef};
 use crate::trees::{empty_tree_hash, tree_of};
 
 /// The result of a compile: the artifact value plus the slices it contains.
@@ -254,4 +264,302 @@ fn collect_dep_surfaces(
 /// without compiling.
 pub fn graph_for(sources: &[SourceModule], target_name: &str) -> Result<Graph> {
     build_graph(sources, &builtin_target(target_name)?)
+}
+
+/// The module has no committed state at all, so every byte it lands is new.
+pub const NEVER_COMMITTED: &str = "never-committed";
+/// The normalized prompt body moved away from the one the record was cut from.
+pub const SOURCE_CHANGED: &str = "source-changed";
+/// A direct dependency's recorded surface is not the one the record was cut
+/// against, or that dependency is itself pending and its surface is in flight.
+pub const DEPENDENCY_SURFACE_MOVED: &str = "dependency-surface-moved";
+/// The crate directory the prompt sits in is not the one that was installed to.
+pub const PLACEMENT_CHANGED: &str = "placement-changed";
+/// The target name or the target definition moved under the module.
+pub const TARGET_CHANGED: &str = "target-changed";
+/// The contract version moved under the module.
+pub const CONTRACT_VERSION_CHANGED: &str = "contract-version-changed";
+
+/// The closed vocabulary, in component order. A reader that wants one name
+/// takes the first; a reader that wants the whole truth takes them all.
+pub fn vocabulary() -> Vec<&'static str> {
+    vec![
+        NEVER_COMMITTED,
+        SOURCE_CHANGED,
+        DEPENDENCY_SURFACE_MOVED,
+        PLACEMENT_CHANGED,
+        TARGET_CHANGED,
+        CONTRACT_VERSION_CHANGED,
+    ]
+}
+
+/// What status says about one pending module beyond the bare fact of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Verdict {
+    /// Every reason that moved, in component order. Empty when the module is
+    /// not pending.
+    pub reasons: Vec<&'static str>,
+    /// True when landing this module would re-stamp the bytes already
+    /// committed, which an undrifted working tree always would.
+    pub reland_identical_bytes: bool,
+}
+
+impl Verdict {
+    /// The single name a reader that wants one reason takes: the first in
+    /// component order, or nothing when the module is not pending.
+    pub fn reason(&self) -> Option<&'static str> {
+        self.reasons.first().copied()
+    }
+
+    /// The two fields status serves, shaped so a module that is not pending
+    /// asserts nothing about either.
+    pub fn json_fields(&self, pending: bool) -> (Value, Value, Value) {
+        if !pending {
+            return (Value::Null, Value::Array(Vec::new()), Value::Null);
+        }
+        (
+            self.reason().map_or(Value::Null, |name| Value::String(name.to_string())),
+            Value::Array(
+                self.reasons
+                    .iter()
+                    .map(|name| Value::String(name.to_string()))
+                    .collect(),
+            ),
+            Value::Bool(self.reland_identical_bytes),
+        )
+    }
+}
+
+/// A map from a state's object name to the transition body that installed it.
+///
+/// Built once per read, because the reasons for every module in a target come
+/// out of the same walk of the same history.
+pub fn install_index(
+    source: &dyn ObjectSource,
+    head: Option<&str>,
+) -> Result<BTreeMap<String, Value>> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    let Some(head) = head else {
+        return Ok(out);
+    };
+    let event = match snapshot_event(source, head) {
+        Ok(event) => event,
+        Err(_) => return Ok(out),
+    };
+    for event in walk_events(source, &event, None)? {
+        let Ok(transition_id) = event_transition(source, &event) else {
+            continue;
+        };
+        let Ok(transition) = get_json(source, &transition_id, ObjectKind::Transition) else {
+            continue;
+        };
+        if let Some(new_state) = transition["newState"].as_str() {
+            out.insert(new_state.to_string(), transition);
+        }
+    }
+    Ok(out)
+}
+
+/// Derive one module's verdict.
+///
+/// `frontier` is the set of modules this compile put in flight, so a module
+/// whose own key never moved but whose dependency is in flight still reads its
+/// reason rather than an unexplained boolean.
+#[allow(clippy::too_many_arguments)]
+pub fn verdict(
+    source: &dyn ObjectSource,
+    sources: &[SourceModule],
+    target: &TargetDef,
+    module: &str,
+    states: &BTreeMap<(String, String), String>,
+    installs: &BTreeMap<String, Value>,
+    frontier: &BTreeSet<String>,
+    drift: bool,
+) -> Result<Verdict> {
+    if !frontier.contains(module) {
+        return Ok(Verdict::default());
+    }
+    let Some(state_key) = states.get(&(target.name.clone(), module.to_string())) else {
+        return Ok(Verdict {
+            reasons: vec![NEVER_COMMITTED],
+            reland_identical_bytes: false,
+        });
+    };
+    let state = read_module_state(source, state_key)?;
+    let Some(committed_key) = state.input_key.clone() else {
+        return Ok(Verdict {
+            reasons: vec![NEVER_COMMITTED],
+            reland_identical_bytes: false,
+        });
+    };
+    let Some(declared) = sources.iter().find(|entry| entry.module == module) else {
+        return Ok(Verdict {
+            reasons: vec![NEVER_COMMITTED],
+            reland_identical_bytes: false,
+        });
+    };
+
+    let deps = dep_surfaces(source, declared, target, states)?;
+    let current = closure_manifest(declared, target, &deps);
+    let transition = installs.get(state_key);
+
+    let recorded_source = state.attribution.as_ref().map(|record| record.prompt_hash.clone());
+    let recorded_root = transition.and_then(|body| installed_root(body, target));
+    let recorded_target_def = transition.and_then(recorded_target_def);
+    let recorded_contract = transition.and_then(|body| body["contractVersion"].as_u64());
+
+    let current_root = placement_root(declared);
+    let current_target_def = target_def_hash(target);
+
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut unrecorded: Vec<&'static str> = Vec::new();
+
+    match &recorded_source {
+        Some(recorded) if recorded != &declared.normalized_source_hash => {
+            reasons.push(SOURCE_CHANGED)
+        }
+        Some(_) => {}
+        None => unrecorded.push(SOURCE_CHANGED),
+    }
+    match &recorded_root {
+        Some(recorded) if recorded != &current_root => reasons.push(PLACEMENT_CHANGED),
+        Some(_) => {}
+        None => unrecorded.push(PLACEMENT_CHANGED),
+    }
+    let target_moved = state.target != target.name
+        || matches!(&recorded_target_def, Some(recorded) if recorded != &current_target_def);
+    if target_moved {
+        reasons.push(TARGET_CHANGED);
+    } else if recorded_target_def.is_none() {
+        unrecorded.push(TARGET_CHANGED);
+    }
+    match recorded_contract {
+        Some(recorded) if recorded != u64::from(crate::version::CONTRACT_VERSION) => {
+            reasons.push(CONTRACT_VERSION_CHANGED)
+        }
+        Some(_) => {}
+        None => unrecorded.push(CONTRACT_VERSION_CHANGED),
+    }
+
+    // Nothing records a dependency's surface as of the commit that consumed it,
+    // so the recorded `inputKey` is the arbiter: rebuild the manifest with every
+    // other component pinned at the value the record holds and the dependency
+    // surfaces at the values in force now. Matching the recorded key proves the
+    // surfaces did not move; failing to match proves they did, provided every
+    // other component was pinned by a recorded value and not by a current one.
+    let reconstructed = reconstruct(
+        &current,
+        recorded_source.as_deref(),
+        recorded_root.as_deref(),
+        recorded_target_def.as_deref(),
+        recorded_contract,
+        target,
+        &state,
+    );
+    let reproduces = json_hash(ObjectKind::Blob, &reconstructed) == committed_key;
+    let pinned = !target_moved && unrecorded.is_empty();
+    if !reproduces {
+        if pinned {
+            reasons.push(DEPENDENCY_SURFACE_MOVED);
+        } else {
+            // The record cannot separate the dependency surfaces from the
+            // components it never wrote down, so every component that could
+            // account for the difference is named rather than one of them
+            // guessed at.
+            reasons.push(DEPENDENCY_SURFACE_MOVED);
+            reasons.extend(unrecorded.iter().copied());
+        }
+    } else if json_hash(ObjectKind::Blob, &current) == committed_key {
+        // This module's own key never moved, so it is in flight only because a
+        // dependency of it is: the surface it reads is about to move.
+        reasons.push(DEPENDENCY_SURFACE_MOVED);
+    }
+    reasons.sort_by_key(|name| vocabulary().iter().position(|entry| entry == name));
+    reasons.dedup();
+
+    Ok(Verdict {
+        reasons,
+        reland_identical_bytes: !drift,
+    })
+}
+
+/// The dependency surfaces the current derivation reads: every direct
+/// dependency's recorded surface hash, exactly as the compiler takes them.
+fn dep_surfaces(
+    source: &dyn ObjectSource,
+    declared: &SourceModule,
+    target: &TargetDef,
+    states: &BTreeMap<(String, String), String>,
+) -> Result<Vec<DepSurface>> {
+    let mut out: Vec<DepSurface> = Vec::new();
+    for dep in &declared.deps {
+        let (state, _) = state_of(source, states, target, dep)?;
+        out.push(DepSurface {
+            module: dep.clone(),
+            surface_hash: state.surface_hash,
+            items: Vec::new(),
+        });
+    }
+    out.sort_by(|a, b| a.module.cmp(&b.module));
+    Ok(out)
+}
+
+/// The manifest the record says was hashed, with the dependency surfaces left
+/// at the values in force now.
+fn reconstruct(
+    current: &Value,
+    recorded_source: Option<&str>,
+    recorded_root: Option<&str>,
+    recorded_target_def: Option<&str>,
+    recorded_contract: Option<u64>,
+    target: &TargetDef,
+    state: &ModuleState,
+) -> Value {
+    let mut body = current.clone();
+    let Some(map) = body.as_object_mut() else {
+        return body;
+    };
+    if let Some(contract) = recorded_contract {
+        map.insert("contractVersion".into(), Value::from(contract));
+    }
+    if let Some(hash) = recorded_source {
+        map.insert("normalizedSourceHash".into(), Value::from(hash));
+    }
+    if let Some(root) = recorded_root {
+        map.insert("placement".into(), placement_facts(target, root));
+    }
+    if let Some(hash) = recorded_target_def {
+        map.insert("targetDefHash".into(), Value::from(hash));
+    }
+    map.insert("target".into(), Value::from(state.target.clone()));
+    body
+}
+
+/// The crate root a transition installed into, read off the paths it wrote.
+fn installed_root(transition: &Value, target: &TargetDef) -> Option<String> {
+    let paths = transition["installPaths"].as_array()?;
+    let inner = format!("/{}/", target.source_dir);
+    let bare = format!("{}/", target.source_dir);
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for path in paths.iter().filter_map(Value::as_str) {
+        if let Some(index) = path.find(&inner) {
+            roots.insert(path[..index].to_string());
+        } else if path.starts_with(&bare) {
+            roots.insert(String::new());
+        }
+    }
+    if roots.len() == 1 {
+        roots.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// The target definition a transition read, as its read set recorded it.
+fn recorded_target_def(transition: &Value) -> Option<String> {
+    transition["readSet"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|entry| entry.strip_prefix("target-def:").map(str::to_string))
 }

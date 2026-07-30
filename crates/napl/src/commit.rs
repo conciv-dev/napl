@@ -172,7 +172,16 @@ fn run(
     published.provenance = true;
 
     // 5. The bounded critical section.
-    install(&store, workspace, &target, &root, &receipt, &sources, &candidate, &derived)
+    let mut payload =
+        install(&store, workspace, &target, &root, &receipt, &sources, &candidate, &derived)?;
+
+    // 6. The automatic repack, after the critical section and outside every
+    //    lock. Nobody is required to type `gc`: a store whose loose-object count
+    //    crossed the compiled-in bound packs itself here and says what it packed.
+    if let Some(repack) = crate::porcelain::repack_if_loose(&store)? {
+        payload["repack"] = repack;
+    }
+    Ok(payload)
 }
 
 #[allow(clippy::too_many_arguments)]

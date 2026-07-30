@@ -6,12 +6,13 @@
 //! store root and translates their failures into the compiler's outcome
 //! vocabulary.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::{error, CompilerError, OutcomeCode, Result};
 use crate::store_view::ObjectSource;
 use napl_store::store_hash::ObjectKind;
-use napl_store::store_io::{self, LockGuard, StoreIoError};
+use napl_store::store_io::{self, LockGuard, PackFinding, RepackOutcome, StoreIoError};
 use napl_store::store_txn_core::CommitMarker;
 
 /// The store directory, relative to the workspace root.
@@ -51,42 +52,42 @@ pub fn init(workspace: &Path) -> Result<Store> {
 
 impl ObjectSource for Store {
     fn envelope(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let path = object_path(&self.root, name);
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io(&path, &e)),
-        }
+        store_io::read_object(&self.root, name).map_err(store_error)
     }
 
     fn head(&self) -> Result<Option<String>> {
         store_io::read_head(&self.root).map_err(store_error)
     }
 
+    /// Every name the store holds, loose or packed. A packed object is present
+    /// exactly as a loose one is, and an object held both ways is counted once.
     fn names(&self) -> Result<Vec<String>> {
-        let objects = self.root.join("objects");
-        let mut out: Vec<String> = Vec::new();
-        let shards = match std::fs::read_dir(&objects) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            Err(e) => return Err(io(&objects, &e)),
-        };
-        for shard in shards {
-            let shard = shard.map_err(|e| io(&objects, &e))?;
-            let prefix = shard.file_name().to_string_lossy().into_owned();
-            if prefix.len() != 2 {
-                continue;
-            }
-            let dir = shard.path();
-            for entry in std::fs::read_dir(&dir).map_err(|e| io(&dir, &e))? {
-                let entry = entry.map_err(|e| io(&dir, &e))?;
-                let rest = entry.file_name().to_string_lossy().into_owned();
-                out.push(format!("{prefix}{rest}"));
-            }
-        }
-        out.sort();
-        Ok(out)
+        let mut names = store_io::loose_object_names(&self.root).map_err(store_error)?;
+        names.extend(store_io::packed_object_names(&self.root).map_err(store_error)?);
+        Ok(names.into_iter().collect())
     }
+}
+
+/// How many loose object files the store holds, the count the automatic repack
+/// threshold is read against.
+pub fn loose_object_count(store: &Store) -> Result<usize> {
+    store_io::loose_object_count(&store.root).map_err(store_error)
+}
+
+/// Pack the reachable closure into one pack, deleting the loose files it packed
+/// and every older pack once the new one is durable.
+pub fn repack(store: &Store, reachable: &BTreeSet<String>, owner: &str) -> Result<RepackOutcome> {
+    store_io::repack(&store.root, reachable, owner).map_err(store_error)
+}
+
+/// The pack a repack over `reachable` would write, without touching the store.
+pub fn plan_repack(store: &Store, reachable: &BTreeSet<String>) -> Result<RepackOutcome> {
+    store_io::plan_repack(&store.root, reachable).map_err(store_error)
+}
+
+/// Every pack finding the store's packs carry.
+pub fn verify_packs(store: &Store) -> Result<Vec<PackFinding>> {
+    store_io::verify_packs(&store.root).map_err(store_error)
 }
 
 /// Publish one object; publishing an existing object is an idempotent no-op and

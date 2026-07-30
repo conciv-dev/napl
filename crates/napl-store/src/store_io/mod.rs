@@ -21,6 +21,11 @@ use crate::store_txn_core::{
 mod tests;
 
 const OBJECTS_DIR: &str = "objects";
+const PACK_DIR: &str = "pack";
+const PACK_MAGIC: &str = "napl-store pack v1";
+const PACK_SUFFIX: &str = ".naplpack";
+const PACK_INDEX_SUFFIX: &str = ".idx";
+const OBJECT_MAGIC: &str = "napl-store";
 const MARKERS_DIR: &str = "markers";
 const ATTEMPTS_DIR: &str = "attempts";
 const LOCKS_DIR: &str = "locks";
@@ -111,12 +116,451 @@ impl DiskProvider {
 
 impl ObjectProvider for DiskProvider {
     fn object_bytes(&self, hash: &str) -> Option<Vec<u8>> {
-        fs::read(object_path(&self.root, hash)).ok()
+        read_object(&self.root, hash).ok().flatten()
     }
 
     fn head_snapshot_hash(&self) -> Option<String> {
         read_line_file(&self.root.join(HEAD_FILE)).ok().flatten()
     }
+}
+
+/// An object's envelope bytes, loose first and packed second.
+///
+/// The loose file always wins, so a reader racing a repack sees the object in
+/// one place or the other and never in neither. Packs are consulted in
+/// lexicographic pack-name order and the first index naming the hash answers.
+/// The bytes come back exactly as they sit on disk, never re-framed and never
+/// verified here.
+pub fn read_object(root: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreIoError> {
+    if let Some(bytes) = read_optional(&object_path(root, hash))? {
+        return Ok(Some(bytes));
+    }
+    for pack in pack_names(root)? {
+        let index = load_pack_index(root, &pack)?;
+        let Some(slice) = index.get(hash) else {
+            continue;
+        };
+        return Ok(Some(read_slice(&pack_path(root, &pack), slice)?));
+    }
+    Ok(None)
+}
+
+// ------------------------------------------------------------------- packs
+
+/// Where one member's envelope sits inside a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackSlice {
+    /// The byte offset of the envelope's first byte from the start of the pack.
+    pub offset: u64,
+    /// The envelope's length in bytes.
+    pub length: u64,
+}
+
+/// A pack's members mapped to their slices, the pure derivation of its bytes.
+pub type PackIndex = BTreeMap<String, PackSlice>;
+
+/// What a repack wrote and what it removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepackOutcome {
+    /// The name of the pack written, absent when there was nothing to pack.
+    pub pack: Option<String>,
+    /// How many objects the pack holds.
+    pub objects_packed: usize,
+    /// How many files the repack removed: the loose objects it packed and every
+    /// older pack and index beside it.
+    pub files_removed: usize,
+}
+
+/// Frame a member set into pack bytes and the index they derive.
+///
+/// The bytes are the header line `napl-store pack v1 <count>` followed by every
+/// member's envelope bytes concatenated in ascending object-name order, nothing
+/// between them, no compression and no timestamps.
+pub fn build_pack(members: &BTreeMap<String, Vec<u8>>) -> (Vec<u8>, PackIndex) {
+    let mut bytes = format!("{PACK_MAGIC} {}\n", members.len()).into_bytes();
+    let mut index: PackIndex = BTreeMap::new();
+    for (name, envelope) in members {
+        index.insert(
+            name.clone(),
+            PackSlice {
+                offset: bytes.len() as u64,
+                length: envelope.len() as u64,
+            },
+        );
+        bytes.extend_from_slice(envelope);
+    }
+    (bytes, index)
+}
+
+/// A pack's name: the hex SHA-256 of the pack file's own bytes, so a pack is
+/// self-addressing exactly as an object is.
+pub fn pack_name(bytes: &[u8]) -> String {
+    hex_digest(bytes)
+}
+
+/// The canonical JSON bytes of a pack index: every member name mapped to its
+/// `[offset, length]`, keys sorted.
+pub fn pack_index_bytes(index: &PackIndex) -> Vec<u8> {
+    let mut map = serde_json::Map::new();
+    for (name, slice) in index {
+        map.insert(
+            name.clone(),
+            serde_json::json!([slice.offset, slice.length]),
+        );
+    }
+    store_hash::canonical_json(&serde_json::Value::Object(map))
+}
+
+/// Read an index back from its canonical bytes, or `None` when they do not
+/// carry the shape an index has.
+pub fn parse_pack_index(bytes: &[u8]) -> Option<PackIndex> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let map = value.as_object()?;
+    let mut index: PackIndex = BTreeMap::new();
+    for (name, entry) in map {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        index.insert(
+            name.clone(),
+            PackSlice {
+                offset: pair[0].as_u64()?,
+                length: pair[1].as_u64()?,
+            },
+        );
+    }
+    Some(index)
+}
+
+/// Derive a pack's index from the pack's own bytes.
+///
+/// The index is a pure derivation of the pack, so a missing or corrupt index is
+/// repaired by rereading the pack and is never a data loss.
+pub fn pack_index_of(pack: &[u8]) -> Result<PackIndex, StoreIoError> {
+    let malformed = || StoreIoError::Integrity("pack".to_string());
+    let newline = pack.iter().position(|byte| *byte == b'\n').ok_or_else(malformed)?;
+    let header = std::str::from_utf8(&pack[..newline]).map_err(|_| malformed())?;
+    let count = header
+        .strip_prefix(PACK_MAGIC)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .ok_or_else(malformed)?;
+
+    let mut index: PackIndex = BTreeMap::new();
+    let mut cursor = newline + 1;
+    while cursor < pack.len() {
+        let start = cursor;
+        let rest = &pack[cursor..];
+        let break_at = rest.iter().position(|byte| *byte == b'\n').ok_or_else(malformed)?;
+        let line = std::str::from_utf8(&rest[..break_at]).map_err(|_| malformed())?;
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() != 4 || fields[0] != OBJECT_MAGIC {
+            return Err(malformed());
+        }
+        let payload_len: usize = fields[3].parse().map_err(|_| malformed())?;
+        let end = start + break_at + 1 + payload_len;
+        if end > pack.len() {
+            return Err(malformed());
+        }
+        index.insert(
+            hex_digest(&pack[start..end]),
+            PackSlice {
+                offset: start as u64,
+                length: (end - start) as u64,
+            },
+        );
+        cursor = end;
+    }
+    if index.len() != count {
+        return Err(malformed());
+    }
+    Ok(index)
+}
+
+/// Every pack the store holds, in lexicographic pack-name order.
+pub fn pack_names(root: &Path) -> Result<Vec<String>, StoreIoError> {
+    let dir = root.join(OBJECTS_DIR).join(PACK_DIR);
+    let mut names: Vec<String> = entry_keys(&dir, PACK_SUFFIX)?
+        .into_iter()
+        .filter_map(|key| key.strip_prefix("pack-").map(str::to_string))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// One pack's index, read from its `.idx` file and regenerated from the pack
+/// whenever that file is absent or unparseable.
+pub fn load_pack_index(root: &Path, pack: &str) -> Result<PackIndex, StoreIoError> {
+    if let Some(stored) = read_optional(&pack_index_path(root, pack))? {
+        if let Some(index) = parse_pack_index(&stored) {
+            return Ok(index);
+        }
+    }
+    let bytes = read_optional(&pack_path(root, pack))?
+        .ok_or_else(|| StoreIoError::Integrity(format!("pack-{pack}")))?;
+    pack_index_of(&bytes)
+}
+
+/// Every object name the store's packs hold.
+pub fn packed_object_names(root: &Path) -> Result<BTreeSet<String>, StoreIoError> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for pack in pack_names(root)? {
+        names.extend(load_pack_index(root, &pack)?.into_keys());
+    }
+    Ok(names)
+}
+
+/// Every loose object the store holds, in ascending name order.
+pub fn loose_object_names(root: &Path) -> Result<BTreeSet<String>, StoreIoError> {
+    let objects = root.join(OBJECTS_DIR);
+    let shards = match fs::read_dir(&objects) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new())
+        }
+        Err(error) => return Err(io(&objects, error)),
+    };
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for shard in shards {
+        let shard = shard.map_err(|error| io(&objects, error))?;
+        let prefix = shard.file_name().to_string_lossy().into_owned();
+        if prefix.len() != 2 {
+            continue;
+        }
+        let dir = shard.path();
+        for entry in fs::read_dir(&dir).map_err(|error| io(&dir, error))? {
+            let entry = entry.map_err(|error| io(&dir, error))?;
+            names.insert(format!("{prefix}{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    Ok(names)
+}
+
+/// How many loose object files the store holds.
+pub fn loose_object_count(root: &Path) -> Result<usize, StoreIoError> {
+    Ok(loose_object_names(root)?.len())
+}
+
+/// The pack a repack over `reachable` would write, without touching the store.
+pub fn plan_repack(
+    root: &Path,
+    reachable: &BTreeSet<String>,
+) -> Result<RepackOutcome, StoreIoError> {
+    let loose = loose_object_names(root)?;
+    let older = pack_names(root)?;
+    let members = collect_members(root, reachable)?;
+    if members.is_empty() {
+        return Ok(RepackOutcome {
+            pack: None,
+            objects_packed: 0,
+            files_removed: 0,
+        });
+    }
+    let (bytes, _) = build_pack(&members);
+    Ok(RepackOutcome {
+        pack: Some(pack_name(&bytes)),
+        objects_packed: members.len(),
+        files_removed: loose.len() + older.len() * 2,
+    })
+}
+
+/// Pack the reachable closure into one pack.
+///
+/// The closure is the caller's: this operation holds no policy about what is
+/// reachable. It writes one new pack and its index through the same
+/// tmp-then-no-replace protocol publication uses, and only after both are
+/// durable does it delete the loose files it enumerated and every older pack.
+/// The ordering makes the race benign: an object is readable loose or packed at
+/// every instant, and a crash between the link and the cleanup leaves
+/// duplicates rather than absence.
+pub fn repack(
+    root: &Path,
+    reachable: &BTreeSet<String>,
+    owner_token: &str,
+) -> Result<RepackOutcome, StoreIoError> {
+    let loose = loose_object_names(root)?;
+    let older = pack_names(root)?;
+    let members = collect_members(root, reachable)?;
+    if members.is_empty() {
+        return Ok(RepackOutcome {
+            pack: None,
+            objects_packed: 0,
+            files_removed: 0,
+        });
+    }
+    let (bytes, index) = build_pack(&members);
+    let name = pack_name(&bytes);
+
+    let tmp_dir = root.join(TMP_DIR);
+    create_dir_all(&tmp_dir)?;
+    let staged = tmp_dir.join(format!("{owner_token}.naplpack"));
+    write_and_sync(&staged, &bytes)?;
+
+    let pack_dir = root.join(OBJECTS_DIR).join(PACK_DIR);
+    create_dir_all(&pack_dir)?;
+    let target = pack_path(root, &name);
+    match fs::hard_link(&staged, &target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io(&target, error)),
+    }
+    remove_file(&staged)?;
+    atomic_write(&pack_index_path(root, &name), &pack_index_bytes(&index))?;
+    sync_dir(&pack_dir)?;
+
+    let mut removed = 0usize;
+    for object in &loose {
+        remove_file(&object_path(root, object))?;
+        removed += 1;
+    }
+    prune_fanout(root)?;
+    for pack in older.iter().filter(|pack| *pack != &name) {
+        remove_file(&pack_path(root, pack))?;
+        remove_file(&pack_index_path(root, pack))?;
+        removed += 2;
+    }
+    sync_dir(&pack_dir)?;
+    Ok(RepackOutcome {
+        pack: Some(name),
+        objects_packed: members.len(),
+        files_removed: removed,
+    })
+}
+
+/// One thing wrong with a pack.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackFinding {
+    /// The pack's bytes do not hash to the name it is filed under.
+    NameMismatch {
+        /// The pack as named on disk.
+        pack: String,
+    },
+    /// The stored index is absent or disagrees with the pack it describes.
+    IndexDisagrees {
+        /// The pack whose index is wrong.
+        pack: String,
+        /// What disagrees, in a human-readable phrase.
+        detail: String,
+    },
+    /// A member's sliced bytes fail to verify against its object name.
+    MemberCorrupt {
+        /// The pack holding the member.
+        pack: String,
+        /// The member's object name.
+        object: String,
+    },
+}
+
+/// Verify every pack's own name against its bytes, every index against its
+/// pack, and every member's sliced bytes against its object name.
+pub fn verify_packs(root: &Path) -> Result<Vec<PackFinding>, StoreIoError> {
+    let mut findings: Vec<PackFinding> = Vec::new();
+    for pack in pack_names(root)? {
+        let Some(bytes) = read_optional(&pack_path(root, &pack))? else {
+            continue;
+        };
+        if pack_name(&bytes) != pack {
+            findings.push(PackFinding::NameMismatch { pack: pack.clone() });
+            continue;
+        }
+        let derived = match pack_index_of(&bytes) {
+            Ok(derived) => derived,
+            Err(_) => {
+                findings.push(PackFinding::IndexDisagrees {
+                    pack: pack.clone(),
+                    detail: "the pack's own framing does not parse".to_string(),
+                });
+                continue;
+            }
+        };
+        match read_optional(&pack_index_path(root, &pack))? {
+            None => findings.push(PackFinding::IndexDisagrees {
+                pack: pack.clone(),
+                detail: "the index is absent".to_string(),
+            }),
+            Some(stored) if parse_pack_index(&stored).as_ref() != Some(&derived) => {
+                findings.push(PackFinding::IndexDisagrees {
+                    pack: pack.clone(),
+                    detail: "the index does not match the pack".to_string(),
+                })
+            }
+            Some(_) => {}
+        }
+        for (object, slice) in &derived {
+            let start = slice.offset as usize;
+            let end = start + slice.length as usize;
+            if end > bytes.len()
+                || store_hash::verify_object(object, &bytes[start..end]).is_err()
+            {
+                findings.push(PackFinding::MemberCorrupt {
+                    pack: pack.clone(),
+                    object: object.clone(),
+                });
+            }
+        }
+    }
+    findings.sort();
+    findings.dedup();
+    Ok(findings)
+}
+
+fn collect_members(
+    root: &Path,
+    reachable: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<u8>>, StoreIoError> {
+    let mut members: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for name in reachable {
+        if let Some(bytes) = read_object(root, name)? {
+            members.insert(name.clone(), bytes);
+        }
+    }
+    Ok(members)
+}
+
+fn prune_fanout(root: &Path) -> Result<(), StoreIoError> {
+    let objects = root.join(OBJECTS_DIR);
+    let shards = match fs::read_dir(&objects) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io(&objects, error)),
+    };
+    for shard in shards {
+        let shard = shard.map_err(|error| io(&objects, error))?;
+        if shard.file_name().to_string_lossy().len() != 2 {
+            continue;
+        }
+        let _ = fs::remove_dir(shard.path());
+    }
+    Ok(())
+}
+
+fn read_slice(path: &Path, slice: &PackSlice) -> Result<Vec<u8>, StoreIoError> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = fs::File::open(path).map_err(|error| io(path, error))?;
+    file.seek(std::io::SeekFrom::Start(slice.offset))
+        .map_err(|error| io(path, error))?;
+    let mut bytes = vec![0u8; slice.length as usize];
+    file.read_exact(&mut bytes).map_err(|error| io(path, error))?;
+    Ok(bytes)
+}
+
+fn pack_path(root: &Path, name: &str) -> PathBuf {
+    root.join(OBJECTS_DIR)
+        .join(PACK_DIR)
+        .join(format!("pack-{name}{PACK_SUFFIX}"))
+}
+
+fn pack_index_path(root: &Path, name: &str) -> PathBuf {
+    root.join(OBJECTS_DIR)
+        .join(PACK_DIR)
+        .join(format!("pack-{name}{PACK_INDEX_SUFFIX}"))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Publish an object exactly once and return its name. An already-present object

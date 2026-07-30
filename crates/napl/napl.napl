@@ -409,6 +409,42 @@ root, projection ownership, receipt requirements, wave position — the
 invariant requirements only, a pure function of the working tree's
 prompts; candidate-dependent validation belongs to `add`, never the plan.
 
+Pending is never a bare boolean. A pending module names its reason
+from a closed vocabulary: `never-committed`, `source-changed`,
+`dependency-surface-moved`, `placement-changed`, `target-changed`,
+`contract-version-changed`; the reason is derived by comparing the
+current derivation's inputKey components against the identities the
+committed state records, the same facts the store already holds,
+never a guess. And because an undrifted working tree stages exactly
+the committed bytes, a pending module with no drift additionally
+says the landing would re-stamp identical bytes, so whether a
+pending module needs a real regeneration or a no-op landing is read
+off status, never discovered by staging and comparing tree hashes.
+
+::: test
+name: a pending module names dependency-surface-moved as its reason
+given: { workspace: fixture_chain_three, intervening_commit: leaf_surface_change, flag: module_middle }
+expect: { pending: true, pending_reason: dependency_surface_moved }
+:::
+
+::: test
+name: a pending undrifted module says the landing re-stamps identical bytes
+given: { workspace: fixture_chain_three, intervening_commit: leaf_surface_change, flag: module_middle }
+expect: { pending: true, drift: false, reland_identical_bytes: true }
+:::
+
+::: test
+name: a never committed module reads pending with its reason
+given: { workspace: fixture_two_modules, module: pending_never_committed, flag: module_pending }
+expect: { pending: true, pending_reason: never_committed }
+:::
+
+::: test
+name: a prompt edit reads pending as source-changed
+given: { workspace: fixture_two_modules, working_tree_edit: prompt_body_touched, flag: module_edited }
+expect: { pending: true, pending_reason: source_changed }
+:::
+
 ::: test
 name: status reports a module plan derived from the working tree
 given: { workspace: fixture_two_modules, flag: module_leaf }
@@ -1317,7 +1353,25 @@ is ever silently zero and nothing is aggregated at record time. The
 same receipt set, log bytes, and pricing table produce byte-identical
 reports. `napl gc` stages sweeps outside locks, swaps pointers
 inside the bounded section, never blocks writers, never deletes anything
-reachable from a named head. Reachable means the transitive closure:
+reachable from a named head. `napl gc --apply` also repacks: the
+reachable closure lands in one pack beside its index under
+`objects/pack/` through the store's repack operation, loose files and
+older packs are removed after the pack is durable, and the payload
+names the pack written, the objects packed, and the files removed.
+The dry `napl gc` reports what a repack would write. Every read
+answers identically before and after a repack, fsck is healthy after
+exactly when it was healthy before, and publication keeps writing
+loose objects, so a store is always the sum of its packs plus its
+loose files. Nobody is required to know any of this: exactly as git
+packs itself, a successful commit whose store holds more loose
+objects than a compiled-in threshold runs the same repack
+automatically, after the critical section and outside every lock,
+and reports what it packed under a `repack` key in the commit
+payload; the threshold is a count, never a clock, so when the repack
+fires is a function of store content alone, and the pack it writes
+is byte-identical to the one gc would have written. A user who never
+types gc keeps a small store; gc remains the explicit verb for doing
+it now. Reachable means the transitive closure:
 from every named head, through every event in its chain, through every
 object any reachable object references by hash, output trees,
 surfaces, attribution records, prompt blobs, receipts, at every
@@ -1331,6 +1385,36 @@ reason to keep, never to sweep.
 name: gc apply on a workspace with history leaves fsck healthy and blame replaying
 given: { workspace: fixture_with_multi_commit_history, gc: apply }
 expect: { fsck_findings: 0, blame_replays_history: true, head_intact: true }
+:::
+
+::: test
+name: gc apply repacks the reachable closure into one pack and the store still answers
+given: { workspace: fixture_with_multi_commit_history, gc: apply }
+expect: { packs: 1, loose_reachable_remaining: 0, all_commands_answer_identically: true, fsck_findings: 0 }
+:::
+
+::: test
+name: a commit after a repack writes loose objects beside the pack
+given: { workspace: fixture_with_multi_commit_history, gc: apply, then: valid_commit }
+expect: { commit_outcome: installed, new_objects_loose: true, pack_untouched: true }
+:::
+
+::: test
+name: a commit crossing the loose threshold repacks automatically and says so
+given: { workspace: fixture_with_multi_commit_history, loose_objects: above_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: true, packs: 1, loose_reachable_remaining: 0 }
+:::
+
+::: test
+name: a commit below the loose threshold never repacks
+given: { workspace: fixture_with_multi_commit_history, loose_objects: below_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: false, packs_unchanged: true }
+:::
+
+::: test
+name: the automatic repack writes the byte-identical pack gc would have written
+given: { workspace: fixture_with_multi_commit_history, compare: [auto_repack_at_commit, explicit_gc_apply] }
+expect: { pack_bytes_equal: true, pack_names_equal: true }
 :::
 
 `napl fsck` envelope hashes, kind validity,

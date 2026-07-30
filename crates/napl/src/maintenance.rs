@@ -146,6 +146,25 @@ pub fn gc_json(swept: &[String], kept: usize) -> Value {
     })
 }
 
+/// The compiled-in loose-object bound that trips an automatic repack.
+///
+/// A count, never a clock: when the repack fires is a function of store content
+/// alone, so the same store crossing the same bound repacks at the same commit
+/// on every machine. It sits beside the evidence bounds as a compiled-in number
+/// nobody configures, and packing early costs nothing because the pack a
+/// crossing writes is byte-identical to the one `gc --apply` would write.
+pub const LOOSE_OBJECT_REPACK_THRESHOLD: usize = 1024;
+
+/// The canonical JSON body of a repack report: the pack written, the objects it
+/// holds, and the files removed behind it.
+pub fn repack_json(outcome: &napl_store::store_io::RepackOutcome) -> Value {
+    json!({
+        "filesRemoved": outcome.files_removed as u64,
+        "objectsPacked": outcome.objects_packed as u64,
+        "pack": outcome.pack,
+    })
+}
+
 // ----------------------------------------------------------------- fsck
 
 /// One integrity failure.
@@ -157,6 +176,8 @@ pub enum FsckFinding {
     MissingParent { event: String, parent: String },
     /// A recorded object names an object the store does not hold.
     MissingObject { from: String, missing: String },
+    /// A pack's own name, its index, or one of its members is wrong.
+    PackDamaged { pack: String, detail: String },
 }
 
 /// Verify every object's envelope and every causal parent link.
@@ -276,6 +297,11 @@ pub fn fsck_json(findings: &[FsckFinding]) -> Value {
                 "from": from,
                 "kind": "missing-object",
                 "missing": missing,
+            }),
+            FsckFinding::PackDamaged { pack, detail } => json!({
+                "detail": detail,
+                "kind": "pack-damaged",
+                "pack": pack,
             }),
         })
         .collect();

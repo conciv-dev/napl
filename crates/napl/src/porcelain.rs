@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::blame::{blame, blame_json, untracked_json, Revision};
-use crate::compile::{compile, graph_for, read_surface_items, state_of};
+use crate::compile::{
+    compile, graph_for, install_index, read_surface_items, state_of, verdict as pending_verdict,
+};
 use crate::cost::{cost_report, line_from_reported, CostLine};
 use crate::error::{error, OutcomeCode, Result};
 use crate::graph::{topological_levels, Graph};
@@ -52,6 +54,9 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         .iter()
         .map(|slice| slice.module.clone())
         .collect();
+    let frontier: BTreeSet<String> = pending.iter().cloned().collect();
+    let target_def = builtin_target(target)?;
+    let installs = install_index(&store, head.as_deref())?;
 
     let mut modules: Vec<Value> = Vec::new();
     for ((state_target, module), state_hash) in &states {
@@ -68,6 +73,18 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             prompt_stale,
             &pending_body(&sources, module),
         )?;
+        let is_pending = pending.contains(module);
+        let verdict = pending_verdict(
+            &store,
+            &sources,
+            &target_def,
+            module,
+            &states,
+            &installs,
+            &frontier,
+            ends.drift,
+        )?;
+        let (reason, reasons, reland) = verdict.json_fields(is_pending);
         modules.push(json!({
             "attribution": freshness,
             "baseStateKey": state_hash,
@@ -75,7 +92,10 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
             "inputKey": state.input_key,
             "module": module,
             "outputTree": state.output_tree,
-            "pending": pending.contains(module),
+            "pending": is_pending,
+            "pendingReason": reason,
+            "pendingReasons": reasons,
+            "relandIdenticalBytes": reland,
             "sliceHash": state.slice_hash,
             "staleReferences": ends.stale_references as u64,
             "surfaceHash": state.surface_hash,
@@ -211,6 +231,14 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
     let store = disk::open(workspace);
     let artifact = compile(&store, &sources, target_name, None)?;
     let pending = artifact.slices.iter().any(|slice| slice.module == module);
+    let frontier: BTreeSet<String> = artifact
+        .slices
+        .iter()
+        .map(|slice| slice.module.clone())
+        .collect();
+    let head = store.head()?;
+    let head_states = crate::compile::head_states(&store, head.as_deref())?;
+    let installs = install_index(&store, head.as_deref())?;
     let committed = committed_state(&store, target_name, module)?;
     let state = match &committed {
         Some(state) => {
@@ -223,10 +251,24 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
                 prompt_stale,
                 &pending_body(&sources, module),
             )?;
+            let verdict = pending_verdict(
+                &store,
+                &sources,
+                &target,
+                module,
+                &head_states,
+                &installs,
+                &frontier,
+                ends.drift,
+            )?;
+            let (reason, reasons, reland) = verdict.json_fields(pending);
             json!({
                 "attribution": freshness,
                 "drift": ends.drift,
                 "pending": pending,
+                "pendingReason": reason,
+                "pendingReasons": reasons,
+                "relandIdenticalBytes": reland,
                 "staleReferences": ends.stale_references as u64,
                 "tracked": true,
             })
@@ -235,13 +277,29 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
         // honest answer: it has no baseline to drift from and no references to
         // stale, so those read false and zero because they are, not because
         // nothing was looked at.
-        None => json!({
-            "attribution": attribution_freshness(None, module, target_name, &sources),
-            "drift": false,
-            "pending": pending,
-            "staleReferences": 0,
-            "tracked": false,
-        }),
+        None => {
+            let verdict = pending_verdict(
+                &store,
+                &sources,
+                &target,
+                module,
+                &head_states,
+                &installs,
+                &frontier,
+                false,
+            )?;
+            let (reason, reasons, reland) = verdict.json_fields(pending);
+            json!({
+                "attribution": attribution_freshness(None, module, target_name, &sources),
+                "drift": false,
+                "pending": pending,
+                "pendingReason": reason,
+                "pendingReasons": reasons,
+                "relandIdenticalBytes": reland,
+                "staleReferences": 0,
+                "tracked": false,
+            })
+        }
     };
 
     let (projection_path, projection_bytes) =
@@ -1054,6 +1112,14 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         .into_iter()
         .map(|record| record.relative)
         .collect();
+    // The repack is the apply path's whole sweep: it packs the reachable closure
+    // and removes every loose file it enumerated, unreachable ones included, so
+    // packing the reachable and removing the rest is one operation.
+    let repacked = if apply {
+        disk::repack(&store, &reachable, "gc")?
+    } else {
+        disk::plan_repack(&store, &reachable)?
+    };
     if apply {
         for name in &swept {
             disk::remove_object(&store, name)?;
@@ -1072,14 +1138,59 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
     // a name that resolves to nothing is not keeping an object.
     let mut payload = gc_json(&swept, all.len() - swept.len());
     payload["stagedRecords"] = json!(staged);
+    let mut repack = crate::maintenance::repack_json(&repacked);
+    repack["applied"] = json!(apply);
+    payload["repack"] = repack;
     Ok(payload)
 }
 
-/// Verify envelope hashes, kind validity, and causal parent links.
+/// Verify envelope hashes, kind validity, causal parent links, and every pack's
+/// name, index, and members.
 pub fn fsck_store(workspace: &Path) -> Result<(bool, Value)> {
     let store = disk::open(workspace);
-    let findings = fsck(&store)?;
+    let mut findings = fsck(&store)?;
+    findings.extend(disk::verify_packs(&store)?.into_iter().map(pack_finding));
+    findings.sort();
+    findings.dedup();
     Ok((findings.is_empty(), fsck_json(&findings)))
+}
+
+/// Translate one store-level pack finding into the compiler's fsck vocabulary.
+fn pack_finding(finding: napl_store::store_io::PackFinding) -> crate::maintenance::FsckFinding {
+    use napl_store::store_io::PackFinding as Pack;
+    let (pack, detail) = match finding {
+        Pack::NameMismatch { pack } => {
+            let detail = "the pack's bytes do not hash to its name".to_string();
+            (pack, detail)
+        }
+        Pack::IndexDisagrees { pack, detail } => (pack, detail),
+        Pack::MemberCorrupt { pack, object } => {
+            let detail = format!("packed object {object} does not verify against its name");
+            (pack, detail)
+        }
+    };
+    crate::maintenance::FsckFinding::PackDamaged { pack, detail }
+}
+
+/// Repack the store when its loose-object count crosses the compiled-in bound.
+///
+/// Called after a successful commit's critical section and outside every lock:
+/// the pointer has already moved, so a repack here never lengthens the bounded
+/// section and never blocks a writer. It packs the same reachable closure `gc
+/// --apply` packs, so the pack it writes is byte-identical to gc's.
+pub fn repack_if_loose(store: &Store) -> Result<Option<Value>> {
+    if disk::loose_object_count(store)? <= crate::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD {
+        return Ok(None);
+    }
+    let reachable = match store.head()? {
+        Some(head) => reachable_from_head(store, &head)?,
+        None => return Ok(None),
+    };
+    let outcome = disk::repack(store, &reachable, "gc")?;
+    if outcome.pack.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::maintenance::repack_json(&outcome)))
 }
 
 /// Derive a repair plan for a target's committed outputs, and optionally apply
