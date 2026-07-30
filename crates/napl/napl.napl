@@ -172,7 +172,10 @@ empty honestly. `napl blame` on a path no committed module owns, and
 `napl diff` for a target under which no committed module owns output,
 say so: the payload carries `tracked: false` and a reason naming the
 absent baseline, never an empty patch or empty ancestry that reads as
-success. The `napl notes add` refusal for a working path
+success. Diff's operand is a target name and its usage line spells it
+`<target-name>`; an operand that is not one (a module name, a file
+path) is a usage error naming the target names that exist, so the
+argument teaches its own vocabulary. The `napl notes add` refusal for a working path
 that is not an object name states how an object name is obtained,
 naming `napl log` and `napl show` with a one-line example.
 
@@ -523,10 +526,18 @@ dependency-wave order, rebasing where the decision table allows, one
 outcome reported per record; `--staged <record>` installs one. A
 multi-module add followed by a bare commit is therefore one command
 each, with the sequencing and retry the table already defines owned by
-the tool, never hand-looped. `napl gc` reports staged records among
-the unreachable, and `napl gc --apply` sweeps them: they are
-disposable litter by the git-state law, re-creatable by re-running
-add, and no one should ever hand-edit `.napl` to be rid of them.
+the tool, never hand-looped; and when an earlier record in the same
+invocation moves the head so that a later one returns write-conflict
+or stale-input against it, bare commit re-derives that record against
+the new head, exactly what re-running add would produce, and retries
+it once, so modules sharing one crate land in one invocation instead
+of hand-ordered pairs. A retry that fails again returns its outcome
+honestly. Commit sweeps the staged record it installed, so a later
+bare commit never re-attempts history; `napl gc` reports staged
+records among the unreachable, and `napl gc --apply` sweeps them:
+they are disposable litter by the git-state law, re-creatable by
+re-running add, and no one should ever hand-edit `.napl` to be rid of
+them.
 
 `napl add` stages a module state from any of three sources, and the
 working tree is the default one, exactly as in git:
@@ -597,7 +608,20 @@ that is new in a crate several modules share, where neither the
 committed manifest nor the globs can disambiguate it alone; and
 `napl add --check` with any form runs the entire pipeline, transport
 verdict and refusal listing included, and writes nothing, not even a
-staged record, the dry run that answers before anything lands.
+staged record, the dry run that answers before anything lands. The
+check verdict says exactly what it judged and what it did not: the
+payload enumerates the validations that ran (placement, ingest rules,
+attribution transport, evidence) and names target-language validity
+as not judged here, the acceptance battery's job, so `would-stage`
+can never be read as "the code is correct". A transport refusal
+reports each endpoint's verdict separately: a claim whose prompt side
+failed but whose code side transported serves the transported code
+range beside the failed prompt range, and the affirmation supplies
+only the side that actually needs a human, never both because one
+refused. An unparseable or wrong-shaped `--attribution` file is
+answered like a bad ref payload: the refusal carries the complete map
+contract, every field and one complete valid example, never a bare
+"not parseable".
 
 ::: test
 name: a first add with no flag stages the whole map and commits verified
@@ -736,6 +760,42 @@ expect: { outcome: installed, head_advanced: true, surface_recorded: true }
 name: a bare commit installs every staged record in wave order
 given: { workspace: fixture_two_modules, staged: [record_for_leaf, record_for_consumer], commit_args: none }
 expect: { outcomes: [success, success], order: wave_order, hand_sequencing_needed: false }
+:::
+
+::: test
+name: bare commit re-derives and lands records for modules sharing one crate
+given: { workspace: fixture_shared_crate_two_modules, staged: [record_for_first, record_for_second], commit_args: none }
+expect: { outcomes: [success, success], retried_after_head_move: 1, hand_sequencing_needed: false }
+:::
+
+::: test
+name: commit sweeps the record it installed
+given: { workspace: fixture_two_modules, staged: [record_for_leaf], commit: bare_then_bare_again }
+expect: { first_outcomes: [success], second_outcomes: [], reattempted_history: 0 }
+:::
+
+::: test
+name: a per-side transport refusal serves the surviving side's transported range
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_prompt_section_only, add: module_form_with_check }
+expect: { prompt_side: refused, code_side: transported, transported_code_range_served: true, affirmation_needed_sides: [prompt] }
+:::
+
+::: test
+name: check names what it judged and that code validity is not judged
+given: { workspace: fixture_two_modules, working_tree: syntactically_invalid_owned_file, add: module_form_with_check }
+expect: { validations_enumerated: true, code_validity_named_not_judged: true, would_stage: true }
+:::
+
+::: test
+name: a bad attribution file answers with the complete map contract and example
+given: { workspace: fixture_two_modules, attribution_file: empty_object, add: module_form_with_attribution }
+expect: { error_lists_all_fields: true, error_carries_valid_example: true }
+:::
+
+::: test
+name: the plan labels projections and names a legal first output
+given: { workspace: fresh_init_root_prompt, flag: module_root }
+expect: { projection_labeled_tool_derived: true, legal_first_output_named: true }
 :::
 
 ::: test
@@ -910,7 +970,14 @@ reference-only record and commits it through the guarded transaction
 in the same invocation: the transition carries the reference entry and
 its provenance, no output-tree change and no surface change, and every
 rule of the decision table, journaled atomicity, and recovery applies
-to it unchanged. A call without `--ref` is a plain edit: apply, no
+to it unchanged. The success payload carries the recorded reference
+object verbatim and its transition hash, and says plainly that the
+edited file remains working-tree drift until its module is committed:
+recording a reference and advancing the committed baseline are
+different acts, and the payload names the second so nobody reads
+`recorded: true` as "committed". `napl show <transition>` lists the
+transition's reference entries inline exactly as it lists notes. A
+call without `--ref` is a plain edit: apply, no
 record, no store touch. Any existing reference whose endpoint the edit
 moved needs no marking, because both-ends staleness is already
 computed at read time from the working tree; the verbs store nothing
@@ -974,6 +1041,12 @@ expect: { error_lists_all_fields: true, error_lists_direction_values: true, erro
 :::
 
 ::: test
+name: a recorded edit serves its reference in the payload and in show
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref }
+expect: { payload_reference_verbatim: true, payload_names_drift_until_commit: true, show_lists_reference: true }
+:::
+
+::: test
 name: a prose-only edit needs no reference and touches no store state
 given: { workspace: fixture_two_modules, edit: plain_prompt_edit_valid }
 expect: { applied: true, store_bytes_unchanged: true }
@@ -1018,6 +1091,14 @@ globs and wave position, so the command named status never answers
 with a plan alone; and the payload carries the derived entry-file
 projection, path and exact content, so the line a new file needs in a
 shared entry file is read from the tool, never composed by hand.
+Every projection path the plan mentions is labeled what it is,
+tool-derived and never user-supplied, and the plan names one concrete
+legal first output path (the module name under the target's source
+dir), so the obvious wrong first move, hand-writing the entry file,
+is warned against before it is made. The add refusal for a module
+whose owned tree holds nothing stageable says the same thing: which
+paths present are projections, and what the first legal file would
+be.
 `napl log` entries carry each transition's note count, and
 `napl show <transition>` lists its attached notes inline, hash and
 text, so a note attached is a note findable without plumbing. `napl log`
@@ -1046,7 +1127,23 @@ is ever silently zero and nothing is aggregated at record time. The
 same receipt set, log bytes, and pricing table produce byte-identical
 reports. `napl gc` stages sweeps outside locks, swaps pointers
 inside the bounded section, never blocks writers, never deletes anything
-reachable from a named head. `napl fsck` envelope hashes, kind validity,
+reachable from a named head. Reachable means the transitive closure:
+from every named head, through every event in its chain, through every
+object any reachable object references by hash, output trees,
+surfaces, attribution records, prompt blobs, receipts, at every
+contract version history carries. `fsck`'s definition of a present
+object IS gc's definition of a kept one; a store that was healthy
+before a sweep is healthy after it, and blame replays the same
+ancestry after a sweep as before. An edge gc does not understand is a
+reason to keep, never to sweep.
+
+::: test
+name: gc apply on a workspace with history leaves fsck healthy and blame replaying
+given: { workspace: fixture_with_multi_commit_history, gc: apply }
+expect: { fsck_findings: 0, blame_replays_history: true, head_intact: true }
+:::
+
+`napl fsck` envelope hashes, kind validity,
 causal parent links. `napl restore` deterministic repair plans from
 persisted evidence; unambiguous moves install, ambiguity blocks; liveness
 and wall time never decide recovery. `napl mv <module> <dest>` relocation
