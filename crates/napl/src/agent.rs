@@ -19,7 +19,9 @@ pub fn commands() -> &'static [CommandSpec] {
 }
 
 pub(crate) fn run_agent(_cwd: &Path, args: &[String]) -> Result<CliResult> {
-    let forwarded: Vec<String> = args.iter().skip(1).cloned().collect();
+    let forwarded: Vec<String> = std::iter::once(String::from("agent"))
+        .chain(args.iter().skip(1).cloned())
+        .collect();
     let sibling = sibling_proxy();
     if let Some(path) = sibling.as_ref() {
         if path.is_file() {

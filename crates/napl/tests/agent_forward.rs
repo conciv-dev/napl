@@ -66,7 +66,7 @@ fn empty_path(scratch: &Scratch) -> PathBuf {
 }
 
 #[test]
-fn agent_execs_the_proxy_binary_passing_arguments_through_verbatim() {
+fn agent_execs_the_proxy_binary_with_the_agent_subcommand_prepended_and_arguments_verbatim() {
     let (scratch, home) = staged_binary("agent-verbatim");
     stub(&home.join("napl-usage-proxy"), PRINTS_ARGV_AND_EXITS_7);
     let path = empty_path(&scratch);
@@ -77,7 +77,11 @@ fn agent_execs_the_proxy_binary_passing_arguments_through_verbatim() {
         .lines()
         .map(|line| line.to_string())
         .collect();
-    assert_eq!(seen, vec!["--", "somecmd", "--flag"], "child saw the arguments verbatim");
+    assert_eq!(
+        seen,
+        vec!["agent", "--", "somecmd", "--flag"],
+        "child saw the agent subcommand followed by the arguments verbatim"
+    );
     assert_eq!(output.status.code(), Some(7), "the proxy owns the exit code");
 }
 
