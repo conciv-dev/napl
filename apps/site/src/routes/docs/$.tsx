@@ -13,6 +13,7 @@ import {
 } from 'fumadocs-ui/layouts/docs/page'
 import {baseOptions} from '@/lib/layout.shared'
 import {gitConfig} from '@/lib/shared'
+import {pageMeta} from '@/lib/seo'
 import {useFumadocsLoader} from 'fumadocs-core/source/client'
 import {Suspense} from 'react'
 import {useMDXComponents} from '@/components/mdx'
@@ -24,6 +25,12 @@ export const Route = createFileRoute('/docs/$')({
     const data = await serverLoader({data: slugs})
     await clientLoader.preload(data.path)
     return data
+  },
+  head: ({loaderData}) => {
+    if (!loaderData) return {}
+    return {
+      meta: pageMeta({title: loaderData.title, description: loaderData.description ?? loaderData.title}),
+    }
   },
 })
 
@@ -37,6 +44,8 @@ const serverLoader = createServerFn({
 
     return {
       path: page.path,
+      title: page.data.title,
+      description: page.data.description,
       markdownUrl: slugsToMarkdownPath(page.slugs).url,
       pageTree: await source.serializePageTree(source.getPageTree()),
     }

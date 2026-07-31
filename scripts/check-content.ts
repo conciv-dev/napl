@@ -2,6 +2,7 @@ import {readdirSync, readFileSync, type Dirent} from 'node:fs'
 import {join, relative} from 'node:path'
 
 const CONTENT_ROOT = join(process.cwd(), 'apps/site/content')
+const REFERENCE_FIXTURE = join(process.cwd(), 'apps/site/src/fixtures/reference.json')
 
 const MARKDOWN_RE = /\.mdx?$/
 
@@ -63,7 +64,8 @@ function scanFile(path: string): Violation[] {
 }
 
 function main(): void {
-  const violations = collectMarkdownFiles(CONTENT_ROOT).flatMap(scanFile)
+  const files = [...collectMarkdownFiles(CONTENT_ROOT), REFERENCE_FIXTURE]
+  const violations = files.flatMap(scanFile)
   for (const violation of violations) {
     process.stdout.write(`${violation.file}:${violation.line}:${violation.column} ${violation.message}\n`)
   }

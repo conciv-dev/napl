@@ -53,12 +53,14 @@ function servedByWorker(response: Response): boolean {
   return response.headers.get('etag') === null && response.headers.get('cf-cache-status') === null
 }
 
+const INDEX_ROUTES: ReadonlySet<string> = new Set(['/docs', '/docs/reference'])
+
 async function markdownRoutes(): Promise<string[]> {
   const response = await fetch(`${ORIGIN}/llms.txt`)
   expect(response.status).toBe(200)
   const index = await response.text()
   const docs = [...new Set([...index.matchAll(/\((\/docs[^)]*)\)/g)].flatMap((match) => match[1] ?? []))]
-  return docs.map((route) => (route === '/docs' ? '/docs/index.md' : `${route}.md`))
+  return docs.map((route) => (INDEX_ROUTES.has(route) ? `${route}/index.md` : `${route}.md`))
 }
 
 describe('the built worker renders every route it serves', () => {
