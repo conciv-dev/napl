@@ -773,19 +773,21 @@ fn document_diagnostics(
         let pending = pending_body(workspace, prompt_rel.map(String::as_str));
         for entry in &record.entries {
             let drifted_code = entry_code_drift(entry, code_drift);
-            if entry.self_affirming() {
-                let working = entry
-                    .file
-                    .as_ref()
-                    .and_then(|file| std::fs::read(workspace.join(file)).ok());
-                if entry.hashes_match(working.as_deref(), &pending) {
-                    continue;
-                }
-            } else {
-                let status = reference_status(record.stale, drifted_prompt, drifted_code);
-                if !status.stale {
-                    continue;
-                }
+            let working = entry
+                .file
+                .as_ref()
+                .and_then(|file| std::fs::read(workspace.join(file)).ok());
+            if !crate::attribution::entry_reference_status(
+                entry,
+                record.stale,
+                drifted_prompt,
+                drifted_code,
+                working.as_deref(),
+                &pending,
+            )
+            .stale
+            {
+                continue;
             }
             if is_prompt {
                 out.push(diagnostic(

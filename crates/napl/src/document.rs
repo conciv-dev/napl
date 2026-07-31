@@ -24,10 +24,10 @@ use napl_store::store_hash::ObjectKind;
 use serde_json::{json, Value};
 
 use crate::attribution::{
-    self, code_drifted, reference_status, Attribution, Direction, Entry,
+    self, code_drifted, entry_reference_status, reference_status, Attribution, Direction, Entry,
 };
 use crate::compile::compile;
-use crate::directive::{extract_cases, DirectiveCase};
+use crate::directive::{extract_cases, DirectiveCase, DocsFence};
 use crate::disk::{self, Store};
 use crate::error::Result;
 use crate::objects::{event_transition, read_module_state, snapshot_states, ModuleState};
@@ -142,9 +142,21 @@ fn build_module(
             &served_file_lines(workspace, store, state, working_tree)?,
         );
     }
+    // Docs payloads live only in the working tree: the committed prompt blob is
+    // the semantic body, which by law carries no docs fence at all.
+    let docs: Vec<DocsFence> = source.map(|s| s.docs.clone()).unwrap_or_default();
+    let preamble = source.and_then(|s| s.preamble.clone());
+    let pending_body = source.map(|s| s.normalized_body.clone()).unwrap_or_default();
+    let verdicts = Verdicts {
+        record_stale: record.as_ref().map(|r| r.stale).unwrap_or(false),
+        prompt_drifted: prompt_drifted(source, state),
+        pending_body: &pending_body,
+        code_bytes: working_bytes(workspace, store, state)?,
+        drift: &drift,
+    };
     let (sections, outline_body) = if working_tree {
         let cases = source.map(|s| s.directive_cases.clone()).unwrap_or_default();
-        let body = source.map(|s| s.normalized_body.clone()).unwrap_or_default();
+        let body = pending_body.clone();
         let sections = build_working_tree_sections(
             name,
             prompt_path.as_deref(),
@@ -153,7 +165,8 @@ fn build_module(
             record.as_ref(),
             status == "stale",
             &cases,
-            &drift,
+            &docs,
+            &verdicts,
         );
         (sections, body)
     } else {
@@ -168,7 +181,8 @@ fn build_module(
             record.as_ref(),
             status == "stale",
             &cases,
-            &drift,
+            &docs,
+            &verdicts,
         );
         (sections, committed_body.clone().unwrap_or_default())
     };
@@ -177,6 +191,7 @@ fn build_module(
     Ok(json!({
         "attribution": { "status": status },
         "deps": deps,
+        "docs": preamble.iter().map(docs_json).collect::<Vec<Value>>(),
         "files": files,
         "frontmatterCases": frontmatter_cases,
         "name": name,
@@ -287,6 +302,118 @@ fn provenance_json(entry: &Entry) -> Value {
     entry.provenance.served_json()
 }
 
+/// Everything one reference's freshness verdict is derived from, gathered once so
+/// every section of a module reads the same analysis the language server does.
+struct Verdicts<'a> {
+    record_stale: bool,
+    prompt_drifted: bool,
+    pending_body: &'a str,
+    code_bytes: BTreeMap<String, Vec<u8>>,
+    drift: &'a BTreeMap<String, bool>,
+}
+
+impl Verdicts<'_> {
+    fn of(&self, entry: &Entry) -> attribution::ReferenceStatus {
+        let code_drift = entry
+            .file
+            .as_ref()
+            .and_then(|file| self.drift.get(file).copied())
+            .unwrap_or(false);
+        let bytes = entry
+            .file
+            .as_ref()
+            .and_then(|file| self.code_bytes.get(file))
+            .map(Vec::as_slice);
+        entry_reference_status(
+            entry,
+            self.record_stale,
+            self.prompt_drifted,
+            code_drift,
+            bytes,
+            self.pending_body,
+        )
+    }
+}
+
+/// Whether the prompt on disk is no longer the prompt the record was proven
+/// against. A module with no record and a prompt that cannot be read claim
+/// nothing, exactly as the language server claims nothing.
+fn prompt_drifted(source: Option<&SourceModule>, state: Option<&ModuleState>) -> bool {
+    let Some(attribution) = state.and_then(|s| s.attribution.as_ref()) else {
+        return false;
+    };
+    match source {
+        Some(source) => source.normalized_source_hash != attribution.prompt_hash,
+        None => false,
+    }
+}
+
+/// The working-tree bytes of every owned path, which is the evidence a
+/// self-affirming reference is judged against.
+fn working_bytes(
+    workspace: &Path,
+    store: &Store,
+    state: Option<&ModuleState>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let Some(state) = state else {
+        return Ok(out);
+    };
+    if !has_object(store, &state.output_tree) {
+        return Ok(out);
+    }
+    for path in crate::store_view::flatten_tree(store, &state.output_tree)?.into_keys() {
+        if let Ok(bytes) = std::fs::read(workspace.join(&path)) {
+            out.insert(path, bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// One docs payload as a reader is served it. `lines` are PHYSICAL prompt-body
+/// lines, the one place physical coordinates appear in the document, because docs
+/// fences are excluded from the semantic body every other coordinate speaks in.
+fn docs_json(fence: &DocsFence) -> Value {
+    json!({
+        "attrs": fence.attrs,
+        "body": fence.body,
+        "directive": fence.directive,
+        "lines": [fence.line_start, fence.line_end],
+    })
+}
+
+/// The docs payloads whose fence sits inside one section's semantic line range,
+/// in physical order. A preamble fence stands before every section and belongs to
+/// none of them.
+fn section_docs(docs: &[DocsFence], start: u32, end: u32) -> Vec<Value> {
+    docs.iter()
+        .filter(|fence| fence.anchor >= start && fence.anchor <= end)
+        .map(docs_json)
+        .collect()
+}
+
+/// One file reference inside a section. `claim` says whether `lines` bounds the
+/// claim or merely samples it, so a consumer never has to guess.
+fn file_json(entry: &Entry, head: &Value, working_tree: bool) -> Value {
+    let path = entry.file.clone().unwrap_or_default();
+    let claim = if entry.whole_file { "whole" } else { "range" };
+    if working_tree {
+        return json!({
+            "claim": claim,
+            "lines": [entry.line_start, entry.line_end],
+            "path": path,
+            "workingTree": true,
+        });
+    }
+    json!({
+        "claim": claim,
+        "head": head,
+        "lines": [entry.line_start, entry.line_end],
+        "path": path,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_sections(
     head: Option<&str>,
     module: &str,
@@ -294,7 +421,8 @@ fn build_sections(
     record: Option<&Attribution>,
     stale: bool,
     cases: &[DirectiveCase],
-    drift: &BTreeMap<String, bool>,
+    docs: &[DocsFence],
+    verdicts: &Verdicts,
 ) -> Vec<Value> {
     let head_v = head.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null);
     let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
@@ -312,19 +440,10 @@ fn build_sections(
         }
         section_cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         let files = match &entry.file {
-            Some(file) => vec![json!({
-                "head": head_v,
-                "lines": [entry.line_start, entry.line_end],
-                "path": file,
-            })],
+            Some(_) => vec![file_json(entry, &head_v, false)],
             None => Vec::new(),
         };
-        let code_drift = entry
-            .file
-            .as_ref()
-            .and_then(|file| drift.get(file).copied())
-            .unwrap_or(false);
-        let reference = reference_status(stale, false, code_drift);
+        let reference = verdicts.of(entry);
         sections.push((
             start,
             end,
@@ -332,6 +451,7 @@ fn build_sections(
                 "associationStale": stale,
                 "cases": section_cases,
                 "direction": entry.direction.as_str(),
+                "docs": section_docs(docs, start, end),
                 "files": files,
                 "head": head_v,
                 "law": entry.file.is_none(),
@@ -360,6 +480,7 @@ fn build_sections(
                 "associationStale": stale,
                 "cases": [case_json(case)],
                 "direction": Direction::default().as_str(),
+                "docs": section_docs(docs, case.line_start, case.line_end),
                 "files": [],
                 "head": head_v,
                 "law": false,
@@ -433,7 +554,8 @@ fn build_working_tree_sections(
     record: Option<&Attribution>,
     stale: bool,
     cases: &[DirectiveCase],
-    drift: &BTreeMap<String, bool>,
+    docs: &[DocsFence],
+    verdicts: &Verdicts,
 ) -> Vec<Value> {
     let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
     let map = line_map(committed_body, body);
@@ -489,11 +611,7 @@ fn build_working_tree_sections(
                         (
                             file.clone(),
                             entry.line_start,
-                            json!({
-                                "lines": [entry.line_start, entry.line_end],
-                                "path": file,
-                                "workingTree": true,
-                            }),
+                            file_json(entry, &Value::Null, true),
                         )
                     })
                 })
@@ -502,14 +620,10 @@ fn build_working_tree_sections(
         files.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let files: Vec<Value> = files.into_iter().map(|(_, _, value)| value).collect();
 
-        let code_drift = proven.iter().any(|entry| {
-            entry
-                .file
-                .as_ref()
-                .and_then(|file| drift.get(file).copied())
-                .unwrap_or(false)
-        });
-        let reference = reference_status(stale, false, code_drift);
+        let reference = match proven.iter().find(|entry| verdicts.of(entry).stale) {
+            Some(entry) => verdicts.of(entry),
+            None => reference_status(stale, false, false),
+        };
         let law = !proven.is_empty() && proven.iter().all(|entry| entry.file.is_none());
         let fallback = Entry::default();
         let representative = proven.first().copied().unwrap_or(&fallback);
@@ -519,6 +633,7 @@ fn build_working_tree_sections(
             "associationUnproven": unproven,
             "cases": section_cases,
             "direction": representative.direction.as_str(),
+            "docs": section_docs(docs, start, end),
             "files": files,
             "law": law,
             "lines": [start, end],

@@ -13,6 +13,44 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{error, CompilerError, OutcomeCode, Result};
 
+/// The docs-family directive names the language owns outright.
+pub const DOCS_DIRECTIVES: [&str; 4] = ["docs", "example", "note", "warning"];
+
+/// The prefix that opens the extension namespace: carried verbatim, never
+/// validated, a renderer's private experiment.
+pub const EXTENSION_PREFIX: &str = "x-";
+
+/// True for a directive name the docs family owns, including the extension
+/// namespace.
+pub fn is_docs_directive(name: &str) -> bool {
+    DOCS_DIRECTIVES.contains(&name) || name.starts_with(EXTENSION_PREFIX)
+}
+
+/// One top-level docs fence, the display payload a renderer is served.
+///
+/// `line_start` and `line_end` are PHYSICAL prompt-body lines, 1-based and
+/// inclusive: docs fences are cut out of the semantic body, so they have no
+/// semantic coordinate of their own. `anchor` is the semantic line the fence
+/// follows, which is how a payload finds the section it sits in, and is zero for
+/// a fence standing before any semantic line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocsFence {
+    pub directive: String,
+    pub attrs: Value,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub body: String,
+    pub anchor: u32,
+}
+
+/// A prompt body split into the semantic bytes every identity derivation
+/// consumes and the display payloads that were cut out of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodySplit {
+    pub semantic: String,
+    pub docs: Vec<DocsFence>,
+}
+
 /// One directive case, with its block range in body-normalized 1-based inclusive
 /// lines. `given` is `null` when the block omits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,6 +640,342 @@ fn classify_scalar(token: &str) -> Value {
             _ => Value::String(token.to_string()),
         },
     }
+}
+
+/// One open fence on the parser's stack.
+struct Frame {
+    name: String,
+    attrs: Value,
+    count: usize,
+    line: u32,
+}
+
+/// Split a normalized prompt body into its semantic bytes and its docs payloads.
+///
+/// Docs fences are display content, not contract: the semantic body is the body
+/// with every top-level docs-family fence removed, and that is the byte string
+/// inputKey, attribution prompt hashes, and every freshness derivation consume. A
+/// prompt whose only change is inside a docs fence therefore produces the same
+/// semantic body, the same key, and the same endpoints.
+///
+/// Fence lines are unambiguous by shape: an opening line names its directive, a
+/// closing line is bare colons. A closing line of N colons closes the innermost
+/// open fence whose opening count is at most N, and fences opened above it close
+/// with it. Code blocks suspend the stack, both fenced and indented, so a block
+/// may show `:::` lines freely. Only top-level fences carry payloads; an inner
+/// fence rides verbatim inside the outer body, unparsed.
+pub fn split_docs(normalized_body: &str) -> Result<BodySplit> {
+    split_body(normalized_body).map_err(|diag| compile_error(&diag))
+}
+
+fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut removed: Vec<bool> = vec![false; lines.len()];
+    let mut docs: Vec<DocsFence> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut code: Option<(char, usize)> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let lineno = (i + 1) as u32;
+        let indent = raw.chars().take_while(|c| *c == ' ').count();
+        let trimmed = &raw[indent.min(raw.len())..];
+        if let Some((open_char, open_len)) = code {
+            if let Some((fence_char, fence_len, info)) = code_fence(trimmed) {
+                if fence_char == open_char && fence_len >= open_len && info.is_empty() {
+                    code = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Four spaces of indentation is an indented code block, so nothing in it
+        // is a block marker of any kind.
+        if indent >= 4 {
+            i += 1;
+            continue;
+        }
+        if let Some((fence_char, fence_len, _)) = code_fence(trimmed) {
+            code = Some((fence_char, fence_len));
+            i += 1;
+            continue;
+        }
+        if let Some(frame) = stack.last() {
+            if section_heading(trimmed) {
+                return Err(Diag {
+                    rank: 1,
+                    line: frame.line,
+                    msg: format!(
+                        "the `{}` fence opened here is never closed before the section ends",
+                        frame.name
+                    ),
+                });
+            }
+        }
+        let Some((count, rest)) = colon_run(trimmed) else {
+            i += 1;
+            continue;
+        };
+        if rest.trim().is_empty() {
+            let Some(matched) = stack.iter().rposition(|frame| frame.count <= count) else {
+                return Err(Diag {
+                    rank: 2,
+                    line: lineno,
+                    msg: "closer `:::` has no matching directive opener".into(),
+                });
+            };
+            let closing: Vec<Frame> = stack.split_off(matched);
+            let frame = closing
+                .into_iter()
+                .next()
+                .expect("the split always yields the matched frame");
+            if stack.is_empty() && is_docs_directive(&frame.name) {
+                for line in removed.iter_mut().take(i + 1).skip(frame.line as usize - 1) {
+                    *line = true;
+                }
+                // A fence standing in its own paragraph takes its trailing blank
+                // line with it, so cutting it out leaves the surrounding prose
+                // exactly as it reads without it. This is what makes adding a
+                // docs fence anywhere in a body a true no-op on the semantic
+                // bytes rather than a no-op only at the end of one.
+                let opener = frame.line as usize - 1;
+                let standalone = opener == 0
+                    || removed[opener - 1]
+                    || lines[opener - 1].trim().is_empty();
+                if standalone {
+                    let mut after = i + 1;
+                    while after < lines.len() && lines[after].trim().is_empty() {
+                        removed[after] = true;
+                        after += 1;
+                    }
+                }
+                docs.push(DocsFence {
+                    directive: frame.name,
+                    attrs: frame.attrs,
+                    line_start: frame.line,
+                    line_end: lineno,
+                    body: fence_body(&lines[frame.line as usize..i]),
+                    anchor: 0,
+                });
+            }
+            i += 1;
+            continue;
+        }
+        let top = stack.is_empty();
+        if top && raw == "::: test" {
+            // A test block's grammar is the case grammar, judged over the
+            // semantic body where the block still stands. Skip it whole so the
+            // fence stack never speaks for it.
+            let mut j = i + 1;
+            while j < lines.len() && lines[j] != ":::" {
+                j += 1;
+            }
+            i = if j < lines.len() { j + 1 } else { lines.len() };
+            continue;
+        }
+        let parsed = parse_opener(rest, lineno);
+        if !top {
+            match parsed {
+                Ok((name, attrs)) => stack.push(Frame { name, attrs, count, line: lineno }),
+                Err(_) => {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let (name, attrs) = parsed?;
+        if !is_docs_directive(&name) {
+            return Err(Diag {
+                rank: 2,
+                line: lineno,
+                msg: format!(
+                    "unknown directive opener {raw:?}; only `::: test` and the docs family are defined"
+                ),
+            });
+        }
+        stack.push(Frame { name, attrs, count, line: lineno });
+        i += 1;
+    }
+    if let Some(frame) = stack.last() {
+        return Err(Diag {
+            rank: 1,
+            line: frame.line,
+            msg: format!(
+                "the `{}` fence opened here is never closed before the section ends",
+                frame.name
+            ),
+        });
+    }
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed[*index])
+        .map(|(_, line)| *line)
+        .collect();
+    let semantic = crate::source::normalize_body(&kept.join("\n"));
+    let mut seen = 0u32;
+    let mut anchors: Vec<u32> = Vec::with_capacity(lines.len() + 1);
+    anchors.push(0);
+    for (index, _) in lines.iter().enumerate() {
+        if !removed[index] {
+            seen += 1;
+        }
+        anchors.push(seen);
+    }
+    // The semantic line a fence follows, clamped to the body that survives
+    // normalization: a fence trailing a body's last blank line still belongs to
+    // the section that body's last real line sits in.
+    let semantic_lines = semantic.lines().count() as u32;
+    for fence in &mut docs {
+        fence.anchor = anchors[fence.line_start as usize - 1].min(semantic_lines);
+    }
+    Ok(BodySplit { semantic, docs })
+}
+
+/// The verbatim body of one fence: every line between the opener and the closer,
+/// inner fences included exactly as written.
+fn fence_body(lines: &[&str]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// A markdown code fence: its character, its length, and its info string.
+fn code_fence(text: &str) -> Option<(char, usize, &str)> {
+    let fence_char = text.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = text.chars().take_while(|c| *c == fence_char).count();
+    if len < 3 {
+        return None;
+    }
+    let info = text[len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    Some((fence_char, len, info))
+}
+
+/// True for the heading that ends a section, which is where an open fence has
+/// run out of room.
+fn section_heading(text: &str) -> bool {
+    text.starts_with("# ") || text.starts_with("## ")
+}
+
+/// The leading colon run of a fence line and the text after it.
+fn colon_run(text: &str) -> Option<(usize, &str)> {
+    let count = text.chars().take_while(|c| *c == ':').count();
+    if count < 3 {
+        return None;
+    }
+    Some((count, &text[count..]))
+}
+
+/// Parse an opening fence line's directive name and attributes.
+fn parse_opener(rest: &str, line: u32) -> std::result::Result<(String, Value), Diag> {
+    let text = rest.trim_start_matches(' ');
+    let name_len = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .count();
+    let name = &text[..name_len];
+    let invalid = |msg: String| Diag { rank: 2, line, msg };
+    if name.is_empty()
+        || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || name.ends_with('-')
+        || name.ends_with('_')
+    {
+        return Err(invalid(format!(
+            "directive name {name:?} is not a name: alphanumeric plus `-` and `_`, never ending in `-` or `_`"
+        )));
+    }
+    let after = text[name_len..].trim();
+    let attrs = if after.is_empty() {
+        Value::Object(Map::new())
+    } else if after.starts_with('{') && after.ends_with('}') {
+        parse_attributes(&after[1..after.len() - 1], line)?
+    } else {
+        return Err(invalid(format!(
+            "directive opener carries {after:?} where only an HTML-like `{{...}}` attribute block is allowed"
+        )));
+    };
+    Ok((name.to_string(), attrs))
+}
+
+/// Parse an HTML-like attribute block: `{a}`, `{a=b}`, `{a="b"}`, and `{a='b'}`
+/// are equivalent, `.class` shorthands accumulate, and a later `#id` overrides an
+/// earlier one.
+fn parse_attributes(text: &str, line: u32) -> std::result::Result<Value, Diag> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut map = Map::new();
+    let mut classes: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    let malformed = |msg: &str| Diag { rank: 2, line, msg: msg.to_string() };
+    while pos < chars.len() {
+        if chars[pos].is_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if chars[pos] == '.' || chars[pos] == '#' {
+            let kind = chars[pos];
+            pos += 1;
+            let start = pos;
+            while pos < chars.len() && !chars[pos].is_whitespace() {
+                pos += 1;
+            }
+            let value: String = chars[start..pos].iter().collect();
+            if value.is_empty() {
+                return Err(malformed("attribute shorthand carries no value"));
+            }
+            if kind == '.' {
+                classes.push(value);
+            } else {
+                map.insert("id".to_string(), Value::String(value));
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < chars.len() && !chars[pos].is_whitespace() && chars[pos] != '=' {
+            pos += 1;
+        }
+        let key: String = chars[start..pos].iter().collect();
+        if key.is_empty() {
+            return Err(malformed("attribute name is empty"));
+        }
+        if pos >= chars.len() || chars[pos] != '=' {
+            map.insert(key, Value::String(String::new()));
+            continue;
+        }
+        pos += 1;
+        let value = if pos < chars.len() && (chars[pos] == '"' || chars[pos] == '\'') {
+            let quote = chars[pos];
+            pos += 1;
+            let start = pos;
+            while pos < chars.len() && chars[pos] != quote {
+                pos += 1;
+            }
+            if pos >= chars.len() {
+                return Err(malformed("attribute value is not closed by its quote"));
+            }
+            let value: String = chars[start..pos].iter().collect();
+            pos += 1;
+            value
+        } else {
+            let start = pos;
+            while pos < chars.len() && !chars[pos].is_whitespace() {
+                pos += 1;
+            }
+            chars[start..pos].iter().collect()
+        };
+        map.insert(key, Value::String(value));
+    }
+    if !classes.is_empty() {
+        map.insert("class".to_string(), Value::String(classes.join(" ")));
+    }
+    Ok(Value::Object(map))
 }
 
 #[cfg(test)]

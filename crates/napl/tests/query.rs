@@ -530,3 +530,122 @@ fn prompt_rejects_a_line_range_exceeding_u32() {
     assert!(err.contains("line 1"), "{err}");
     assert!(err.contains("out of range"), "{err}");
 }
+
+/// A module whose prompt carries a preamble fence and two section fences, so the
+/// docs payloads have somewhere to land.
+fn documented(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    common::write(
+        &ws.join("crates/base/base.napl"),
+        concat!(
+            "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\n",
+            "::: docs{title=\"Greeting\" description=\"How the greeting works\"}\n",
+            "The module a reader meets first.\n",
+            ":::\n",
+            "\n",
+            "# base\n",
+            "\n",
+            "Expose a greeting.\n",
+            "\n",
+            "::: docs\nFirst, the prose.\n:::\n",
+            "\n",
+            "::: warning\nThen, the caveat.\n:::\n",
+        ),
+    );
+    let candidate = rust_candidate(&scratch, label, "base", "pub fn greet() {}\n");
+    let map = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 3\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 1\n    note: the api\n";
+    let ok = commit_with_attribution(&scratch, &ws, label, "base", &candidate, map);
+    assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
+    (scratch, ws)
+}
+
+fn module_named<'a>(document: &'a Value, name: &str) -> &'a Value {
+    document["modules"]
+        .as_array()
+        .expect("modules is a list")
+        .iter()
+        .find(|module| module["name"] == json!(name))
+        .expect("the module is served")
+}
+
+#[test]
+fn a_sections_docs_payloads_arrive_in_order_with_their_bodies_verbatim() {
+    let (_s, ws) = documented("doc-docs-order");
+    let document = build_document(&ws).expect("the document builds");
+    let base = module_named(&document, "base");
+    let payloads: Vec<Value> = base["sections"]
+        .as_array()
+        .expect("sections is a list")
+        .iter()
+        .flat_map(|section| section["docs"].as_array().cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(payloads.len(), 2, "both section fences are served: {base}");
+    assert_eq!(payloads[0]["directive"], json!("docs"), "in physical order");
+    assert_eq!(payloads[1]["directive"], json!("warning"));
+    assert_eq!(payloads[0]["body"], json!("First, the prose.\n"), "bodies are verbatim");
+    assert_eq!(payloads[1]["body"], json!("Then, the caveat.\n"));
+    for payload in &payloads {
+        for key in ["attrs", "body", "directive", "lines"] {
+            assert!(payload.get(key).is_some(), "{key} is served: {payload}");
+        }
+    }
+    // Docs lines are physical prompt coordinates, the one place the document
+    // speaks them, because docs fences are cut out of the semantic body.
+    assert_eq!(payloads[0]["lines"], json!([9, 11]));
+    assert_eq!(payloads[1]["lines"], json!([13, 15]));
+}
+
+#[test]
+fn a_module_preamble_fence_serves_title_and_description_in_module_docs() {
+    let (_s, ws) = documented("doc-preamble");
+    let document = build_document(&ws).expect("the document builds");
+    let docs = module_named(&document, "base")["docs"]
+        .as_array()
+        .cloned()
+        .expect("module docs is a list");
+    assert_eq!(docs.len(), 1, "the preamble fence is served beside the sections");
+    assert_eq!(docs[0]["attrs"]["title"], json!("Greeting"));
+    assert_eq!(docs[0]["attrs"]["description"], json!("How the greeting works"));
+    assert_eq!(docs[0]["body"], json!("The module a reader meets first.\n"));
+}
+
+#[test]
+fn a_module_with_no_docs_fences_serves_empty_docs_lists() {
+    let (_s, ws) = two_committed("doc-no-docs");
+    let document = build_document(&ws).expect("the document builds");
+    let base = module_named(&document, "base");
+    assert_eq!(base["docs"], json!([]), "never null");
+    for section in base["sections"].as_array().expect("sections is a list") {
+        assert_eq!(section["docs"], json!([]), "never null: {section}");
+    }
+    assert_eq!(
+        serde_json::to_string(&document)
+            .expect("the document serializes")
+            .matches("\"docs\":null")
+            .count(),
+        0,
+        "no docs list is ever served as null"
+    );
+}
+
+#[test]
+fn file_refs_carry_the_claim_discriminator() {
+    let (_s, ws) = two_committed("doc-claim");
+    let document = build_document(&ws).expect("the document builds");
+    let mut seen = 0usize;
+    for module in document["modules"].as_array().expect("modules is a list") {
+        for section in module["sections"].as_array().expect("sections is a list") {
+            for file in section["files"].as_array().expect("files is a list") {
+                let claim = file["claim"].as_str().expect("every file ref carries a claim");
+                assert!(
+                    claim == "whole" || claim == "range",
+                    "the claim is one of the two words: {file}"
+                );
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0, "the fixture serves file refs at all");
+}

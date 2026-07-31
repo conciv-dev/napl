@@ -387,6 +387,33 @@ pub fn reference_status(
     }
 }
 
+/// One reference's freshness verdict, the single analysis every consumer reads.
+///
+/// A reference a capture verb recorded carries the content hash of each
+/// endpoint's post-edit bytes, and freshness reads those first: while the working
+/// tree still holds exactly those bytes the reference is fresh, whatever the
+/// committed baseline says, because recording a reference and advancing the
+/// baseline are different acts. Everything else falls back to the three ways an
+/// end changes. The document, the language server, and status all call this, so
+/// the editor can never squiggle what the command line calls fresh.
+pub fn entry_reference_status(
+    entry: &Entry,
+    record_stale: bool,
+    prompt_drifted: bool,
+    code_drifted: bool,
+    code_bytes: Option<&[u8]>,
+    pending_body: &str,
+) -> ReferenceStatus {
+    if entry.self_affirming() {
+        let fresh = entry.hashes_match(code_bytes, pending_body);
+        return ReferenceStatus {
+            stale: !fresh,
+            endpoints: if fresh { Vec::new() } else { ENDPOINTS.to_vec() },
+        };
+    }
+    reference_status(record_stale, prompt_drifted, code_drifted)
+}
+
 /// True when working-tree bytes no longer hash to the committed blob a reference
 /// points at. An unknown committed blob or an unreadable working file is not
 /// drift: the reader knows nothing, so it claims nothing.
