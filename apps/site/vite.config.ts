@@ -4,6 +4,7 @@ import {cloudflare} from '@cloudflare/vite-plugin'
 import {defineConfig, type Plugin} from 'vite'
 import tailwindcss from '@tailwindcss/vite'
 import mdx from 'fumadocs-mdx/vite'
+import {seedDevSessionPassword} from './scripts/dev-session-password.ts'
 
 function dropWasmFromServerBundle(): Plugin {
   return {
@@ -23,7 +24,12 @@ export default defineConfig({
   },
   plugins: [
     dropWasmFromServerBundle(),
-    cloudflare({viteEnvironment: {name: 'ssr'}}),
+    cloudflare({
+      viteEnvironment: {name: 'ssr'},
+      config: (config) => ({
+        vars: {...config.vars, NAPL_SESSION_PASSWORD: seedDevSessionPassword()},
+      }),
+    }),
     mdx(),
     tailwindcss(),
     tanstackStart({
