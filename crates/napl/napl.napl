@@ -1417,6 +1417,48 @@ given: { workspace: fixture_with_multi_commit_history, compare: [auto_repack_at_
 expect: { pack_bytes_equal: true, pack_names_equal: true }
 :::
 
+`napl store migrate` is the one-shot verb that moves a workspace's
+objects out of the working tree and into the repository's own object
+database. It refuses outside a git repository and refuses when the
+store branch already exists, and neither refusal writes anything;
+otherwise it walks every tracked object and every pack into blobs
+under one deterministic commit, creates the branch there, and reports
+the object files as ready to leave the working tree together with the
+exact command that removes them, because deleting them from the index
+is the owner's ordinary git commit and never a store mutation. The
+verb touches no tracked file itself. After it, the object backend is
+chosen by observation and never by configuration: a workspace root
+inside a git repository whose store branch exists reads and writes
+its objects through the git provider, every other workspace uses the
+tracked layout, and no flag, key, or environment variable is ever
+consulted. Only object storage moves. HEAD, staging, locks, markers,
+installed stamps, and attribution keep the disk paths they always
+had, because each is branch-local state one shared ref could never
+speak for, and the HEAD compare-and-swap with its decision table
+arbitrates under either backend exactly as it does today. A
+git-backed store is append-only by construction, so its loose count
+is zero, the automatic repack never fires, and a sweep reports
+without deleting; the packfile machinery stays as the tracked
+layout's own mitigation.
+
+::: test
+name: store migrate refuses outside a git repository and refuses a second time inside one
+given: { workspace: fixture_two_modules, runs: [gitless, migrated_then_again] }
+expect: { gitless_outcome: refused, second_outcome: refused, branch_created_once: true }
+:::
+
+::: test
+name: a migrated workspace answers identically through the git provider and leaves the tracked files alone
+given: { workspace: fixture_two_modules, history: [commit], then: store_migrate }
+expect: { status_identical: true, fsck_findings: 0, tracked_object_files_untouched: true, objects_readable: true }
+:::
+
+::: test
+name: a commit into a migrated workspace lands its objects on the store branch and moves the tracked head
+given: { workspace: fixture_two_modules, then: [store_migrate, valid_commit] }
+expect: { commit_outcome: installed, new_objects_on_branch: true, head_is_the_tracked_file: true, loose_objects_added: 0 }
+:::
+
 `napl fsck` envelope hashes, kind validity,
 causal parent links. `napl restore` deterministic repair plans from
 persisted evidence; unambiguous moves install, ambiguity blocks; liveness

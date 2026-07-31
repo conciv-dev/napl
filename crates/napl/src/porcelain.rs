@@ -1144,6 +1144,104 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
     Ok(payload)
 }
 
+/// The exact command the owner runs to take the migrated object files out of
+/// the working tree. It is theirs to run, not the toolchain's: removing them
+/// from the index is an ordinary git commit and never a store mutation.
+pub const STORE_MIGRATE_REMOVAL: &str = "git rm -r .napl/store/objects";
+
+/// `napl store migrate`: the one way `refs/heads/napl-store` comes to exist.
+///
+/// It walks the tracked store's loose objects and every pack into git blobs,
+/// re-hashing each envelope to the napl name it must keep, builds one fanout
+/// tree and one deterministic commit over them, and creates the branch there. It
+/// refuses outside a git repository and refuses when the branch already exists,
+/// and it touches no tracked file: the payload names the object files as ready
+/// to leave the working tree and the exact command that does it, because that
+/// removal is the owner's ordinary git commit.
+///
+/// After it, selection observes the branch and every later read and write goes
+/// through the git provider with no flag set anywhere.
+pub fn store_migrate(workspace: &Path) -> Result<(bool, Value)> {
+    let store = disk::open(workspace);
+    let Some(repository) = napl_store::git_store::enclosing_repository(workspace) else {
+        return Ok((
+            false,
+            migrate_refusal(
+                "not-a-git-repository",
+                "this workspace is not inside a git repository, so there is no object database to migrate into; the tracked layout with its packfile mitigation stays the floor",
+            ),
+        ));
+    };
+    let provider = napl_store::git_store::GitProvider::open(&repository, &store.root)
+        .map_err(disk::git_error)?;
+    if provider.tip().map_err(disk::git_error)?.is_some() {
+        return Ok((
+            false,
+            migrate_refusal(
+                "already-migrated",
+                "refs/heads/napl-store already exists, and migration is a one-shot verb that never rewrites a store branch",
+            ),
+        ));
+    }
+
+    let tracked = tracked_object_files(&store.root)?;
+    let outcome = provider
+        .convert_tracked_store(&store.root, crate::version::CONTRACT_VERSION)
+        .map_err(disk::git_error)?;
+
+    Ok((
+        true,
+        json!({
+            "branch": napl_store::git_store::STORE_BRANCH,
+            "commit": outcome.commit,
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "objects": outcome.objects,
+            "outcome": "migrated",
+            "readyToLeaveWorkingTree": {
+                "detail": "migration touched none of these: removing them from the index is your ordinary git commit, not a store mutation",
+                "files": tracked,
+                "removalCommand": STORE_MIGRATE_REMOVAL,
+                "root": format!("{}/objects", disk::STORE_DIR),
+            },
+            "snapshot": outcome.snapshot,
+        }),
+    ))
+}
+
+/// How many files the tracked object layout holds under the store root: every
+/// loose object file, every pack, and every pack index.
+fn tracked_object_files(root: &Path) -> Result<usize> {
+    let mut count = 0;
+    let mut stack = vec![root.join("objects")];
+    while let Some(directory) = stack.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(disk::io(&directory, &e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| disk::io(&directory, &e))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// A migration refusal: the reason named, nothing done, nothing written.
+fn migrate_refusal(reason: &str, detail: &str) -> Value {
+    json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "detail": detail,
+        "outcome": "refused",
+        "reason": reason,
+    })
+}
+
 /// Verify envelope hashes, kind validity, causal parent links, and every pack's
 /// name, index, and members.
 pub fn fsck_store(workspace: &Path) -> Result<(bool, Value)> {

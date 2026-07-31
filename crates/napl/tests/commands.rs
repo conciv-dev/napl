@@ -149,6 +149,112 @@ fn scaffolded_teaching_never_spells_a_bare_napl_q() {
 // The `q` surface moved to the `query` module and is a jaq engine now, proven
 // by tests/query.rs; the old `q <operation>` spellings are gone.
 
+// ------------------------------------------------- init: the store's travel
+
+/// A fresh git repository of this test's own, never this checkout: every case
+/// below reads and writes hooks, so nothing may depend on the repository the
+/// suite happens to run inside.
+fn git_repo(scratch: &common::Scratch, label: &str) -> PathBuf {
+    let dir = scratch.root.join(label);
+    std::fs::create_dir_all(&dir).unwrap();
+    gix::init(&dir).expect("a repository is creatable");
+    dir
+}
+
+#[test]
+fn init_inside_a_git_repository_writes_the_pre_push_hook_and_teaches_the_protection_rules() {
+    let scratch = scratch("init-hook-absent");
+    let dir = git_repo(&scratch, "repo");
+
+    let result = napl(&dir, &["init"]);
+    assert_eq!(result.exit_code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    let hook = dir.join(".git/hooks/pre-push");
+    assert!(hook.exists(), "the hook is written where none existed");
+    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(true));
+
+    let body = std::fs::read_to_string(&hook).unwrap();
+    assert!(
+        body.contains("refs/heads/napl-store"),
+        "the hook pushes the store branch: {body}"
+    );
+    // A pre-push hook runs before the push it guards, so "first" means exactly
+    // this: the only push the hook performs is the store branch's, and a failure
+    // there refuses the user's push instead of letting code land without its
+    // records.
+    let pushes: Vec<&str> = body.lines().filter(|line| line.contains("git push")).collect();
+    assert_eq!(pushes.len(), 1, "the hook pushes exactly once: {body}");
+    assert!(
+        pushes[0].contains("refs/heads/napl-store"),
+        "and that push is the store branch: {body}"
+    );
+    assert!(
+        pushes[0].contains("exit 1"),
+        "a failed store push refuses the user's push: {body}"
+    );
+
+    let rules = serde_json::to_string(&payload["storeBranch"]["protection"]).unwrap();
+    assert!(rules.contains("no delete"), "the payload teaches no delete: {rules}");
+    assert!(
+        rules.contains("no force push"),
+        "and no force push: {rules}"
+    );
+}
+
+#[test]
+fn init_leaves_an_existing_pre_push_hook_alone_and_prints_the_line_to_add() {
+    let scratch = scratch("init-hook-present");
+    let dir = git_repo(&scratch, "repo");
+    let hook = dir.join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let mine = "#!/bin/sh\necho mine\n";
+    std::fs::write(&hook, mine).unwrap();
+
+    let result = napl(&dir, &["init"]);
+    assert_eq!(result.exit_code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&hook).unwrap(),
+        mine,
+        "the user's hook bytes are unchanged"
+    );
+    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(false));
+    let line = payload["storeBranch"]["hook"]["hookLine"]
+        .as_str()
+        .expect("the payload prints the line to add");
+    assert!(
+        line.contains("refs/heads/napl-store"),
+        "and the line pushes the store branch: {line}"
+    );
+}
+
+#[test]
+fn init_outside_a_git_repository_scaffolds_no_hook_and_teaches_no_git_rules() {
+    let scratch = scratch("init-no-repo");
+    let dir = scratch.root.join("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let result = napl(&dir, &["init"]);
+    assert_eq!(result.exit_code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    assert!(
+        !dir.join(".git/hooks/pre-push").exists(),
+        "no hook is written where there is no repository"
+    );
+    assert!(
+        payload.get("storeBranch").is_none(),
+        "and the payload carries no store-branch teaching"
+    );
+    let rendered = String::from_utf8(result.stdout.clone()).unwrap();
+    assert!(
+        !rendered.contains("napl-store"),
+        "nothing in the payload mentions the store branch: {rendered}"
+    );
+}
+
 // ----------------------------------------------------------------- watch
 
 #[test]
