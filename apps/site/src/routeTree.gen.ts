@@ -20,6 +20,7 @@ import { Route as TutorialLessonIdRouteImport } from './routes/tutorial/$lessonI
 import { Route as DocsChar123Char125DotmdRouteImport } from './routes/docs/{$}[.]md'
 import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as ApiSearchRouteImport } from './routes/api/search'
+import { Route as DocsReferenceModuleRouteImport } from './routes/docs/reference/$module'
 
 const SourceRoute = SourceRouteImport.update({
   id: '/source',
@@ -76,6 +77,11 @@ const ApiSearchRoute = ApiSearchRouteImport.update({
   path: '/api/search',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DocsReferenceModuleRoute = DocsReferenceModuleRouteImport.update({
+  id: '/docs/reference/$module',
+  path: '/docs/reference/$module',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -89,6 +95,7 @@ export interface FileRoutesByFullPath {
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
   '/tutorial/$lessonId': typeof TutorialLessonIdRoute
   '/tutorial/': typeof TutorialIndexRoute
+  '/docs/reference/$module': typeof DocsReferenceModuleRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -102,6 +109,7 @@ export interface FileRoutesByTo {
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
   '/tutorial/$lessonId': typeof TutorialLessonIdRoute
   '/tutorial': typeof TutorialIndexRoute
+  '/docs/reference/$module': typeof DocsReferenceModuleRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -116,6 +124,7 @@ export interface FileRoutesById {
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
   '/tutorial/$lessonId': typeof TutorialLessonIdRoute
   '/tutorial/': typeof TutorialIndexRoute
+  '/docs/reference/$module': typeof DocsReferenceModuleRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -131,6 +140,7 @@ export interface FileRouteTypes {
     | '/docs/{$}.md'
     | '/tutorial/$lessonId'
     | '/tutorial/'
+    | '/docs/reference/$module'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -144,6 +154,7 @@ export interface FileRouteTypes {
     | '/docs/{$}.md'
     | '/tutorial/$lessonId'
     | '/tutorial'
+    | '/docs/reference/$module'
   id:
     | '__root__'
     | '/'
@@ -157,6 +168,7 @@ export interface FileRouteTypes {
     | '/docs/{$}.md'
     | '/tutorial/$lessonId'
     | '/tutorial/'
+    | '/docs/reference/$module'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -171,6 +183,7 @@ export interface RootRouteChildren {
   DocsChar123Char125DotmdRoute: typeof DocsChar123Char125DotmdRoute
   TutorialLessonIdRoute: typeof TutorialLessonIdRoute
   TutorialIndexRoute: typeof TutorialIndexRoute
+  DocsReferenceModuleRoute: typeof DocsReferenceModuleRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -252,6 +265,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSearchRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/docs/reference/$module': {
+      id: '/docs/reference/$module'
+      path: '/docs/reference/$module'
+      fullPath: '/docs/reference/$module'
+      preLoaderRoute: typeof DocsReferenceModuleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -267,6 +287,7 @@ const rootRouteChildren: RootRouteChildren = {
   DocsChar123Char125DotmdRoute: DocsChar123Char125DotmdRoute,
   TutorialLessonIdRoute: TutorialLessonIdRoute,
   TutorialIndexRoute: TutorialIndexRoute,
+  DocsReferenceModuleRoute: DocsReferenceModuleRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
