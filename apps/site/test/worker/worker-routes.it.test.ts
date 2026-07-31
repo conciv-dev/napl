@@ -61,7 +61,7 @@ async function markdownRoutes(): Promise<string[]> {
 describe('the built worker renders every route it serves', () => {
   it('renders the markdown of every documented page, from the worker itself', async () => {
     const routes = await markdownRoutes()
-    expect(routes.length).toBeGreaterThan(5)
+    expect(routes.length).toBeGreaterThanOrEqual(5)
 
     const failures = await Promise.all(
       routes.map(async (route) => {

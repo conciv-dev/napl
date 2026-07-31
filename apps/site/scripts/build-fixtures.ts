@@ -1,42 +1,21 @@
 import {existsSync} from 'node:fs'
 import {mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises'
-import {basename, dirname, join, resolve} from 'node:path'
-import {fileURLToPath} from 'node:url'
+import {basename, join} from 'node:path'
 import {initNaplWasm, maplParse} from '@napl-lang/wasm'
 import type {AttributionEntryEvent, GenEvent, MaplEntryEvent, RecordedSession} from '@napl-lang/editor'
 import {z} from 'zod'
+import {
+  crossPackageFixtureSources,
+  siteRoot,
+  type CrossPackageFixtureSource,
+} from './cross-package-reads-pending-napl-q-s2.ts'
 
-const here = dirname(fileURLToPath(import.meta.url))
-const repoRoot = resolve(here, '../../..')
-const siteRoot = resolve(here, '..')
 const outDir = join(siteRoot, 'src/fixtures')
 const modulesDir = join(outDir, 'modules')
 
 const PROMPT_EXTENSIONS = ['.napl', '.🧑']
 const MAPL_EXTENSIONS = ['.mapl', '.🤖']
 const WALK_SKIP = new Set(['node_modules', 'target', '.napl', '.git', 'dist'])
-
-interface FixtureSource {
-  collection: 'source' | 'example'
-  promptRoot: string
-  projectRoot: string
-  stateDir: string
-}
-
-const sources: FixtureSource[] = [
-  {
-    collection: 'source',
-    promptRoot: join(repoRoot, 'src'),
-    projectRoot: join(repoRoot, 'src'),
-    stateDir: join(repoRoot, 'src/.napl'),
-  },
-  {
-    collection: 'example',
-    promptRoot: join(repoRoot, 'examples'),
-    projectRoot: repoRoot,
-    stateDir: join(repoRoot, '.napl'),
-  },
-]
 
 const mapTargetSchema = z.object({
   promptHashAtGen: z.string().optional(),
@@ -300,7 +279,7 @@ interface FixtureModule {
 }
 
 const buildModule = async (
-  source: FixtureSource,
+  source: CrossPackageFixtureSource,
   promptFile: string,
   moduleName: string,
   targets: string[],
@@ -443,7 +422,7 @@ const run = async (): Promise<void> => {
   await mkdir(modulesDir, {recursive: true})
 
   const built: FixtureModule[] = []
-  for (const source of sources) {
+  for (const source of crossPackageFixtureSources) {
     const mapPath = join(source.stateDir, 'map.json')
     const map = existsSync(mapPath)
       ? mapSchema.parse(JSON.parse(await readFile(mapPath, 'utf8')))

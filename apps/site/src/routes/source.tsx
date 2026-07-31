@@ -81,10 +81,10 @@ function Source() {
           </p>
           <Link
             to="/docs/$"
-            params={{_splat: 'source'}}
+            params={{_splat: 'writing-prompts'}}
             className="text-sm font-medium text-fd-primary underline-offset-4 hover:underline"
           >
-            How the toolchain builds →
+            How these prompts are written →
           </Link>
         </header>
         <ShowcaseBrowser

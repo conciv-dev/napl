@@ -44,7 +44,7 @@ export function LandingPage({hero}: {hero: HeroFallbackData}) {
             </Link>
             <Link
               to="/docs/$"
-              params={{_splat: 'cli'}}
+              params={{_splat: 'quickstart'}}
               className="rounded-md border border-fd-border px-5 py-2.5 text-sm font-medium"
             >
               Install napl
