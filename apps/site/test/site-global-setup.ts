@@ -12,5 +12,5 @@ const run = (label: string, command: string, args: string[]): void => {
 
 export default function setup(): void {
   run('fumadocs-mdx generation', 'pnpm', ['exec', 'fumadocs-mdx'])
-  run('site build', 'pnpm', ['exec', 'vite', 'build'])
+  run('site build', 'pnpm', ['run', 'build'])
 }

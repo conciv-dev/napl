@@ -2,6 +2,7 @@ import {spawn, type ChildProcess} from 'node:child_process'
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterAll, beforeAll, describe, expect, it} from 'vitest'
+import {seedDevSessionPassword} from '../../scripts/dev-session-password.ts'
 
 const SITE_PORT = 8792
 const INSPECTOR_PORT = 9792
@@ -27,6 +28,8 @@ beforeAll(async () => {
       String(SITE_PORT),
       '--inspector-port',
       String(INSPECTOR_PORT),
+      '--var',
+      `NAPL_SESSION_PASSWORD:${seedDevSessionPassword()}`,
     ],
     {cwd: siteRoot},
   )
