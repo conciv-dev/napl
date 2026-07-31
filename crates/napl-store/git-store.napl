@@ -5,14 +5,17 @@ targets: [rust]
 ---
 # The git-backed store
 
-This module is designed and gated, not yet built: no candidate may be
-staged until the four gates at the bottom clear, and the module reads
-pending with reason never-committed until then, which is the honest
-state. Every measured claim below comes from the 2026-07-31 spike
-(scratchpad spike-git-store), whose scripts and outputs are the
-evidence. When this module lands it supersedes the packfile layout,
-whose format, index, repack operation, and auto-repack threshold are
-deleted in the same wave.
+On 2026-07-31 the owner approved building this module for local
+evaluation, which rules the gix dependency in and narrows the
+remaining gates to what they truly guard: the provider lands behind a
+feature flag, off by default, and flipping the default for git
+workspaces stays gated below. Every measured claim comes from the
+2026-07-31 spike (scratchpad spike-git-store), whose scripts and
+outputs are the evidence. The packfile layout, its index, the repack
+operation, and the auto-repack threshold are superseded by this
+module and are deleted in the wave that flips the default, not
+before, because they remain the floor for workspaces the gates still
+exclude.
 
 ## Goal
 
@@ -107,9 +110,14 @@ way to lose objects; init teaches both rules.
 
 Two writers can only disagree about ref position, never content,
 because identical objects get identical names on both sides. The
-reconciliation is a union merge with an isolated index, zero
-unmerged entries by construction, run automatically when the
-remote-tracking ref has diverged; no human ever resolves the store.
+reconciliation is a union of the two fanout trees, computed directly
+over the two object maps and never through an index, so there is no
+working tree to touch and zero unmerged entries by construction, run
+automatically when the remote-tracking ref has diverged; no human
+ever resolves the store. The merge commit carries both tips as
+parents and republishes our own snapshot trailer, because a union
+changes which objects are reachable and never which snapshot is
+HEAD.
 
 ::: test
 name: a union merge of two diverged store tips carries every object from both
@@ -130,6 +138,23 @@ provider, parity-tested three ways; DiskProvider remains the backend
 for gitless workspaces, and a workspace inside a git repository
 defaults to GitProvider after migration.
 
+The dependency is gix with its default features off and no feature
+added back: writing loose blobs and trees, building a commit object
+field by field, moving a ref under an expected old value, and
+reading refs and trees are all core surface, so the minimal set is
+the empty set. gix persists a loose object by flushing a temporary
+file and renaming it, and calls fsync on neither the file nor its
+directory, read out of the gix-odb source on 2026-07-31. Durability
+is therefore this provider's own obligation and it is paid at the
+provider boundary: every object written and every ref moved is
+forced to durable storage before the call returns.
+
+Publication writes the blob and records the object in a local,
+gitignored pending file until the next transaction folds it into a
+tree, so an object is readable the instant it is published, exactly
+as it is in the tracked layout. That file is coordination state that
+never travels, like the staging records and markers beside it.
+
 ::: test
 name: the git provider answers identically to the disk and memory providers
 given: { fixture: PARITY, providers: [memory, disk, git] }
@@ -144,29 +169,38 @@ expect: { second_outcome: idempotent_success, object_count_unchanged: true }
 
 ## Migration
 
-GitProvider lands behind a feature flag with the parity battery
-green three ways; a one-shot converter walks the tracked objects and
+GitProvider lands behind the `git-store` cargo feature, off by
+default, so a workspace that has not opted in neither compiles the
+provider nor carries gix at all; the parity battery is green three
+ways under that feature. Nothing in the toolchain selects the
+provider in this wave: the feature is the whole door, and the
+wiring that lets a git workspace pick it up belongs to the flip
+wave. A one-shot converter walks the tracked objects and
 any pack into blobs, tree, and one commit, re-hashing every blob to
-its napl name, measured at 0.355 seconds per 1000 objects; the
-default flips for git workspaces and the tracked files leave the
-working tree; the tracked-file reader survives one release for old
+its napl name, measured at 0.355 seconds per 1000 objects. Flipping
+the default for git workspaces, letting the tracked files leave the
+working tree, and deleting the packfile machinery all belong to a
+later wave that the remaining gates below guard; until then the
+tracked layout stays the default and the flag is the only door in.
+The tracked-file reader survives one release past the flip for old
 checkouts.
 
 ## The gates
 
+The build gates are cleared: the owner ruled the gix dependency in on
+2026-07-31 and approved a local evaluation build, and the fsync
+obligation is paid: gix fsyncs nothing it writes, so the provider
+fsyncs every object and every ref at its own boundary, which is what
+lets the parity battery be called green. What remains gated is
+flipping the default provider for git workspaces:
+
 1. A GitHub reality spike on a throwaway repository: atomic dual
    push acceptance, branch protection interaction, direct-push
    policy, shallow and blobless clone behavior of the store branch.
-2. An explicit owner ruling on the gix dependency, 153 crates and
-   about 3 MB of binary at default-features false; no alternative
-   satisfies both the no-process law and this cost, and that tension
-   is the decision.
-3. Proof that gix fsyncs loose-object writes, or explicit fsync at
-   the provider boundary; the current fsync ordering is law until
-   amended.
-4. An answer for organizations requiring pull requests on every
+2. An answer for organizations requiring pull requests on every
    branch, where direct pushes are forbidden and this design fails;
-   tracked packfiles remain the floor there.
+   the tracked layout remains the floor there, which is why its
+   machinery outlives this module's landing.
 
 Open questions carried from the spike: shallow and partial clone
 completeness, growth at one hundred thousand store commits, archive

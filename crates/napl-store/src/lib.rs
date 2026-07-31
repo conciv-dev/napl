@@ -1,3 +1,4 @@
+pub mod git_store;
 pub mod hash;
 pub mod store_blocks;
 pub mod store_diff;
