@@ -6,20 +6,26 @@ targets: [rust]
 # The git-backed store
 
 On 2026-07-31 the owner approved building this module for local
-evaluation, which rules the gix dependency in and narrows the
-remaining gates to what they truly guard: the provider lands behind a
-feature flag, off by default, and flipping the default for git
-workspaces stays gated below. Every measured claim comes from the
+evaluation, which rules the gix dependency in, and then ruled the
+remaining gates: the provider still compiles behind its own cargo
+feature, and the napl binary enables that feature by default, because
+selection is a runtime observation and a binary that could not answer
+yes would have nothing to observe. Every measured claim comes from the
 2026-07-31 spike (scratchpad spike-git-store), whose scripts and
 outputs are the evidence. The packfile layout, its index, the repack
-operation, and the auto-repack threshold are superseded by this
-module and are deleted in the wave that flips the default, not
-before, because they remain the floor for workspaces the gates still
-exclude.
+operation, and the auto-repack threshold are not deleted: they stay
+as the disk provider's own mitigation, because the tracked layout
+remains the floor for workspaces that cannot or will not take this
+provider, and a floor with one pack file is bearable where a floor
+of thousands of loose files is not.
 
 ## Goal
 
-A napl user's pull request shows zero store paths. The store still
+A napl user's pull request shows no store objects: the thousands of
+content-addressed files leave the working tree, and what remains of
+the store in a diff is the one-line HEAD file and the attribution
+records, branch-local state a reviewer can actually read. The store
+still
 clones with the repository, travels on every push, merges without
 human judgment, and loses nothing the tracked-file design keeps. No
 new servers, no per-clone configuration, no command a user must
@@ -44,8 +50,13 @@ object database, held together by one ordinary branch named
   store commit, so store history is a real, inspectable commit
   chain. The commit message is `napl-store: <snapshot-hash>` with
   trailers `Napl-Snapshot: <hash>` and `Napl-Contract: <version>`.
-- napl HEAD is no longer a file: it is the snapshot trailer of the
-  `napl-store` branch tip, so reading HEAD is one ref read.
+- napl HEAD stays exactly the tracked file it is today, because HEAD
+  is branch-local state: two code branches legitimately hold two
+  different snapshots, and git worktrees sharing one repository share
+  one `napl-store` ref, so the ref can anchor the object universe
+  but can never say which snapshot a given checkout is on. The
+  commit's `Napl-Snapshot` trailer is provenance, naming the
+  transaction that published it, never an arbiter.
 
 ## Determinism
 
@@ -66,19 +77,21 @@ expect: { git_commit_bytes_equal: true, timestamps_fixed: true }
 
 ## Concurrency
 
-The hand-rolled HEAD compare-and-swap, lock file, and dead-owner
-steal are replaced by a git ref transaction with expected old value:
-move `refs/heads/napl-store` from exactly commit A to commit B or
-fail. The napl decision table is untouched; a lost ref race surfaces
-as the same head-moved outcome the table already judges. Local
-coordination state that never travels, staging records, INSTALLED,
-markers, attempt files, stays as plain gitignored files exactly as
-today.
+The HEAD compare-and-swap, lock file, dead-owner steal, and the
+whole decision table stay exactly as they are, arbitrating over the
+tracked HEAD file: the store branch arbitrates nothing. Moving
+`refs/heads/napl-store` is a git ref transaction with expected old
+value, and a lost race is not a judgment but a retry: the loser
+re-reads the tip, unions its tree over the new one, and moves the
+ref again, converging in bounded retries because objects are
+content-addressed and never conflict. Local coordination state that
+never travels, staging records, INSTALLED, markers, attempt files,
+stays as plain gitignored files exactly as today.
 
 ::: test
-name: two concurrent transactions race the ref and the loser reports head moved
+name: two concurrent transactions race the ref and the loser retries until both object sets land
 given: { concurrent_transactions: 2, same_base: true }
-expect: { winners: 1, loser_outcome: head_moved, store_consistent: true }
+expect: { ref_moves: 2, objects_from_both_reachable: true, store_consistent: true }
 :::
 
 ## Append-only forever
@@ -169,40 +182,53 @@ expect: { second_outcome: idempotent_success, object_count_unchanged: true }
 
 ## Migration
 
-GitProvider lands behind the `git-store` cargo feature, off by
-default, so a workspace that has not opted in neither compiles the
-provider nor carries gix at all; the parity battery is green three
-ways under that feature. Nothing in the toolchain selects the
-provider in this wave: the feature is the whole door, and the
-wiring that lets a git workspace pick it up belongs to the flip
-wave. A one-shot converter walks the tracked objects and
-any pack into blobs, tree, and one commit, re-hashing every blob to
-its napl name, measured at 0.355 seconds per 1000 objects. Flipping
-the default for git workspaces, letting the tracked files leave the
-working tree, and deleting the packfile machinery all belong to a
-later wave that the remaining gates below guard; until then the
-tracked layout stays the default and the flag is the only door in.
-The tracked-file reader survives one release past the flip for old
+The provider compiles behind the `git-store` cargo feature, which the
+napl binary enables by default, and the toolchain selects it by
+observation, never by configuration: a
+workspace whose root sits inside a git repository whose
+`refs/heads/napl-store` exists reads and writes through GitProvider,
+and every other workspace uses DiskProvider, so the branch's own
+existence is the switch and no flag, key, or environment variable is
+ever consulted. The branch comes to exist exactly one way: the
+one-shot verb `napl store migrate` walks the tracked objects and any
+pack into blobs, tree, and one commit, re-hashing every blob to its
+napl name, measured at 0.355 seconds per 1000 objects, creates the
+branch at that commit, and reports the tracked files as ready to
+leave the working tree; it refuses outside a git repository, refuses
+when the branch already exists, and touches no tracked file itself,
+because deleting them from the index is the owner's ordinary git
+commit, not a store mutation. A gitless workspace never migrates and
+keeps the tracked layout with its packfile mitigation forever.
+The tracked-file reader survives one release past migration for old
 checkouts.
 
 ## The gates
 
-The build gates are cleared: the owner ruled the gix dependency in on
-2026-07-31 and approved a local evaluation build, and the fsync
-obligation is paid: gix fsyncs nothing it writes, so the provider
-fsyncs every object and every ref at its own boundary, which is what
-lets the parity battery be called green. What remains gated is
-flipping the default provider for git workspaces:
+Every gate is now ruled. The owner ruled the gix dependency in on
+2026-07-31. The fsync obligation is paid: gix fsyncs nothing it
+writes, so the provider fsyncs every object and every ref at its own
+boundary, which is what lets the parity battery be called green. The
+GitHub reality spike ran the same day on a throwaway repository:
+GitHub accepted the atomic dual push of code and store in one
+operation, a plain clone arrived with the store branch, and the pull
+request for a change showed exactly the prompt and the code it
+governs with zero store paths. One cosmetic finding: GitHub offers
+its compare-and-pull-request banner for the store branch after every
+push, and the banner is dismissed and never acted on, because the
+store branch never takes a pull request. Organizations that forbid
+direct pushes on every branch are answered by not migrating: the
+tracked layout with its packfile mitigation remains the floor, which
+is why that machinery outlives this module's landing. With the gates
+ruled, the owner approved migration and provider selection by branch
+existence on 2026-07-31.
 
-1. A GitHub reality spike on a throwaway repository: atomic dual
-   push acceptance, branch protection interaction, direct-push
-   policy, shallow and blobless clone behavior of the store branch.
-2. An answer for organizations requiring pull requests on every
-   branch, where direct pushes are forbidden and this design fails;
-   the tracked layout remains the floor there, which is why its
-   machinery outlives this module's landing.
+The worktree question is answered by the HEAD ruling above: git
+worktrees share one `napl-store` ref and therefore one append-only
+object universe, which is safe because objects never conflict, while
+each worktree's checkout carries its own tracked HEAD file naming
+its own snapshot, so branch-local store state survives exactly as it
+does today.
 
-Open questions carried from the spike: shallow and partial clone
-completeness, growth at one hundred thousand store commits, archive
-and tarball consumers who lose the store by construction, and
-whether git worktrees share the store branch cleanly.
+Open questions carried, none blocking: shallow and partial clone
+completeness, growth at one hundred thousand store commits, and
+archive and tarball consumers who lose the store by construction.

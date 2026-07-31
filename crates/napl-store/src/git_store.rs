@@ -6,12 +6,16 @@
 //! A storage backend swap behind the existing store trait. Object identity, the
 //! envelope format, and every porcelain semantic are untouched: a napl object's
 //! name stays the SHA-256 of its envelope bytes and git's oid is a second,
-//! never-user-visible name. The provider lands behind the `git-store` cargo
-//! feature, off by default, so a workspace that has not opted in never compiles
-//! it and never carries its dependency.
+//! never-user-visible name. napl HEAD is not part of the swap: it stays the
+//! tracked file it has always been, because HEAD is branch-local state and one
+//! shared ref can never say which snapshot a given checkout is on. The branch
+//! anchors the object universe and arbitrates nothing.
+//!
+//! The file is laid out in the prompt's own order, one contiguous region per
+//! section, so a reader who has the specification in hand knows where to look.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,8 +37,9 @@ pub const IDENTITY_NAME: &str = "napl-store";
 /// The fixed commit identity's email.
 pub const IDENTITY_EMAIL: &str = "store@napl";
 
-/// The trailer naming the snapshot a store commit publishes. Reading napl HEAD
-/// is reading this trailer off the branch tip.
+/// The trailer naming the snapshot a store commit published. It is provenance,
+/// naming the transaction that wrote the commit, and never an arbiter: nothing
+/// reads napl HEAD out of it.
 pub const SNAPSHOT_TRAILER: &str = "Napl-Snapshot";
 
 /// The trailer naming the contract version the transaction ran under.
@@ -45,6 +50,12 @@ pub const CONTRACT_TRAILER: &str = "Napl-Contract";
 /// state that never travels, exactly like staging, INSTALLED, and markers.
 pub const PENDING_FILE: &str = "GIT-PENDING";
 
+/// How many times a writer re-reads the tip and moves the ref again before it
+/// gives up. A lost race is not a judgment, so the loser unions its tree over
+/// the new tip and retries; objects are content-addressed and never conflict,
+/// so the loop converges, and the budget only bounds pathological contention.
+pub const REF_RETRY_BUDGET: usize = 16;
+
 /// Why a git-store operation failed.
 #[derive(Debug)]
 pub enum GitStoreError {
@@ -53,14 +64,11 @@ pub enum GitStoreError {
     /// Bytes read back for an object that do not re-hash to the name they were
     /// asked for. The read is refused rather than degraded.
     Integrity(String),
-    /// A transaction whose expected prior snapshot is not the snapshot the
-    /// branch tip publishes, including the case of a lost ref race. This is the
-    /// same head-moved outcome the decision table already judges.
-    HeadMoved {
-        /// The prior snapshot the caller demanded.
-        expected: Option<String>,
-        /// The snapshot actually found at the branch tip.
-        found: Option<String>,
+    /// The ref did not stop moving under this writer within the retry budget.
+    /// Every retry was a convergence attempt, never a verdict about a snapshot.
+    RefContention {
+        /// How many times the writer re-read the tip and tried again.
+        attempts: usize,
     },
     /// A failure reported by the git layer itself.
     Git(String),
@@ -73,12 +81,9 @@ impl std::fmt::Display for GitStoreError {
             GitStoreError::Integrity(name) => {
                 write!(f, "git store object failed its integrity check: {name}")
             }
-            GitStoreError::HeadMoved { expected, found } => write!(
-                f,
-                "git store head moved: expected {}, found {}",
-                expected.as_deref().unwrap_or("none"),
-                found.as_deref().unwrap_or("none")
-            ),
+            GitStoreError::RefContention { attempts } => {
+                write!(f, "git store branch kept moving under {attempts} retries")
+            }
             GitStoreError::Git(context) => write!(f, "git store error: {context}"),
         }
     }
@@ -93,6 +98,9 @@ pub struct TransactionOutcome {
     pub tree: String,
     /// How many napl objects that tree holds.
     pub objects: usize,
+    /// How many times the writer had to re-read the tip and union over it
+    /// before the ref took its move. Zero on an uncontended transaction.
+    pub retries: usize,
 }
 
 /// What a union merge of two diverged tips produced.
@@ -114,8 +122,8 @@ pub struct ConversionOutcome {
     pub commit: String,
     /// How many objects were re-hashed and carried across.
     pub objects: usize,
-    /// The snapshot the converted store publishes, absent when the tracked
-    /// store had no HEAD.
+    /// The snapshot the converted store's commit records as provenance, absent
+    /// when the tracked store had no HEAD.
     pub snapshot: Option<String>,
 }
 
@@ -125,13 +133,15 @@ pub struct GitProvider {
     repo: gix::Repository,
     common_dir: PathBuf,
     objects_dir: PathBuf,
+    local_root: PathBuf,
     pending_path: PathBuf,
     pending: RefCell<BTreeMap<String, gix::ObjectId>>,
 }
 
 impl GitProvider {
     /// Open the git repository at `repository` and the local coordination state
-    /// under `local_root`, which is the ordinary store root.
+    /// under `local_root`, which is the ordinary store root: the tracked HEAD
+    /// file, the locks, the markers, and the pending record all stay there.
     pub fn open(repository: &Path, local_root: &Path) -> Result<GitProvider, GitStoreError> {
         let repo = gix::open(repository).map_err(|error| GitStoreError::Git(error.to_string()))?;
         let common_dir = repo.common_dir().to_path_buf();
@@ -142,11 +152,423 @@ impl GitProvider {
             repo,
             common_dir,
             objects_dir,
+            local_root: local_root.to_path_buf(),
             pending_path,
             pending: RefCell::new(pending),
         })
     }
 
+    /// The store branch tip, or `None` when the branch does not exist yet.
+    pub fn tip(&self) -> Result<Option<gix::ObjectId>, GitStoreError> {
+        match self.repo.try_find_reference(STORE_BRANCH) {
+            Ok(Some(reference)) => Ok(Some(reference.id().detach())),
+            Ok(None) => Ok(None),
+            Err(error) => Err(GitStoreError::Git(error.to_string())),
+        }
+    }
+
+    /// The snapshot a store commit records as its provenance, read off its
+    /// `Napl-Snapshot` trailer.
+    ///
+    /// Nothing decides anything by this value: napl HEAD is the tracked file and
+    /// this trailer only names the transaction that published the commit.
+    pub fn snapshot_of(&self, commit: gix::ObjectId) -> Result<Option<String>, GitStoreError> {
+        let message = self.message_of(commit)?;
+        Ok(trailer_value(&message, SNAPSHOT_TRAILER))
+    }
+
+    /// The contract version a store commit records, read off its
+    /// `Napl-Contract` trailer.
+    pub fn contract_of(&self, commit: gix::ObjectId) -> Result<Option<u32>, GitStoreError> {
+        let message = self.message_of(commit)?;
+        Ok(trailer_value(&message, CONTRACT_TRAILER).and_then(|value| value.parse().ok()))
+    }
+
+    /// Every napl object the branch tip's tree holds, mapped to its git oid.
+    pub fn committed_objects(&self) -> Result<BTreeMap<String, gix::ObjectId>, GitStoreError> {
+        match self.tip()? {
+            None => Ok(BTreeMap::new()),
+            Some(tip) => self.objects_of(tip),
+        }
+    }
+
+    fn message_of(&self, commit: gix::ObjectId) -> Result<String, GitStoreError> {
+        let object = self
+            .repo
+            .find_object(commit)
+            .map_err(|error| GitStoreError::Git(error.to_string()))?;
+        let commit = object
+            .try_into_commit()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?;
+        Ok(commit
+            .message_raw()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?
+            .to_string())
+    }
+}
+
+impl GitProvider {
+    /// Build one store commit field by field.
+    ///
+    /// Never through a convenience API, because every such API stamps
+    /// wall-clock time and would destroy the byte-identity two workspaces
+    /// performing the same transaction over the same base owe each other.
+    fn write_commit(
+        &self,
+        tree: gix::ObjectId,
+        parents: Vec<gix::ObjectId>,
+        snapshot: &str,
+        contract: u32,
+    ) -> Result<gix::ObjectId, GitStoreError> {
+        let signature = identity();
+        let commit = gix::objs::Commit {
+            tree,
+            parents: parents.into(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            message: commit_message(snapshot, contract).into(),
+            extra_headers: Vec::new(),
+        };
+        self.write_object(&commit)
+    }
+}
+
+/// The fixed identity and fixed epoch every store commit carries, so that the
+/// same transaction over the same base is byte-identical everywhere.
+fn identity() -> gix::actor::Signature {
+    gix::actor::Signature {
+        name: IDENTITY_NAME.into(),
+        email: IDENTITY_EMAIL.into(),
+        time: gix::date::Time {
+            seconds: 0,
+            offset: 0,
+        },
+    }
+}
+
+/// A store commit's message: the subject naming the snapshot, then the two
+/// trailers a reader parses.
+pub fn commit_message(snapshot: &str, contract: u32) -> String {
+    format!(
+        "napl-store: {snapshot}\n\n{SNAPSHOT_TRAILER}: {snapshot}\n{CONTRACT_TRAILER}: {contract}\n"
+    )
+}
+
+/// The value of one trailer in a store commit message, or `None` when the
+/// message does not carry it.
+pub fn trailer_value(message: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}: ");
+    message
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .map(|value| value.trim().to_string())
+}
+
+/// The reflog line a ref move records, cosmetic display metadata that never
+/// enters an identity.
+fn commit_message_subject(commit: gix::ObjectId) -> String {
+    format!("napl-store: {commit}")
+}
+
+impl GitProvider {
+    /// Close one store transaction: fold the pending objects into the tip's
+    /// object set, write the fanout tree, build the commit, and move the branch
+    /// by a ref transaction with an expected old value.
+    ///
+    /// The HEAD compare-and-swap, the lock file, the dead-owner steal, and the
+    /// whole decision table are elsewhere and arbitrate over the tracked HEAD
+    /// file. The branch arbitrates nothing, so this call takes no expected
+    /// snapshot and refuses nothing on the strength of one.
+    pub fn commit_transaction(
+        &self,
+        snapshot: &str,
+        contract: u32,
+    ) -> Result<TransactionOutcome, GitStoreError> {
+        self.commit_transaction_observed(snapshot, contract, &mut || {})
+    }
+
+    /// `commit_transaction` with one added seam: `on_prepared` is called exactly
+    /// once, on the first attempt, after the tree and the commit are written and
+    /// before the ref transaction runs, which is the only instant at which a
+    /// competing writer can take the branch away.
+    ///
+    /// Losing that race is a retry, never a judgment. The loser re-reads the
+    /// tip, unions its own objects over the tip's, writes a fresh tree and a
+    /// fresh commit parented on the new tip, and moves the ref again. Objects
+    /// are content-addressed and can never conflict, so the loop converges;
+    /// only pathological contention exhausts the budget.
+    pub fn commit_transaction_observed(
+        &self,
+        snapshot: &str,
+        contract: u32,
+        on_prepared: &mut dyn FnMut(),
+    ) -> Result<TransactionOutcome, GitStoreError> {
+        for attempt in 0..REF_RETRY_BUDGET {
+            let tip = self.tip()?;
+            let mut objects = match tip {
+                Some(tip) => self.objects_of(tip)?,
+                None => BTreeMap::new(),
+            };
+            for (name, oid) in self.pending.borrow().iter() {
+                objects.insert(name.clone(), *oid);
+            }
+
+            let tree = self.write_fanout_tree(&objects)?;
+            let commit = self.write_commit(tree, tip.into_iter().collect(), snapshot, contract)?;
+            if attempt == 0 {
+                on_prepared();
+            }
+            if !self.advance_branch(tip, commit)? {
+                continue;
+            }
+
+            self.pending.borrow_mut().clear();
+            self.persist_pending()?;
+
+            return Ok(TransactionOutcome {
+                commit: commit.to_string(),
+                tree: tree.to_string(),
+                objects: objects.len(),
+                retries: attempt,
+            });
+        }
+        Err(GitStoreError::RefContention {
+            attempts: REF_RETRY_BUDGET,
+        })
+    }
+
+    /// Move the branch from the tip the caller read to `next`, under an
+    /// expected old value.
+    ///
+    /// A refused transaction answers `false` rather than failing: the ref moved
+    /// under us, which says only that another writer published objects, and the
+    /// caller's business is to union over the new tip and try again.
+    fn advance_branch(
+        &self,
+        expected_tip: Option<gix::ObjectId>,
+        next: gix::ObjectId,
+    ) -> Result<bool, GitStoreError> {
+        let expected = match expected_tip {
+            Some(tip) => PreviousValue::MustExistAndMatch(Target::Object(tip)),
+            None => PreviousValue::MustNotExist,
+        };
+        let signature = identity();
+        let mut buffer = gix::date::parse::TimeBuf::default();
+        let edit = RefEdit {
+            change: Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: commit_message_subject(next).into(),
+                },
+                expected,
+                new: Target::Object(next),
+            },
+            name: STORE_BRANCH
+                .try_into()
+                .map_err(|error: gix::refs::name::Error| GitStoreError::Git(error.to_string()))?,
+            deref: false,
+        };
+        if self
+            .repo
+            .edit_references_as(Some(edit), Some(signature.to_ref(&mut buffer)))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        self.fsync_ref()?;
+        Ok(true)
+    }
+}
+
+impl GitProvider {
+    /// Where one napl object lives right now: the pending set first, because a
+    /// published object is readable the instant it is published, then the tree
+    /// the branch tip carries.
+    fn locate(&self, name: &str) -> Result<Option<gix::ObjectId>, GitStoreError> {
+        if let Some(oid) = self.pending.borrow().get(name) {
+            return Ok(Some(*oid));
+        }
+        let Some(tip) = self.tip()? else {
+            return Ok(None);
+        };
+        self.find_in_tree(tip, name)
+    }
+
+    fn find_in_tree(
+        &self,
+        commit: gix::ObjectId,
+        name: &str,
+    ) -> Result<Option<gix::ObjectId>, GitStoreError> {
+        if name.len() < 3 {
+            return Ok(None);
+        }
+        let tree = self.tree_of(commit)?;
+        let Some(prefix) = entry_oid(&tree, &name[..2]) else {
+            return Ok(None);
+        };
+        let inner = self
+            .repo
+            .find_object(prefix)
+            .map_err(|error| GitStoreError::Git(error.to_string()))?
+            .try_into_tree()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?
+            .decode()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?
+            .into();
+        Ok(entry_oid(&inner, &name[2..]))
+    }
+
+    fn tree_of(&self, commit: gix::ObjectId) -> Result<gix::objs::Tree, GitStoreError> {
+        let object = self
+            .repo
+            .find_object(commit)
+            .map_err(|error| GitStoreError::Git(error.to_string()))?;
+        let commit = object
+            .try_into_commit()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?;
+        let tree = commit
+            .tree()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?;
+        let decoded = tree
+            .decode()
+            .map_err(|error| GitStoreError::Git(error.to_string()))?
+            .into();
+        Ok(decoded)
+    }
+
+    /// Every napl object one commit's tree holds. A store commit's tree is the
+    /// full object set at that moment, and every historical tree stays reachable
+    /// from the commit chain, so no store object can ever be pruned.
+    fn objects_of(
+        &self,
+        commit: gix::ObjectId,
+    ) -> Result<BTreeMap<String, gix::ObjectId>, GitStoreError> {
+        let outer = self.tree_of(commit)?;
+        let mut objects: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
+        for entry in &outer.entries {
+            let prefix = entry.filename.to_string();
+            let inner: gix::objs::Tree = self
+                .repo
+                .find_object(entry.oid)
+                .map_err(|error| GitStoreError::Git(error.to_string()))?
+                .try_into_tree()
+                .map_err(|error| GitStoreError::Git(error.to_string()))?
+                .decode()
+                .map_err(|error| GitStoreError::Git(error.to_string()))?
+                .into();
+            for member in &inner.entries {
+                objects.insert(format!("{prefix}{}", member.filename), member.oid);
+            }
+        }
+        Ok(objects)
+    }
+
+    /// The two-level fanout tree, `<name[..2]>` directories of `<name[2..]>`
+    /// entries, whose unchanged subtrees git shares structurally for free.
+    fn write_fanout_tree(
+        &self,
+        objects: &BTreeMap<String, gix::ObjectId>,
+    ) -> Result<gix::ObjectId, GitStoreError> {
+        let mut fanout: BTreeMap<&str, BTreeMap<&str, gix::ObjectId>> = BTreeMap::new();
+        for (name, oid) in objects {
+            fanout
+                .entry(&name[..2])
+                .or_default()
+                .insert(&name[2..], *oid);
+        }
+        let mut outer = gix::objs::Tree::empty();
+        for (prefix, members) in &fanout {
+            let mut inner = gix::objs::Tree::empty();
+            for (rest, oid) in members {
+                inner.entries.push(Entry {
+                    mode: EntryKind::Blob.into(),
+                    filename: (*rest).into(),
+                    oid: *oid,
+                });
+            }
+            let inner_id = self.write_object(&inner)?;
+            outer.entries.push(Entry {
+                mode: EntryKind::Tree.into(),
+                filename: (*prefix).into(),
+                oid: inner_id,
+            });
+        }
+        self.write_object(&outer)
+    }
+}
+
+/// One entry's oid in a decoded tree, the single lookup the fanout is read
+/// through.
+fn entry_oid(tree: &gix::objs::Tree, filename: &str) -> Option<gix::ObjectId> {
+    tree.entries
+        .iter()
+        .find(|entry| entry.filename == filename)
+        .map(|entry| entry.oid)
+}
+
+impl GitProvider {
+    /// Reconcile a diverged store tip with ours by a union of the two object
+    /// sets, computed directly over the two fanout trees.
+    ///
+    /// No index is involved and the working tree is never read or written, so
+    /// the merge cannot leave an unmerged entry and no human ever resolves the
+    /// store. Two writers can only disagree about ref position, never content,
+    /// because identical objects get identical names on both sides. The merge
+    /// commit carries both tips as parents and republishes our own snapshot
+    /// trailer, because a union changes which objects are reachable and never
+    /// which snapshot HEAD names.
+    pub fn union_merge(
+        &self,
+        other: gix::ObjectId,
+        contract: u32,
+    ) -> Result<UnionOutcome, GitStoreError> {
+        let Some(tip) = self.tip()? else {
+            return Err(GitStoreError::Git(
+                "the store branch does not exist here".to_string(),
+            ));
+        };
+        let mut objects = self.objects_of(tip)?;
+        for (name, oid) in self.objects_of(other)? {
+            if let Some(existing) = objects.get(&name) {
+                if *existing != oid {
+                    return Err(GitStoreError::Integrity(name));
+                }
+                continue;
+            }
+            objects.insert(name, oid);
+        }
+
+        let snapshot = self.snapshot_of(tip)?.unwrap_or_default();
+        let tree = self.write_fanout_tree(&objects)?;
+        let commit = self.write_commit(tree, vec![tip, other], &snapshot, contract)?;
+        if !self.advance_branch(Some(tip), commit)? {
+            return Err(GitStoreError::RefContention { attempts: 1 });
+        }
+
+        Ok(UnionOutcome {
+            commit: commit.to_string(),
+            objects: objects.len(),
+            unmerged_entries: 0,
+        })
+    }
+}
+
+/// The `hooks` directory of the repository a workspace sits in, where the
+/// pre-push hook that carries the store branch ahead of the user's own push
+/// belongs.
+///
+/// It is the repository's common directory, so a linked worktree answers the one
+/// hooks directory its repository actually runs rather than a second copy
+/// nothing reads.
+pub fn hooks_directory(workspace: &Path) -> Option<PathBuf> {
+    let repository = enclosing_repository(workspace)?;
+    let repo = gix::open(&repository).ok()?;
+    Some(repo.common_dir().join("hooks"))
+}
+
+impl GitProvider {
     /// Write one object's envelope bytes into the object database and record it
     /// as pending until the next transaction makes it reachable.
     ///
@@ -201,151 +623,49 @@ impl GitProvider {
         }
     }
 
-    /// The store branch tip, or `None` when the branch does not exist yet.
-    pub fn tip(&self) -> Result<Option<gix::ObjectId>, GitStoreError> {
-        match self.repo.try_find_reference(STORE_BRANCH) {
-            Ok(Some(reference)) => Ok(Some(reference.id().detach())),
-            Ok(None) => Ok(None),
-            Err(error) => Err(GitStoreError::Git(error.to_string())),
-        }
+    /// Every napl object the store holds, reachable from the tip or published
+    /// and still pending, the same answer the tracked layout gives by listing
+    /// its loose files and its packs.
+    pub fn object_names(&self) -> Result<BTreeSet<String>, GitStoreError> {
+        let mut names: BTreeSet<String> = self.committed_objects()?.into_keys().collect();
+        names.extend(self.pending.borrow().keys().cloned());
+        Ok(names)
+    }
+}
+
+impl ObjectProvider for GitProvider {
+    fn object_bytes(&self, hash: &str) -> Option<Vec<u8>> {
+        self.read_object(hash).ok().flatten()
     }
 
-    /// The snapshot a store commit publishes, read off its `Napl-Snapshot`
-    /// trailer.
-    pub fn snapshot_of(&self, commit: gix::ObjectId) -> Result<Option<String>, GitStoreError> {
-        let object = self
-            .repo
-            .find_object(commit)
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let commit = object
-            .try_into_commit()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let message = commit
-            .message_raw()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .to_string();
-        Ok(trailer_value(&message, SNAPSHOT_TRAILER))
-    }
-
-    /// Every napl object the branch tip's tree holds, mapped to its git oid.
-    pub fn committed_objects(&self) -> Result<BTreeMap<String, gix::ObjectId>, GitStoreError> {
-        match self.tip()? {
-            None => Ok(BTreeMap::new()),
-            Some(tip) => self.objects_of(tip),
-        }
-    }
-
-    /// Close one store transaction: fold the pending objects into the tip's
-    /// object set, write the fanout tree, build the commit explicitly, and move
-    /// the branch by a ref transaction with an expected old value.
+    /// napl HEAD, read from the tracked file it has always lived in.
     ///
-    /// The commit is built field by field and never through a convenience API,
-    /// because every such API stamps wall-clock time and would destroy the
-    /// byte-identity two workspaces owe each other.
-    pub fn commit_transaction(
-        &self,
-        expected_snapshot: Option<&str>,
-        snapshot: &str,
-        contract: u32,
-    ) -> Result<TransactionOutcome, GitStoreError> {
-        self.commit_transaction_observed(expected_snapshot, snapshot, contract, &mut || {})
+    /// The store branch is not consulted: two code branches legitimately hold
+    /// two different snapshots and git worktrees sharing one repository share
+    /// one `napl-store` ref, so the ref can anchor the object universe but can
+    /// never say which snapshot this checkout is on.
+    fn head_snapshot_hash(&self) -> Option<String> {
+        store_io::read_head(&self.local_root).ok().flatten()
     }
+}
 
-    /// `commit_transaction` with one added seam: `on_prepared` is called exactly
-    /// once after the tree and the commit are written and before the ref
-    /// transaction runs, which is the only instant at which a competing writer
-    /// can take the branch away.
-    pub fn commit_transaction_observed(
-        &self,
-        expected_snapshot: Option<&str>,
-        snapshot: &str,
-        contract: u32,
-        on_prepared: &mut dyn FnMut(),
-    ) -> Result<TransactionOutcome, GitStoreError> {
-        let tip = self.tip()?;
-        let found = match tip {
-            Some(tip) => self.snapshot_of(tip)?,
-            None => None,
-        };
-        if found.as_deref() != expected_snapshot {
-            return Err(GitStoreError::HeadMoved {
-                expected: expected_snapshot.map(str::to_string),
-                found,
-            });
-        }
-
-        let mut objects = match tip {
-            Some(tip) => self.objects_of(tip)?,
-            None => BTreeMap::new(),
-        };
-        for (name, oid) in self.pending.borrow().iter() {
-            objects.insert(name.clone(), *oid);
-        }
-
-        let tree = self.write_fanout_tree(&objects)?;
-        let commit = self.write_commit(tree, tip.into_iter().collect(), snapshot, contract)?;
-        on_prepared();
-        self.advance_branch(tip, commit, expected_snapshot)?;
-
-        self.pending.borrow_mut().clear();
-        self.persist_pending()?;
-
-        Ok(TransactionOutcome {
-            commit: commit.to_string(),
-            tree: tree.to_string(),
-            objects: objects.len(),
-        })
-    }
-
-    /// Reconcile a diverged store tip with ours by a union of the two object
-    /// sets, computed directly over the two fanout trees.
-    ///
-    /// No index is involved and the working tree is never read or written, so
-    /// the merge cannot leave an unmerged entry and no human ever resolves the
-    /// store. Two writers can only disagree about ref position, never content,
-    /// because identical objects get identical names on both sides.
-    pub fn union_merge(
-        &self,
-        other: gix::ObjectId,
-        contract: u32,
-    ) -> Result<UnionOutcome, GitStoreError> {
-        let Some(tip) = self.tip()? else {
-            return Err(GitStoreError::HeadMoved {
-                expected: None,
-                found: None,
-            });
-        };
-        let mut objects = self.objects_of(tip)?;
-        for (name, oid) in self.objects_of(other)? {
-            if let Some(existing) = objects.get(&name) {
-                if *existing != oid {
-                    return Err(GitStoreError::Integrity(name));
-                }
-                continue;
-            }
-            objects.insert(name, oid);
-        }
-
-        let snapshot = self.snapshot_of(tip)?.unwrap_or_default();
-        let tree = self.write_fanout_tree(&objects)?;
-        let commit = self.write_commit(tree, vec![tip, other], &snapshot, contract)?;
-        self.advance_branch(Some(tip), commit, Some(&snapshot))?;
-
-        Ok(UnionOutcome {
-            commit: commit.to_string(),
-            objects: objects.len(),
-            unmerged_entries: 0,
-        })
-    }
-
+impl GitProvider {
     /// Walk a tracked-file store's loose objects and every pack, re-hash each
     /// envelope to its napl name, and land the whole set as blobs, one fanout
     /// tree, and one commit on a branch that must not exist yet.
+    ///
+    /// The conversion touches no tracked file: deleting the object files from
+    /// the index is the owner's ordinary git commit, never a store mutation.
     pub fn convert_tracked_store(
         &self,
         store_root: &Path,
         contract: u32,
     ) -> Result<ConversionOutcome, GitStoreError> {
+        if self.tip()?.is_some() {
+            return Err(GitStoreError::Git(format!(
+                "{STORE_BRANCH} already exists, so this store has already migrated"
+            )));
+        }
         let mut names = store_io::loose_object_names(store_root)
             .map_err(|error| GitStoreError::Io(error.to_string()))?;
         names.extend(
@@ -373,7 +693,11 @@ impl GitProvider {
             snapshot.as_deref().unwrap_or_default(),
             contract,
         )?;
-        self.advance_branch(None, commit, None)?;
+        if !self.advance_branch(None, commit)? {
+            return Err(GitStoreError::Git(format!(
+                "{STORE_BRANCH} came into existence under this migration"
+            )));
+        }
 
         Ok(ConversionOutcome {
             commit: commit.to_string(),
@@ -381,194 +705,39 @@ impl GitProvider {
             snapshot,
         })
     }
+}
 
-    /// The contract version a store commit records, read off its
-    /// `Napl-Contract` trailer.
-    pub fn contract_of(&self, commit: gix::ObjectId) -> Result<Option<u32>, GitStoreError> {
-        let object = self
-            .repo
-            .find_object(commit)
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let commit = object
-            .try_into_commit()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let message = commit
-            .message_raw()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .to_string();
-        Ok(trailer_value(&message, CONTRACT_TRAILER).and_then(|value| value.parse().ok()))
+/// The repository a workspace sits inside, when its store has migrated.
+///
+/// Selection is observation and never configuration: a workspace root inside a
+/// git repository whose `refs/heads/napl-store` exists reads and writes through
+/// the git provider, and every other workspace uses the disk provider, so the
+/// branch's own existence is the switch and no flag, key, or environment
+/// variable is ever consulted. A gitless workspace never migrates and keeps the
+/// tracked layout with its packfile mitigation forever.
+pub fn selected_repository(workspace: &Path) -> Option<PathBuf> {
+    let repository = enclosing_repository(workspace)?;
+    let repo = gix::open(&repository).ok()?;
+    match repo.try_find_reference(STORE_BRANCH) {
+        Ok(Some(_)) => Some(repository),
+        _ => None,
     }
+}
 
-    fn locate(&self, name: &str) -> Result<Option<gix::ObjectId>, GitStoreError> {
-        if let Some(oid) = self.pending.borrow().get(name) {
-            return Ok(Some(*oid));
+/// The nearest ancestor of `start`, itself included, that carries a `.git`
+/// entry: a directory in an ordinary checkout, a file in a linked worktree.
+pub fn enclosing_repository(start: &Path) -> Option<PathBuf> {
+    let mut here = Some(start);
+    while let Some(directory) = here {
+        if directory.join(".git").exists() {
+            return Some(directory.to_path_buf());
         }
-        let Some(tip) = self.tip()? else {
-            return Ok(None);
-        };
-        self.find_in_tree(tip, name)
+        here = directory.parent();
     }
+    None
+}
 
-    fn find_in_tree(
-        &self,
-        commit: gix::ObjectId,
-        name: &str,
-    ) -> Result<Option<gix::ObjectId>, GitStoreError> {
-        if name.len() < 3 {
-            return Ok(None);
-        }
-        let tree = self.tree_of(commit)?;
-        let Some(prefix) = entry_oid(&tree, &name[..2]) else {
-            return Ok(None);
-        };
-        let inner = self
-            .repo
-            .find_object(prefix)
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .try_into_tree()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .decode()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .into();
-        Ok(entry_oid(&inner, &name[2..]))
-    }
-
-    fn tree_of(&self, commit: gix::ObjectId) -> Result<gix::objs::Tree, GitStoreError> {
-        let object = self
-            .repo
-            .find_object(commit)
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let commit = object
-            .try_into_commit()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let tree = commit
-            .tree()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?;
-        let decoded = tree
-            .decode()
-            .map_err(|error| GitStoreError::Git(error.to_string()))?
-            .into();
-        Ok(decoded)
-    }
-
-    fn objects_of(
-        &self,
-        commit: gix::ObjectId,
-    ) -> Result<BTreeMap<String, gix::ObjectId>, GitStoreError> {
-        let outer = self.tree_of(commit)?;
-        let mut objects: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
-        for entry in &outer.entries {
-            let prefix = entry.filename.to_string();
-            let inner: gix::objs::Tree = self
-                .repo
-                .find_object(entry.oid)
-                .map_err(|error| GitStoreError::Git(error.to_string()))?
-                .try_into_tree()
-                .map_err(|error| GitStoreError::Git(error.to_string()))?
-                .decode()
-                .map_err(|error| GitStoreError::Git(error.to_string()))?
-                .into();
-            for member in &inner.entries {
-                objects.insert(format!("{prefix}{}", member.filename), member.oid);
-            }
-        }
-        Ok(objects)
-    }
-
-    fn write_fanout_tree(
-        &self,
-        objects: &BTreeMap<String, gix::ObjectId>,
-    ) -> Result<gix::ObjectId, GitStoreError> {
-        let mut fanout: BTreeMap<&str, BTreeMap<&str, gix::ObjectId>> = BTreeMap::new();
-        for (name, oid) in objects {
-            fanout
-                .entry(&name[..2])
-                .or_default()
-                .insert(&name[2..], *oid);
-        }
-        let mut outer = gix::objs::Tree::empty();
-        for (prefix, members) in &fanout {
-            let mut inner = gix::objs::Tree::empty();
-            for (rest, oid) in members {
-                inner.entries.push(Entry {
-                    mode: EntryKind::Blob.into(),
-                    filename: (*rest).into(),
-                    oid: *oid,
-                });
-            }
-            let inner_id = self.write_object(&inner)?;
-            outer.entries.push(Entry {
-                mode: EntryKind::Tree.into(),
-                filename: (*prefix).into(),
-                oid: inner_id,
-            });
-        }
-        self.write_object(&outer)
-    }
-
-    fn write_commit(
-        &self,
-        tree: gix::ObjectId,
-        parents: Vec<gix::ObjectId>,
-        snapshot: &str,
-        contract: u32,
-    ) -> Result<gix::ObjectId, GitStoreError> {
-        let signature = identity();
-        let commit = gix::objs::Commit {
-            tree,
-            parents: parents.into(),
-            author: signature.clone(),
-            committer: signature,
-            encoding: None,
-            message: commit_message(snapshot, contract).into(),
-            extra_headers: Vec::new(),
-        };
-        self.write_object(&commit)
-    }
-
-    fn advance_branch(
-        &self,
-        expected_tip: Option<gix::ObjectId>,
-        next: gix::ObjectId,
-        expected_snapshot: Option<&str>,
-    ) -> Result<(), GitStoreError> {
-        let expected = match expected_tip {
-            Some(tip) => PreviousValue::MustExistAndMatch(Target::Object(tip)),
-            None => PreviousValue::MustNotExist,
-        };
-        let signature = identity();
-        let mut buffer = gix::date::parse::TimeBuf::default();
-        let edit = RefEdit {
-            change: Change::Update {
-                log: LogChange {
-                    mode: RefLog::AndReference,
-                    force_create_reflog: false,
-                    message: commit_message_subject(next).into(),
-                },
-                expected,
-                new: Target::Object(next),
-            },
-            name: STORE_BRANCH
-                .try_into()
-                .map_err(|error: gix::refs::name::Error| GitStoreError::Git(error.to_string()))?,
-            deref: false,
-        };
-        let outcome = self
-            .repo
-            .edit_references_as(Some(edit), Some(signature.to_ref(&mut buffer)));
-        if outcome.is_err() {
-            let found = match self.tip()? {
-                Some(tip) => self.snapshot_of(tip)?,
-                None => None,
-            };
-            return Err(GitStoreError::HeadMoved {
-                expected: expected_snapshot.map(str::to_string),
-                found,
-            });
-        }
-        self.fsync_ref()
-    }
-
+impl GitProvider {
     fn write_blob(&self, bytes: &[u8]) -> Result<gix::ObjectId, GitStoreError> {
         let oid = self
             .repo
@@ -623,6 +792,10 @@ impl GitProvider {
         }
     }
 
+    /// Record the objects written but not yet reachable from a store commit.
+    ///
+    /// Local coordination state that never travels, exactly like the staging
+    /// records, INSTALLED, and the markers beside it.
     fn persist_pending(&self) -> Result<(), GitStoreError> {
         let pending = self.pending.borrow();
         if pending.is_empty() {
@@ -651,59 +824,6 @@ impl GitProvider {
     }
 }
 
-impl ObjectProvider for GitProvider {
-    fn object_bytes(&self, hash: &str) -> Option<Vec<u8>> {
-        self.read_object(hash).ok().flatten()
-    }
-
-    fn head_snapshot_hash(&self) -> Option<String> {
-        let tip = self.tip().ok().flatten()?;
-        self.snapshot_of(tip).ok().flatten()
-    }
-}
-
-/// The fixed identity and fixed epoch every store commit carries, so that the
-/// same transaction over the same base is byte-identical everywhere.
-fn identity() -> gix::actor::Signature {
-    gix::actor::Signature {
-        name: IDENTITY_NAME.into(),
-        email: IDENTITY_EMAIL.into(),
-        time: gix::date::Time {
-            seconds: 0,
-            offset: 0,
-        },
-    }
-}
-
-/// A store commit's message: the subject naming the snapshot, then the two
-/// trailers a reader parses.
-pub fn commit_message(snapshot: &str, contract: u32) -> String {
-    format!(
-        "napl-store: {snapshot}\n\n{SNAPSHOT_TRAILER}: {snapshot}\n{CONTRACT_TRAILER}: {contract}\n"
-    )
-}
-
-/// The value of one trailer in a store commit message, or `None` when the
-/// message does not carry it.
-pub fn trailer_value(message: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}: ");
-    message
-        .lines()
-        .find_map(|line| line.strip_prefix(prefix.as_str()))
-        .map(|value| value.trim().to_string())
-}
-
-fn commit_message_subject(commit: gix::ObjectId) -> String {
-    format!("napl-store: {commit}")
-}
-
-fn entry_oid(tree: &gix::objs::Tree, filename: &str) -> Option<gix::ObjectId> {
-    tree.entries
-        .iter()
-        .find(|entry| entry.filename == filename)
-        .map(|entry| entry.oid)
-}
-
 fn read_pending(path: &Path) -> Result<BTreeMap<String, gix::ObjectId>, GitStoreError> {
     let body = match fs::read_to_string(path) {
         Ok(body) => body,
@@ -727,8 +847,8 @@ fn read_pending(path: &Path) -> Result<BTreeMap<String, gix::ObjectId>, GitStore
 }
 
 fn sync_path(path: &Path) -> Result<(), GitStoreError> {
-    let handle =
-        fs::File::open(path).map_err(|error| GitStoreError::Io(format!("{}: {error}", path.display())))?;
+    let handle = fs::File::open(path)
+        .map_err(|error| GitStoreError::Io(format!("{}: {error}", path.display())))?;
     match handle.sync_all() {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
@@ -772,8 +892,14 @@ mod tests {
             message,
             "napl-store: abc\n\nNapl-Snapshot: abc\nNapl-Contract: 4\n"
         );
-        assert_eq!(trailer_value(&message, SNAPSHOT_TRAILER).as_deref(), Some("abc"));
-        assert_eq!(trailer_value(&message, CONTRACT_TRAILER).as_deref(), Some("4"));
+        assert_eq!(
+            trailer_value(&message, SNAPSHOT_TRAILER).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            trailer_value(&message, CONTRACT_TRAILER).as_deref(),
+            Some("4")
+        );
     }
 
     #[test]
@@ -801,7 +927,10 @@ mod tests {
             .read_object(&name)
             .expect("the read succeeds")
             .expect("the object is present");
-        assert_eq!(bytes, store_hash::envelope_bytes(ObjectKind::Blob, b"hello\n"));
+        assert_eq!(
+            bytes,
+            store_hash::envelope_bytes(ObjectKind::Blob, b"hello\n")
+        );
     }
 
     #[test]
@@ -822,36 +951,43 @@ mod tests {
     }
 
     #[test]
-    fn a_transaction_over_no_base_publishes_its_snapshot_on_the_branch() {
+    fn a_transaction_over_no_base_lands_its_objects_on_the_branch() {
         let scratch = scratch("first");
         let provider = provider(&scratch);
         provider
             .publish_object(ObjectKind::Blob, b"one\n")
             .expect("publication succeeds");
         let outcome = provider
-            .commit_transaction(None, "snapshot-one", 4)
+            .commit_transaction("snapshot-one", 4)
             .expect("the transaction commits");
         assert_eq!(outcome.objects, 1);
+        assert_eq!(outcome.retries, 0);
+        let tip = provider.tip().unwrap().expect("the branch exists");
         assert_eq!(
-            provider.head_snapshot_hash().as_deref(),
-            Some("snapshot-one")
+            provider.snapshot_of(tip).unwrap().as_deref(),
+            Some("snapshot-one"),
+            "the trailer records the transaction that published the commit"
         );
+        assert_eq!(provider.contract_of(tip).unwrap(), Some(4));
     }
 
     #[test]
-    fn a_transaction_whose_expected_snapshot_is_stale_reports_head_moved() {
-        let scratch = scratch("stale");
+    fn napl_head_is_the_tracked_file_and_never_the_branch_trailer() {
+        let scratch = scratch("head");
         let provider = provider(&scratch);
         provider.publish_object(ObjectKind::Blob, b"one\n").unwrap();
-        provider.commit_transaction(None, "snapshot-one", 4).unwrap();
-        let outcome = provider.commit_transaction(None, "snapshot-two", 4);
-        match outcome {
-            Err(GitStoreError::HeadMoved { expected, found }) => {
-                assert_eq!(expected, None);
-                assert_eq!(found.as_deref(), Some("snapshot-one"));
-            }
-            other => panic!("expected a head-moved outcome, got {other:?}"),
-        }
+        provider.commit_transaction("snapshot-one", 4).unwrap();
+        assert_eq!(
+            provider.head_snapshot_hash(),
+            None,
+            "no tracked HEAD file means no napl head, whatever the branch says"
+        );
+        store_io::write_head(&scratch.root, "snapshot-elsewhere").unwrap();
+        assert_eq!(
+            provider.head_snapshot_hash().as_deref(),
+            Some("snapshot-elsewhere"),
+            "the tracked file is the only arbiter"
+        );
     }
 
     #[test]
@@ -875,8 +1011,44 @@ mod tests {
         let scratch = scratch("cleared");
         let provider = provider(&scratch);
         provider.publish_object(ObjectKind::Blob, b"one\n").unwrap();
-        provider.commit_transaction(None, "snapshot-one", 4).unwrap();
+        provider.commit_transaction("snapshot-one", 4).unwrap();
         assert!(!scratch.root.join(PENDING_FILE).exists());
         assert!(provider.pending.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_second_migration_over_an_existing_branch_refuses() {
+        let scratch = scratch("migrated");
+        let provider = provider(&scratch);
+        provider.publish_object(ObjectKind::Blob, b"one\n").unwrap();
+        provider.commit_transaction("snapshot-one", 4).unwrap();
+        match provider.convert_tracked_store(&scratch.root, 4) {
+            Err(GitStoreError::Git(detail)) => {
+                assert!(detail.contains("already exists"), "{detail}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_answers_the_repository_only_once_the_branch_exists() {
+        let scratch = scratch("selection");
+        assert_eq!(
+            selected_repository(&scratch.root),
+            None,
+            "a repository without the branch selects the disk provider"
+        );
+        let provider = provider(&scratch);
+        provider.publish_object(ObjectKind::Blob, b"one\n").unwrap();
+        provider.commit_transaction("snapshot-one", 4).unwrap();
+        assert_eq!(
+            selected_repository(&scratch.root).as_deref(),
+            Some(scratch.root.as_path()),
+            "the branch's own existence is the switch"
+        );
+        assert!(
+            hooks_directory(&scratch.root).is_some_and(|path| path.ends_with("hooks")),
+            "and the travel glue has a place to live"
+        );
     }
 }

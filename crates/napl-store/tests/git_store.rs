@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use napl_store::git_store::{GitProvider, GitStoreError, SNAPSHOT_TRAILER, STORE_BRANCH};
+use napl_store::git_store::{GitProvider, SNAPSHOT_TRAILER, STORE_BRANCH};
 use napl_store::store_hash::ObjectKind;
 use napl_store::store_io::{self, DiskProvider};
 use napl_store::store_reduce::ObjectProvider;
@@ -119,7 +119,7 @@ fn the_same_transaction_over_the_same_base_yields_byte_identical_git_commits() {
         }
         commits.push(
             provider
-                .commit_transaction(None, "snapshot-one", 4)
+                .commit_transaction("snapshot-one", 4)
                 .expect("the transaction commits"),
         );
     }
@@ -150,55 +150,92 @@ fn the_same_transaction_over_the_same_base_yields_byte_identical_git_commits() {
     assert_eq!(commit.author.email, "store@napl");
 }
 
+/// Every commit on the store branch, tip first, the direct evidence of how many
+/// times the ref moved: one successful ref transaction writes exactly one commit
+/// and the loser's abandoned attempt is unreachable from the tip.
+fn chain(root: &Path) -> Vec<gix::ObjectId> {
+    let repo = gix::open(root).expect("the repository opens");
+    let mut walk = repo
+        .find_reference(STORE_BRANCH)
+        .expect("the branch resolves")
+        .id()
+        .detach();
+    let mut out = vec![walk];
+    loop {
+        let object = repo.find_object(walk).expect("the commit is present");
+        let commit = object.into_commit();
+        let decoded = commit.decode().expect("the commit decodes");
+        let Some(parent) = decoded.parents().next() else {
+            return out;
+        };
+        walk = parent;
+        out.push(walk);
+    }
+}
+
 #[test]
-fn two_concurrent_transactions_race_the_ref_and_the_loser_reports_head_moved() {
+fn two_concurrent_transactions_race_the_ref_and_the_loser_retries_until_both_object_sets_land() {
     let scratch = scratch("race");
     let root = repository(&scratch.root);
 
     let base = provider(&root);
     base.publish_object(ObjectKind::Blob, b"base\n")
         .expect("publication succeeds");
-    base.commit_transaction(None, "snapshot-base", 4)
+    base.commit_transaction("snapshot-base", 4)
         .expect("the base transaction commits");
+    let before = chain(&root).len();
 
     let loser = provider(&root);
     let winner = provider(&root);
-    loser
+    let loser_object = loser
         .publish_object(ObjectKind::Blob, b"loser\n")
         .expect("publication succeeds");
-    winner
+    let winner_object = winner
         .publish_object(ObjectKind::Blob, b"winner\n")
         .expect("publication succeeds");
 
     let mut winners = 0;
-    let outcome = loser.commit_transaction_observed(
-        Some("snapshot-base"),
-        "snapshot-loser",
-        4,
-        &mut || {
-            if winner
-                .commit_transaction(Some("snapshot-base"), "snapshot-winner", 4)
-                .is_ok()
-            {
+    let outcome = loser
+        .commit_transaction_observed("snapshot-loser", 4, &mut || {
+            if winner.commit_transaction("snapshot-winner", 4).is_ok() {
                 winners += 1;
             }
-        },
-    );
+        })
+        .expect("the loser converges rather than failing");
 
-    assert_eq!(winners, 1, "exactly one transaction takes the branch");
-    match outcome {
-        Err(GitStoreError::HeadMoved { expected, found }) => {
-            assert_eq!(expected.as_deref(), Some("snapshot-base"));
-            assert_eq!(found.as_deref(), Some("snapshot-winner"));
-        }
-        other => panic!("expected a head-moved outcome, got {other:?}"),
-    }
+    assert_eq!(winners, 1, "the competing writer took the branch first");
+    assert_eq!(
+        outcome.retries, 1,
+        "losing the ref transaction is a retry, not a judgment"
+    );
+    assert_eq!(
+        chain(&root).len() - before,
+        2,
+        "the ref moved twice: once for each transaction"
+    );
 
     let after = provider(&root);
     assert_eq!(
-        after.head_snapshot_hash().as_deref(),
-        Some("snapshot-winner"),
-        "the store is consistent at the winner's snapshot"
+        after.object_names().unwrap().len(),
+        3,
+        "the store holds the base object and one from each writer"
+    );
+    for name in [&loser_object, &winner_object] {
+        assert!(
+            after.read_object(name).unwrap().is_some(),
+            "the object from both writers is reachable: {name}"
+        );
+    }
+    assert!(
+        after.committed_objects().unwrap().contains_key(&loser_object),
+        "the loser's object is reachable from the tip, not merely pending"
+    );
+    assert!(
+        after
+            .committed_objects()
+            .unwrap()
+            .contains_key(&winner_object),
+        "and so is the winner's"
     );
 }
 
@@ -218,7 +255,7 @@ fn a_union_merge_of_two_diverged_store_tips_carries_every_object_from_both() {
             .publish_object(ObjectKind::Blob, b"shared-two\n")
             .expect("publication succeeds");
         provider
-            .commit_transaction(None, "snapshot-base", 4)
+            .commit_transaction("snapshot-base", 4)
             .expect("the base transaction commits");
     }
 
@@ -226,7 +263,7 @@ fn a_union_merge_of_two_diverged_store_tips_carries_every_object_from_both() {
     let ours_only = mine
         .publish_object(ObjectKind::Blob, b"ours-only\n")
         .expect("publication succeeds");
-    mine.commit_transaction(Some("snapshot-base"), "snapshot-ours", 4)
+    mine.commit_transaction("snapshot-ours", 4)
         .expect("our transaction commits");
 
     let yours = provider(&there);
@@ -234,7 +271,7 @@ fn a_union_merge_of_two_diverged_store_tips_carries_every_object_from_both() {
         .publish_object(ObjectKind::Blob, b"theirs-only\n")
         .expect("publication succeeds");
     yours
-        .commit_transaction(Some("snapshot-base"), "snapshot-theirs", 4)
+        .commit_transaction("snapshot-theirs", 4)
         .expect("their transaction commits");
     let their_tip = yours.tip().unwrap().expect("their branch has a tip");
 
@@ -297,7 +334,11 @@ fn the_git_provider_answers_identically_to_the_disk_and_memory_providers() {
 
     let head = names.last().expect("the fixture is not empty").clone();
     store_io::write_head(&disk_root, &head).expect("the disk head is writable");
-    git.commit_transaction(None, &head, 4)
+    // napl HEAD is the tracked file under either provider, so the git side gets
+    // the same one-line file the disk side got: the branch publishes objects and
+    // arbitrates nothing.
+    store_io::write_head(&git_root, &head).expect("the git side's head is writable");
+    git.commit_transaction(&head, 4)
         .expect("the git transaction commits");
 
     let disk = DiskProvider::open(&disk_root);
@@ -350,7 +391,7 @@ fn publishing_an_existing_object_through_the_git_provider_is_an_idempotent_no_op
     assert_eq!(first, second, "both publications name the same object");
 
     let before = provider
-        .commit_transaction(None, "snapshot-one", 4)
+        .commit_transaction("snapshot-one", 4)
         .expect("the transaction commits");
     assert_eq!(before.objects, 1, "one object is reachable");
 
@@ -359,7 +400,7 @@ fn publishing_an_existing_object_through_the_git_provider_is_an_idempotent_no_op
         .expect("the republication succeeds");
     assert_eq!(third, first, "republication names the same object again");
     let after = provider
-        .commit_transaction(Some("snapshot-one"), "snapshot-two", 4)
+        .commit_transaction("snapshot-two", 4)
         .expect("the second transaction commits");
     assert_eq!(after.objects, before.objects, "the object count is unchanged");
     assert_eq!(after.tree, before.tree, "and so is the fanout tree");
@@ -403,15 +444,22 @@ fn a_converted_tracked_store_carries_every_object_and_its_head() {
     let head = names.last().expect("the fixture is not empty").clone();
     store_io::write_head(&disk_root, &head).expect("the disk head is writable");
 
-    let git = provider(&git_root);
+    // The migrated workspace keeps its local coordination state where it always
+    // was: the repository holds the objects, the store root holds the tracked
+    // HEAD, the locks, and the markers.
+    let git = GitProvider::open(&git_root, &disk_root).expect("the provider opens");
     let outcome = git
         .convert_tracked_store(&disk_root, 4)
         .expect("the conversion succeeds");
     assert_eq!(outcome.objects, names.len(), "every object crosses over");
-    assert_eq!(outcome.snapshot.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        outcome.snapshot.as_deref(),
+        Some(head.as_str()),
+        "the one commit records the tracked head as its provenance"
+    );
 
     let disk = DiskProvider::open(&disk_root);
-    let git = provider(&git_root);
+    let git = GitProvider::open(&git_root, &disk_root).expect("the provider opens");
     for name in &names {
         assert_eq!(
             git.object_bytes(name),
@@ -420,6 +468,111 @@ fn a_converted_tracked_store_carries_every_object_and_its_head() {
         );
     }
     assert_eq!(git.head_snapshot_hash(), disk.head_snapshot_hash());
+    assert_eq!(
+        git.head_snapshot_hash().as_deref(),
+        Some(head.as_str()),
+        "and it is the tracked file both providers read"
+    );
+
+    let tracked = store_io::loose_object_names(&disk_root).expect("the store still lists");
+    assert!(
+        !tracked.is_empty(),
+        "the conversion touched no tracked file: removing them is the owner's git commit"
+    );
+}
+
+/// A migrated store, read from inside a linked git worktree whose own copy
+/// carries no loose store files at all: the objects live only in the shared
+/// object database the worktree's `.git` file points at through its common
+/// dir, exactly as a real clone looks once tracked files leave the working
+/// tree. Envelope reads, the committed object listing, and the branch tip all
+/// answer from the linked checkout the same as they do from the primary one.
+#[test]
+fn a_migrated_store_reads_from_inside_a_linked_worktree_with_no_local_loose_files() {
+    let scratch = scratch("linked-worktree");
+    let disk_root = scratch.root.join("disk");
+    let git_root = repository(&scratch.root.join("primary"));
+    std::fs::create_dir_all(&disk_root).expect("the disk store root is creatable");
+
+    let mut names = Vec::new();
+    for (index, (kind, payload)) in PARITY.iter().enumerate() {
+        names.push(
+            store_io::publish_object(
+                &disk_root,
+                *kind,
+                payload.as_bytes(),
+                &format!("tok-{index}"),
+            )
+            .expect("disk publication succeeds"),
+        );
+    }
+    let head = names.last().expect("the fixture is not empty").clone();
+    store_io::write_head(&disk_root, &head).expect("the disk head is writable");
+
+    let primary = GitProvider::open(&git_root, &disk_root).expect("the provider opens");
+    primary
+        .convert_tracked_store(&disk_root, 4)
+        .expect("the migration succeeds");
+
+    // The migration never touches a tracked file; deleting them here is the
+    // owner's own git commit, standing in for a checkout where they already
+    // left the working tree.
+    std::fs::remove_dir_all(disk_root.join("objects")).expect("the loose objects are removable");
+
+    let worktree_container = scratch.root.join("linked");
+    std::fs::create_dir_all(&worktree_container).expect("the worktree parent is creatable");
+    let worktree_root = worktree_container.join("checkout");
+    let status = std::process::Command::new("git")
+        .args(["worktree", "add", "--detach"])
+        .arg(&worktree_root)
+        .arg(STORE_BRANCH)
+        .current_dir(&git_root)
+        .status()
+        .expect("git worktree add runs");
+    assert!(status.success(), "the linked worktree is created");
+    assert!(
+        worktree_root.join(".git").is_file(),
+        "a linked worktree's .git entry is a gitfile, not a directory"
+    );
+
+    let worktree_store_root = worktree_root.join(".napl-store-local");
+    assert!(
+        !worktree_store_root.join("objects").exists(),
+        "the linked checkout carries no loose store files of its own"
+    );
+
+    let from_worktree =
+        GitProvider::open(&worktree_root, &worktree_store_root).expect("the provider opens");
+    assert!(
+        from_worktree.tip().expect("the tip resolves").is_some(),
+        "the branch tip is visible through the worktree's gitfile"
+    );
+
+    let committed = from_worktree
+        .committed_objects()
+        .expect("committed_objects succeeds from the linked worktree");
+    assert_eq!(
+        committed.len(),
+        names.len(),
+        "every migrated object is reachable from the linked worktree"
+    );
+
+    for name in &names {
+        let bytes = from_worktree
+            .read_object(name)
+            .expect("read_object succeeds from the linked worktree")
+            .expect("the object is present");
+        assert!(
+            napl_store::store_hash::verify_object(name, &bytes).is_ok(),
+            "the bytes read back through the linked worktree re-hash to their name"
+        );
+    }
+
+    assert_eq!(
+        from_worktree.object_names().expect("object_names succeeds"),
+        primary.object_names().expect("object_names succeeds"),
+        "the linked worktree and the primary checkout see the same object set"
+    );
 }
 
 #[test]
@@ -431,7 +584,7 @@ fn the_store_branch_is_the_only_ref_the_provider_writes() {
         .publish_object(ObjectKind::Blob, b"one\n")
         .expect("publication succeeds");
     provider
-        .commit_transaction(None, "snapshot-one", 4)
+        .commit_transaction("snapshot-one", 4)
         .expect("the transaction commits");
 
     let path = root.join(".git").join(STORE_BRANCH);
