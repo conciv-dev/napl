@@ -481,6 +481,100 @@ fn a_converted_tracked_store_carries_every_object_and_its_head() {
     );
 }
 
+/// A migrated store, read from inside a linked git worktree whose own copy
+/// carries no loose store files at all: the objects live only in the shared
+/// object database the worktree's `.git` file points at through its common
+/// dir, exactly as a real clone looks once tracked files leave the working
+/// tree. Envelope reads, the committed object listing, and the branch tip all
+/// answer from the linked checkout the same as they do from the primary one.
+#[test]
+fn a_migrated_store_reads_from_inside_a_linked_worktree_with_no_local_loose_files() {
+    let scratch = scratch("linked-worktree");
+    let disk_root = scratch.root.join("disk");
+    let git_root = repository(&scratch.root.join("primary"));
+    std::fs::create_dir_all(&disk_root).expect("the disk store root is creatable");
+
+    let mut names = Vec::new();
+    for (index, (kind, payload)) in PARITY.iter().enumerate() {
+        names.push(
+            store_io::publish_object(
+                &disk_root,
+                *kind,
+                payload.as_bytes(),
+                &format!("tok-{index}"),
+            )
+            .expect("disk publication succeeds"),
+        );
+    }
+    let head = names.last().expect("the fixture is not empty").clone();
+    store_io::write_head(&disk_root, &head).expect("the disk head is writable");
+
+    let primary = GitProvider::open(&git_root, &disk_root).expect("the provider opens");
+    primary
+        .convert_tracked_store(&disk_root, 4)
+        .expect("the migration succeeds");
+
+    // The migration never touches a tracked file; deleting them here is the
+    // owner's own git commit, standing in for a checkout where they already
+    // left the working tree.
+    std::fs::remove_dir_all(disk_root.join("objects")).expect("the loose objects are removable");
+
+    let worktree_container = scratch.root.join("linked");
+    std::fs::create_dir_all(&worktree_container).expect("the worktree parent is creatable");
+    let worktree_root = worktree_container.join("checkout");
+    let status = std::process::Command::new("git")
+        .args(["worktree", "add", "--detach"])
+        .arg(&worktree_root)
+        .arg(STORE_BRANCH)
+        .current_dir(&git_root)
+        .status()
+        .expect("git worktree add runs");
+    assert!(status.success(), "the linked worktree is created");
+    assert!(
+        worktree_root.join(".git").is_file(),
+        "a linked worktree's .git entry is a gitfile, not a directory"
+    );
+
+    let worktree_store_root = worktree_root.join(".napl-store-local");
+    assert!(
+        !worktree_store_root.join("objects").exists(),
+        "the linked checkout carries no loose store files of its own"
+    );
+
+    let from_worktree =
+        GitProvider::open(&worktree_root, &worktree_store_root).expect("the provider opens");
+    assert!(
+        from_worktree.tip().expect("the tip resolves").is_some(),
+        "the branch tip is visible through the worktree's gitfile"
+    );
+
+    let committed = from_worktree
+        .committed_objects()
+        .expect("committed_objects succeeds from the linked worktree");
+    assert_eq!(
+        committed.len(),
+        names.len(),
+        "every migrated object is reachable from the linked worktree"
+    );
+
+    for name in &names {
+        let bytes = from_worktree
+            .read_object(name)
+            .expect("read_object succeeds from the linked worktree")
+            .expect("the object is present");
+        assert!(
+            napl_store::store_hash::verify_object(name, &bytes).is_ok(),
+            "the bytes read back through the linked worktree re-hash to their name"
+        );
+    }
+
+    assert_eq!(
+        from_worktree.object_names().expect("object_names succeeds"),
+        primary.object_names().expect("object_names succeeds"),
+        "the linked worktree and the primary checkout see the same object set"
+    );
+}
+
 #[test]
 fn the_store_branch_is_the_only_ref_the_provider_writes() {
     let scratch = scratch("branch");
