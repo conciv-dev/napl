@@ -58,10 +58,22 @@ pub struct SourceModule {
     /// The declared reachability roots, present only where the file declares
     /// them. `None` is what makes the unreachable-module analysis refuse.
     pub roots: Option<Vec<String>>,
-    /// The body after normalization.
+    /// The semantic body: the normalized body with every docs fence removed.
+    /// This is the byte string inputKey, attribution prompt hashes, and every
+    /// freshness derivation consume, and the coordinate system attribution
+    /// endpoints name.
     pub normalized_body: String,
+    /// The normalized body as written, docs fences included. Docs payload
+    /// coordinates are lines of this body and of nothing else.
+    pub physical_body: String,
     /// Blob hash of the normalized body.
     pub normalized_source_hash: String,
+    /// The top-level docs fences of the body in physical order.
+    pub docs: Vec<crate::directive::DocsFence>,
+    /// The module preamble: the first docs fence, when it stands before the
+    /// module's first heading. Its attributes may carry `title` and
+    /// `description`.
+    pub preamble: Option<crate::directive::DocsFence>,
     /// The `::: test` directive cases extracted from the normalized body, in
     /// body order. A malformed directive block is a parse error, so a source
     /// that parses always carries a well-formed case set.
@@ -148,7 +160,22 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
         }
     }
 
-    let normalized_body = normalize_body(body);
+    let physical_body = normalize_body(body);
+    // Docs fences are display content, so they come out of the body before any
+    // identity derivation reads it. What remains is the semantic body.
+    let split = crate::directive::split_docs(&physical_body)
+        .map_err(|err| error(OutcomeCode::MappingIntegrity, format!("{path}: {}", err.detail)))?;
+    for fence in &split.docs {
+        if fence.directive == "example" {
+            validate_example(path, fence)?;
+        }
+    }
+    let preamble = split
+        .docs
+        .first()
+        .filter(|fence| fence.line_start < first_heading(&physical_body))
+        .cloned();
+    let normalized_body = split.semantic;
     let normalized_source_hash = object_name(ObjectKind::Blob, normalized_body.as_bytes());
     // Directive recognition is part of the identity contract: a malformed block,
     // an unknown opener, or a duplicate case name across frontmatter and body is
@@ -175,9 +202,106 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
         frontmatter_cases,
         roots,
         normalized_body,
+        physical_body,
         normalized_source_hash,
+        docs: split.docs,
+        preamble,
         directive_cases,
     })
+}
+
+/// The physical body line of the module's first heading, or one past the body
+/// when it has none. A docs fence standing before it is the module preamble.
+fn first_heading(body: &str) -> u32 {
+    for (index, line) in body.lines().enumerate() {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+            return (index + 1) as u32;
+        }
+    }
+    body.lines().count() as u32 + 1
+}
+
+/// Prove an example fence cannot rot: napl source blocks in it must parse, and
+/// CLI invocations in it must parse under the live command grammar. The refusal
+/// names the physical body line of the block that failed.
+fn validate_example(path: &str, fence: &crate::directive::DocsFence) -> Result<()> {
+    let reject = |line: u32, why: String| {
+        error(
+            OutcomeCode::MappingIntegrity,
+            format!("{path}: body line {line}: {why}"),
+        )
+    };
+    let mut open: Option<(char, usize, String, u32)> = None;
+    let mut block: Vec<String> = Vec::new();
+    for (index, raw) in fence.body.lines().enumerate() {
+        let line = fence.line_start + 1 + index as u32;
+        let indent = raw.chars().take_while(|c| *c == ' ').count();
+        let text = &raw[indent.min(raw.len())..];
+        let fence_char = text.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = fence_char
+            .map(|c| text.chars().take_while(|ch| *ch == c).count())
+            .unwrap_or(0);
+        match &open {
+            Some((open_char, open_len, info, start)) => {
+                if fence_char == Some(*open_char)
+                    && run >= *open_len
+                    && text[run..].trim().is_empty()
+                {
+                    validate_block(info, &block).map_err(|why| reject(*start, why))?;
+                    block.clear();
+                    open = None;
+                } else {
+                    block.push(raw.to_string());
+                }
+            }
+            None => {
+                if run >= 3 {
+                    let info = text[run..].trim().to_string();
+                    open = Some((
+                        fence_char.expect("a run of three implies a fence character"),
+                        run,
+                        info,
+                        line,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((_, _, info, start)) = open {
+        validate_block(&info, &block).map_err(|why| reject(start, why))?;
+    }
+    Ok(())
+}
+
+/// Judge one code block inside an example fence. A `napl` block is a prompt and
+/// must parse; a shell block's `napl` lines must parse under the command
+/// grammar; every other language is carried without judgment.
+fn validate_block(info: &str, block: &[String]) -> std::result::Result<(), String> {
+    let language = info.split_whitespace().next().unwrap_or("");
+    let text = {
+        let mut joined = block.join("\n");
+        joined.push('\n');
+        joined
+    };
+    if language == "napl" {
+        return parse_source("example", &text)
+            .map(|_| ())
+            .map_err(|err| format!("the napl example block does not pass check: {}", err.detail));
+    }
+    if !matches!(language, "" | "sh" | "shell" | "bash" | "console" | "zsh") {
+        return Ok(());
+    }
+    for raw in block {
+        let line = raw.trim().trim_start_matches("$ ").trim();
+        if !line.starts_with("napl ") && line != "napl" {
+            continue;
+        }
+        crate::cli::check_invocation(line).map_err(|why| {
+            format!("the example invocation {line:?} does not parse under the command grammar: {why}")
+        })?;
+    }
+    Ok(())
 }
 
 /// Rewrite a source file's `deps:` declaration in place.

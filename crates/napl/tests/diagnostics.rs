@@ -340,3 +340,53 @@ fn committing_the_drifted_code_clears_both_endpoints_diagnostics_on_refresh() {
     );
 }
 
+
+/// The document's freshness verdicts and the language server's are one analysis:
+/// a section the server squiggles reads stale in the document with the same
+/// endpoints, and a section it leaves alone reads fresh. The document once
+/// hardcoded fresh here, so the case pins both directions rather than one.
+#[test]
+fn reference_staleness_in_the_document_matches_the_language_server_verdict() {
+    let (_scratch, ws) = committed("doc-lsp-parity");
+
+    let section = |ws: &Path| -> Value {
+        napl::document::build_document(ws).expect("the document builds")["modules"]
+            .as_array()
+            .expect("modules is a list")
+            .iter()
+            .find(|module| module["name"] == json!("base"))
+            .expect("base is served")["sections"]
+            .as_array()
+            .and_then(|sections| sections.first().cloned())
+            .expect("the recorded section is served")
+    };
+
+    let quiet = published(&drive(vec![open(&ws, PROMPT_PATH), open(&ws, CODE_PATH)]));
+    let fresh = section(&ws);
+    assert!(
+        for_path(&quiet, &ws, PROMPT_PATH).is_empty(),
+        "the server squiggles nothing"
+    );
+    assert_eq!(fresh["referenceStatus"], json!("fresh"), "and so does the document");
+    assert_eq!(fresh["staleEndpoints"], json!([]));
+
+    overwrite(&ws.join(CODE_PATH), DRIFTED_LIB);
+    let loud = published(&drive(vec![open(&ws, PROMPT_PATH), open(&ws, CODE_PATH)]));
+    let stale = section(&ws);
+    assert_eq!(
+        for_path(&loud, &ws, PROMPT_PATH).len(),
+        1,
+        "the server squiggles the prompt end"
+    );
+    assert_eq!(
+        for_path(&loud, &ws, CODE_PATH).len(),
+        1,
+        "and the code end"
+    );
+    assert_eq!(
+        stale["referenceStatus"],
+        json!("stale"),
+        "the document agrees, never a hardcoded fresh"
+    );
+    assert_eq!(stale["staleEndpoints"], json!(["code", "prompt"]));
+}

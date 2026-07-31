@@ -160,23 +160,25 @@ fn both_ends(
         // whatever the committed baseline says: recording a reference and
         // advancing the baseline are different acts, and the verb's own edit must
         // never be counted as debt the verb created.
-        if entry.self_affirming() {
-            let working = entry
-                .file
-                .as_ref()
-                .and_then(|file| std::fs::read(workspace.join(file)).ok());
-            if entry.hashes_match(working.as_deref(), pending_body) {
-                continue;
-            }
-            stale_references += 1;
-            continue;
-        }
+        let working = entry
+            .file
+            .as_ref()
+            .and_then(|file| std::fs::read(workspace.join(file)).ok());
         let code_drift = entry
             .file
             .as_ref()
             .map(|file| drifted_paths.contains(file))
             .unwrap_or(false);
-        if crate::attribution::reference_status(prompt_stale, false, code_drift).stale {
+        if crate::attribution::entry_reference_status(
+            entry,
+            prompt_stale,
+            false,
+            code_drift,
+            working.as_deref(),
+            pending_body,
+        )
+        .stale
+        {
             stale_references += 1;
         }
     }

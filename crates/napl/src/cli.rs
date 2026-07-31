@@ -301,6 +301,79 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
     }
 }
 
+/// Judge one written `napl` invocation against the live command grammar without
+/// running anything: the command word must be declared and every flag it carries
+/// must be one the command's own table declares. This is what keeps a published
+/// example from rotting past the grammar it demonstrates.
+pub fn check_invocation(line: &str) -> std::result::Result<(), String> {
+    let tokens = tokenize_invocation(line)?;
+    let mut tokens = tokens.into_iter();
+    match tokens.next().as_deref() {
+        Some("napl") => {}
+        other => return Err(format!("the invocation names {other:?} rather than napl")),
+    }
+    let args: Vec<String> = tokens.collect();
+    let registry = crate::registry();
+    let Some(command) = command_word(&args) else {
+        if args.iter().any(|arg| is_help_token(arg)) {
+            return Ok(());
+        }
+        return Err("the invocation names no command".to_string());
+    };
+    if command == "help" {
+        return Ok(());
+    }
+    let Some(spec) = registry.iter().find(|spec| spec.name == command).copied() else {
+        return Err(format!("unknown command {command:?}"));
+    };
+    if spec.passthrough || wants_help(&spec, &args) {
+        return Ok(());
+    }
+    match strict_parse(&spec, &args) {
+        Some(problem) => Err(problem["detail"]
+            .as_str()
+            .unwrap_or("the invocation does not parse")
+            .to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Split a written command line into tokens, honoring single and double quotes
+/// so a jq expression written the way a reader would type it stays one argument.
+fn tokenize_invocation(line: &str) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut open: Option<char> = None;
+    let mut started = false;
+    for ch in line.chars() {
+        match open {
+            Some(quote) if ch == quote => open = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                open = Some(ch);
+                started = true;
+            }
+            None if ch.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if open.is_some() {
+        return Err("the invocation has an unclosed quote".to_string());
+    }
+    if started {
+        out.push(current);
+    }
+    Ok(out)
+}
+
 /// The first non-flag token, which names the command. Flag values are skipped
 /// so `napl --workspace /w status` still names `status`.
 fn command_word(args: &[String]) -> Option<String> {

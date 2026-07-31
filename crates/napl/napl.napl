@@ -469,12 +469,14 @@ The prompt body grammar reserves directive blocks, `directiveVersion 1`,
 and recognizing them is part of the identity contract: text that older
 binaries read as inert prose can be a compile error under this grammar, so
 this recognition rides a CONTRACT_VERSION bump, the sanctioned identity
-transition. The first directive is `test`. An opener is a line that is
-exactly `::: test`; the closer is a line that is exactly `:::`; no
-nesting. An unknown `::: <word>` opener is a compile error, never prose,
-so future directive names are non-breaking. Directive blocks are body
-text: they count in normalized body lines and attribution ranges may
-cover them.
+transition. The directives are `test` and the docs family stated below.
+For `test`, an opener is a line that is exactly `::: test`; the closer
+is a line that is exactly `:::`; nothing nests inside a test block. An
+unknown `::: <word>` opener is a compile error, never prose, so future
+directive names are non-breaking. Test blocks are body text: they count
+in normalized body lines and attribution ranges may cover them. Docs
+fences are the one exception, display content excluded from the
+semantic body, and their own section states that law in full.
 
 Block content is one case in an exact value grammar mapping 1:1 onto
 canonical JSON, so two binaries cannot disagree on a value: one mapping
@@ -519,6 +521,132 @@ expect: { outcome: compile_error, diagnostic: duplicate_case_name }
 name: directive case extraction is deterministic
 given: { body: fixture_with_two_directives, runs: 2 }
 expect: { cases: 2, bytes_equal: true }
+:::
+
+### The docs directive
+
+A prompt section may carry `::: docs` fences. The body of a docs fence
+is display prose for human documentation: plain markdown plus the
+language's own directive vocabulary, never a renderer's component
+syntax, so any consumer that can render markdown and the named
+directives can render a prompt, and no prompt ever names a website's
+component.
+
+The docs vocabulary is language-owned and deliberately tiny: `docs`
+for prose, `example` for runnable content, `note` and `warning` as
+admonitions. An example body is validated: napl source in it must pass
+check and CLI invocations in it must parse under the live command
+grammar, so a published example cannot rot. Directives named `x-`
+followed by anything are the extension namespace: carried verbatim,
+never validated, a renderer's private experiment and a candidate for
+promotion. A renderer meeting an unknown directive renders its body as
+a plain block, never an error, so old renderers survive new
+vocabulary; check keeps refusing unknown names, so tolerance is a
+renderer rule, never a check rule.
+
+Directive names follow the micromark grammar: alphanumeric plus `-`
+and `_`, never ending in `-` or `_`, so `x-tabs` is a name and a bare
+`x-` is not. Attributes are HTML-like braces per the same grammar,
+the `:::example{name="..."}` spelling: `{a}`, `{a=b}`, `{a="b"}`, and
+`{a='b'}` are equivalent, `.class` shorthands accumulate, and a later
+`#id` overrides an earlier one.
+
+Fence lines are unambiguous by shape: an opening line names its
+directive, a closing line is bare colons. The parser keeps a fence
+stack. Nesting spells the remark-directive way, more colons outside:
+
+    ::::docs
+    prose
+    :::example{name="read the head"}
+    napl q '.head'
+    :::
+    ::::
+
+A closing line of N colons closes the innermost open fence whose
+opening count is at most N, the same discipline code fences use, so
+every document legal under remark-directive parses here with the same
+shape. Same-count nesting is additionally legal, because an opening
+line always carries a name and a closing line never does. In this
+contract only top-level fences carry docs payloads; an inner fence
+rides verbatim inside the outer body, unparsed, so a later contract
+may parse children without breaking any prompt written today. Code
+fences suspend the stack, so a code block may show `:::` lines and
+directive syntax freely; directive syntax shown as prose must sit in
+a code fence for the same reason. Where micromark lets an unclosed
+container run silently to the end of its parent, check refuses it
+naming the opening line: deliberate strictness, not incompatibility.
+
+Fences are ordered siblings within their section, and order is
+meaning: prose, then a warning, then more prose renders as that
+interleaved flow, which is how a caveat lands mid-explanation without
+nesting. Adjacent example fences sharing a name and differing by a
+variant attribute are one example in several spellings; how a
+renderer groups them is the renderer's business.
+
+The first docs fence of a module, when it sits before the module's
+first section heading, is the module preamble: its body introduces the
+module and its attributes may carry `title` and `description`,
+document metadata any renderer may use for a page head, an index card,
+or a search snippet. A module without a preamble fence simply has no
+display title beyond its name.
+
+Docs fences are display content, not contract. The semantic body of a
+prompt, the bytes that inputKey, attribution prompt hashes, and every
+freshness derivation consume, is the body with all docs fences
+removed, and attribution endpoints name lines of that semantic body,
+so inserting or growing a docs fence shifts no endpoint. Editing,
+adding, or deleting a docs fence therefore never re-keys a module,
+never marks code pending, and never moves an attribution endpoint. A
+prompt whose only change is inside docs fences produces the same
+inputKey and the same attribution verdicts, and the store records the
+new prompt bytes as a new object whose module state is unchanged.
+
+::: test
+name: "a docs-only edit changes prompt bytes but no key, pending, or endpoint"
+given: { edit: inside_docs_fence_only }
+expect: { input_key_changed: false, pending: [], endpoints_moved: 0, prompt_bytes_changed: true }
+:::
+
+::: test
+name: a docs fence containing a code fence containing three colons parses as one fence
+given: { body: docs_fence_with_code_fence_colons }
+expect: { docs_payloads: 1 }
+:::
+
+::: test
+name: a same-count example fence inside a docs fence rides verbatim in one payload
+given: { body: docs_fence_with_inner_example_same_count }
+expect: { docs_payloads: 1, inner_fence_verbatim: true }
+:::
+
+::: test
+name: a four-colon docs fence closes around a three-colon example per remark
+given: { body: four_colon_docs_wrapping_three_colon_example }
+expect: { docs_payloads: 1, inner_fence_verbatim: true }
+:::
+
+::: test
+name: a fence left open at section end is refused naming the opening line
+given: { body: docs_fence_without_closer }
+expect: { outcome: compile_error, line_named: opener }
+:::
+
+::: test
+name: an invalid directive name ending in a hyphen is refused naming the line
+given: { body: docs_fence_named_x_dash }
+expect: { outcome: compile_error }
+:::
+
+::: test
+name: a napl code block inside a docs fence that fails check is refused naming the block line
+given: { body: docs_fence_with_broken_napl_example }
+expect: { outcome: compile_error, line_named: example_block }
+:::
+
+::: test
+name: a CLI line inside an example fence must parse under the live command grammar
+given: { body: docs_example_with_ghost_cli_flag }
+expect: { outcome: compile_error }
 :::
 
 ## Recorded surfaces

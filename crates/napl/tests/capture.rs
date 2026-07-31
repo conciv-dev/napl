@@ -429,12 +429,14 @@ fn an_edit_touching_a_referenced_line_reads_stale_on_both_endpoints_afterward() 
     );
     assert_eq!(recorded.exit_code, 0, "{}", payload(&recorded));
 
-    // The reference-only transition committed the module's unchanged output, so
-    // the working tree already drifts from it: the edit that recorded the
-    // reference is itself the edit that stales it, computed at read time.
+    // The document and the language server are one analysis: a verb-recorded
+    // reference carries the content hash of each endpoint's post-edit bytes, and
+    // while the working tree still holds exactly those bytes it reads fresh here
+    // exactly as it reads fresh in the editor and in status. The verb's own edit
+    // is never debt the verb created.
     let after = recorded_section(&ws);
-    assert_eq!(after["referenceStatus"], json!("stale"));
-    assert_eq!(after["staleEndpoints"], json!(["code", "prompt"]));
+    assert_eq!(after["referenceStatus"], json!("fresh"));
+    assert_eq!(after["staleEndpoints"], json!([]));
 
     // A further plain edit on the referenced line reads the same way and records
     // nothing about it.
