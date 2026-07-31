@@ -117,13 +117,13 @@ fn q_working_tree_enumerates_a_section_that_exists_only_in_the_working_tree() {
     let (_s, ws) = committed("wt-new-section");
     amend(&ws);
 
-    let working = document(&ws, &["q", "--working-tree"]);
+    let working = document(&ws, &["q", ".", "--working-tree"]);
     assert_eq!(working["workingTree"], Value::Bool(true));
     let sections = base_sections(&working);
     assert_eq!(sections.len(), 2, "{sections:#?}");
     assert_eq!(sections[1]["lines"], serde_json::json!([5, 7]));
 
-    let committed_doc = document(&ws, &["q"]);
+    let committed_doc = document(&ws, &["q", "."]);
     assert!(
         committed_doc.get("workingTree").is_none(),
         "the committed document never claims a working-tree view"
@@ -140,7 +140,7 @@ fn q_working_tree_enumerates_a_section_that_exists_only_in_the_working_tree() {
 fn working_tree_sections_carry_no_committed_head_and_mark_themselves() {
     let (_s, ws) = committed("wt-head-absent");
     amend(&ws);
-    let sections = base_sections(&document(&ws, &["q", "--working-tree"]));
+    let sections = base_sections(&document(&ws, &["q", ".", "--working-tree"]));
     assert!(!sections.is_empty());
     for section in &sections {
         assert_eq!(section["workingTree"], Value::Bool(true));
@@ -155,8 +155,8 @@ fn working_tree_sections_carry_no_committed_head_and_mark_themselves() {
 fn the_working_tree_document_is_byte_stable_across_runs() {
     let (_s, ws) = committed("wt-stable");
     amend(&ws);
-    let (first_code, first, _) = run(&ws, &["q", "--working-tree"], None);
-    let (second_code, second, _) = run(&ws, &["q", "--working-tree"], None);
+    let (first_code, first, _) = run(&ws, &["q", ".", "--working-tree"], None);
+    let (second_code, second, _) = run(&ws, &["q", ".", "--working-tree"], None);
     assert_eq!(first_code, 0);
     assert_eq!(second_code, 0);
     assert_eq!(first, second, "the working-tree document is byte stable");
@@ -166,7 +166,7 @@ fn the_working_tree_document_is_byte_stable_across_runs() {
 fn prompt_working_tree_serves_the_pending_prompt_for_a_section_only_on_disk() {
     let (_s, ws) = committed("wt-prompt");
     amend(&ws);
-    let sections = base_sections(&document(&ws, &["q", "--working-tree"]));
+    let sections = base_sections(&document(&ws, &["q", ".", "--working-tree"]));
     let selected = serde_json::to_string(&sections[1]).unwrap();
     let (code, stdout, stderr) = run(&ws, &["prompt", "--working-tree"], Some(&format!("{selected}\n")));
     assert_eq!(code, 0, "{stderr}");
@@ -177,7 +177,7 @@ fn prompt_working_tree_serves_the_pending_prompt_for_a_section_only_on_disk() {
 #[test]
 fn prompt_bytes_round_trips_the_exact_source_bytes_of_a_range() {
     let (_s, ws) = committed("wt-bytes");
-    let doc = document(&ws, &["q"]);
+    let doc = document(&ws, &["q", "."]);
     let head = doc["head"].as_str().unwrap().to_string();
     let selected = serde_json::json!({
         "head": head,
@@ -198,7 +198,7 @@ fn prompt_bytes_round_trips_the_exact_source_bytes_of_a_range() {
 #[test]
 fn prompt_bytes_refuses_more_than_one_ref_as_a_usage_error() {
     let (_s, ws) = committed("wt-bytes-two");
-    let doc = document(&ws, &["q"]);
+    let doc = document(&ws, &["q", "."]);
     let head = doc["head"].as_str().unwrap().to_string();
     let one = serde_json::json!({
         "head": head,
@@ -224,7 +224,7 @@ fn prompt_bytes_refuses_more_than_one_ref_as_a_usage_error() {
 #[test]
 fn a_ref_carrying_both_a_head_and_working_tree_is_a_usage_error_naming_its_line() {
     let (_s, ws) = committed("wt-both");
-    let doc = document(&ws, &["q"]);
+    let doc = document(&ws, &["q", "."]);
     let head = doc["head"].as_str().unwrap().to_string();
     let bad = serde_json::json!({
         "head": head,
@@ -244,7 +244,7 @@ fn a_ref_carrying_both_a_head_and_working_tree_is_a_usage_error_naming_its_line(
 #[test]
 fn prompt_refuses_a_mix_of_working_tree_and_committed_refs() {
     let (_s, ws) = committed("wt-mix");
-    let doc = document(&ws, &["q"]);
+    let doc = document(&ws, &["q", "."]);
     let head = doc["head"].as_str().unwrap().to_string();
     let committed_ref = serde_json::json!({
         "head": head,

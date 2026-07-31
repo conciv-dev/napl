@@ -110,11 +110,15 @@ rejected at expression compile time (`env`, `$ENV`, `now`, `input`,
 `inputs`, `debug`, `stderr`, `input_line_number`, and anything else doing
 I/O or randomness), so an expression is a pure function of its input.
 
-Argv grammar, exactly four forms; more than one input is a usage error;
-`--` is accepted before a path starting with a dash; there is
-deliberately no shorthand for identity over a file or stdin (write `.`):
+Argv grammar, exactly three forms; more than one input is a usage
+error; `--` is accepted before a path starting with a dash; the
+expression is always required and there is deliberately no shorthand
+for identity anywhere, because the primary caller is a language model
+session and a bare invocation that dumps the whole document is a
+context bomb, not a convenience; the usage error for a missing
+expression teaches `.` as the explicit spelling and jq demands its
+filter the same way:
 
-    napl q                  identity over the canonical document
     napl q <expr>           expression over the canonical document
     napl q <expr> -         expression over stdin
     napl q <expr> <file>    expression over a JSON file
@@ -127,7 +131,11 @@ output line with exactly one newline between results and one at the
 end, never doubled when the string itself ends in one, so shell
 pipelines never need a dequoting round trip and a raw result diffs
 clean against the file it came from. An empty result stream is exit 0
-with no output. Errors are canonical JSON on stderr with pinned exit
+with no output. Because canonical serialization is already one compact
+value per line, jq's `-c`/`--compact-output` is accepted as a
+harmless synonym of the default: it changes nothing and never errors,
+so the jq reflex costs no usage round trip; `-c` composes with `-r`
+exactly as it does in jq, where raw string output ignores it. Errors are canonical JSON on stderr with pinned exit
 codes: 2 usage, 3 expression parse or refused builtin, 4 input parse, 5
 runtime or type error. Evaluation carries a compiled-in output ceiling of
 64 MiB, enforced functionally and surfaced as `resource-limit` with its
@@ -141,6 +149,24 @@ canonical JSON back through an expression works by construction:
 name: q evaluates a jq expression over the document
 given: { workspace: fixture_two_modules, expr: ".modules[].name" }
 expect: { output_lines: [consumer, leaf] }
+:::
+
+::: test
+name: q accepts the compact flag as a synonym of the default output
+given: { workspace: fixture_two_modules, invocations: ["q .pending", "q -c .pending", "q --compact-output .pending"] }
+expect: { outputs_byte_identical: true, exit_codes: [0, 0, 0] }
+:::
+
+::: test
+name: q without an expression is a usage error teaching the explicit dot
+given: { workspace: fixture_two_modules, invocations: ["q", "q -c", "q -r"] }
+expect: { exit_codes: [2, 2, 2], error_teaches_dot: true, document_dumped: false }
+:::
+
+::: test
+name: q compact composes with raw output changing nothing
+given: { stdin: "{\"a\":\"x\"}", expr: ".a", input: "-", flags: ["-r", "-c -r"] }
+expect: { outputs_byte_identical: true, raw_string_unquoted: true }
 :::
 
 ::: test
