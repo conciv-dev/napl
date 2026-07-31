@@ -183,7 +183,7 @@ and a claim may be spelled `whole` so no line count is ever transcribed by hand.
 ## The query surface
 
     napl q '<jq expression>'    the whole canonical document as JSON
-    napl q --working-tree       the same, with prompt facts read from disk
+    napl q '.' --working-tree   the same, with prompt facts read from disk
     napl q '<selection>' | napl prompt
                                 materialize the specification prose for a selection
     napl check <prompt>         validate a prompt before anything stages

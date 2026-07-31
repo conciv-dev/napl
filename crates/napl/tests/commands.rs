@@ -87,6 +87,65 @@ fn init_never_overwrites_an_existing_store_with_commits() {
     assert_eq!(store_snapshot(&ws), before, "committed store bytes are unchanged");
 }
 
+/// A bare `napl q`: the verb with nothing where its expression belongs, either
+/// the end of the line or a switch taking the operand's place.
+fn spells_a_bare_napl_q(line: &str) -> bool {
+    const VERB: &str = "napl q";
+    let mut rest = line;
+    while let Some(at) = rest.find(VERB) {
+        rest = &rest[at + VERB.len()..];
+        let bare = match rest.chars().next() {
+            None => true,
+            Some(c) if c.is_whitespace() => match rest.trim_start().chars().next() {
+                None => true,
+                Some(first) => first == '-',
+            },
+            Some(_) => false,
+        };
+        if bare {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every command the scaffolded teaching spells is a valid invocation under the
+/// live command line contract: the query example carries its expression, and a
+/// bare `napl q`, which is a usage error, is spelled nowhere.
+#[test]
+fn scaffolded_teaching_never_spells_a_bare_napl_q() {
+    let scratch = scratch("init-teaching-query");
+    let dir = scratch.root.join("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let result = napl(&dir, &["init"]);
+    assert_eq!(result.exit_code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let next_steps = serde_json::to_string_pretty(&payload["nextSteps"]).unwrap();
+    let doctrine = std::fs::read_to_string(dir.join("napl-agents.md")).unwrap();
+    let claude = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    let agents = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+
+    for (label, text) in [
+        ("napl-agents.md", doctrine.as_str()),
+        ("CLAUDE.md", claude.as_str()),
+        ("AGENTS.md", agents.as_str()),
+        ("nextSteps", next_steps.as_str()),
+    ] {
+        for line in text.lines() {
+            assert!(
+                !spells_a_bare_napl_q(line),
+                "{label} spells a bare napl q, which is a usage error: {line:?}"
+            );
+        }
+    }
+
+    assert!(
+        doctrine.contains("napl q '.' --working-tree"),
+        "the working-tree query example carries an expression: {doctrine}"
+    );
+}
+
 // The `q` surface moved to the `query` module and is a jaq engine now, proven
 // by tests/query.rs; the old `q <operation>` spellings are gone.
 
