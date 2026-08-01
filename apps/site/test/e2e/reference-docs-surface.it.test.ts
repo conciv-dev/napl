@@ -65,7 +65,7 @@ describe('docs search', () => {
     await page.keyboard.type('napl q is jq over the store')
 
     const searchDialog = page.getByRole('dialog')
-    const result = searchDialog.getByRole('button', {name: /Querying the store/})
+    const result = searchDialog.getByRole('button', {name: /Docs Reference Querying the store/})
     await expect(result).toBeVisible({timeout: 10_000})
 
     await result.click()
