@@ -30,8 +30,8 @@ These are invoked directly rather than through a package script:
 
 - Cloudflare types: `pnpm exec wrangler types`.
 - Preview a build: `pnpm exec vite preview`.
-- Run one test project in isolation: `pnpm exec vitest run --config vitest.e2e.config.ts`
-  (or `vitest.worker.config.ts` after `pnpm build`, or `vitest.validators.config.ts`).
+- Run one test project in isolation: `pnpm exec vitest run --project e2e`
+  (or `--project worker` after `pnpm build`, or `--project validators`).
 
 ## Content fixtures
 
