@@ -1,5 +1,9 @@
 import type {ReactElement} from 'react'
+import {Check} from 'lucide-react'
+import defaultMdxComponents from 'fumadocs-ui/mdx'
 import type {ReferenceGuarantee} from '@/lib/reference'
+
+const Table = defaultMdxComponents.table
 
 export interface ReferenceGuaranteesProps {
   guarantees: ReferenceGuarantee[]
@@ -8,21 +12,29 @@ export interface ReferenceGuaranteesProps {
 export function ReferenceGuarantees({guarantees}: ReferenceGuaranteesProps): ReactElement | null {
   if (guarantees.length === 0) return null
   return (
-    <div className="my-4">
-      <p className="mb-2 text-sm font-medium text-[var(--fd-foreground)]">
+    <>
+      <p className="text-sm font-medium text-[var(--fd-muted-foreground)]">
         Pinned guarantees for this section ({guarantees.length})
       </p>
-      <ul className="flex flex-col gap-1.5">
-        {guarantees.map((guarantee) => (
-          <li
-            key={guarantee.id}
-            id={guarantee.id}
-            className="scroll-m-28 rounded-[8px] border border-[var(--fd-border)] px-3 py-2 text-sm text-[var(--fd-muted-foreground)]"
-          >
-            {guarantee.name}
-          </li>
-        ))}
-      </ul>
-    </div>
+      <Table>
+        <thead>
+          <tr>
+            <th>Guarantee</th>
+            <th className="w-16 text-center">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {guarantees.map((guarantee) => (
+            <tr key={guarantee.id} id={guarantee.id} className="scroll-m-28">
+              <td>{guarantee.name}</td>
+              <td className="text-center">
+                <Check aria-hidden="true" className="inline-block size-4 text-[var(--fd-primary)]" />
+                <span className="sr-only">Pinned</span>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+    </>
   )
 }
