@@ -7,18 +7,6 @@ import {remarkReferenceDirectives, remarkWrapReferenceHoverBlocks} from './src/l
 import type {Nodes, Parents, Root, RootContent} from 'mdast'
 import type {Info, State} from 'mdast-util-to-markdown'
 
-function referenceFilterElement(node: Nodes): boolean | 'children-only' {
-  if (node.type !== 'mdxJsxFlowElement' && node.type !== 'mdxJsxTextElement') return true
-  switch (node.name) {
-    case 'ReferenceHover':
-    case 'HoverBlock':
-    case 'ReferenceGuarantees':
-      return 'children-only'
-    default:
-      return true
-  }
-}
-
 function calloutTypeOf(node: Nodes): string {
   if (node.type !== 'mdxJsxFlowElement') return 'info'
   const attribute = node.attributes.find((a) => 'name' in a && a.name === 'type')
@@ -32,18 +20,45 @@ function calloutChildrenOf(node: Nodes, name: string): Nodes[] {
   return found && found.type === 'mdxJsxFlowElement' ? found.children : []
 }
 
+function guaranteesMarkdown(node: Nodes): string {
+  if (node.type !== 'mdxJsxFlowElement') return ''
+  const attribute = node.attributes.find((a) => 'name' in a && a.name === 'guarantees')
+  const rawValue = attribute && 'value' in attribute ? attribute.value : null
+  const raw = typeof rawValue === 'string' ? rawValue : (rawValue?.value ?? null)
+  if (!raw) return ''
+  try {
+    const guarantees = JSON.parse(raw) as Array<{name: string}>
+    if (guarantees.length === 0) return ''
+    const lines = [
+      `Pinned guarantees for this section (${guarantees.length}):`,
+      ...guarantees.map((g) => `- ${g.name}`),
+    ]
+    return lines.join('\n')
+  } catch {
+    return ''
+  }
+}
+
 function referenceStringify(node: Nodes, _parent: Parents | undefined, state: State, info: Info): string | undefined {
-  if (node.type !== 'mdxJsxFlowElement' || node.name !== 'CalloutContainer') return undefined
-  const type = calloutTypeOf(node)
-  const kind = type === 'warning' || type === 'warn' ? 'WARNING' : 'NOTE'
-  const bodyChildren = calloutChildrenOf(node, 'CalloutDescription')
-  const root: Root = {type: 'root', children: bodyChildren as RootContent[]}
-  const body = state.containerFlow(root, info)
-  const quoted = body
-    .split('\n')
-    .map((line) => (line.length > 0 ? `> ${line}` : '>'))
-    .join('\n')
-  return `> [!${kind}]\n${quoted}`
+  if (node.type !== 'mdxJsxFlowElement') return undefined
+  if (node.name === 'CalloutContainer') {
+    const type = calloutTypeOf(node)
+    const kind = type === 'warning' || type === 'warn' ? 'WARNING' : 'NOTE'
+    const bodyChildren = calloutChildrenOf(node, 'CalloutDescription')
+    const root: Root = {type: 'root', children: bodyChildren as RootContent[]}
+    const body = state.containerFlow(root, info)
+    const quoted = body
+      .split('\n')
+      .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+      .join('\n')
+    return `> [!${kind}]\n${quoted}`
+  }
+  if (node.name === 'ReferenceHover' || node.name === 'HoverBlock') {
+    const root: Root = {type: 'root', children: node.children as RootContent[]}
+    return state.containerFlow(root, info)
+  }
+  if (node.name === 'ReferenceGuarantees') return guaranteesMarkdown(node) || '\n'
+  return undefined
 }
 
 export const docs = defineDocs({
@@ -51,7 +66,6 @@ export const docs = defineDocs({
   docs: {
     postprocess: {
       includeProcessedMarkdown: {
-        filterElement: referenceFilterElement,
         stringify: referenceStringify,
       },
     },
