@@ -1,13 +1,20 @@
+import {execFileSync} from 'node:child_process'
 import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs'
-import {dirname, join} from 'node:path'
+import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const siteRoot = join(here, '..')
+const repoRoot = resolve(siteRoot, '..', '..')
 const fixturePath = join(siteRoot, 'src', 'fixtures', 'reference.json')
 const outDir = join(siteRoot, 'content', 'docs', 'reference')
 const sourcesGenPath = join(siteRoot, 'src', 'lib', 'reference-sources.gen.ts')
+const oxfmtBin = join(repoRoot, 'node_modules', '.bin', 'oxfmt')
 export const REGEN_COMMAND = 'node --experimental-strip-types apps/site/scripts/generate-mdx.ts'
+
+function formatJson(content: string, filename: string): string {
+  return execFileSync(oxfmtBin, ['--stdin-filepath', filename], {input: content, encoding: 'utf8'})
+}
 
 interface DocsPayload {
   directive: string
@@ -160,7 +167,8 @@ function renderModule(module: ReferenceModule): string {
 
 function renderMeta(fixture: ReferenceFixture): string {
   const pages = fixture.order.filter((name) => fixture.modules.some((module) => module.name === name))
-  return `${JSON.stringify({title: 'Reference', pages}, null, 2)}\n`
+  const raw = `${JSON.stringify({title: 'Reference', pages}, null, 2)}\n`
+  return formatJson(raw, 'meta.json')
 }
 
 const GEN_SENTINEL = 'REFERENCE_SOURCES_GEN_SERVER_ONLY_SENTINEL'
