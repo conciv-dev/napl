@@ -51,6 +51,16 @@ const serverLoader = createServerFn({
     }
   })
 
+function githubUrlFor(path: string, frontmatter: {promptPath?: string; preambleLines?: [number, number]}): string {
+  if (frontmatter.promptPath) {
+    const base = `https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/${frontmatter.promptPath}`
+    return frontmatter.preambleLines
+      ? `${base}#L${frontmatter.preambleLines[0]}-L${frontmatter.preambleLines[1]}`
+      : base
+  }
+  return `https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/apps/site/content/docs/${path}`
+}
+
 const clientLoader = browserCollections.docs.createClientLoader({
   component(
     {toc, frontmatter, default: MDX},
@@ -69,10 +79,7 @@ const clientLoader = browserCollections.docs.createClientLoader({
         <DocsDescription>{frontmatter.description}</DocsDescription>
         <div className="flex flex-row gap-2 items-center border-b -mt-4 pb-6">
           <MarkdownCopyButton markdownUrl={markdownUrl} />
-          <ViewOptionsPopover
-            markdownUrl={markdownUrl}
-            githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/apps/site/content/docs/${path}`}
-          />
+          <ViewOptionsPopover markdownUrl={markdownUrl} githubUrl={githubUrlFor(path, frontmatter)} />
         </div>
         <DocsBody>
           <MDX components={useMDXComponents()} />

@@ -1,5 +1,5 @@
 import {spawn, type ChildProcess} from 'node:child_process'
-import {existsSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterAll, beforeAll, describe, expect, it} from 'vitest'
 import {seedDevSessionPassword} from '../../scripts/dev-session-password.ts'
@@ -96,12 +96,44 @@ describe('the built worker renders every route it serves', () => {
     const body = await response.text()
     expect(body).not.toContain('<ReferenceHover')
     expect(body).not.toContain('<HoverBlock')
-    expect(body).not.toContain('<ReferenceGuarantees')
     expect(body).toContain('`napl q` is jq over the store')
     expect(body).toContain('```bash title="read the head"')
     expect(body).toContain('> [!NOTE]')
     expect(body).toContain('Piping works by construction')
     expect(body).toContain('Pinned guarantees for this section (9):')
-    expect(body).toContain('- q refuses impure builtins')
+    expect(body).toContain('q refuses impure builtins')
+    expect(body).toMatch(/\|\s*Guarantee\s*\|\s*Status\s*\|/)
+  }, 60_000)
+
+  it('pins the query reference module .md export byte for byte', async () => {
+    const response = await fetch(`${ORIGIN}/docs/reference/query.md`)
+    expect(response.status).toBe(200)
+    const body = await response.text()
+    const pinned = readFileSync(resolve(import.meta.dirname, 'query-reference-export.pin.md'), 'utf8')
+    expect(body).toBe(pinned)
+  }, 60_000)
+
+  it('renders the generated reference index page and lists every module as a card', async () => {
+    const response = await fetch(`${ORIGIN}/docs/reference`)
+    expect(response.status).toBe(200)
+    const body = await response.text()
+    expect(body).toContain('Querying the store')
+    expect(body).toContain('Starting a workspace')
+  }, 60_000)
+
+  it('exports the reference index page to markdown', async () => {
+    const response = await fetch(`${ORIGIN}/docs/reference.md`)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('text/markdown')
+    const body = await response.text()
+    expect(body).toContain('Querying the store')
+  }, 60_000)
+
+  it('indexes reference content in search: a phrase unique to a pinned guarantee name resolves to the query page', async () => {
+    const response = await fetch(`${ORIGIN}/api/search?query=${encodeURIComponent('impure builtins')}`)
+    expect(response.status).toBe(200)
+    const results = (await response.json()) as Array<{url?: string; content?: string}>
+    const hit = results.find((result) => result.url === '/docs/reference/query')
+    expect(hit).toBeDefined()
   }, 60_000)
 })

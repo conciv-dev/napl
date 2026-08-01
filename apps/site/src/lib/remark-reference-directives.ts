@@ -17,15 +17,19 @@ interface WalkResult {
   consumed: number
 }
 
-type Handler = (nodes: MdNode[], index: number) => WalkResult
+interface WalkContext {
+  parent: MdNode | null
+}
 
-function unwrapDocs(nodes: MdNode[], index: number): WalkResult {
+type Handler = (nodes: MdNode[], index: number, ctx: WalkContext) => WalkResult
+
+function unwrapDocs(nodes: MdNode[], index: number, _ctx: WalkContext): WalkResult {
   const node = nodes[index]
   if (!node) return {replacement: [], consumed: 1}
   return {replacement: node.children ?? [], consumed: 1}
 }
 
-function titledExample(nodes: MdNode[], index: number): WalkResult {
+function titledExample(nodes: MdNode[], index: number, _ctx: WalkContext): WalkResult {
   const node = nodes[index]
   if (!node) return {replacement: [], consumed: 1}
   const children = node.children ?? []
@@ -49,16 +53,17 @@ function isContainerDirective(node: MdNode): boolean {
   return node.type === 'containerDirective'
 }
 
-function walkList(nodes: MdNode[]): MdNode[] {
+function walkList(nodes: MdNode[], parent: MdNode | null): MdNode[] {
   const out: MdNode[] = []
   let index = 0
+  const ctx: WalkContext = {parent}
   while (index < nodes.length) {
     const node = nodes[index]
     if (!node) {
       index += 1
       continue
     }
-    if (node.children) node.children = walkList(node.children)
+    if (node.children) node.children = walkList(node.children, node)
     if (isContainerDirective(node)) {
       const name = node.name ?? ''
       if (isDroppedName(name)) {
@@ -67,7 +72,7 @@ function walkList(nodes: MdNode[]): MdNode[] {
       }
       const handler = REGISTRY[name]
       if (handler) {
-        const result = handler(nodes, index)
+        const result = handler(nodes, index, ctx)
         out.push(...result.replacement)
         index += result.consumed
         continue
@@ -84,15 +89,14 @@ function walkList(nodes: MdNode[]): MdNode[] {
 
 export function remarkReferenceDirectives() {
   return (tree: MdNode): void => {
-    tree.children = walkList(tree.children ?? [])
+    tree.children = walkList(tree.children ?? [], null)
   }
 }
 
-const HOVERABLE_TYPES = new Set(['paragraph', 'heading', 'list', 'blockquote', 'code', 'table'])
+const HOVERABLE_TYPES = new Set(['paragraph', 'list', 'blockquote', 'table'])
 
 function isHoverable(node: MdNode): boolean {
-  if (HOVERABLE_TYPES.has(node.type)) return true
-  return node.type === 'mdxJsxFlowElement' && node.name === 'CalloutContainer'
+  return HOVERABLE_TYPES.has(node.type)
 }
 
 function wrapInHoverBlock(node: MdNode): MdNode {

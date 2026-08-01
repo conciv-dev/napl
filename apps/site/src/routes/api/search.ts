@@ -14,6 +14,10 @@ function isBreadcrumbName(name: unknown): name is string {
   return typeof name === 'string' && name.length > 0
 }
 
+function dedupeConsecutive(names: string[]): string[] {
+  return names.filter((name, index) => index === 0 || name !== names[index - 1])
+}
+
 function mdxBreadcrumbs(pageTree: PageTreeRoot, url: string): string[] | undefined {
   const path = findPath(pageTree.children, (node) => node.type === 'page' && node.url === url)
   if (!path) return undefined
@@ -24,7 +28,7 @@ function mdxBreadcrumbs(pageTree: PageTreeRoot, url: string): string[] | undefin
   for (const segment of trail) {
     if (isBreadcrumbName(segment.name)) breadcrumbs.push(segment.name)
   }
-  return breadcrumbs
+  return dedupeConsecutive(breadcrumbs)
 }
 
 async function buildIndexes() {

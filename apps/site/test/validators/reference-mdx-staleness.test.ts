@@ -21,6 +21,44 @@ describe('content/docs/reference and reference-sources.gen.ts match src/fixtures
   })
 })
 
+interface FixtureShape {
+  modules: Array<{name: string; sections: Array<{id: string}>}>
+}
+
+async function readFixture(): Promise<FixtureShape> {
+  const fixturePath = resolve(siteRoot, 'src/fixtures/reference.json')
+  return JSON.parse(await readFile(fixturePath, 'utf8')) as FixtureShape
+}
+
+const EXPECTED_SECTION_COUNTS: Record<string, number> = {
+  agent: 0,
+  commands: 2,
+  query: 1,
+  usage_proxy: 2,
+}
+
+describe('rendered section counts per module are pinned', () => {
+  it('matches the expected count for every known module', async () => {
+    const fixture = await readFixture()
+    const actual = Object.fromEntries(fixture.modules.map((module) => [module.name, module.sections.length]))
+    expect(actual).toEqual(EXPECTED_SECTION_COUNTS)
+  })
+
+  it.todo(
+    'every fixture module renders at least one section: blocked on agent, whose committed store record ' +
+      'carries zero section-level docs fences even though the byte-identical working-tree prompt carries ' +
+      'three (napl store-side canonical-document staleness; `napl add` on the file refuses since the bytes ' +
+      'already match, so the docs door does not apply; tracked separately, not a site defect)',
+  )
+
+  it('every module other than the known-blocked agent module renders at least one section', async () => {
+    const fixture = await readFixture()
+    const blocked = new Set(['agent'])
+    const empty = fixture.modules.filter((module) => !blocked.has(module.name) && module.sections.length === 0)
+    expect(empty.map((module) => module.name)).toEqual([])
+  })
+})
+
 describe('the query module keeps its multi-source proof case after H2 regrouping', () => {
   it('section query-201-298 carries both query.rs spans, most specific first', async () => {
     const fixturePath = resolve(siteRoot, 'src/fixtures/reference.json')

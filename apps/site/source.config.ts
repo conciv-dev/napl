@@ -1,11 +1,18 @@
 import {defineConfig, defineDocs} from 'fumadocs-mdx/config'
 import {remarkMdxMermaid, remarkDirectiveAdmonition} from 'fumadocs-core/mdx-plugins'
+import {pageSchema} from 'fumadocs-core/source/schema'
 import remarkDirective from 'remark-directive'
+import {z} from 'zod'
 import {naplLanguage, maplLanguage, naplHelpLanguage} from '@napl-lang/grammar'
 import {lessonFrontmatterSchema} from './src/lib/tutorial-schema'
 import {remarkReferenceDirectives, remarkWrapReferenceHoverBlocks} from './src/lib/remark-reference-directives'
 import type {Nodes, Parents, Root, RootContent} from 'mdast'
 import type {Info, State} from 'mdast-util-to-markdown'
+
+const referenceFrontmatterSchema = pageSchema.extend({
+  promptPath: z.string().optional(),
+  preambleLines: z.tuple([z.number(), z.number()]).optional(),
+})
 
 function calloutTypeOf(node: Nodes): string {
   if (node.type !== 'mdxJsxFlowElement') return 'info'
@@ -18,25 +25,6 @@ function calloutChildrenOf(node: Nodes, name: string): Nodes[] {
   if (node.type !== 'mdxJsxFlowElement') return []
   const found = node.children.find((child) => child.type === 'mdxJsxFlowElement' && child.name === name)
   return found && found.type === 'mdxJsxFlowElement' ? found.children : []
-}
-
-function guaranteesMarkdown(node: Nodes): string {
-  if (node.type !== 'mdxJsxFlowElement') return ''
-  const attribute = node.attributes.find((a) => 'name' in a && a.name === 'guarantees')
-  const rawValue = attribute && 'value' in attribute ? attribute.value : null
-  const raw = typeof rawValue === 'string' ? rawValue : (rawValue?.value ?? null)
-  if (!raw) return ''
-  try {
-    const guarantees = JSON.parse(raw) as Array<{name: string}>
-    if (guarantees.length === 0) return ''
-    const lines = [
-      `Pinned guarantees for this section (${guarantees.length}):`,
-      ...guarantees.map((g) => `- ${g.name}`),
-    ]
-    return lines.join('\n')
-  } catch {
-    return ''
-  }
 }
 
 function referenceStringify(node: Nodes, _parent: Parents | undefined, state: State, info: Info): string | undefined {
@@ -57,13 +45,13 @@ function referenceStringify(node: Nodes, _parent: Parents | undefined, state: St
     const root: Root = {type: 'root', children: node.children as RootContent[]}
     return state.containerFlow(root, info)
   }
-  if (node.name === 'ReferenceGuarantees') return guaranteesMarkdown(node) || '\n'
   return undefined
 }
 
 export const docs = defineDocs({
   dir: 'content/docs',
   docs: {
+    schema: referenceFrontmatterSchema,
     postprocess: {
       includeProcessedMarkdown: {
         stringify: referenceStringify,

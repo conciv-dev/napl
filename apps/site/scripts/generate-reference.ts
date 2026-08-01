@@ -38,7 +38,7 @@ const naplBin = process.env.NAPL_BIN ?? 'napl'
 const WHOLE_FILE_PREVIEW_LINES = 40
 export const REGEN_COMMAND = 'node --experimental-strip-types apps/site/scripts/generate-reference.ts'
 
-interface DocsPayload {
+export interface DocsPayload {
   directive: string
   attrs: Record<string, string>
   lines: [number, number]
@@ -53,7 +53,7 @@ interface DocumentFileRef {
   head?: string
 }
 
-interface DocumentSection {
+export interface DocumentSection {
   module: string
   lines: [number, number]
   docs: DocsPayload[]
@@ -87,12 +87,7 @@ interface ReferenceFileRef {
   lines: [number, number] | null
   code: string | null
   truncated: boolean
-}
-
-interface ReferenceToc {
-  title: string
-  url: string
-  depth: number
+  truncatedAtLine: number | null
 }
 
 interface ReferenceGuarantee {
@@ -118,7 +113,6 @@ interface ReferenceModule {
   promptPath: string
   preambleLines: [number, number] | null
   deps: string[]
-  toc: ReferenceToc[]
   sections: ReferenceSection[]
   mergedSectionCount: number
 }
@@ -176,7 +170,7 @@ const topoOrder = (modules: DocumentModule[]): string[] => {
   return order
 }
 
-interface MergedSection {
+export interface MergedSection {
   lines: [number, number]
   docs: DocsPayload[]
   files: DocumentFileRef[]
@@ -188,7 +182,7 @@ const docsKey = (docs: DocsPayload): string => `${docs.directive}:${docs.lines[0
 const fileKey = (file: DocumentFileRef): string =>
   `${file.path ?? file.promptPath ?? ''}:${file.claim}:${file.lines ? file.lines.join('-') : 'whole'}`
 
-const regroupSections = (sections: DocumentSection[]): MergedSection[] => {
+export const regroupSections = (sections: DocumentSection[]): MergedSection[] => {
   const order: string[] = []
   const byKey = new Map<string, MergedSection>()
   for (const section of sections) {
@@ -238,6 +232,30 @@ const regroupSections = (sections: DocumentSection[]): MergedSection[] => {
   })
 }
 
+export const joinContainedCases = (merged: MergedSection[]): MergedSection[] => {
+  const docsGroups = merged.filter((group) => group.docs.length > 0)
+  for (const caseOnly of merged) {
+    if (caseOnly.docs.length > 0) continue
+    if (caseOnly.cases.length === 0) continue
+    let best: MergedSection | null = null
+    for (const group of docsGroups) {
+      const contains = group.lines[0] <= caseOnly.lines[0] && caseOnly.lines[1] <= group.lines[1]
+      if (!contains) continue
+      const bestSpan = best ? best.lines[1] - best.lines[0] : Number.POSITIVE_INFINITY
+      const groupSpan = group.lines[1] - group.lines[0]
+      if (groupSpan < bestSpan) best = group
+    }
+    if (!best) continue
+    const seenCases = new Set(best.cases.map((c) => c.name))
+    for (const c of caseOnly.cases) {
+      if (seenCases.has(c.name)) continue
+      seenCases.add(c.name)
+      best.cases.push(c)
+    }
+  }
+  return merged
+}
+
 const buildFileRefs = async (files: DocumentFileRef[], context: string): Promise<ReferenceFileRef[]> => {
   const out: ReferenceFileRef[] = []
   for (const file of files) {
@@ -251,7 +269,14 @@ const buildFileRefs = async (files: DocumentFileRef[], context: string): Promise
       try {
         const headLines: [number, number] = [1, WHOLE_FILE_PREVIEW_LINES]
         const preview = await naplPromptBytes(path, headLines, blobHead)
-        out.push({path, claim: 'whole', lines: null, code: preview, truncated: true})
+        out.push({
+          path,
+          claim: 'whole',
+          lines: null,
+          code: preview,
+          truncated: true,
+          truncatedAtLine: WHOLE_FILE_PREVIEW_LINES,
+        })
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         throw new Error(`${context}: failed to retrieve head of ${path}: ${detail}`, {cause: error})
@@ -260,7 +285,7 @@ const buildFileRefs = async (files: DocumentFileRef[], context: string): Promise
     }
     try {
       const code = await naplPromptBytes(path, file.lines, blobHead)
-      out.push({path, claim: 'range', lines: file.lines, code, truncated: false})
+      out.push({path, claim: 'range', lines: file.lines, code, truncated: false, truncatedAtLine: null})
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(`${context}: failed to retrieve ${path}:${file.lines[0]}-${file.lines[1]}: ${detail}`, {
@@ -274,16 +299,24 @@ const buildFileRefs = async (files: DocumentFileRef[], context: string): Promise
 const buildModule = async (module: DocumentModule): Promise<ReferenceModule> => {
   const preamble = module.docs[0] ?? null
   const slugger = new GithubSlugger()
-  const toc: ReferenceToc[] = []
   const sections: ReferenceSection[] = []
-  const merged = regroupSections(module.sections)
+  const merged = joinContainedCases(regroupSections(module.sections))
+  const seenPayloadKeys = new Set<string>()
   for (const group of merged) {
     if (group.docs.length === 0) continue
+    for (const doc of group.docs) {
+      const key = docsKey(doc)
+      if (seenPayloadKeys.has(key)) {
+        throw new Error(
+          `module "${module.name}": docs payload ${key} is claimed by more than one rendered section after regrouping`,
+        )
+      }
+      seenPayloadKeys.add(key)
+    }
     const rawHeading = headingFor(module.outline, group.lines[0])
     const heading = rawHeading
       ? {text: rawHeading.text, level: rawHeading.level, id: slugger.slug(rawHeading.text)}
       : null
-    if (heading) toc.push({title: heading.text, url: `#${heading.id}`, depth: heading.level})
     const context = `module "${module.name}", section "${heading?.text ?? `lines ${group.lines[0]}-${group.lines[1]}`}"`
     sections.push({
       id: `${module.name}-${group.lines[0]}-${group.lines[1]}`,
@@ -306,7 +339,6 @@ const buildModule = async (module: DocumentModule): Promise<ReferenceModule> => 
     promptPath: module.promptPath,
     preambleLines: preamble?.lines ?? null,
     deps: module.deps,
-    toc,
     sections,
     mergedSectionCount: merged.length,
   }

@@ -1,9 +1,8 @@
-import {createContext, useContext, useRef, useState, type ReactElement, type ReactNode} from 'react'
+import {createContext, useContext, type ReactElement, type ReactNode} from 'react'
 import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {Popup, PopupContent, PopupTrigger} from 'fumadocs-twoslash/ui'
 import {DynamicCodeBlock} from 'fumadocs-ui/components/dynamic-codeblock'
 import {sectionSourcesQueryOptions, githubUrlFor, type ReferenceSource} from '@/lib/reference-sources'
-import {cn} from '@/lib/utils'
 
 const ReferenceHoverContext = createContext<string | null>(null)
 
@@ -46,7 +45,15 @@ function SourceEntry({source}: {source: ReferenceSource}): ReactElement {
             className="text-[10px] text-[var(--fd-muted-foreground)]"
             title="This file is claimed as a whole; only its opening lines are previewed here"
           >
-            truncated
+            truncated at {source.truncatedAtLine ?? '?'} lines
+          </span>
+        ) : null}
+        {source.stale ? (
+          <span
+            className="rounded-full bg-[var(--fd-warning,theme(colors.amber.500))]/20 px-1.5 py-0.5 text-[10px] font-medium text-[var(--fd-warning,theme(colors.amber.700))]"
+            title="This attribution entry is not marked fresh against its source"
+          >
+            stale
           </span>
         ) : null}
       </div>
@@ -67,9 +74,9 @@ function SourceEntry({source}: {source: ReferenceSource}): ReactElement {
   )
 }
 
-function SourceList({sectionId, active}: {sectionId: string; active: boolean}): ReactElement {
-  const {data, isPending} = useQuery({...sectionSourcesQueryOptions(sectionId), enabled: active})
-  if (!active || isPending) {
+function SourceList({sectionId}: {sectionId: string}): ReactElement {
+  const {data, isPending} = useQuery(sectionSourcesQueryOptions(sectionId))
+  if (isPending) {
     return <div className="animate-pulse px-1 py-2 text-sm text-[var(--fd-muted-foreground)]">Loading source…</div>
   }
   if (!data || data.length === 0) {
@@ -91,50 +98,43 @@ export interface HoverBlockProps {
 export function HoverBlock({children}: HoverBlockProps): ReactElement {
   const sectionId = useContext(ReferenceHoverContext)
   const queryClient = useQueryClient()
-  const [active, setActive] = useState(false)
-  const [tinted, setTinted] = useState(false)
-  const tintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   if (!sectionId) return <>{children}</>
 
-  const handleEnter = (): void => {
-    setActive(true)
-    void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
-    if (tintTimer.current) clearTimeout(tintTimer.current)
-    tintTimer.current = setTimeout(() => setTinted(true), OPEN_DELAY_MS)
-  }
-  const handleLeave = (): void => {
-    if (tintTimer.current) clearTimeout(tintTimer.current)
-    setTinted(false)
-  }
-
   return (
-    <div
-      onPointerEnter={handleEnter}
-      onPointerLeave={handleLeave}
-      className={cn('rounded-md transition-colors motion-reduce:transition-none', tinted && 'bg-[var(--fd-accent)]/40')}
-    >
-      <Popup delay={OPEN_DELAY_MS}>
-        <PopupTrigger
-          nativeButton={false}
-          render={(triggerProps) => (
-            <div {...triggerProps} role="button" tabIndex={0} className="block w-full cursor-help text-left">
-              {children}
-            </div>
-          )}
-        />
-        <PopupContent
-          side="right"
-          align="start"
-          sideOffset={12}
-          className="w-[min(32rem,calc(100vw-2rem))] max-h-96 overflow-x-hidden overflow-y-auto"
-        >
-          <p className="mb-1 px-1 text-xs font-medium uppercase tracking-wide text-[var(--fd-muted-foreground)]">
-            Source
-          </p>
-          <SourceList sectionId={sectionId} active={active} />
-        </PopupContent>
-      </Popup>
-    </div>
+    <Popup delay={OPEN_DELAY_MS}>
+      <PopupTrigger
+        nativeButton={false}
+        render={(triggerProps) => (
+          <div
+            {...triggerProps}
+            role="button"
+            tabIndex={0}
+            onPointerEnter={(event) => {
+              void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
+              triggerProps.onPointerEnter?.(event)
+            }}
+            onFocus={(event) => {
+              void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
+              triggerProps.onFocus?.(event)
+            }}
+            className="block w-full cursor-help rounded-md text-left transition-colors data-[popup-open]:bg-[var(--fd-accent)]/40 motion-reduce:transition-none"
+          >
+            {children}
+          </div>
+        )}
+      />
+      <PopupContent
+        side="right"
+        align="start"
+        sideOffset={12}
+        className="w-[min(32rem,calc(100vw-2rem))] max-h-96 overflow-x-hidden overflow-y-auto"
+      >
+        <p className="mb-1 px-1 text-xs font-medium uppercase tracking-wide text-[var(--fd-muted-foreground)]">
+          Source
+        </p>
+        <SourceList sectionId={sectionId} />
+      </PopupContent>
+    </Popup>
   )
 }

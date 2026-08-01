@@ -9,7 +9,6 @@ import {Mermaid} from './mermaid'
 import {NaplPlayground} from './playground/napl-playground'
 import {NaplExample} from './napl-example/napl-example'
 import {ReferenceHover, HoverBlock} from './reference/reference-hover'
-import {ReferenceGuarantees} from './reference/reference-guarantees'
 import type {MDXComponents} from 'mdx/types'
 import type {ComponentProps, ReactElement} from 'react'
 
@@ -41,7 +40,6 @@ function getMDXComponents(components?: MDXComponents) {
     CalloutDescription,
     ReferenceHover,
     HoverBlock,
-    ReferenceGuarantees,
     ...components,
   } satisfies MDXComponents
 }

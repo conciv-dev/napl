@@ -1,4 +1,5 @@
 import {createServerFn} from '@tanstack/react-start'
+import {setResponseHeader} from '@tanstack/react-start/server'
 import {notFound} from '@tanstack/react-router'
 import {queryOptions} from '@tanstack/react-query'
 import {sectionSources, gitSha, type ReferenceSource} from './reference-sources.gen'
@@ -11,6 +12,7 @@ export const getSectionSources = createServerFn({method: 'GET'})
   .handler(({data: sectionId}) => {
     const sources = sectionSources[sectionId]
     if (!sources) throw notFound()
+    setResponseHeader('cache-control', 'public, max-age=31536000, immutable')
     return sources
   })
 

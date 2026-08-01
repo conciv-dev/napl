@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process'
-import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs'
+import {mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
@@ -29,6 +29,7 @@ interface ReferenceFileRef {
   lines: [number, number] | null
   code: string | null
   truncated: boolean
+  truncatedAtLine: number | null
 }
 
 interface ReferenceGuarantee {
@@ -70,15 +71,44 @@ function readFixture(): ReferenceFixture {
 function frontmatter(module: ReferenceModule): string {
   const lines = ['---', `title: ${JSON.stringify(module.title)}`]
   if (module.description) lines.push(`description: ${JSON.stringify(module.description)}`)
+  lines.push(`promptPath: ${JSON.stringify(module.promptPath)}`)
+  if (module.preambleLines) lines.push(`preambleLines: [${module.preambleLines[0]}, ${module.preambleLines[1]}]`)
   lines.push('---')
   return lines.join('\n')
 }
 
-function escapeMdxProse(text: string): string {
-  return text.replace(/[<{]/g, (char) => `\\${char}`)
+function escapeProseSegment(segment: string): string {
+  const parts = segment.split(/(`+[^`]*`+)/g)
+  return parts
+    .map((part) => (/^`+[^`]*`+$/.test(part) && part.length >= 2 ? part : part.replace(/[<{]/g, (char) => `\\${char}`)))
+    .join('')
 }
 
-function fenceRun(body: string, char: string): number {
+export function escapeMdxProse(text: string): string {
+  const lines = text.split('\n')
+  const out: string[] = []
+  let fenceDelimiter: string | null = null
+  for (const line of lines) {
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line)
+    const fenceRunText = fenceMatch?.[1] ?? null
+    if (fenceDelimiter) {
+      out.push(line)
+      if (fenceRunText && fenceRunText[0] === fenceDelimiter[0] && fenceRunText.length >= fenceDelimiter.length) {
+        fenceDelimiter = null
+      }
+      continue
+    }
+    if (fenceRunText) {
+      fenceDelimiter = fenceRunText
+      out.push(line)
+      continue
+    }
+    out.push(escapeProseSegment(line))
+  }
+  return out.join('\n')
+}
+
+export function fenceRun(body: string, char: string): number {
   const runs = body.match(new RegExp(`${char}{3,}`, 'g')) ?? []
   const longest = runs.reduce((max, run) => Math.max(max, run.length), char === '`' ? 3 : 3)
   return longest + 1
@@ -131,8 +161,22 @@ function directiveBlock(payload: DocsPayload): string {
   return [`${fence}${payload.directive}`, escapeMdxProse(body), fence].join('\n')
 }
 
-function guaranteesProp(guarantees: ReferenceGuarantee[]): string {
-  return JSON.stringify(guarantees.map((g) => ({name: g.name, id: g.id})))
+function tableCell(text: string): string {
+  return escapeProseSegment(text).replace(/\|/g, '\\|')
+}
+
+function guaranteesTable(guarantees: ReferenceGuarantee[]): string {
+  if (guarantees.length === 0) return ''
+  const rows = guarantees.map(
+    (g) => `| <span id=${JSON.stringify(g.id)} className="scroll-mt-28">${tableCell(g.name)}</span> | Pinned |`,
+  )
+  return [
+    `Pinned guarantees for this section (${guarantees.length}):`,
+    '',
+    '| Guarantee | Status |',
+    '| --- | --- |',
+    ...rows,
+  ].join('\n')
 }
 
 function sectionBlock(section: ReferenceSection): string {
@@ -146,9 +190,8 @@ function sectionBlock(section: ReferenceSection): string {
     const block = directiveBlock(payload)
     if (block.trim().length > 0) body.push(block)
   }
-  if (section.guarantees.length > 0) {
-    body.push(`<ReferenceGuarantees guarantees={${guaranteesProp(section.guarantees)}} />`)
-  }
+  const table = guaranteesTable(section.guarantees)
+  if (table) body.push(table)
   parts.push(
     [`<ReferenceHover sectionId=${JSON.stringify(section.id)}>`, '', body.join('\n\n'), '', '</ReferenceHover>'].join(
       '\n',
@@ -165,8 +208,26 @@ function renderModule(module: ReferenceModule): string {
   return `${parts.join('\n\n')}\n`
 }
 
+function renderIndex(orderedModules: ReferenceModule[]): string {
+  const parts = [
+    [
+      '---',
+      `title: ${JSON.stringify('Reference')}`,
+      `description: ${JSON.stringify('Every module that carries docs fences, generated from napl q.')}`,
+      '---',
+    ].join('\n'),
+  ]
+  const cards = orderedModules.map((module) => {
+    const attrs = [`title=${JSON.stringify(module.title)}`, `href=${JSON.stringify(`/docs/reference/${module.name}`)}`]
+    if (module.description) attrs.push(`description=${JSON.stringify(module.description)}`)
+    return `  <Card ${attrs.join(' ')} />`
+  })
+  parts.push(['<Cards>', ...cards, '</Cards>'].join('\n'))
+  return `${parts.join('\n\n')}\n`
+}
+
 function renderMeta(fixture: ReferenceFixture): string {
-  const pages = fixture.order.filter((name) => fixture.modules.some((module) => module.name === name))
+  const pages = ['index', ...fixture.order.filter((name) => fixture.modules.some((module) => module.name === name))]
   const raw = `${JSON.stringify({title: 'Reference', pages}, null, 2)}\n`
   return formatJson(raw, 'meta.json')
 }
@@ -179,7 +240,9 @@ interface GenSource {
   lines: [number, number] | null
   code: string | null
   truncated: boolean
+  truncatedAtLine: number | null
   claim: 'whole' | 'range'
+  stale: boolean
 }
 
 function renderSourcesGen(fixture: ReferenceFixture): string {
@@ -193,7 +256,9 @@ function renderSourcesGen(fixture: ReferenceFixture): string {
           lines: file.lines,
           code: file.code,
           truncated: file.truncated,
+          truncatedAtLine: file.truncatedAtLine,
           claim: file.claim,
+          stale: section.stale,
         })),
       ])
     }
@@ -201,14 +266,16 @@ function renderSourcesGen(fixture: ReferenceFixture): string {
   const lines = [
     '// GENERATED by scripts/generate-mdx.ts from src/fixtures/reference.json. Do not edit by hand.',
     `// ${GEN_SENTINEL}: this file is server-only. It carries full source-code excerpts and must`,
-    '// never appear in a client bundle. See test/reference-sources-server-only.test.ts.',
+    '// never appear in a client bundle. See test/validators/reference-sources-server-only.test.ts.',
     '',
     'export interface ReferenceSource {',
     '  path: string',
     '  lines: [number, number] | null',
     '  code: string | null',
     '  truncated: boolean',
+    '  truncatedAtLine: number | null',
     "  claim: 'whole' | 'range'",
+    '  stale: boolean',
     '}',
     '',
     `export const gitSha = ${JSON.stringify(fixture.gitSha)}`,
@@ -225,11 +292,14 @@ export function generateFiles(): Map<string, string> {
   const fixture = readFixture()
   const files = new Map<string, string>()
   files.set('meta.json', renderMeta(fixture))
+  const orderedModules: ReferenceModule[] = []
   for (const name of fixture.order) {
     const module = fixture.modules.find((candidate) => candidate.name === name)
     if (!module) continue
+    orderedModules.push(module)
     files.set(`${module.name}.mdx`, renderModule(module))
   }
+  files.set('index.mdx', renderIndex(orderedModules))
   return files
 }
 
@@ -237,15 +307,18 @@ export function generateSourcesGen(): string {
   return renderSourcesGen(readFixture())
 }
 
-function writeAll(files: Map<string, string>): void {
+function writeAll(files: Map<string, string>): string[] {
   mkdirSync(outDir, {recursive: true})
   for (const [name, content] of files) writeFileSync(join(outDir, name), content, 'utf8')
   const keep = new Set(files.keys())
+  const orphans: string[] = []
   for (const existing of readdirSync(outDir)) {
     if (!keep.has(existing)) {
-      throw new Error(`generate-mdx: refusing to leave orphan ${existing} in ${outDir}, delete it or rerun`)
+      unlinkSync(join(outDir, existing))
+      orphans.push(existing)
     }
   }
+  return orphans
 }
 
 function checkAll(files: Map<string, string>): number {
@@ -305,8 +378,9 @@ function main(): void {
     process.stdout.write(`generate-mdx --check: ${String(files.size + 1)} file(s) up to date\n`)
     return
   }
-  writeAll(files)
+  const orphans = writeAll(files)
   writeFileSync(sourcesGenPath, sourcesGen, 'utf8')
+  for (const orphan of orphans) process.stdout.write(`generate-mdx: deleted orphan ${orphan}\n`)
   process.stdout.write(`generate-mdx: wrote ${String(files.size)} content file(s) and reference-sources.gen.ts\n`)
 }
 
