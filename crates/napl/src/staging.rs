@@ -160,6 +160,12 @@ pub fn add(
         }));
     }
 
+    // A module record carries the whole prompt with it: commit records the
+    // working-tree prompt file as the module's prompt object, docs fences
+    // included. A docs record staged for the same module is therefore redundant
+    // the moment this one exists, and leaving both staged would make a bare
+    // commit's ordering decide which prose lands. The module door supersedes it.
+    sweep_docs_records(workspace, module, target_name)?;
     let record_dir = record_dir(workspace, module, &candidate.tree_hash);
     if record_dir.exists() {
         std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
@@ -172,6 +178,16 @@ pub fn add(
     write_file(
         &record_dir.join("receipt.json"),
         &crate::canon::canonical_bytes(&receipt),
+    )?;
+    // The module's prompt rides the record as staged bytes, exactly as its code
+    // does. Commit installs these, so a prompt edited between add and commit is
+    // the next record's business rather than something this one absorbs
+    // unjudged: commit reads the staged bytes, never the source files, and the
+    // prompt is no exception to that law.
+    let prompt_path = workspace.join(&prompt.path);
+    write_file(
+        &record_dir.join(DOCS_PROMPT_FILE),
+        &std::fs::read(&prompt_path).map_err(|e| disk::io(&prompt_path, &e))?,
     )?;
     let attribution_present = match &attribution_bytes {
         Some(bytes) => {
@@ -290,8 +306,19 @@ pub fn add_working_tree_paths(
     let ownership = committed_ownership(&store, target_name)?;
 
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut prompts: Vec<SourceModule> = Vec::new();
     for raw in given {
         let path = workspace_relative(workspace, cwd, raw);
+        // A module's own prompt path is the one path add accepts that no owned
+        // glob names, and it is accepted for exactly one purpose: recording a
+        // docs edit. Naming it under `--module` is a different sentence and stays
+        // an unowned path, because the docs door is the path alone.
+        if explicit_module.is_none() {
+            if let Some(prompt) = sources.iter().find(|source| source.path == path) {
+                prompts.push(prompt.clone());
+                continue;
+            }
+        }
         let owner = match explicit_module {
             Some(named) => Some(named.to_string()),
             None => ownership
@@ -305,7 +332,23 @@ pub fn add_working_tree_paths(
         grouped.entry(owner).or_default().push(path);
     }
 
+    // One invocation naming a module's prompt beside that module's code is one
+    // record, not two. The module record carries the prompt with it, docs fences
+    // included, so the prompt folds into it silently rather than staging a docs
+    // record the same invocation would then supersede and report a path for that
+    // no longer exists.
+    prompts.retain(|prompt| !grouped.contains_key(&prompt.module));
+
     let mut records: Vec<Value> = Vec::new();
+    for prompt in &prompts {
+        if attribution_path.is_some() || usage_path.is_some() {
+            return Err(crate::cli::usage(&format!(
+                "{:?} is module {:?}'s prompt, and a prompt path records a docs edit: the new prompt bytes and nothing else, no attribution work and no usage. Drop --attribution and --usage, or stage code with `napl add --module {}`",
+                prompt.path, prompt.module, prompt.module
+            )));
+        }
+        records.push(add_docs(workspace, target_name, prompt, check)?);
+    }
     for (module, paths) in grouped {
         records.push(add(
             workspace,
@@ -319,6 +362,356 @@ pub fn add_working_tree_paths(
         )?);
     }
     Ok(staged_payload(target_name, records))
+}
+
+/// What one prompt file has done to the committed prompt it is judged against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptDrift {
+    /// The two files are byte-identical, prose included. There is no docs edit
+    /// to record.
+    Unchanged,
+    /// The file's bytes moved and neither the frontmatter nor the semantic body
+    /// did: the one drift a docs record carries. Usually that is prose inside a
+    /// docs fence, and it is deliberately not only that, because a line ending
+    /// or a trailing space is also a byte the file moved and also nothing the
+    /// module is keyed on. The verdict claims what it proved.
+    DocsOnly,
+    /// The module state names no prompt object, so the store holds no committed
+    /// copy of the file. Nothing can be called drift against a baseline that does
+    /// not exist, and the module's next ordinary commit records one.
+    NoBaseline,
+    /// The frontmatter moved. `deps`, `targets`, `roots` and `tests` all feed
+    /// identities the module is keyed on, so this is a module change wearing a
+    /// docs edit's clothes. The line is a line of the file, the coordinate an
+    /// author can act on.
+    Frontmatter {
+        line: u32,
+        committed: String,
+        working: String,
+    },
+    /// The drift reached outside the docs fences. The line is the first semantic
+    /// body line that moved, in the coordinate system attribution endpoints name.
+    Semantic {
+        line: u32,
+        committed: String,
+        working: String,
+    },
+}
+
+/// Judge one prompt file against a committed baseline.
+///
+/// Two byte strings have to hold still for a docs edit to be a docs edit: the
+/// frontmatter, because `deps` feeds the input key and `tests` feeds the case
+/// set, and the semantic body, because it is what every identity derivation
+/// consumes. Prose is what is left, and prose is all a docs record may move. The
+/// judgment is a pure function of the two files, so `add`, the empty-commit
+/// teacher, `status` and the install recheck can never disagree about it.
+pub fn judge_prompt(path: &str, committed: &str, working: &str) -> Result<PromptDrift> {
+    if committed == working {
+        return Ok(PromptDrift::Unchanged);
+    }
+    let committed_front = crate::source::frontmatter_text(path, committed)?;
+    let working_front = crate::source::frontmatter_text(path, working)?;
+    if committed_front != working_front {
+        let (line, was, is) = first_difference(&committed_front, &working_front);
+        return Ok(PromptDrift::Frontmatter {
+            // Reported as a line of the file, which is the only coordinate an
+            // author can act on: the frontmatter region starts one line past the
+            // opening fence, and a third coordinate system is one too many.
+            line: line + 1,
+            committed: was,
+            working: is,
+        });
+    }
+    let committed_body = crate::source::parse_source(path, committed)?.normalized_body;
+    let working_body = crate::source::parse_source(path, working)?.normalized_body;
+    if committed_body != working_body {
+        let (line, was, is) = first_difference(&committed_body, &working_body);
+        return Ok(PromptDrift::Semantic {
+            line,
+            committed: was,
+            working: is,
+        });
+    }
+    Ok(PromptDrift::DocsOnly)
+}
+
+/// Judge the working-tree prompt of one module against its committed state,
+/// answering the verdict beside the state key the verdict was reached against.
+///
+/// That key is the base a docs record names. Reading it here and carrying it on
+/// the record is what makes the install recheck a real one: a transition names
+/// its base and fails on mismatch rather than recalculating a base from whatever
+/// the head happens to be when commit runs.
+fn prompt_drift(
+    store: &Store,
+    target_name: &str,
+    prompt: &SourceModule,
+) -> Result<(PromptDrift, String)> {
+    let Some((base_state_key, state)) =
+        crate::porcelain::committed_state_at(store, target_name, &prompt.module)?
+    else {
+        return Err(error(
+            OutcomeCode::InvalidCandidate,
+            format!(
+                "module {:?} has no committed state for target {target_name:?}, so there is no committed prompt for a docs edit to differ from; commit the module first with `napl add --module {}`",
+                prompt.module, prompt.module
+            ),
+        ));
+    };
+    let Some(object) = &state.prompt else {
+        return Ok((PromptDrift::NoBaseline, base_state_key));
+    };
+    let committed = committed_prompt(store, object, &prompt.module)?;
+    let working = std::fs::read_to_string(store.workspace.join(&prompt.path))
+        .map_err(|e| disk::io(&store.workspace.join(&prompt.path), &e))?;
+    Ok((
+        judge_prompt(&prompt.path, &committed, &working)?,
+        base_state_key,
+    ))
+}
+
+/// The committed prompt file a state's prompt object names.
+pub fn committed_prompt(store: &Store, object: &str, module: &str) -> Result<String> {
+    String::from_utf8(get_blob(store, object)?).map_err(|_| {
+        error(
+            OutcomeCode::StoreIntegrity,
+            format!("the committed prompt of module {module:?} is not valid UTF-8"),
+        )
+    })
+}
+
+/// The first line two bodies disagree on, one-based, beside both spellings.
+///
+/// A body that is a prefix of the other disagrees at the first line past the
+/// shorter one, so a pure insertion or deletion names a line rather than nothing.
+fn first_difference(committed: &str, working: &str) -> (u32, String, String) {
+    let left: Vec<&str> = committed.lines().collect();
+    let right: Vec<&str> = working.lines().collect();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or_default();
+        let b = right.get(index).copied().unwrap_or_default();
+        if a != b {
+            return (index as u32 + 1, a.to_string(), b.to_string());
+        }
+    }
+    (left.len().max(right.len()) as u32, String::new(), String::new())
+}
+
+/// `napl add <prompt-path>`: stage a docs record.
+///
+/// The record is the new prompt bytes and nothing else: no candidate tree, no
+/// attribution work, no usage. Commit installs it by writing the new prompt
+/// object and re-pointing the module's prompt at it, and every derived fact
+/// holds. Drift that reaches outside the docs fences refuses here rather than at
+/// commit, naming the first semantic line that moved, because a docs record that
+/// smuggled a semantic edit would be an unreviewed module change.
+fn add_docs(
+    workspace: &Path,
+    target_name: &str,
+    prompt: &SourceModule,
+    check: bool,
+) -> Result<Value> {
+    let store = disk::open(workspace);
+    // The two doors supersede each other rather than stack. A staged module
+    // record already carries this prompt, so a docs record beside it would be a
+    // second record speaking for one module's prompt: the commit that lands
+    // first would leave the other conflicting against a base it can no longer
+    // reach. Refusing here is what makes the wedge unreachable by any ordering
+    // of ordinary commands.
+    if let Some(carrier) = module_record_for(workspace, &prompt.module, target_name)? {
+        return Err(crate::error::error_with(
+            OutcomeCode::InvalidCandidate,
+            format!(
+                "module {:?} already has a staged record at {carrier} that carries {:?}, docs fences included, so there is nothing for a docs record to add; commit that record, or re-stage it with `napl add --module {}` to pick up this edit",
+                prompt.module, prompt.path, prompt.module
+            ),
+            json!({
+                "module": prompt.module,
+                "promptPath": prompt.path,
+                "reason": "already-carried",
+                "record": carrier,
+                "teaches": format!("napl add --module {}", prompt.module),
+            }),
+        ));
+    }
+    let (drift, base_state_key) = prompt_drift(&store, target_name, prompt)?;
+    match drift {
+        PromptDrift::Unchanged => {
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "{:?} matches the committed prompt of module {:?} byte for byte, so there is no docs edit to record",
+                    prompt.path, prompt.module
+                ),
+            ));
+        }
+        PromptDrift::NoBaseline => {
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "module {:?} names no committed prompt object, so the store holds no copy of {:?} to prove a docs edit against; its next ordinary commit records that baseline and the docs door opens",
+                    prompt.module, prompt.path
+                ),
+            ));
+        }
+        PromptDrift::Frontmatter {
+            line,
+            committed,
+            working,
+        } => {
+            return Err(crate::error::error_with(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "{:?} changed module {:?} in its frontmatter: file line {line} moved from {committed:?} to {working:?}. The frontmatter declares dependencies, targets, roots and cases, every one of which the module is keyed on, so this is not a docs edit; stage a real change with `napl add --module {}`",
+                    prompt.path, prompt.module, prompt.module
+                ),
+                json!({
+                    "committedLine": committed,
+                    "frontmatterLine": line,
+                    "module": prompt.module,
+                    "promptPath": prompt.path,
+                    "teaches": format!("napl add --module {}", prompt.module),
+                    "workingLine": working,
+                }),
+            ));
+        }
+        PromptDrift::Semantic {
+            line,
+            committed,
+            working,
+        } => {
+            return Err(crate::error::error_with(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "{:?} changed module {:?} outside its docs fences: semantic body line {line} moved from {committed:?} to {working:?}. A prompt path records a docs edit and nothing else; stage a real change with `napl add --module {}`",
+                    prompt.path, prompt.module, prompt.module
+                ),
+                json!({
+                    "committedLine": committed,
+                    "module": prompt.module,
+                    "promptPath": prompt.path,
+                    "semanticLine": line,
+                    "teaches": format!("napl add --module {}", prompt.module),
+                    "workingLine": working,
+                }),
+            ));
+        }
+        PromptDrift::DocsOnly => {}
+    }
+
+    let bytes = std::fs::read(workspace.join(&prompt.path))
+        .map_err(|e| disk::io(&workspace.join(&prompt.path), &e))?;
+    if check {
+        return Ok(json!({
+            "checked": true,
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "kind": DOCS_RECORD,
+            "module": prompt.module,
+            "notJudged": not_judged(),
+            "outcome": "would-stage",
+            "promptPath": prompt.path,
+            "staged": false,
+            "target": target_name,
+            "validations": docs_validations(),
+        }));
+    }
+
+    let object =
+        napl_store::store_hash::object_name(napl_store::store_hash::ObjectKind::Blob, &bytes);
+    // One module has at most one staged docs record. Two edits in a row would
+    // otherwise leave two records keyed by two different prompt hashes, and a
+    // bare commit would install them in whatever order their names sort in,
+    // letting the older prose win. Re-running add replaces the record it
+    // supersedes, exactly as re-running add over a candidate does.
+    sweep_docs_records(workspace, &prompt.module, target_name)?;
+    let record_dir = record_dir(workspace, &prompt.module, &object);
+    if record_dir.exists() {
+        std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
+    }
+    // The staged bytes are the whole prompt file, so commit re-parses what add
+    // read rather than trusting a body add derived: the ingest law holds for the
+    // docs door exactly as it holds for the other three.
+    write_file(&record_dir.join(DOCS_PROMPT_FILE), &bytes)?;
+    let record = json!({
+        "baseStateKey": base_state_key,
+        "kind": DOCS_RECORD,
+        "module": prompt.module,
+        "prompt": object,
+        "promptPath": prompt.path,
+        "receiptVersion": crate::receipt::RECEIPT_VERSION,
+        "target": target_name,
+    });
+    write_file(
+        &record_dir.join("record.json"),
+        &crate::canon::canonical_bytes(&record),
+    )?;
+    Ok(json!({
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "kind": DOCS_RECORD,
+        "module": prompt.module,
+        "outcome": "staged",
+        "promptPath": prompt.path,
+        "record": display_path(workspace, &record_dir),
+        "target": target_name,
+    }))
+}
+
+/// The staged module record for one module and target, if one is staged.
+///
+/// A module record is any staged record that is not a docs record: it carries a
+/// candidate tree and, with it, the prompt file the commit will install.
+fn module_record_for(
+    workspace: &Path,
+    module: &str,
+    target_name: &str,
+) -> Result<Option<String>> {
+    for record in staged_records(workspace)? {
+        if record.module != module || record.target != target_name {
+            continue;
+        }
+        if record_meta(&record.path)?["kind"].as_str() == Some(DOCS_RECORD) {
+            continue;
+        }
+        return Ok(Some(record.relative));
+    }
+    Ok(None)
+}
+
+/// Remove every staged docs record for one module and target.
+fn sweep_docs_records(workspace: &Path, module: &str, target_name: &str) -> Result<()> {
+    for record in staged_records(workspace)? {
+        if record.module != module || record.target != target_name {
+            continue;
+        }
+        if record_meta(&record.path)?["kind"].as_str() != Some(DOCS_RECORD) {
+            continue;
+        }
+        sweep_record(workspace, &record.path)?;
+    }
+    Ok(())
+}
+
+/// The `kind` a docs record carries, the one spelling commit branches on.
+pub const DOCS_RECORD: &str = "docs";
+
+/// The staged prompt file inside a docs record directory.
+pub const DOCS_PROMPT_FILE: &str = "prompt.napl";
+
+/// The validations a docs record's dry run actually ran.
+fn docs_validations() -> Value {
+    json!([
+        {
+            "detail": "the working-tree prompt parses, and its docs fences validate under the docs vocabulary",
+            "judged": true,
+            "name": "prompt grammar",
+        },
+        {
+            "detail": "the prompt file's bytes moved while its frontmatter and its semantic body stayed byte-identical to the committed ones, so no identity the module is keyed on moved",
+            "judged": true,
+            "name": "docs-only drift",
+        },
+    ])
 }
 
 /// The payload every `add` form reports.
@@ -1089,18 +1482,34 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
     // that would stage it. The empty commit is the teacher, never the trap.
     if ordered.is_empty() {
         let drifted = drifted_modules(workspace)?;
+        // The teacher includes docs drift: a prompt whose bytes moved is work
+        // waiting exactly as drifted code is, and the invocation that records it
+        // is the prompt path itself.
+        let docs_drifted = docs_drifted_prompts(workspace)?;
         if let Some(object) = payload.as_object_mut() {
             object.insert("stagedRecords".to_string(), json!(0));
             object.insert(
                 "detail".to_string(),
-                json!(if drifted.is_empty() {
-                    "zero records were staged and no module carries working-tree drift, so there was nothing to install".to_string()
-                } else {
-                    format!(
+                json!(match (drifted.is_empty(), docs_drifted.is_empty()) {
+                    (true, true) => "zero records were staged and no module carries working-tree drift, so there was nothing to install".to_string(),
+                    (true, false) => format!(
+                        "zero records were staged; {} prompt(s) carry docs-only drift and are listed with the exact `napl add <prompt-path>` that would record each",
+                        docs_drifted.len()
+                    ),
+                    (false, true) => format!(
                         "zero records were staged; {} module(s) carry working-tree drift and are listed with the exact `napl add` invocation that would stage each",
                         drifted.len()
-                    )
+                    ),
+                    (false, false) => format!(
+                        "zero records were staged; {} module(s) carry working-tree drift and {} prompt(s) carry docs-only drift, each listed with the exact `napl add` invocation that would record it",
+                        drifted.len(),
+                        docs_drifted.len()
+                    ),
                 }),
+            );
+            object.insert(
+                "docsDriftedPrompts".to_string(),
+                Value::Array(docs_drifted),
             );
             object.insert(
                 "driftedModules".to_string(),
@@ -1148,6 +1557,92 @@ fn drifted_modules(workspace: &Path) -> Result<Vec<Value>> {
         }));
     }
     Ok(listed)
+}
+
+/// Every module whose prompt carries docs-only drift, keyed by `(target,
+/// module)`.
+///
+/// One reader answers this question for everybody: the empty-commit teacher, so
+/// it names the work that is waiting, and `status`, so a clean status and a
+/// silent teacher can never disagree about whether anything is waiting. A prompt
+/// whose drift reaches the frontmatter or the semantic body is not docs drift and
+/// is not here: that module reads as source-changed everywhere else, and naming
+/// the docs door beside it would teach the invocation that refuses.
+pub fn docs_drift(workspace: &Path) -> Result<BTreeSet<(String, String)>> {
+    let store = disk::open(workspace);
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    if store.head()?.is_none() {
+        return Ok(out);
+    }
+    let staged = staged_prompts(workspace)?;
+    for source in discover_sources(workspace)? {
+        let written = std::fs::read(workspace.join(&source.path)).ok();
+        for target in &source.targets {
+            // Work a staged record already carries is staged, not waiting. Both
+            // doors carry the prompt, so either kind of record silences this,
+            // and the reader that tells a user to run `add` never tells them to
+            // run it twice.
+            if staged.get(&(target.clone(), source.module.clone())) == written.as_ref() {
+                continue;
+            }
+            if matches!(
+                prompt_drift(&store, target, &source),
+                Ok((PromptDrift::DocsOnly, _))
+            ) {
+                out.insert((target.clone(), source.module.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The prompt bytes every staged record carries, keyed by `(target, module)`.
+///
+/// Both kinds of record carry one: a docs record is the prompt, and a module
+/// record captured it at add time.
+fn staged_prompts(workspace: &Path) -> Result<BTreeMap<(String, String), Vec<u8>>> {
+    let mut out: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
+    for record in staged_records(workspace)? {
+        let Ok(bytes) = std::fs::read(record.path.join(DOCS_PROMPT_FILE)) else {
+            continue;
+        };
+        out.insert((record.target.clone(), record.module.clone()), bytes);
+    }
+    Ok(out)
+}
+
+/// The docs-drifted prompts the empty-commit teacher names, one entry per prompt
+/// file beside the `napl add <prompt-path>` that records it.
+///
+/// A module declaring several targets is one prompt file and one invocation, so
+/// it is listed once with the targets it drifted for rather than once per target
+/// with the same command repeated.
+fn docs_drifted_prompts(workspace: &Path) -> Result<Vec<Value>> {
+    let drifted = docs_drift(workspace)?;
+    let mut by_path: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for source in discover_sources(workspace)? {
+        for (target, module) in &drifted {
+            if module != &source.module {
+                continue;
+            }
+            by_path
+                .entry(source.path.clone())
+                .or_insert_with(|| (source.module.clone(), BTreeSet::new()))
+                .1
+                .insert(target.clone());
+        }
+    }
+    Ok(by_path
+        .into_iter()
+        .map(|(path, (module, targets))| {
+            json!({
+                "addCommand": format!("napl add {path}"),
+                "module": module,
+                "promptPath": path,
+                "targets": targets.into_iter().collect::<Vec<String>>(),
+            })
+        })
+        .collect())
 }
 
 /// The two outcomes an earlier record in the same invocation can cause: the
@@ -1234,14 +1729,30 @@ fn in_wave_order(workspace: &Path, records: Vec<StagedRecord>) -> Result<Vec<Sta
 /// transition against a head that has already moved past it. Nobody should ever
 /// hand-edit `.napl` to be rid of one, and nobody should have to.
 pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
-    let report = match resolve(record) {
-        Ok((receipt_path, candidate_dir, attribution_path, mode)) => commit_with_mode(
-            workspace,
-            &receipt_path,
-            &candidate_dir,
-            attribution_path.as_deref(),
-            mode,
-        ),
+    // A docs record installs through its own door: it carries no candidate and
+    // drafts no receipt, so the candidate pipeline has nothing to read.
+    let report = match record_kind(record) {
+        Ok(Some(kind)) if kind == DOCS_RECORD => crate::commit::commit_docs(workspace, record),
+        Ok(_) => match resolve(record) {
+            Ok((receipt_path, candidate_dir, attribution_path, mode)) => {
+                let staged_prompt = candidate_dir
+                    .parent()
+                    .map(|dir| dir.join(DOCS_PROMPT_FILE))
+                    .filter(|path| path.is_file());
+                commit_with_mode(
+                    workspace,
+                    &receipt_path,
+                    &candidate_dir,
+                    attribution_path.as_deref(),
+                    mode,
+                    staged_prompt.as_deref(),
+                )
+            }
+            Err(err) => CommitReport {
+                outcome: err.code,
+                payload: error_payload(&err, false, false),
+            },
+        },
         Err(err) => CommitReport {
             outcome: err.code,
             payload: error_payload(&err, false, false),
@@ -1258,28 +1769,46 @@ pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
     report
 }
 
-fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, AttributionMode)> {
-    let record_dir = if record.join("record.json").is_file() {
-        record.to_path_buf()
+/// The directory a `--staged` argument names, whether the caller spelled the
+/// directory or the `record.json` inside it.
+pub fn record_directory(record: &Path) -> Result<PathBuf> {
+    if record.join("record.json").is_file() {
+        Ok(record.to_path_buf())
     } else if record.file_name().and_then(|n| n.to_str()) == Some("record.json") {
-        record
+        Ok(record
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from(".")))
     } else {
-        return Err(error(
+        Err(error(
             OutcomeCode::InvalidReceipt,
             format!("no staged record at {}", record.display()),
-        ));
-    };
+        ))
+    }
+}
+
+/// The metadata a staged record declares.
+pub fn record_meta(record_dir: &Path) -> Result<Value> {
     let bytes = std::fs::read(record_dir.join("record.json"))
         .map_err(|e| disk::io(&record_dir.join("record.json"), &e))?;
-    let meta: Value = serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(&bytes).map_err(|e| {
         error(
             OutcomeCode::InvalidReceipt,
             format!("staged record is not JSON: {e}"),
         )
-    })?;
+    })
+}
+
+/// The `kind` a staged record declares. An ordinary candidate record declares
+/// none, so a record written before docs records existed reads as `None`.
+fn record_kind(record: &Path) -> Result<Option<String>> {
+    let dir = record_directory(record)?;
+    Ok(record_meta(&dir)?["kind"].as_str().map(str::to_string))
+}
+
+fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, AttributionMode)> {
+    let record_dir = record_directory(record)?;
+    let meta = record_meta(&record_dir)?;
     let no_verify = meta["noVerify"].as_bool().unwrap_or(false);
     let mode = match meta["mode"].as_str() {
         Some("pre-proven") => AttributionMode::PreProven,

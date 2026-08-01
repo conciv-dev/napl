@@ -47,6 +47,15 @@ pub struct ModuleState {
     /// states serialize without the key, so a state that predates attribution
     /// keeps its identity byte for byte.
     pub attribution: Option<AttributionState>,
+    /// The module's prompt object: the blob of its WHOLE prompt file, frontmatter
+    /// and docs fences included. The attribution's `promptHash` names the semantic
+    /// body, the bytes every identity derivation consumes; this names the bytes an
+    /// author wrote and a renderer displays, and it is the baseline a docs record
+    /// proves itself against, which is why it is the whole file and not the body
+    /// alone. A docs-only edit moves this and nothing else. Absent states
+    /// serialize without the key, so a state recorded before the prompt object
+    /// existed keeps its identity byte for byte.
+    pub prompt: Option<String>,
 }
 
 /// The canonical JSON body of a module-state object.
@@ -66,6 +75,9 @@ pub fn module_state_json(state: &ModuleState) -> Value {
     body.insert("sliceHash".into(), json!(state.slice_hash));
     body.insert("surfaceHash".into(), json!(state.surface_hash));
     body.insert("target".into(), json!(state.target));
+    if let Some(prompt) = &state.prompt {
+        body.insert("prompt".into(), json!(prompt));
+    }
     if let Some(attribution) = &state.attribution {
         body.insert(
             "attribution".into(),
@@ -94,6 +106,7 @@ pub fn empty_module_state(module: &str, target: &str, empty_tree: &str) -> Modul
         surface_hash: empty_surface_hash(module, target),
         output_tree: empty_tree.to_string(),
         attribution: None,
+        prompt: None,
     }
 }
 
@@ -123,6 +136,7 @@ pub fn read_module_state(source: &dyn ObjectSource, hash: &str) -> Result<Module
         surface_hash: field("surfaceHash")?,
         output_tree: field("outputTree")?,
         attribution,
+        prompt: value["prompt"].as_str().map(str::to_string),
     })
 }
 
@@ -158,28 +172,62 @@ pub struct Transition {
     pub base_state_key: String,
     pub new_state: String,
     /// The receipt's *semantic* identity: the receipt with its reported block
-    /// stripped, so telemetry can never move a transition's identity.
+    /// stripped, so telemetry can never move a transition's identity. A docs-only
+    /// transition installs no candidate and therefore drafts no receipt, and
+    /// leaves this empty rather than naming an object that does not exist.
     pub receipt: String,
     pub surface: String,
     pub footprint: Footprint,
+    /// What kind of transition this is, when it is not the ordinary install of a
+    /// candidate. `docs-only` is the one spelling: prose moved inside the
+    /// module's docs fences and nothing derived moved with it. An ordinary
+    /// transition carries no kind and serializes exactly as it always did.
+    pub kind: Option<String>,
+    /// The prompt object this transition re-pointed the module at, present on a
+    /// docs-only transition and absent otherwise.
+    pub prompt: Option<String>,
 }
 
+/// The transition kind a docs record installs: prose moved, nothing else did.
+pub const DOCS_ONLY: &str = "docs-only";
+
 /// The canonical JSON body of a transition object.
+///
+/// `kind` and `prompt` are emitted only when present, and `receipt` only when a
+/// receipt exists, so every transition recorded before docs records existed keeps
+/// its identity byte for byte.
 pub fn transition_json(transition: &Transition) -> Value {
-    json!({
-        "baseStateKey": transition.base_state_key,
-        "contractVersion": crate::version::CONTRACT_VERSION,
-        "derivedProjections": transition.footprint.derived_projections,
-        "inputKey": transition.input_key,
-        "installPaths": transition.footprint.install_paths,
-        "module": transition.module,
-        "newState": transition.new_state,
-        "readSet": transition.footprint.read_set,
-        "receipt": transition.receipt,
-        "surface": transition.surface,
-        "target": transition.target,
-        "writeSet": transition.footprint.write_set,
-    })
+    let mut body = serde_json::Map::new();
+    body.insert("baseStateKey".into(), json!(transition.base_state_key));
+    body.insert(
+        "contractVersion".into(),
+        json!(crate::version::CONTRACT_VERSION),
+    );
+    body.insert(
+        "derivedProjections".into(),
+        json!(transition.footprint.derived_projections),
+    );
+    body.insert("inputKey".into(), json!(transition.input_key));
+    body.insert(
+        "installPaths".into(),
+        json!(transition.footprint.install_paths),
+    );
+    if let Some(kind) = &transition.kind {
+        body.insert("kind".into(), json!(kind));
+    }
+    body.insert("module".into(), json!(transition.module));
+    body.insert("newState".into(), json!(transition.new_state));
+    if let Some(prompt) = &transition.prompt {
+        body.insert("prompt".into(), json!(prompt));
+    }
+    body.insert("readSet".into(), json!(transition.footprint.read_set));
+    if !transition.receipt.is_empty() {
+        body.insert("receipt".into(), json!(transition.receipt));
+    }
+    body.insert("surface".into(), json!(transition.surface));
+    body.insert("target".into(), json!(transition.target));
+    body.insert("writeSet".into(), json!(transition.footprint.write_set));
+    Value::Object(body)
 }
 
 /// The content identity of a transition.

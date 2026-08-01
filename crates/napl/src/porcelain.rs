@@ -57,6 +57,11 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
     let frontier: BTreeSet<String> = pending.iter().cloned().collect();
     let target_def = builtin_target(target)?;
     let installs = install_index(&store, head.as_deref())?;
+    // Docs drift is drift a module state is not keyed on, so it never makes a
+    // module pending; it is still work waiting, and status is where a reader
+    // looks for waiting work. It comes from the one reader the empty-commit
+    // teacher uses, so a clean status and a silent teacher say the same thing.
+    let docs_drifted = crate::staging::docs_drift(workspace)?;
 
     let mut modules: Vec<Value> = Vec::new();
     for ((state_target, module), state_hash) in &states {
@@ -88,6 +93,7 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
         modules.push(json!({
             "attribution": freshness,
             "baseStateKey": state_hash,
+            "docsDrift": docs_drifted.contains(&(target.to_string(), module.clone())),
             "drift": ends.drift,
             "inputKey": state.input_key,
             "module": module,
@@ -266,6 +272,8 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
             let (reason, reasons, reland) = verdict.json_fields(pending);
             json!({
                 "attribution": freshness,
+                "docsDrift": crate::staging::docs_drift(workspace)?
+                    .contains(&(target_name.to_string(), module.to_string())),
                 "drift": ends.drift,
                 "pending": pending,
                 "pendingReason": reason,
@@ -293,6 +301,7 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
             let (reason, reasons, reland) = verdict.json_fields(pending);
             json!({
                 "attribution": attribution_freshness(None, module, target_name, &sources),
+                "docsDrift": false,
                 "drift": false,
                 "pending": pending,
                 "pendingReason": reason,
@@ -1395,12 +1404,27 @@ fn depth_of(store: &Store, event: &str, depths: &mut BTreeMap<String, usize>) ->
 }
 
 pub fn committed_state(store: &Store, target: &str, module: &str) -> Result<Option<ModuleState>> {
+    Ok(committed_state_at(store, target, module)?.map(|(_, state)| state))
+}
+
+/// A module's committed state beside the name the snapshot knows it by.
+///
+/// The name comes off the snapshot rather than being recomputed from the
+/// deserialized value, so a caller naming this state as the base of a transition
+/// names the object the store actually holds. Re-hashing a value that has been
+/// through a round trip would answer a different name the moment a field's
+/// serialization ever moved, and a base nobody can find is a wedge.
+pub fn committed_state_at(
+    store: &Store,
+    target: &str,
+    module: &str,
+) -> Result<Option<(String, ModuleState)>> {
     let Some(head) = store.head()? else {
         return Ok(None);
     };
     let states = snapshot_states(store, &head)?;
     match states.get(&(target.to_string(), module.to_string())) {
-        Some(hash) => Ok(Some(read_module_state(store, hash)?)),
+        Some(hash) => Ok(Some((hash.clone(), read_module_state(store, hash)?))),
         None => Ok(None),
     }
 }

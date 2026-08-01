@@ -208,6 +208,7 @@ pub fn derive_commit(
     receipt: &Receipt,
     candidate: &Candidate,
     built: Option<&BuiltAttribution>,
+    prompt: Option<String>,
 ) -> Result<DerivedCommit> {
     // Commit re-runs the parse gate when it recomputes the staged record, so
     // bytes that do not parse can never install through any door: not through a
@@ -234,6 +235,7 @@ pub fn derive_commit(
         surface_hash: recorded_surface.clone(),
         output_tree: candidate.tree_hash.clone(),
         attribution: built.map(|b| b.state.clone()),
+        prompt,
     };
     let new_state_key = module_state_hash(&new_state);
 
@@ -261,6 +263,8 @@ pub fn derive_commit(
         receipt: receipt_semantic_hash(receipt),
         surface: recorded_surface.clone(),
         footprint,
+        kind: None,
+        prompt: None,
     };
     let transition_id = transition_hash(&transition);
 

@@ -210,6 +210,24 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
     })
 }
 
+/// The frontmatter region of a prompt file, line endings unified, fences
+/// excluded.
+///
+/// It lives beside the reader that parses it so the two can never disagree about
+/// where the frontmatter ends. A docs edit is judged against it: `deps`, `targets`,
+/// `roots` and `tests` all feed identities the module is keyed on, so prose moving
+/// while the frontmatter holds still is the whole question a docs record asks.
+pub fn frontmatter_text(path: &str, text: &str) -> Result<String> {
+    let reject = |why: String| error(OutcomeCode::MappingIntegrity, format!("{path}: {why}"));
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let rest = unified
+        .strip_prefix("---\n")
+        .ok_or_else(|| reject("missing opening frontmatter fence".into()))?;
+    let fence =
+        find_fence(rest).ok_or_else(|| reject("missing closing frontmatter fence".into()))?;
+    Ok(rest[..fence.0].to_string())
+}
+
 /// The physical body line of the module's first heading, or one past the body
 /// when it has none. A docs fence standing before it is the module preamble.
 fn first_heading(body: &str) -> u32 {
@@ -222,10 +240,56 @@ fn first_heading(body: &str) -> u32 {
     body.lines().count() as u32 + 1
 }
 
+/// What an example body is, and therefore which validator judges it.
+///
+/// A validated vocabulary with an unvalidated discriminator would let examples
+/// rot behind a typo, so the set is closed: `napl` is prompt source and `cli` is
+/// command invocations, and nothing else is a language the toolchain knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExampleLang {
+    Napl,
+    Cli,
+}
+
+/// The known spellings of the `lang` attribute, named in every refusal so a typo
+/// reads as a typo.
+const EXAMPLE_LANGS: [&str; 2] = ["napl", "cli"];
+
+/// The validator an example fence's `lang` attribute selects, or `None` when the
+/// fence carries no `lang` and the body is judged by inspection as before.
+fn example_lang(path: &str, fence: &crate::directive::DocsFence) -> Result<Option<ExampleLang>> {
+    let Some(named) = fence.attrs.get("lang").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    match named {
+        "napl" => Ok(Some(ExampleLang::Napl)),
+        "cli" => Ok(Some(ExampleLang::Cli)),
+        other => Err(error(
+            OutcomeCode::MappingIntegrity,
+            format!(
+                "{path}: body line {}: the example fence carries lang={other:?}, which the language does not know; the example languages are {}",
+                fence.line_start,
+                EXAMPLE_LANGS
+                    .iter()
+                    .map(|name| format!("{name:?}"))
+                    .collect::<Vec<String>>()
+                    .join(" and ")
+            ),
+        )),
+    }
+}
+
 /// Prove an example fence cannot rot: napl source blocks in it must parse, and
 /// CLI invocations in it must parse under the live command grammar. The refusal
 /// names the physical body line of the block that failed.
+///
+/// A `lang` attribute names what the body is, and it covers only content that
+/// carries no annotation of its own: a fenced code block keeps the validator its
+/// own info string names, so a `lang` can never switch off a validation the block
+/// already asked for. A fence that names its language and carries no code block is
+/// judged whole, because the body is then the block.
 fn validate_example(path: &str, fence: &crate::directive::DocsFence) -> Result<()> {
+    let declared = example_lang(path, fence)?;
     let reject = |line: u32, why: String| {
         error(
             OutcomeCode::MappingIntegrity,
@@ -234,6 +298,7 @@ fn validate_example(path: &str, fence: &crate::directive::DocsFence) -> Result<(
     };
     let mut open: Option<(char, usize, String, u32)> = None;
     let mut block: Vec<String> = Vec::new();
+    let mut judged_a_block = false;
     for (index, raw) in fence.body.lines().enumerate() {
         let line = fence.line_start + 1 + index as u32;
         let indent = raw.chars().take_while(|c| *c == ' ').count();
@@ -248,7 +313,9 @@ fn validate_example(path: &str, fence: &crate::directive::DocsFence) -> Result<(
                     && run >= *open_len
                     && text[run..].trim().is_empty()
                 {
-                    validate_block(info, &block).map_err(|why| reject(*start, why))?;
+                    let lang = block_validator(declared, info);
+                    validate_block(lang, &block).map_err(|why| reject(*start, why))?;
+                    judged_a_block = true;
                     block.clear();
                     open = None;
                 } else {
@@ -269,39 +336,63 @@ fn validate_example(path: &str, fence: &crate::directive::DocsFence) -> Result<(
         }
     }
     if let Some((_, _, info, start)) = open {
-        validate_block(&info, &block).map_err(|why| reject(start, why))?;
+        let lang = block_validator(declared, &info);
+        validate_block(lang, &block).map_err(|why| reject(start, why))?;
+        judged_a_block = true;
+    }
+    if !judged_a_block && declared.is_some() {
+        let body: Vec<String> = fence.body.lines().map(str::to_string).collect();
+        validate_block(declared, &body).map_err(|why| reject(fence.line_start, why))?;
     }
     Ok(())
 }
 
-/// Judge one code block inside an example fence. A `napl` block is a prompt and
-/// must parse; a shell block's `napl` lines must parse under the command
-/// grammar; every other language is carried without judgment.
-fn validate_block(info: &str, block: &[String]) -> std::result::Result<(), String> {
-    let language = info.split_whitespace().next().unwrap_or("");
-    let text = {
-        let mut joined = block.join("\n");
-        joined.push('\n');
-        joined
-    };
-    if language == "napl" {
-        return parse_source("example", &text)
-            .map(|_| ())
-            .map_err(|err| format!("the napl example block does not pass check: {}", err.detail));
+/// The validator that judges one code block inside an example fence.
+///
+/// A block that annotates itself keeps the validator its own info string names,
+/// whatever the fence declared: a `lang` selects a validator for content that has
+/// not chosen one, and can never switch off a validation a block already asked
+/// for. A block naming a language the toolchain does not judge keeps that answer
+/// too, which is no judgment. Only an unannotated block defers to the declared
+/// `lang`, and without one it keeps the historical default of a CLI transcript.
+fn block_validator(declared: Option<ExampleLang>, info: &str) -> Option<ExampleLang> {
+    match info.split_whitespace().next().unwrap_or("") {
+        "" => declared.or(Some(ExampleLang::Cli)),
+        "napl" => Some(ExampleLang::Napl),
+        "sh" | "shell" | "bash" | "console" | "zsh" => Some(ExampleLang::Cli),
+        _ => None,
     }
-    if !matches!(language, "" | "sh" | "shell" | "bash" | "console" | "zsh") {
-        return Ok(());
-    }
-    for raw in block {
-        let line = raw.trim().trim_start_matches("$ ").trim();
-        if !line.starts_with("napl ") && line != "napl" {
-            continue;
+}
+
+/// Judge one block of an example fence. A napl block is a prompt and must parse;
+/// a CLI block's `napl` lines must parse under the command grammar; a block in
+/// any other language is carried without judgment.
+fn validate_block(
+    lang: Option<ExampleLang>,
+    block: &[String],
+) -> std::result::Result<(), String> {
+    match lang {
+        Some(ExampleLang::Napl) => {
+            let mut text = block.join("\n");
+            text.push('\n');
+            parse_source("example", &text).map(|_| ()).map_err(|err| {
+                format!("the napl example block does not pass check: {}", err.detail)
+            })
         }
-        crate::cli::check_invocation(line).map_err(|why| {
-            format!("the example invocation {line:?} does not parse under the command grammar: {why}")
-        })?;
+        Some(ExampleLang::Cli) => {
+            for raw in block {
+                let line = raw.trim().trim_start_matches("$ ").trim();
+                if !line.starts_with("napl ") && line != "napl" {
+                    continue;
+                }
+                crate::cli::check_invocation(line).map_err(|why| {
+                    format!("the example invocation {line:?} does not parse under the command grammar: {why}")
+                })?;
+            }
+            Ok(())
+        }
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Rewrite a source file's `deps:` declaration in place.

@@ -536,7 +536,18 @@ The docs vocabulary is language-owned and deliberately tiny: `docs`
 for prose, `example` for runnable content, `note` and `warning` as
 admonitions. An example body is validated: napl source in it must pass
 check and CLI invocations in it must parse under the live command
-grammar, so a published example cannot rot. Directives named `x-`
+grammar, so a published example cannot rot. An example fence may
+carry a `lang` attribute naming what its body is, `lang="napl"` for
+prompt source and `lang="cli"` for command invocations; when `lang`
+is present it selects the validator, and when it is absent the
+validator is chosen by inspection as before, so every existing fence
+keeps its meaning. A fenced code block inside the example keeps the
+validator its own info string names; the declared `lang` covers only
+content that carries no annotation of its own, so a `lang` can never
+switch off a validation the block already asked for. A `lang` the
+language does not know is refused
+naming the line, because a validated vocabulary with an unvalidated
+discriminator would let examples rot behind a typo. Directives named `x-`
 followed by anything are the extension namespace: carried verbatim,
 never validated, a renderer's private experiment and a candidate for
 promotion. A renderer meeting an unknown directive renders its body as
@@ -635,6 +646,24 @@ expect: { outcome: compile_error, line_named: opener }
 name: an invalid directive name ending in a hyphen is refused naming the line
 given: { body: docs_fence_named_x_dash }
 expect: { outcome: compile_error }
+:::
+
+::: test
+name: an example lang attribute selects the validator
+given: { body: example_lang_napl_with_cli_looking_body }
+expect: { validated_as: napl_source }
+:::
+
+::: test
+name: an unknown example lang is refused naming the line
+given: { body: example_lang_unknown }
+expect: { outcome: compile_error }
+:::
+
+::: test
+name: a declared lang never switches off a validation a block asked for
+given: { body: example_lang_cli_containing_annotated_napl_block }
+expect: { napl_block_still_check_validated: true, unannotated_content_validated_as: cli }
 :::
 
 ::: test
@@ -745,6 +774,88 @@ working tree is the default one, exactly as in git:
 - `napl add <candidate-dir> --module <name>` stages explicit candidate
   bytes, for the rare case where the bytes to stage are not the
   working tree.
+
+A module's own prompt path is the one path add accepts that no owned
+glob names, and it is accepted for exactly one purpose: recording a
+docs edit. The committed prompt is the whole prompt file, frontmatter
+included, so the judgment is one pure comparison of two files with
+three outcomes. When the files differ only inside docs fences, so the
+frontmatter and the semantic body are both byte-identical,
+`napl add <prompt-path>` stages a docs record: the new prompt bytes
+and nothing else, no candidate tree, no attribution work, no usage.
+When the semantic body moved, the invocation refuses and names the
+first semantic line that moved, teaching `napl add --module` as the
+path for real changes, because a docs record that smuggled a semantic
+edit would be an unreviewed module change. When the frontmatter
+moved, the invocation refuses naming the frontmatter line, under the
+same teaching, because frontmatter feeds the identities the module is
+keyed on and is never prose. The docs record names the base state it
+was drafted against, and commit fails it on mismatch rather than
+recalculating, the same base-naming rule every state transition obeys.
+Commit installs it by writing the new prompt object and re-pointing
+the module's prompt at it while every derived fact holds: same
+inputKey, same attribution map, same endpoints, same pending state,
+and the transition says `docs-only` so history never confuses prose
+with semantics. The two doors supersede each other rather than stack:
+a module record already carries the working-tree prompt, so staging a
+docs record beside it is refused as already-carried, staging a module
+record sweeps a staged docs record for the same module, and a second
+docs add replaces the first, so at most one record can ever speak for
+a module's prompt and no ordering of ordinary commands can wedge the
+staging area. `napl status` reports docs drift per module by the same
+judgment, silent for work a staged record already carries, so status
+and the empty-commit teacher can never disagree. The teacher includes
+docs drift: a bare commit finding only docs-drifted prompts names
+each one, keyed by prompt path, beside the `napl add <prompt-path>`
+that would record it.
+
+::: test
+name: a docs-only prompt edit stages and commits as a docs record leaving module state untouched
+given: { edit: inside_docs_fence_only, then: [add_prompt_path, commit] }
+expect: { transition: docs_only, input_key_changed: false, endpoints_moved: 0, pending: [], prompt_object_updated: true }
+:::
+
+::: test
+name: add of a prompt path with semantic drift refuses naming the first semantic line
+given: { edit: outside_docs_fence, then: [add_prompt_path] }
+expect: { outcome: refused, line_named: first_semantic_change, teaches: add_module }
+:::
+
+::: test
+name: a bare commit names docs-drifted prompts beside the add that records them
+given: { edit: inside_docs_fence_only, then: [commit] }
+expect: { installed: 0, docs_drifted_named: true, teaches: add_prompt_path }
+:::
+
+::: test
+name: a frontmatter edit refuses the docs door naming the frontmatter line
+given: { edit: frontmatter_only, then: [add_prompt_path] }
+expect: { outcome: refused, frontmatter_line_named: true, teaches: add_module }
+:::
+
+::: test
+name: a docs record names its base and commit fails it on mismatch
+given: { staged: docs_record, then: [module_state_moves, commit] }
+expect: { outcome: write_conflict, semantic_state_published: false }
+:::
+
+::: test
+name: a second docs add replaces the first so older prose can never win
+given: { then: [add_prompt_path, edit_docs_again, add_prompt_path, commit] }
+expect: { records_installed: 1, prompt_object: latest_bytes }
+:::
+
+::: test
+name: a module add supersedes a staged docs record and a docs add refuses beside a staged module record
+given: { then: [add_prompt_path, add_module] }
+expect: { docs_record_swept: true, reverse_order_refused: already_carried, commit_never_wedges: true }
+:::
+
+::: test
+name: status reports docs drift by the same judgment and stays silent for staged work
+given: { edit: inside_docs_fence_only }
+expect: { status_docs_drift: true, after_add: { status_docs_drift: false } }
+:::
 
 All three forms feed one pipeline with `[--attribution <map>]
 [--usage <envelope>]`: ingest the staged bytes into immutable content
