@@ -369,8 +369,6 @@ fn run_add(cwd: &Path, args: &[String]) -> Result<CliResult> {
             check,
         )?);
     };
-    // One operand that is a directory is candidate bytes; anything else named
-    // beside `--module` is a working-tree path staged under the named module.
     let candidate_dir = match operands.as_slice() {
         [only] => resolve_operand(cwd, &workspace, only).is_dir(),
         _ => false,
@@ -426,8 +424,6 @@ fn run_commit(cwd: &Path, args: &[String]) -> Result<CliResult> {
             exit_code,
         });
     };
-    // The record path `add` reports is workspace-relative; an absolute path is
-    // honored as given.
     let record_path = if Path::new(&record).is_absolute() {
         std::path::PathBuf::from(&record)
     } else {
@@ -557,13 +553,7 @@ fn run_blame(cwd: &Path, args: &[String]) -> Result<CliResult> {
 fn run_lint(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let target = positional(args, 1)?;
-    // The source-language scan runs first and always: it is a different question,
-    // it needs no roots, and it must not be lost behind the graph scope's
-    // prerequisite. Both scopes name themselves in whatever payload is served.
     let source_scan = crate::porcelain::source_syntax_scan(&workspace, &target)?;
-    // Source syntax findings are facts, not proposals. A scan that carries any
-    // finding exits 1 so automation can never read broken source as success; a
-    // clean scan exits 0, and the graph scope keeps its advisory exit.
     let source_findings = source_scan["findings"]
         .as_array()
         .map(|findings| findings.len())

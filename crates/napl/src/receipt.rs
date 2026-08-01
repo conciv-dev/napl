@@ -100,8 +100,6 @@ pub fn parse_receipt(bytes: &[u8]) -> Result<Receipt> {
         }
     }
 
-    // Bounds are enforced before anything is published, so an oversized receipt
-    // can never leave a half-written store behind.
     let evidence = parse_evidence(&value["reported"])?;
     check_evidence_bounds(&evidence)?;
     let reported = normalize_reported(&value["reported"]);

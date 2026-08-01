@@ -70,8 +70,6 @@ fn empty_dir(label: &str) -> (Scratch, PathBuf) {
     (scratch, dir)
 }
 
-// ------------------------------------------------------------------ help
-
 /// `napl init --help` used to initialize the workspace, because init parsed its
 /// own arguments and never looked for a help flag. Help is the dispatch loop's
 /// now, answered ahead of the command, and it is a pure read.
@@ -187,8 +185,6 @@ fn a_help_flag_after_other_arguments_still_short_circuits_the_command() {
     assert_eq!(footprint(&dir), before);
 }
 
-// -------------------------------------------------------- strict parsing
-
 /// An undeclared flag is a usage error before the command runs: canonical JSON
 /// on stderr naming the flag, listing the valid ones, suggesting the nearest by
 /// edit distance, restating the exact usage line, and exit 2.
@@ -286,8 +282,6 @@ fn a_flag_value_that_looks_like_a_flag_is_not_parsed_as_one() {
     assert_eq!(code, 0, "the value was consumed as a value: {err}");
 }
 
-// --------------------------------------------------------------- lint
-
 /// With no declared roots the reachability analysis has no prerequisite to run
 /// on, and reporting `findings: []` under exit 0 would read as "nothing is
 /// wrong" when the truth is "nothing was checked". The refusal is loud.
@@ -307,8 +301,6 @@ fn lint_without_declared_roots_refuses_loudly_and_reports_no_findings() {
         "the findings field is absent on refusal, not empty"
     );
 }
-
-// ------------------------------------------------------- the cold start
 
 /// The whole cold start, with the real binary and nothing configured: init in
 /// an empty directory, a prompt written beside `.napl`, a candidate, add,
@@ -334,8 +326,6 @@ fn a_fresh_workspace_with_a_root_level_prompt_commits_its_first_module() {
     );
     assert!(ws.join(".napl").is_dir());
 
-    // The prompt sits beside `.napl`, at the workspace root. Its location is
-    // the whole declaration: nothing configures placement.
     write(
         &ws.join("greeting.napl"),
         "---\nmodule: greeting\ndeps: []\ntargets: [rust]\n---\n# greeting\n\nA module at the workspace root exposing one greeting function.\n",
@@ -419,8 +409,6 @@ fn a_fresh_workspace_with_a_root_level_prompt_commits_its_first_module() {
     assert_eq!(json(&out)["healthy"], true);
 }
 
-// --------------------------------------------------- the clap spellings
-
 /// clap parses the arguments now, so every conventional spelling it understands
 /// is legal, and the dispatch loop reduces them to one normalized vector before a
 /// command body reads an argument. `--flag value` and `--flag=value` therefore
@@ -457,8 +445,6 @@ fn the_equals_spelling_holds_for_every_declared_value_flag() {
     assert_eq!((a_code, b_code), (0, 0));
     assert_eq!(a, b);
 }
-
-// ----------------------------------------------------------- completions
 
 /// `napl completions <shell>` is generated from the same registry help and
 /// parsing are built from, so a completion can never offer a flag the grammar
@@ -505,8 +491,6 @@ fn completions_refuses_an_unknown_shell_as_a_usage_error() {
     }
     assert_eq!(footprint(&ws), before, "the refusal wrote nothing");
 }
-
-// ------------------------------------------------------ write from stdin
 
 /// `napl write` takes the file's full content from stdin, and a forgotten pipe
 /// arrives as empty stdin. Truncating would make the commonest mistake the most
@@ -556,8 +540,6 @@ fn write_with_the_empty_flag_authorizes_the_zero_byte_write() {
     );
 }
 
-// --------------------------------------------------------- init teaches
-
 /// The init payload teaches the first mile: a complete minimal prompt, the fact
 /// that discovery finds prompts by the `.napl` extension, and the exact sequence
 /// from writing that prompt through `add` and `commit`. The prompt it hands over
@@ -600,7 +582,6 @@ fn the_init_payload_carries_a_minimal_prompt_that_round_trips_through_check() {
         "the sequence names writing the prompt file: {sequence:?}"
     );
 
-    // The example is the grammar, so it survives the round trip it teaches.
     let written = scratch.root.join("dir").join("example.napl");
     std::fs::write(&written, prompt).unwrap();
     let (code, out, err) = run(&dir, &["check", "example.napl"]);
@@ -608,8 +589,6 @@ fn the_init_payload_carries_a_minimal_prompt_that_round_trips_through_check() {
     assert_eq!(json(&out)["valid"], true);
     assert_eq!(json(&out)["findings"].as_array().unwrap().len(), 0);
 }
-
-// -------------------------------------------------------- check teaches
 
 /// A file with no opening frontmatter fence is almost always a file whose author
 /// has not seen the grammar, so the finding embeds a complete minimal valid prompt
@@ -678,8 +657,6 @@ fn a_checked_file_without_the_napl_extension_is_told_discovery_will_never_find_i
     );
 }
 
-// ------------------------------------------------------ untracked honesty
-
 /// A path no committed module owns has no ancestry to replay, and empty ancestry
 /// would read as a file that exists and was never written. It answers
 /// `tracked: false` with a reason naming the absent baseline, at exit 0, because
@@ -721,7 +698,6 @@ fn diff_on_a_target_with_no_committed_baseline_says_untracked() {
     );
     assert!(payload["reason"].as_str().unwrap().contains("baseline"));
 
-    // The committed target still answers with a patch and says it is tracked.
     let (code, out, err) = run(&ws, &["diff", "rust"]);
     assert_eq!(code, 0, "{err}");
     let tracked = json(&out);
@@ -762,7 +738,6 @@ fn a_headless_workspace_answers_baseline_commands_with_the_prerequisite_sequence
     assert!(commands.iter().any(|c| c.starts_with("napl add ")));
     assert!(commands.iter().any(|c| c.starts_with("napl commit ")));
 
-    // `diff` answers the same way, for the same reason.
     let (code, out, err) = run(&ws, &["diff", "rust"]);
     assert_eq!(code, 2);
     assert!(out.is_empty());
@@ -820,8 +795,6 @@ fn workspace_with_committed_module(label: &str) -> (Scratch, PathBuf) {
     (scratch, ws)
 }
 
-// ------------------------------------------------- help, human and machine
-
 /// Help speaks human on request and machine when piped. The test harness always
 /// pipes, so `--human` is what proves the text rendering exists at all, and the
 /// piped default is what proves nothing that parses napl output ever sees prose.
@@ -829,7 +802,6 @@ fn workspace_with_committed_module(label: &str) -> (Scratch, PathBuf) {
 fn help_renders_human_text_under_the_flag_and_canonical_json_when_piped() {
     let (_scratch, dir) = empty_dir("help-render");
 
-    // Piped, with no flag: the canonical JSON registry, byte-stable.
     let (code, first, err) = run(&dir, &["help"]);
     assert_eq!(code, 0, "{err}");
     let (_, second, _) = run(&dir, &["help"]);
@@ -837,12 +809,10 @@ fn help_renders_human_text_under_the_flag_and_canonical_json_when_piped() {
     let payload = json(&first);
     assert!(payload["commands"].as_array().unwrap().len() > 10);
 
-    // `--json` is the same bytes as piping, so the flag never changes a pipeline.
     let (code, explicit, err) = run(&dir, &["help", "--json"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(explicit, first, "--json is exactly the piped rendering");
 
-    // `--human` is readable text, not JSON, and it lists the commands.
     let (code, human, err) = run(&dir, &["help", "--human"]);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -866,16 +836,12 @@ fn per_command_human_help_carries_a_worked_example_and_the_flag_meanings() {
     assert!(human.contains("flags:"), "{human}");
     assert!(human.contains("example:"), "{human}");
     assert!(human.contains("napl add"), "{human}");
-    // The flag meanings come from the registry, so the human rendering states
-    // them rather than only naming the flags.
     assert!(human.contains("--check"), "{human}");
     assert!(
         human.contains("write nothing at all"),
         "the flag table carries meanings: {human}"
     );
 
-    // The JSON rendering of the same command still declares the same flags, so
-    // the two renderings derive from one registry and cannot disagree.
     let (code, machine, err) = run(&dir, &["help", "add", "--json"]);
     assert_eq!(code, 0, "{err}");
     let declared: Vec<String> = json(&machine)["flags"]
@@ -888,8 +854,6 @@ fn per_command_human_help_carries_a_worked_example_and_the_flag_meanings() {
         assert!(human.contains(flag.as_str()), "{flag} missing from {human}");
     }
 }
-
-// ------------------------------------------------------ the ref contract
 
 /// The first validation failure of a `--ref` payload answers with the whole
 /// contract: every field, the closed list of direction values, and one complete
@@ -940,11 +904,8 @@ fn the_first_bad_ref_payload_answers_with_the_whole_contract() {
         assert!(!example[expected].is_null(), "the example is complete: {example}");
     }
 
-    // The refusal applied nothing.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 }
-
-// --------------------------------------------- status --module live state
 
 /// `napl status --module` answers with the module's live state beside its plan,
 /// and carries the derived entry-file projection so the line a new file needs is
@@ -961,7 +922,6 @@ fn status_module_answers_live_state_and_the_derived_projection() {
     let record = json(&out)["record"].as_str().unwrap().to_string();
     assert_eq!(run(&ws, &["commit", "--staged", &record]).0, 0);
 
-    // Clean: tracked, no drift, attribution fresh.
     let (code, out, err) = run(&ws, &["status", "--module", "base"]);
     assert_eq!(code, 0, "{err}");
     let payload = json(&out);
@@ -971,19 +931,15 @@ fn status_module_answers_live_state_and_the_derived_projection() {
     assert_eq!(state["attribution"]["status"], "fresh", "{payload}");
     assert!(state["pending"].is_boolean(), "{payload}");
     assert!(state["staleReferences"].is_number(), "{payload}");
-    // The plan is still there, in the same payload.
     assert!(!payload["plan"]["ownedGlobs"].as_array().unwrap().is_empty());
     assert!(payload["plan"]["wave"].is_number());
 
-    // The projection is served with its path and its exact content.
     let projection = &payload["plan"]["projection"];
     assert_eq!(projection["path"], "crates/base/src/lib.rs");
     let content = projection["content"].as_str().expect("exact content");
     assert!(content.contains("pub mod api;"), "{content}");
-    // It is the bytes commit installed, not a description of them.
     assert_eq!(content, std::fs::read_to_string(ws.join("crates/base/src/lib.rs")).unwrap());
 
-    // A hand edit to a committed output reads as drift in the same payload.
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn greet() -> u32 {\n    2\n}\n",
@@ -992,8 +948,6 @@ fn status_module_answers_live_state_and_the_derived_projection() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(json(&out)["state"]["drift"], Value::Bool(true), "{out}");
 
-    // A new working-tree file appears in the projection before it is committed,
-    // which is the whole reason the projection is served here.
     write(&ws.join("crates/base/src/fresh.rs"), "pub fn fresh() {}\n");
     let (code, out, err) = run(&ws, &["status", "--module", "base"]);
     assert_eq!(code, 0, "{err}");
@@ -1003,8 +957,6 @@ fn status_module_answers_live_state_and_the_derived_projection() {
         .to_string();
     assert!(content.contains("pub mod fresh;"), "{content}");
 }
-
-// ----------------------------------------------------- notes, log and show
 
 /// A note attached is a note findable: `log` counts them and `show` lists them
 /// inline with hash and text, so nobody has to know notes live behind an index.
@@ -1045,8 +997,6 @@ fn log_counts_attached_notes_and_show_lists_them_inline() {
     );
 }
 
-// -------------------------------------------------- check: grammar and lines
-
 /// A module name YAML accepts but the name grammar can never carry is a finding
 /// at check time, never a surprise later.
 #[test]
@@ -1063,10 +1013,8 @@ fn check_reports_a_module_name_the_grammar_forbids() {
         .filter(|finding| finding["rule"] == "module-name-grammar")
         .collect();
     assert_eq!(grammar.len(), 1, "one grammar finding: {findings:?}");
-    // It names the `module:` line, which is physical file line 2.
     assert_eq!(grammar[0]["line"], Value::from(2), "{}", grammar[0]);
 
-    // A path separator is the same kind of finding.
     write(&prompt, "---\nmodule: a/b\ndeps: []\ntargets: [rust]\n---\n# broken\n\nProse.\n");
     let (code, out, _) = run(&dir, &["check", "broken.napl"]);
     assert_eq!(code, 1, "{out}");
@@ -1086,7 +1034,6 @@ fn check_reports_a_module_name_the_grammar_forbids() {
 fn check_findings_report_physical_file_lines() {
     let (_scratch, dir) = empty_dir("check-lines");
     let prompt = dir.join("empty-name.napl");
-    // `module:` sits on physical file line 2, under the opening fence.
     write(&prompt, "---\nmodule:\ndeps: []\ntargets: [rust]\n---\n# x\n\nProse.\n");
 
     let (code, out, err) = run(&dir, &["check", "empty-name.napl"]);
@@ -1101,9 +1048,6 @@ fn check_findings_report_physical_file_lines() {
         );
     }
 
-    // A body directive fault is located past the frontmatter, not at its
-    // body-normalized offset: the closing fence is line 5, so body line 3 is
-    // file line 8.
     let directive = dir.join("directive.napl");
     write(
         &directive,

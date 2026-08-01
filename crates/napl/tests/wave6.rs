@@ -122,8 +122,6 @@ fn committed_law_base(label: &str) -> (Scratch, PathBuf) {
     )
 }
 
-// ------------------------------------------------------------ 1. the parse gate
-
 /// A staged file the pinned grammar cannot parse refuses the record, and the
 /// refusal names the file, the first error's line, and the malformed region.
 /// Nothing publishes.
@@ -151,7 +149,6 @@ fn add_refuses_a_candidate_whose_source_does_not_parse_naming_file_and_line() {
     );
     assert_eq!(payload["scope"], "source syntax", "syntax and only syntax");
 
-    // Nothing staged, so nothing can install later either.
     let staging = ws.join(".napl/staging");
     assert!(
         !staging.exists() || std::fs::read_dir(&staging).unwrap().count() == 0,
@@ -189,10 +186,6 @@ fn commit_recomputation_refuses_staged_bytes_that_do_not_parse() {
     assert_eq!(code, 0, "{err}{out}");
     let record = json(&out)["record"].as_str().unwrap().to_string();
 
-    // Tamper with the ingested copy after add accepted it, and re-key the record's
-    // receipt to the tampered bytes so the tree-hash guard is not what answers.
-    // What is left standing between these bytes and the store is the gate commit
-    // re-runs on recompute.
     let candidate_dir = ws.join(&record).join("candidate");
     write(
         &candidate_dir.join("crates/base/src/api.rs"),
@@ -228,8 +221,6 @@ fn commit_recomputation_refuses_staged_bytes_that_do_not_parse() {
     assert_eq!(payload["semanticStatePublished"], false);
 }
 
-// ------------------------------------- 1b. the gate at the empty placement root
-
 /// A prompt beside `.napl` places at the workspace root, and the placement root
 /// is the EMPTY workspace-relative path. Every seat that resolves "the files the
 /// target claims as source" has to join through the path grammar there, because
@@ -250,7 +241,6 @@ fn the_parse_gate_judges_a_root_level_workspaces_source_files() {
     let (_scratch, ws) = root_workspace("root-gate");
     write(&ws.join("src/tiny.rs"), "pub fn {");
 
-    // The dry run refuses rather than claiming it judged a file it never found.
     let (code, out, err) = run(&ws, &["add", "--module", "tiny", "--check"]);
     assert_eq!(
         code, 20,
@@ -267,7 +257,6 @@ fn the_parse_gate_judges_a_root_level_workspaces_source_files() {
             .is_empty(),
         "{out}"
     );
-    // The path it names carries no fabricated leading separator.
     assert!(
         !payload["parseFailure"]["file"]
             .as_str()
@@ -276,7 +265,6 @@ fn the_parse_gate_judges_a_root_level_workspaces_source_files() {
         "a root-level path is relative: {out}"
     );
 
-    // And the real add refuses the same way, publishing nothing.
     let (code, out, err) = run(&ws, &["add", "--module", "tiny"]);
     assert_eq!(code, 20, "{err}{out}");
     let payload = json(&out);
@@ -299,7 +287,6 @@ fn the_source_scan_reads_a_root_level_workspaces_files() {
     );
     add_and_commit(&ws, "tiny");
 
-    // A committed module means the scan has something to read, and it reads it.
     let (code, out, err) = run(&ws, &["lint", "rust"]);
     assert_eq!(code, 0, "{err}{out}");
     let scan = &json(&out)["sourceSyntax"];
@@ -311,7 +298,6 @@ fn the_source_scan_reads_a_root_level_workspaces_files() {
     assert_eq!(scan["scope"], "source syntax");
     assert_eq!(scan["rootsRequired"], false);
 
-    // Break it, and the scan reports the finding with file and first error line.
     write(
         &ws.join("src/tiny.rs"),
         "pub fn add_one(n: u32) -> u32 {\n    n + 1\n}\n\npub fn {",
@@ -344,7 +330,6 @@ fn extraction_resolves_source_files_at_the_empty_placement_root() {
     );
     assert_eq!(items[0].path, "tiny::add_one");
 
-    // And the gate agrees about which files it judges.
     assert!(napl::surface::is_target_source(&target, "", "src/tiny.rs"));
     assert!(!napl::surface::is_target_source(&target, "", "/src/tiny.rs"));
     assert!(napl::surface::is_target_source(
@@ -353,8 +338,6 @@ fn extraction_resolves_source_files_at_the_empty_placement_root() {
         "crates/base/src/api.rs"
     ));
 }
-
-// --------------------------------------------------- 2. surface honesty
 
 /// A module with no committed state under the target has no recorded surface.
 /// Answering with an empty item list would read as a real surface with nothing
@@ -379,7 +362,6 @@ fn surface_for_an_uncommitted_module_says_untracked_never_an_empty_list() {
     assert!(reason.contains("no committed state"), "{out}");
     assert!(reason.contains("baseline"), "{out}");
 
-    // A committed module still answers with its items, marked tracked.
     let (code, out, err) = run(&ws, &["surface", "rust", "--module", "base"]);
     assert_eq!(code, 0, "{err}{out}");
     let payload = json(&out);
@@ -408,7 +390,6 @@ fn extraction_over_unparseable_bytes_answers_parse_failed_never_an_empty_surface
     assert!(data["parseFailure"]["line"].as_u64().unwrap() >= 4);
     assert_eq!(data["scope"], "source syntax");
 
-    // A file that parses and exports nothing is a different answer: empty.
     files.insert(
         "crates/base/src/api.rs".to_string(),
         b"fn private() -> u32 {\n    1\n}\n".to_vec(),
@@ -421,8 +402,6 @@ fn extraction_over_unparseable_bytes_answers_parse_failed_never_an_empty_surface
     );
 }
 
-// ------------------------------------------------------- 3. lint's two scopes
-
 /// `napl lint <target-name>` is also the source-language scan: it parses every
 /// committed module's owned working-tree file under that target and reports one
 /// finding per file that fails, needing no roots to do it.
@@ -430,8 +409,6 @@ fn extraction_over_unparseable_bytes_answers_parse_failed_never_an_empty_surface
 fn lint_of_a_target_reports_a_parse_finding_per_malformed_working_tree_file() {
     let (_scratch, ws) = committed_base("lint-source");
 
-    // A clean tree first: empty findings, and the payload names its scope so the
-    // emptiness is never read wider than the scan that produced it.
     let (code, out, err) = run(&ws, &["lint", "rust"]);
     assert_eq!(code, 0, "{err}{out}");
     let payload = json(&out);
@@ -447,7 +424,6 @@ fn lint_of_a_target_reports_a_parse_finding_per_malformed_working_tree_file() {
         "the scan actually read something: {out}"
     );
 
-    // Now break the committed file in the working tree.
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn one() -> u32 {\n    1\n}\n\npub fn ( broken {{{\n",
@@ -487,8 +463,6 @@ fn the_roots_refusal_names_its_scope_and_still_serves_the_source_scan() {
     assert_eq!(payload["sourceSyntax"]["rootsRequired"], false);
 }
 
-// ------------------------------------------- 4. the map reader's two spellings
-
 /// Flow and block spellings of one attribution map are one map, because both
 /// reduce to the same values under the body-directive value grammar.
 #[test]
@@ -514,7 +488,6 @@ fn flow_and_block_spellings_of_one_attribution_map_parse_identically() {
 fn a_map_failing_mid_parse_names_the_line_and_construct_beside_the_contract() {
     let (_scratch, ws) = committed_base("map-error");
     let map = ws.join("bad-map.yaml");
-    // Line 5 opens an entry whose flow sequence never closes.
     write(
         &map,
         "module: \"base\"\ntarget: \"rust\"\nstale: false\nentries:\n  - promptLines: [1, 3\n    file: \"crates/base/src/api.rs\"\n",
@@ -550,7 +523,6 @@ fn a_map_failing_mid_parse_names_the_line_and_construct_beside_the_contract() {
         "every field is listed: {out}"
     );
 
-    // A map that parses into nothing is located too, at its `entries:` line.
     write(&map, "module: \"base\"\ntarget: \"rust\"\nstale: false\nentries:\n");
     let (code, out, _) = run(
         &ws,
@@ -567,8 +539,6 @@ fn a_map_failing_mid_parse_names_the_line_and_construct_beside_the_contract() {
     assert_eq!(payload["stoppedAt"]["line"], 4);
     assert_eq!(payload["stoppedAt"]["construct"], "entries sequence");
 }
-
-// ------------------------------------------------------------- 5. help teaches
 
 /// The map contract is learnable from help instead of from trial and error:
 /// `help add` and `add --help` serve the same fields and worked example a
@@ -619,21 +589,17 @@ fn add_help_carries_the_complete_attribution_map_contract_and_example() {
         );
     }
 
-    // Help is a pure read.
     assert_eq!(
         json(&run(&ws, &["status"]).1)["head"].as_str().unwrap(),
         before
     );
 
-    // And the human rendering teaches the same contract from the same source.
     let (code, human, err) = run(&ws, &["help", "add", "--human"]);
     assert_eq!(code, 0, "{err}");
     assert!(human.contains("attributionMap"), "{human}");
     assert!(human.contains("entries[].promptLines"), "{human}");
     assert!(human.contains("example:"), "{human}");
 }
-
-// ------------------------------------------------- 6. log counts references
 
 /// A reference riding a transition is provenance exactly as a note is, so the
 /// log counts both and names the one hop that serves their full text.
@@ -653,7 +619,6 @@ fn log_counts_references_and_names_show_as_the_inspection_verb() {
         assert!(entry["referenceCount"].as_u64().is_some(), "{out}");
     }
 
-    // A capture verb's transition carries exactly the one reference it recorded.
     let reference = r#"{"direction":"code_to_prompt","module":"base","file":"crates/base/src/api.rs","lines":[1,3],"promptLines":[3,3],"note":"the one function"}"#;
     let (code, out, err) = run(
         &ws,
@@ -679,7 +644,6 @@ fn log_counts_references_and_names_show_as_the_inspection_verb() {
         "the verb's transition carries one reference: {out}"
     );
 
-    // And the named hop serves the full text.
     let transition = latest["transition"].as_str().unwrap().to_string();
     let (code, out, err) = run(&ws, &["show", &transition]);
     assert_eq!(code, 0, "{err}{out}");
@@ -690,8 +654,6 @@ fn log_counts_references_and_names_show_as_the_inspection_verb() {
         "the full text, not a count: {out}"
     );
 }
-
-// -------------------------------------------- 7. edit-ref self-affirmation
 
 /// A reference the verb recorded carries the content hash of each endpoint's
 /// post-edit bytes, and freshness reads those first: it stays fresh while the
@@ -725,7 +687,6 @@ fn a_verb_recorded_reference_reads_fresh_until_the_tree_moves_off_its_bytes() {
         "and the prompt endpoint's: {out}"
     );
 
-    // recorded: true is never followed by a stale count the verb itself caused.
     let (code, out, err) = run(&ws, &["status", "--module", "base"]);
     assert_eq!(code, 0, "{err}{out}");
     let state = &json(&out)["state"];
@@ -735,7 +696,6 @@ fn a_verb_recorded_reference_reads_fresh_until_the_tree_moves_off_its_bytes() {
         "and the edited file is honestly still drift: {out}"
     );
 
-    // The tree moving off the recorded bytes is what stales it.
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn one() -> u32 {\n    111\n}\n\n// tail\n",
@@ -756,9 +716,6 @@ fn a_verb_recorded_reference_reads_fresh_until_the_tree_moves_off_its_bytes() {
 fn add_after_a_referenced_edit_self_affirms_and_stages_without_a_map() {
     let (_scratch, ws) = committed_narrow_base("ref-affirm");
 
-    // A rewrite big enough that the committed whole-file claim cannot transport
-    // on its own would be no test, so the reference is what does the work: the
-    // region it names is rewritten wholesale.
     let reference = r#"{"direction":"code_to_prompt","module":"base","file":"crates/base/src/api.rs","lines":[1,4],"promptLines":[3,3],"note":"the rewritten block"}"#;
     let (code, out, err) = run(
         &ws,
@@ -775,7 +732,6 @@ fn add_after_a_referenced_edit_self_affirms_and_stages_without_a_map() {
     );
     assert_eq!(code, 0, "{err}{out}");
 
-    // No --attribution flag, and the add stages: the record is the affirmation.
     let (code, out, err) = run(&ws, &["add", "--module", "base"]);
     assert_eq!(
         code, 0,
@@ -809,7 +765,6 @@ fn a_recorded_reference_whose_bytes_moved_again_affirms_nothing() {
     );
     assert_eq!(code, 0, "{err}{out}");
 
-    // A hand edit over the same region moves the tree off the recorded hashes.
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn one() -> u32 {\n    // and then a human changed it again\n    222\n}\n\n// tail\n",

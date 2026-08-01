@@ -57,10 +57,6 @@ pub fn status(workspace: &Path, target: &str) -> Result<Value> {
     let frontier: BTreeSet<String> = pending.iter().cloned().collect();
     let target_def = builtin_target(target)?;
     let installs = install_index(&store, head.as_deref())?;
-    // Docs drift is drift a module state is not keyed on, so it never makes a
-    // module pending; it is still work waiting, and status is where a reader
-    // looks for waiting work. It comes from the one reader the empty-commit
-    // teacher uses, so a clean status and a silent teacher say the same thing.
     let docs_drifted = crate::staging::docs_drift(workspace)?;
 
     let mut modules: Vec<Value> = Vec::new();
@@ -141,8 +137,6 @@ fn both_ends(
     if has_object(store, &state.output_tree) {
         for (path, (blob, _mode)) in flatten_tree(store, &state.output_tree)? {
             let bytes = std::fs::read(workspace.join(&path)).ok();
-            // An unreadable working file is not drift: the reader knows nothing
-            // about it, so it claims nothing, exactly as the query surface does.
             if crate::attribution::code_drifted(Some(blob.as_str()), bytes.as_deref()) {
                 drift = true;
                 drifted_paths.insert(path);
@@ -160,12 +154,6 @@ fn both_ends(
     };
     let mut stale_references = 0usize;
     for entry in &entries {
-        // A reference a capture verb recorded carries the content hash of each
-        // endpoint's post-edit bytes, and freshness reads those first. While the
-        // working tree still holds exactly those bytes the reference is fresh,
-        // whatever the committed baseline says: recording a reference and
-        // advancing the baseline are different acts, and the verb's own edit must
-        // never be counted as debt the verb created.
         let working = entry
             .file
             .as_ref()
@@ -283,10 +271,6 @@ pub fn module_plan(workspace: &Path, target_name: &str, module: &str) -> Result<
                 "tracked": true,
             })
         }
-        // A module with no committed state is not tracked, and saying so is the
-        // honest answer: it has no baseline to drift from and no references to
-        // stale, so those read false and zero because they are, not because
-        // nothing was looked at.
         None => {
             let verdict = pending_verdict(
                 &store,
@@ -509,8 +493,6 @@ fn manifest_diagnostics(
             if !members.contains(&root) {
                 out.push(manifest_diagnostic(
                     &root,
-                    // The manifest this observation means is the workspace-root
-                    // one, which holds the member list, not the crate's own.
                     &target.manifest_file,
                     "crate-not-listed-in-workspace-manifest",
                     &format!("the crate {root:?} holds a placed module but the workspace manifest does not list it as a member"),
@@ -646,10 +628,6 @@ pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
             "newState": transition["newState"],
             "noteCount": attached_notes(&store, &transition_id)?.len() as u64,
             "ordinal": ordinal as u64,
-            // A reference riding a transition is provenance exactly as a note is,
-            // so the log counts both and names the one hop that serves their full
-            // text. Provenance a reader cannot find is provenance that may as well
-            // not be recorded.
             "referenceCount": transition_references(&store, &transition)?.len() as u64,
             "target": transition["target"],
             "transition": transition_id,
@@ -893,10 +871,6 @@ pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
         });
     }
     let mut value = blame_json(path, &blame(&revisions));
-    // Blame reads committed bytes only, and says so when it matters. A path
-    // whose working tree has moved away from the committed output carries a
-    // notice naming `napl diff` as where the uncommitted change lives, so
-    // ancestry over committed bytes is never mistaken for the present file.
     let committed = revisions.last().map(|revision| revision.content.clone());
     let working = std::fs::read(workspace.join(path)).ok();
     let working_text = working
@@ -948,9 +922,6 @@ pub fn source_syntax_scan(workspace: &Path, target_name: &str) -> Result<Value> 
             continue;
         }
         let Ok(bytes) = std::fs::read(workspace.join(&path)) else {
-            // A committed path the working tree no longer holds is drift, which
-            // `diff` and `status` already report; the syntax scan judges bytes it
-            // can read and claims nothing about bytes it cannot.
             continue;
         };
         scanned += 1;
@@ -1123,9 +1094,6 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         .into_iter()
         .map(|record| record.relative)
         .collect();
-    // The repack is the apply path's whole sweep: it packs the reachable closure
-    // and removes every loose file it enumerated, unreachable ones included, so
-    // packing the reachable and removing the rest is one operation.
     let repacked = if apply {
         disk::repack(&store, &reachable, "gc")?
     } else {
@@ -1144,9 +1112,6 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
             }
         }
     }
-    // Kept counts objects the store actually holds. The reachable set may name a
-    // hash no object backs — a `readSet` identity, a derivation key — and keeping
-    // a name that resolves to nothing is not keeping an object.
     let mut payload = gc_json(&swept, all.len() - swept.len());
     payload["stagedRecords"] = json!(staged);
     let mut repack = crate::maintenance::repack_json(&repacked);
@@ -1344,9 +1309,6 @@ fn not_an_object_name(given: &str) -> crate::error::CompilerError {
 
 pub fn add_note(workspace: &Path, transition: &str, note: &str) -> Result<Value> {
     let store = disk::init(workspace)?;
-    // A path is never an object name, and neither is anything else outside the
-    // store's name alphabet: refuse before opening anything, so the reader is
-    // told how to get a name rather than handed a missing-object error.
     if !is_object_name(transition) || !has_object(&store, transition) {
         return Err(not_an_object_name(transition));
     }
@@ -1504,7 +1466,6 @@ fn committed_text(store: &Store, target: &str) -> Result<BTreeMap<String, String
 fn identifiers(store: &Store, state: &ModuleState) -> Result<BTreeSet<String>> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     if !has_object(store, &state.output_tree) {
-        // A module that has never committed names nothing yet.
         return Ok(out);
     }
     for (_, (blob, _)) in flatten_tree(store, &state.output_tree)? {

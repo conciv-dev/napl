@@ -27,8 +27,6 @@ fn committed(label: &str) -> (Scratch, PathBuf, serde_json::Value) {
     (scratch, ws, payload)
 }
 
-// --------------------------------------------------------------- reading
-
 #[test]
 fn status_classifies_without_mutating() {
     let (_scratch, ws, _) = committed("status");
@@ -59,7 +57,6 @@ fn log_lists_history_and_narrows_to_one_module() {
 
     let all = napl_json(&ws, &["log"]);
     assert_eq!(all["entries"].as_array().unwrap().len(), 2);
-    // The ordinal is a read-time presentation device, ascending by causal depth.
     assert_eq!(all["entries"][0]["ordinal"], json!(0));
     assert_eq!(all["entries"][1]["ordinal"], json!(1));
 
@@ -90,8 +87,6 @@ fn show_refuses_a_name_that_is_not_an_object() {
     assert_eq!(result.exit_code, 25, "store-integrity exits 25");
 }
 
-// ------------------------------------------------------------------ diff
-
 #[test]
 fn diff_renders_working_tree_drift_as_a_canonical_byte_stable_patch() {
     let (_scratch, ws, _) = committed("diff");
@@ -111,8 +106,6 @@ fn diff_renders_working_tree_drift_as_a_canonical_byte_stable_patch() {
     assert!(patch.contains("--- a/crates/base/src/api.rs"));
     assert!(patch.contains("+pub fn greet() -> &'static str { \"touched\" }"));
 }
-
-// ----------------------------------------------------------------- blame
 
 #[test]
 fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
@@ -165,24 +158,16 @@ fn blame_traces_patched_lines_and_coarsens_over_a_rewrite() {
         .all(|line| line["transition"] == c["transition"]));
 }
 
-// ------------------------------------------------------------------ lint
-
 #[test]
 fn lint_refuses_the_unreachable_analysis_without_declared_roots() {
     let (_scratch, ws) = one_module("lint-refuse");
     napl_source(&ws, "orphan", &[], "An orphan.");
-    // The refusal is loud: exit 2, nothing on stdout, and a canonical refusal
-    // body that names the missing prerequisite and the exact declaration that
-    // would satisfy it. It never reports findings:[] under exit 0, because that
-    // would read as "nothing is wrong" when the truth is "nothing was checked".
     let result = napl(&ws, &["lint", "rust"]);
     assert_eq!(result.exit_code, 2);
     assert!(result.stdout.is_empty(), "a refusal writes no stdout");
 
     let refusal = napl::lint::refusal_json(json!({ "findings": [], "scope": "source syntax" }));
     assert_eq!(refusal["unreachableAnalysis"], json!("refused"));
-    // Every lint payload names the scope it judged, the refusal included, and the
-    // source-syntax scan needs no roots so its answer rides along.
     assert_eq!(refusal["scope"], json!("graph"));
     assert_eq!(refusal["sourceSyntax"]["scope"], json!("source syntax"));
     assert_eq!(refusal["missing"], json!("roots"));
@@ -213,7 +198,6 @@ fn lint_with_declared_roots_proposes_removal_and_never_auto_applies() {
     assert_eq!(finding["module"], json!("orphan"));
     assert_eq!(finding["autoFixable"], json!(false));
     assert!(finding["cascade"].is_array(), "a cascade preview is present");
-    // The source file is still there: a proposal is not an application.
     assert!(ws.join("crates/orphan/orphan.napl").exists());
 }
 
@@ -223,9 +207,6 @@ fn lint_fix_drops_an_unreferenced_dependency_through_the_guarded_commit_path() {
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     napl_source(&ws, "used", &[], "Exposes something.");
-    // Roots are declared so the reachability analysis has its prerequisite and
-    // lint reports rather than refusing; the finding under test is the unused
-    // dependency, not reachability.
     napl_source_with_roots(
         &ws,
         "holder",
@@ -264,8 +245,6 @@ fn lint_fix_drops_an_unreferenced_dependency_through_the_guarded_commit_path() {
     assert!(source.contains("module: holder"), "no line was removed");
 }
 
-// ------------------------------------------------------------------ cost
-
 #[test]
 fn cost_is_byte_identical_across_runs_and_unknown_for_an_unknown_model() {
     let (scratch, ws) = one_module("cost");
@@ -295,13 +274,10 @@ fn cost_is_byte_identical_across_runs_and_unknown_for_an_unknown_model() {
     assert_eq!(report["pricing"]["version"], json!(1));
 }
 
-// ------------------------------------------------------------ gc / fsck
-
 #[test]
 fn gc_never_deletes_anything_reachable_from_the_head() {
     let (scratch, ws, payload) = committed("gc");
     let store = napl::disk::open(&ws);
-    // An object nothing points at.
     let unreachable = napl::disk::publish(
         &store,
         napl_store::store_hash::ObjectKind::Blob,
@@ -322,7 +298,6 @@ fn gc_never_deletes_anything_reachable_from_the_head() {
     assert!(!swept.contains(&payload["surfaceHash"].as_str().unwrap()));
 
     napl_json(&ws, &["gc", "--apply"]);
-    // The sweep removed the unreachable object and left the head intact.
     assert_eq!(napl(&ws, &["show", &unreachable]).exit_code, 25);
     assert_eq!(napl(&ws, &["show", payload["transition"].as_str().unwrap()]).exit_code, 0);
     assert_eq!(napl(&ws, &["fsck"]).exit_code, 0, "the store is still healthy");
@@ -337,7 +312,6 @@ fn fsck_is_clean_on_a_healthy_store_and_loud_on_a_corrupted_one() {
     let report: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert_eq!(report["healthy"], json!(true));
 
-    // Flip a byte inside one stored object.
     let transition = payload["transition"].as_str().unwrap();
     let path = ws
         .join(".napl/store/objects")
@@ -359,15 +333,12 @@ fn fsck_is_clean_on_a_healthy_store_and_loud_on_a_corrupted_one() {
         .any(|f| f["kind"] == json!("hash-mismatch")));
 }
 
-// --------------------------------------------------------------- restore
-
 #[test]
 fn restore_installs_an_unambiguous_move_and_blocks_on_ambiguity() {
     let (scratch, ws) = one_module("restore");
     let candidate = rust_candidate(&scratch, "base", "base", BASE_LIB);
     commit_ok(&scratch, &ws, "base", "base", &candidate);
 
-    // The output moved: same bytes, wrong path.
     std::fs::rename(ws.join("crates/base/src/api.rs"), ws.join("crates/base/src/moved.rs")).unwrap();
     let plan = napl_json(&ws, &["restore", "rust"]);
     assert_eq!(plan["outcome"], json!("plan"));
@@ -380,7 +351,6 @@ fn restore_installs_an_unambiguous_move_and_blocks_on_ambiguity() {
     assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
     assert!(!ws.join("crates/base/src/moved.rs").exists());
 
-    // Two candidates with identical content: ambiguity blocks.
     std::fs::rename(ws.join("crates/base/src/api.rs"), ws.join("crates/base/src/one.rs")).unwrap();
     write(&ws.join("crates/base/src/two.rs"), BASE_LIB);
     let blocked = napl_json(&ws, &["restore", "rust"]);
@@ -392,16 +362,12 @@ fn restore_installs_an_unambiguous_move_and_blocks_on_ambiguity() {
     );
 }
 
-// -------------------------------------------------------- crash recovery
-
 #[test]
 fn a_crash_between_the_pointer_swap_and_the_install_leaves_a_deterministic_plan() {
     let (scratch, ws, payload) = committed("recover");
     let snapshot = head(&ws).expect("head exists");
     let installed = read(&ws.join("crates/base/src/api.rs"));
 
-    // Reconstruct the marker a crash would have left: HEAD already moved, the
-    // install not yet applied.
     let store = napl::disk::open(&ws);
     let blob = napl_store::store_hash::object_name(
         napl_store::store_hash::ObjectKind::Blob,
@@ -425,7 +391,6 @@ fn a_crash_between_the_pointer_swap_and_the_install_leaves_a_deterministic_plan(
     assert_eq!(read(&ws.join("crates/base/src/api.rs")), installed);
     assert_eq!(head(&ws), Some(snapshot), "semantic state is unchanged");
 
-    // Recovery is idempotent: the second pass has nothing left to derive.
     let second = napl_json(&ws, &["recover"]);
     assert_eq!(second["applied"], json!([]));
     assert_eq!(napl(&ws, &["fsck"]).exit_code, 0, "the store stayed readable");
@@ -444,7 +409,6 @@ fn gc_takes_no_lock_and_never_blocks_a_writer() {
     let (scratch, ws, _) = committed("gc-concurrent");
     let store = napl::disk::open(&ws);
 
-    // A writer is mid-transaction, holding the pointer lock.
     let held = napl::disk::take_lock(&store, napl::disk::POINTER_LOCK).unwrap();
     let planned = napl(&ws, &["gc"]);
     assert_eq!(planned.exit_code, 0, "gc runs while a writer holds the lock");
@@ -452,7 +416,6 @@ fn gc_takes_no_lock_and_never_blocks_a_writer() {
     assert_eq!(applied.exit_code, 0, "the sweep runs too");
     napl::disk::release_lock(held).unwrap();
 
-    // The writer's work still lands afterwards.
     napl_source(&ws, "other", &[], "Another module.");
     let other = rust_candidate(&scratch, "other", "other", "pub fn other() {}\n");
     commit_ok(&scratch, &ws, "other", "other", &other);
@@ -475,7 +438,6 @@ fn a_contended_module_lock_is_reported_as_lock_contended() {
     assert_eq!(payload["retryable"], json!(true));
     assert_eq!(head(&ws), None);
 
-    // Released, the same receipt lands unchanged.
     napl::disk::release_lock(held).unwrap();
     let retried = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(retried.exit_code, 0);
@@ -511,8 +473,6 @@ fn evidence_verdicts_are_reported_without_changing_what_installs() {
     assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
 }
 
-// ------------------------------------------------------- the P1 boundary
-
 #[test]
 fn the_binaries_spawn_no_process_and_name_no_provider() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
@@ -523,9 +483,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
     for path in sources {
         let text = std::fs::read_to_string(&path).unwrap();
         let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        // Process replacement is the one exception the contract states: the
-        // `agent` module's single forwarding verb execs the usage proxy on
-        // explicit user invocation. Every other forbidden name still binds it.
         let spawns_by_contract = file == "agent.rs";
         for forbidden in [
             "SystemTime::now",
@@ -541,12 +498,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
                 path.display()
             );
         }
-        // Process spawning is a `std::process::Command`, and that is what the
-        // gate looks for: the use path and every fully-qualified spelling of it.
-        // The bare token `Command::new` is not the thing being banned, because
-        // `clap::Command` is a grammar builder that spells its constructor the
-        // same way; keying the gate to the type's path keeps the guarantee real
-        // and lets the parser be spelled plainly.
         if !spawns_by_contract {
             assert_eq!(
                 process_spawn_spelling(&text),
@@ -555,12 +506,6 @@ fn the_binaries_spawn_no_process_and_name_no_provider() {
                 path.display()
             );
         }
-        // The ambient environment is excluded from every semantic path, and the
-        // one exception the contract names is the capture verbs' session window:
-        // `--session` absent, the verb reads NAPL_SESSION so a call made under
-        // `napl agent` carries its window with no extra argument. That read is
-        // provenance, never identity, so it is pinned to the one variable in the
-        // one file rather than banned outright.
         let reads = text.matches("std::env::var").count();
         if file == "capture.rs" {
             assert_eq!(
@@ -611,7 +556,6 @@ fn the_spawn_gate_catches_a_real_process_command_in_every_spelling() {
             "the gate missed {spelling:?}"
         );
     }
-    // The grammar builder is not a child process, and the gate says so.
     for innocent in [
         "let command = clap::Command::new(spec.name);",
         "use clap::Command; let c = Command::new(\"napl\");",

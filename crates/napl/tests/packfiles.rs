@@ -265,9 +265,6 @@ fn a_commit_crossing_the_loose_threshold_repacks_automatically_and_says_so() {
 
 #[test]
 fn the_automatic_repack_writes_the_byte_identical_pack_gc_would_have_written() {
-    // Two workspaces with the same history, reaching the same pack by the two
-    // callers of the one repack operation: the threshold crossing at commit, and
-    // the explicit verb.
     let (_auto_scratch, auto) = with_history("auto-pack");
     let (_gc_scratch, explicit) = with_history("gc-pack");
     let last = "pub fn one() -> u32 { 1 }\npub fn seven() -> u32 { 7 }\n";

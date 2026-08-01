@@ -215,7 +215,6 @@ fn directive_fixture(label: &str) -> (Scratch, PathBuf) {
     let body = "Prose about greeting.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::";
     napl_source(&ws, "base", &[], body);
     let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
-    // The body normalizes to 7 lines; the entry covers all of them.
     let attr = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 7\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 1\n    note: greeting\n";
     let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, attr);
     assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
@@ -246,7 +245,6 @@ fn directive_cases_appear_inside_their_owning_section() {
 #[test]
 fn stale_attribution_keeps_cases_and_marks_the_association_stale() {
     let (_s, ws) = directive_fixture("q-stale");
-    // Editing the prompt body makes the recorded attribution stale.
     let body = "Prose about greeting, now edited.\nAnother line.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::";
     napl_source(&ws, "base", &[], body);
     let doc = build_document(&ws).unwrap();
@@ -326,7 +324,6 @@ fn prompt_materializes_a_generated_file_ref() {
 
 #[test]
 fn prompt_appends_law_sections_by_default_and_omits_them_under_no_laws() {
-    // A committed module carrying a law entry.
     let scratch = scratch("p-law");
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(ws.join(".napl")).unwrap();
@@ -351,12 +348,10 @@ fn prompt_appends_law_sections_by_default_and_omits_them_under_no_laws() {
 fn prompt_refuses_refs_into_a_stale_module_by_default() {
     let (_s, ws) = directive_fixture("p-stale");
     let ref_line = section_ref(&ws, "base");
-    // Make it stale by editing the prompt.
     napl_source(&ws, "base", &[], "Edited prose.\nMore.\n\n::: test\nname: alpha\ngiven: { x: 1 }\nexpect: { y: 2 }\n:::");
     let (code, _out, err) = run(&ws, &["prompt"], Some(&ref_line));
     assert_ne!(code, 0, "stale refs refuse by default");
     assert!(err.contains("fresh attribution"), "the fix directive is present: {err}");
-    // --allow-stale proceeds.
     let (code, out, _) = run(&ws, &["prompt", "--allow-stale"], Some(&ref_line));
     assert_eq!(code, 0, "--allow-stale overrides");
     assert!(out.contains("(stale)"), "the header is stamped stale: {out}");
@@ -404,16 +399,13 @@ fn prompt_resolves_refs_against_their_snapshot_not_current_head() {
     let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
     let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, &attribution("base", 1, 1));
     assert_eq!(ok.exit_code, 0);
-    // Capture a ref at the previous snapshot.
     let ref_line = section_ref(&ws, "base");
 
-    // Re-commit base with a changed prompt (advances head).
     napl_source(&ws, "base", &[], "Rewritten prose entirely.");
     let candidate2 = rust_candidate(&scratch, "base2", "base", "pub fn greet() -> u8 { 1 }\n");
     let ok = commit_with_attribution(&scratch, &ws, "base", "base", &candidate2, &attribution("base", 1, 1));
     assert_eq!(ok.exit_code, 0, "{}", String::from_utf8_lossy(&ok.stdout));
 
-    // The ref names the OLD snapshot; prompt must materialize the old bytes.
     let (code, out, err) = run(&ws, &["prompt", "--no-laws", "--allow-stale"], Some(&ref_line));
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Original prose."), "old snapshot bytes: {out}");
@@ -591,8 +583,6 @@ fn a_sections_docs_payloads_arrive_in_order_with_their_bodies_verbatim() {
             assert!(payload.get(key).is_some(), "{key} is served: {payload}");
         }
     }
-    // Docs lines are physical prompt coordinates, the one place the document
-    // speaks them, because docs fences are cut out of the semantic body.
     assert_eq!(payloads[0]["lines"], json!([9, 11]));
     assert_eq!(payloads[1]["lines"], json!([13, 15]));
 }

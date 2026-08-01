@@ -57,8 +57,6 @@ fn add_and_commit(ws: &Path, module: &str) {
     assert_eq!(code, 0, "commit of {module} failed: {err}{out}");
 }
 
-// ------------------------------------------------------------ 1. transitive gc
-
 /// The store-integrity fix. A sweep over a workspace that has real history has
 /// to keep every object every historical state reaches, not just the objects the
 /// current head names: an output tree two commits back is reachable through the
@@ -73,8 +71,6 @@ fn gc_apply_on_a_workspace_with_history_leaves_fsck_healthy_and_blame_replaying(
     );
     let api = ws.join("crates/base/src/api.rs");
 
-    // Three commits, so the head's ancestry holds two superseded output trees
-    // and every blob under them.
     write(&api, "pub fn one() -> u32 { 1 }\n");
     add_and_commit(&ws, "base");
     write(&api, "pub fn one() -> u32 { 1 }\npub fn two() -> u32 { 2 }\n");
@@ -98,7 +94,6 @@ fn gc_apply_on_a_workspace_with_history_leaves_fsck_healthy_and_blame_replaying(
     let (code, out, err) = run(&ws, &["gc", "--apply"]);
     assert_eq!(code, 0, "{err}{out}");
 
-    // Healthy before implies healthy after. This is the whole law.
     let (code, report, err) = run(&ws, &["fsck"]);
     assert_eq!(code, 0, "the store is still healthy after the sweep: {err}{report}");
     assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
@@ -126,7 +121,6 @@ fn gc_still_sweeps_an_object_no_head_reaches() {
     write(&ws.join("crates/base/src/api.rs"), "pub fn one() -> u32 { 1 }\n");
     add_and_commit(&ws, "base");
 
-    // Staging a candidate nobody commits ingests blobs no head will ever reach.
     let orphan = ws.join("crates/base/src/api.rs");
     write(&orphan, "pub fn one() -> u32 { 111 }\n");
     let (code, _, err) = run(&ws, &["add", "--module", "base"]);
@@ -139,8 +133,6 @@ fn gc_still_sweeps_an_object_no_head_reaches() {
         "the plan sweeps what no head reaches: {out}"
     );
 }
-
-// -------------------------------------------------------- 2. projection teaching
 
 /// The plan labels every projection path for what it is and names one concrete
 /// legal first output, so the obvious wrong first move is warned against before
@@ -187,9 +179,6 @@ fn the_add_refusal_for_an_empty_module_names_projections_and_the_first_legal_fil
         &ws.join("crates/gamma/gamma.napl"),
         "---\nmodule: gamma\ndeps: []\ntargets: [rust]\n---\n# gamma\n\nProse.\n",
     );
-    // The one file present is the crate entry file, which is a projection this
-    // module may not own. "Owns nothing" while a file plainly sits there has to
-    // explain itself.
     write(&ws.join("crates/gamma/src/lib.rs"), "pub mod gamma;\n");
 
     let (code, out, err) = run(&ws, &["add", "--module", "gamma"]);
@@ -209,8 +198,6 @@ fn the_add_refusal_for_an_empty_module_names_projections_and_the_first_legal_fil
     );
 }
 
-// ------------------------------------------------------- 3. the --check verdict
-
 /// `would-stage` is a verdict about a record, never about code. The dry run
 /// enumerates the validations that ran and names target-language validity as the
 /// one it deliberately did not judge.
@@ -218,16 +205,11 @@ fn the_add_refusal_for_an_empty_module_names_projections_and_the_first_legal_fil
 fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
     let (_scratch, ws) = committed_alpha("check-verdict");
 
-    // A syntactically invalid file, owned and staged, which the dry run has no
-    // business judging.
     write(
         &ws.join("crates/alpha/src/broken.rs"),
         "pub fn ( this is not rust at all {{{\n",
     );
 
-    // Under the parse gate the dry run refuses this file rather than answering
-    // would-stage over it: a surface extracted from a broken tree is not a fact
-    // worth recording, so syntax is judged and named among the validations.
     let (code, out, err) = run(&ws, &["add", "--module", "alpha", "--check"]);
     assert_eq!(code, 20, "an unparseable staged file refuses: {err}{out}");
     let payload = json(&out);
@@ -253,7 +235,6 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
         assert_eq!(entry["judged"], true);
     }
 
-    // The refusal names the file and the first error's line, so nobody bisects.
     assert_eq!(
         payload["parseFailure"]["file"],
         "crates/alpha/src/broken.rs"
@@ -264,7 +245,6 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
         .unwrap()
         .contains("crates/alpha/src/broken.rs"));
 
-    // And what stays unjudged is everything past syntax, never syntax itself.
     let not_judged = payload["notJudged"]
         .as_array()
         .expect("the verdict names what it did not judge");
@@ -279,15 +259,12 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
         "it names whose job that is: {out}"
     );
 
-    // And it wrote nothing.
     assert!(
         !ws.join(".napl/staging").exists()
             || std::fs::read_dir(ws.join(".napl/staging")).unwrap().count() == 0,
         "the dry run stages no record"
     );
 
-    // With the broken file gone the same dry run answers would-stage, and the
-    // parse gate is still enumerated as a validation that ran.
     std::fs::remove_file(ws.join("crates/alpha/src/broken.rs")).unwrap();
     let (code, out, err) = run(&ws, &["add", "--module", "alpha", "--check"]);
     assert_eq!(code, 0, "a clean tree answers: {err}{out}");
@@ -303,8 +280,6 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
     assert!(ran.contains(&"parse gate"), "{out}");
 }
 
-// ------------------------------------------------ 4. per-side transport verdicts
-
 /// A reference has two ends and they are diffed against different content. A
 /// refusal reports both verdicts: the side that transported serves its
 /// transported range, and only the side that actually needs a human is asked
@@ -313,7 +288,6 @@ fn add_check_enumerates_what_it_judged_and_names_code_validity_as_not_judged() {
 fn a_per_side_transport_refusal_serves_the_surviving_sides_transported_range() {
     let (_scratch, ws) = committed_alpha("per-side");
 
-    // Rewrite only the first prompt block. The code never moves.
     write(
         &ws.join("crates/alpha/alpha.napl"),
         "---\nmodule: alpha\ndeps: []\ntargets: [rust]\n---\n# alpha rewritten\n\nA completely different sentence.\n\n## details\n\nMore prose about alpha.\n",
@@ -343,8 +317,6 @@ fn a_per_side_transport_refusal_serves_the_surviving_sides_transported_range() {
         "only the side that needs a human is asked for: {out}"
     );
 }
-
-// ---------------------------------------------------- 5. the map contract
 
 /// A bad `--attribution` file is answered like a bad ref payload: the whole
 /// contract at once, every field and one complete valid example, never a bare
@@ -387,15 +359,12 @@ fn a_bad_attribution_file_answers_with_the_complete_map_contract() {
     assert_eq!(contract["flag"], "--attribution");
     assert_eq!(contract["wholeToken"], "whole");
 
-    // The example is complete: it is a map, and it stages.
     let example = contract["example"].as_str().expect("one complete valid example");
     assert!(example.contains("entries:"), "{example}");
     assert!(example.contains("promptLines"), "{example}");
     assert!(example.contains("law: true"), "{example}");
     assert!(example.contains("whole"), "{example}");
 }
-
-// -------------------------------------------- 6. bare commit lands a shared crate
 
 /// Two modules sharing one crate overlap on the crate's ownership write key, so
 /// the second always arrives against a head the first just moved. Bare commit
@@ -410,7 +379,6 @@ fn bare_commit_re_derives_and_lands_two_modules_sharing_one_crate() {
             &format!("---\nmodule: {module}\ndeps: []\ntargets: [rust]\n---\n# {module}\n\nProse.\n"),
         );
     }
-    // Their globs are identical, so the cold start declares each one's bytes.
     for module in ["first", "second"] {
         let candidate = scratch.root.join(format!("candidate-{module}"));
         write(
@@ -470,8 +438,6 @@ fn commit_sweeps_the_record_it_installed_so_a_second_bare_commit_does_nothing() 
         "a second bare commit re-attempts no history: {out}"
     );
 }
-
-// --------------------------------------------------- 7. the edit success payload
 
 /// A recorded edit serves its reference verbatim, names the transition, and says
 /// plainly that the edited file is still working-tree drift; `show` lists the
@@ -536,8 +502,6 @@ fn a_recorded_edit_serves_its_reference_verbatim_and_show_lists_it() {
     assert_eq!(listed[0]["note"], "the reference this edit records");
 }
 
-// ------------------------------------------------------------- 8. diff's operand
-
 /// Diff's operand is a target name and its usage line spells it. An operand that
 /// is not one teaches the vocabulary instead of failing obscurely.
 #[test]
@@ -556,12 +520,9 @@ fn diff_refuses_a_non_target_operand_naming_the_target_names_that_exist() {
         "the usage line spells the operand: {err}"
     );
 
-    // A file path is refused the same way, and the real target still works.
     assert_eq!(run(&ws, &["diff", "crates/alpha/src/api.rs"]).0, 2);
     assert_eq!(run(&ws, &["diff", "rust"]).0, 0);
 }
-
-// ------------------------------------------------------------ 9. raw output
 
 /// `-r` emits one newline between results and one at the end, never doubled when
 /// the string itself ends in one, so a raw result diffs clean against the file it
@@ -581,13 +542,10 @@ fn q_raw_output_never_doubles_a_trailing_newline() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "no newline\n", "a string without one gets exactly one");
 
-    // Two results: exactly one newline between them and one at the end.
     let (code, out, err) = run(&ws, &["q", ".a,.b", path, "-r"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "ends with newline\nno newline\n");
 
-    // And the round trip a pipeline actually makes: raw bytes back out equal the
-    // bytes that went in.
     let file = scratch.root.join("body.json");
     let body = "line one\nline two\n";
     write(&file, &serde_json::json!({ "body": body }).to_string());
@@ -595,8 +553,6 @@ fn q_raw_output_never_doubles_a_trailing_newline() {
     assert_eq!(code, 0);
     assert_eq!(out, body, "a raw result diffs clean against its source");
 }
-
-// ------------------------------------------------------------------- 10. init
 
 /// The minimal prompt init teaches declares roots naming its own module, so the
 /// first workspace is lint-ready; and init scaffolds the agent glue, writing only
@@ -606,14 +562,12 @@ fn init_teaches_a_lint_ready_prompt_and_scaffolds_without_clobbering() {
     let scratch = scratch("init-scaffold");
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
-    // One entry file already exists and is the user's.
     write(&ws.join("CLAUDE.md"), "the user's own instructions\n");
 
     let (code, out, err) = run(&ws, &["init"]);
     assert_eq!(code, 0, "{err}{out}");
     let payload = json(&out);
 
-    // The minimal prompt is lint-ready.
     let minimal = payload["nextSteps"]["minimalPrompt"].as_str().unwrap();
     assert!(
         minimal.contains("roots: [example]"),
@@ -628,7 +582,6 @@ fn init_teaches_a_lint_ready_prompt_and_scaffolds_without_clobbering() {
     );
     std::fs::remove_file(&prompt_path).unwrap();
 
-    // The scaffold: written where absent, untouched where present.
     let scaffold = payload["scaffold"].as_array().expect("init reports its scaffold");
     let entry = |path: &str| -> Value {
         scaffold
@@ -655,7 +608,6 @@ fn init_teaches_a_lint_ready_prompt_and_scaffolds_without_clobbering() {
     assert!(doctrine.contains("napl add"), "{doctrine}");
     assert!(read(&ws.join("AGENTS.md")).contains("napl-agents.md"));
 
-    // Every scaffolded file is user-owned: no later command rewrites it.
     let before = read(&ws.join("napl-agents.md"));
     write(
         &ws.join("crates/base/base.napl"),
@@ -681,8 +633,6 @@ fn init_scaffolds_the_same_bytes_every_time() {
     }
     let _ = scratch_a;
 }
-
-// ------------------------------------------------------------------ the fixture
 
 /// One committed module with a two-block prompt and a two-entry attribution map,
 /// so one block can be rewritten while the other's claim stays provable.

@@ -173,10 +173,6 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
         .cloned()
         .collect();
 
-    // Materialize the committed output as the candidate, then rewrite the
-    // source. Order matters: the candidate must be the output that was committed
-    // against the *old* source, and the commit that follows re-derives every
-    // identity against the new one.
     let scratch = crate::paths::encode_name(module);
     let staging = store.root.join("tmp").join(format!("fix-{scratch}"));
     if staging.exists() {
@@ -209,9 +205,6 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
         &crate::canon::canonical_bytes(&receipt),
     )?;
 
-    // The re-commit is the module's own bytes, so the attribution it committed
-    // last still holds: carry it forward to stay fresh. A module that never
-    // attributed has none to carry, so the fix rides the escape hatch.
     let carried = crate::porcelain::committed_attribution_yaml(&store, target, module)?;
     let (attribution_path, no_verify) = match carried {
         Some(bytes) => {
@@ -230,7 +223,6 @@ pub fn apply_fix(workspace: &Path, target: &str, finding: &Finding) -> Result<Co
         no_verify,
     );
     if report.outcome != OutcomeCode::Success {
-        // A rejected fix leaves the source exactly as it was found.
         write_file(&source_path, original.as_bytes())?;
     }
     Ok(report)

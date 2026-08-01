@@ -83,7 +83,6 @@ fn a_named_pub_use_is_recorded_as_the_written_binding() {
     let items = extract("mod inner;\npub use inner::Widget;\n").unwrap();
     let entry = items.iter().find(|i| i.path == "Widget").unwrap();
     assert_eq!(entry.kind, "use");
-    // The written binding, unresolved: no signature of the underlying item.
     assert_eq!(entry.signature, "pub use inner :: Widget ;");
     assert!(!entry.signature.contains("struct"));
     assert!(!entry.signature.contains("fn"));

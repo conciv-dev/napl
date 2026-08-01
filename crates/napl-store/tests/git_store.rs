@@ -334,9 +334,6 @@ fn the_git_provider_answers_identically_to_the_disk_and_memory_providers() {
 
     let head = names.last().expect("the fixture is not empty").clone();
     store_io::write_head(&disk_root, &head).expect("the disk head is writable");
-    // napl HEAD is the tracked file under either provider, so the git side gets
-    // the same one-line file the disk side got: the branch publishes objects and
-    // arbitrates nothing.
     store_io::write_head(&git_root, &head).expect("the git side's head is writable");
     git.commit_transaction(&head, 4)
         .expect("the git transaction commits");
@@ -444,9 +441,6 @@ fn a_converted_tracked_store_carries_every_object_and_its_head() {
     let head = names.last().expect("the fixture is not empty").clone();
     store_io::write_head(&disk_root, &head).expect("the disk head is writable");
 
-    // The migrated workspace keeps its local coordination state where it always
-    // was: the repository holds the objects, the store root holds the tracked
-    // HEAD, the locks, and the markers.
     let git = GitProvider::open(&git_root, &disk_root).expect("the provider opens");
     let outcome = git
         .convert_tracked_store(&disk_root, 4)
@@ -514,9 +508,6 @@ fn a_migrated_store_reads_from_inside_a_linked_worktree_with_no_local_loose_file
         .convert_tracked_store(&disk_root, 4)
         .expect("the migration succeeds");
 
-    // The migration never touches a tracked file; deleting them here is the
-    // owner's own git commit, standing in for a checkout where they already
-    // left the working tree.
     std::fs::remove_dir_all(disk_root.join("objects")).expect("the loose objects are removable");
 
     let worktree_container = scratch.root.join("linked");

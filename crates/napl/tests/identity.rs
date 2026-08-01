@@ -47,8 +47,6 @@ fn artifact_bytes_are_independent_of_discovery_order() {
     let sorted = fixture_two_modules();
     let mut reversed = sorted.clone();
     reversed.reverse();
-    // A third order that is neither sorted nor reversed, standing in for the
-    // arbitrary order a filesystem walk might hand us.
     let mut shuffled = fixture_two_modules();
     shuffled.swap(0, 1);
 
@@ -61,8 +59,6 @@ fn artifact_bytes_are_independent_of_discovery_order() {
 
 #[test]
 fn artifact_bytes_are_independent_of_the_absolute_workspace_path() {
-    // Nothing absolute can reach a derivation: a source carries only its
-    // workspace-relative path, so two mount points are the same input.
     let store = MemStore::new();
     let at_root_a = fixture_two_modules();
     let at_root_b = fixture_two_modules();
@@ -114,8 +110,6 @@ fn changing_a_leafs_surface_changes_the_direct_dependents_input_key_only() {
     let middle_after = input_key(middle, &target, &[dep("leaf", "new_name")]);
     assert_ne!(middle_before, middle_after);
 
-    // `top` pins `middle`'s recorded surface hash, which the leaf rename did not
-    // move, so nothing about `top`'s closure changed.
     let top_before = input_key(top, &target, &[dep("middle", "shared")]);
     let top_after = input_key(top, &target, &[dep("middle", "shared")]);
     assert_eq!(top_before, top_after);
@@ -126,8 +120,6 @@ fn a_private_body_change_absorbed_by_an_unchanged_surface_moves_no_dependent() {
     let target = builtin_target("rust").unwrap();
     let chain = fixture_chain_three();
     let (middle, top) = (&chain[1], &chain[2]);
-    // The leaf's body changed but its recorded surface did not, so the surface
-    // hash the dependents pin is the same fact it was.
     let unchanged = dep("leaf", "same_name");
     assert_eq!(
         input_key(middle, &target, std::slice::from_ref(&unchanged)),
@@ -160,7 +152,6 @@ fn identical_payload_under_two_object_kinds_gets_two_different_names() {
 
 #[test]
 fn the_ported_store_hashes_objects_exactly_as_before() {
-    // The pinned vectors from the store's own corpus, unmodified.
     assert_eq!(
         object_name(ObjectKind::Blob, b"hi"),
         "29757fd72ed1d3f68debb794c6ce43b16f16de6b2256c504cd7caff92b40c4da"
@@ -193,17 +184,14 @@ fn history_nodes_are_causal_hashes_over_content_plus_sorted_parents() {
     let content = object_name(ObjectKind::Transition, b"t");
     let a = object_name(ObjectKind::Event, b"a");
     let b = object_name(ObjectKind::Event, b"b");
-    // Parent order is not part of the identity; the set is.
     assert_eq!(
         event_hash(&content, &[a.clone(), b.clone()]),
         event_hash(&content, &[b.clone(), a.clone()])
     );
-    // A duplicate parent is the same causal fact.
     assert_eq!(
         event_hash(&content, &[a.clone(), a.clone()]),
         event_hash(&content, std::slice::from_ref(&a))
     );
-    // Different content is a different node.
     assert_ne!(
         event_hash(&content, std::slice::from_ref(&a)),
         event_hash(&object_name(ObjectKind::Transition, b"u"), &[a])

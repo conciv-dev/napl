@@ -52,14 +52,7 @@ pub(crate) fn run_check(cwd: &Path, args: &[String]) -> Result<CliResult> {
         Ok(_) => Vec::new(),
         Err(err) => vec![finding(&file, &text, &err.detail)],
     };
-    // The module-name rules are name grammar, not merely YAML. A value the
-    // frontmatter reader accepts as a string can still be a name no workspace can
-    // ever carry, and hearing that here is the whole point of a dry validation:
-    // never a surprise later.
     findings.extend(module_grammar_findings(&file, &text));
-    // A name finding is independent of content: a perfectly valid prompt under
-    // the wrong extension is still a file discovery will never open, and saying
-    // nothing about it would let a user chase a module that cannot exist.
     if let Some(naming) = extension_finding(&file, &absolute) {
         findings.push(naming);
     }

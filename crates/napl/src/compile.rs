@@ -441,12 +441,6 @@ pub fn verdict(
         None => unrecorded.push(CONTRACT_VERSION_CHANGED),
     }
 
-    // Nothing records a dependency's surface as of the commit that consumed it,
-    // so the recorded `inputKey` is the arbiter: rebuild the manifest with every
-    // other component pinned at the value the record holds and the dependency
-    // surfaces at the values in force now. Matching the recorded key proves the
-    // surfaces did not move; failing to match proves they did, provided every
-    // other component was pinned by a recorded value and not by a current one.
     let reconstructed = reconstruct(
         &current,
         recorded_source.as_deref(),
@@ -462,16 +456,10 @@ pub fn verdict(
         if pinned {
             reasons.push(DEPENDENCY_SURFACE_MOVED);
         } else {
-            // The record cannot separate the dependency surfaces from the
-            // components it never wrote down, so every component that could
-            // account for the difference is named rather than one of them
-            // guessed at.
             reasons.push(DEPENDENCY_SURFACE_MOVED);
             reasons.extend(unrecorded.iter().copied());
         }
     } else if json_hash(ObjectKind::Blob, &current) == committed_key {
-        // This module's own key never moved, so it is in flight only because a
-        // dependency of it is: the surface it reads is about to move.
         reasons.push(DEPENDENCY_SURFACE_MOVED);
     }
     reasons.sort_by_key(|name| vocabulary().iter().position(|entry| entry == name));

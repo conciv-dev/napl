@@ -82,7 +82,6 @@ fn a_valid_attribution_update_installs_and_reads_fresh() {
 
     assert_eq!(base_status_attribution(&ws)["status"], json!("fresh"));
 
-    // The view is materialized where the language server reads it.
     let view = read(&ws.join(".napl/attribution/base.yaml"));
     assert!(view.contains("crates/base/src/api.rs"), "{view}");
     assert!(view.contains("stale: false"), "{view}");
@@ -107,7 +106,6 @@ fn a_commit_without_an_attribution_update_fails_loudly() {
 fn an_attribution_naming_an_unowned_file_is_rejected() {
     let (scratch, ws) = one_module("attr-unowned");
     let candidate = rust_candidate(&scratch, "base", "base", LIB);
-    // The crate root lib.rs is a derived projection, never an owned output.
     let lie = entry_yaml(&[(1, 1, "crates/base/src/lib.rs", 1, 1, "wrong")]);
     let result = commit_with_attribution(&scratch, &ws, "base", "base", &candidate, &lie);
     assert_eq!(result.exit_code, 20);
@@ -143,7 +141,6 @@ fn no_verify_installs_a_lying_update_and_records_it_stale() {
     let (scratch, ws) = one_module("attr-noverify");
     let candidate = rust_candidate(&scratch, "base", "base", LIB);
     let receipt = draft(&scratch, &ws, "base", "base", &candidate, None);
-    // A mapping the compiler would reject installs anyway under the escape hatch.
     let lie_path = scratch.root.join("lie.yaml");
     write(&lie_path, &entry_yaml(&[(1, 99, "crates/base/src/api.rs", 1, 99, "unproven")]));
     let result = direct_commit(
@@ -191,7 +188,6 @@ fn a_prompt_edit_marks_a_fresh_attribution_stale() {
     assert_eq!(ok.exit_code, 0);
     assert_eq!(base_status_attribution(&ws)["status"], json!("fresh"));
 
-    // Editing the prompt body changes what the recorded mapping points at.
     napl_source(&ws, "base", &[], "Expose a greeting.\nAnd expose one more.\nNow a third line.");
     let attribution = base_status_attribution(&ws);
     assert_eq!(attribution["status"], json!("stale"));

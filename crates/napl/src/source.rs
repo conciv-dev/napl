@@ -161,8 +161,6 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
     }
 
     let physical_body = normalize_body(body);
-    // Docs fences are display content, so they come out of the body before any
-    // identity derivation reads it. What remains is the semantic body.
     let split = crate::directive::split_docs(&physical_body)
         .map_err(|err| error(OutcomeCode::MappingIntegrity, format!("{path}: {}", err.detail)))?;
     for fence in &split.docs {
@@ -177,9 +175,6 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
         .cloned();
     let normalized_body = split.semantic;
     let normalized_source_hash = object_name(ObjectKind::Blob, normalized_body.as_bytes());
-    // Directive recognition is part of the identity contract: a malformed block,
-    // an unknown opener, or a duplicate case name across frontmatter and body is
-    // a compile error here, naming the exact body line.
     let directive_cases = crate::directive::extract_validated(&normalized_body, &tests)
         .map_err(|err| error(OutcomeCode::MappingIntegrity, format!("{path}: {}", err.detail)))?;
     let frontmatter_cases: Vec<serde_json::Value> = fields
@@ -469,8 +464,6 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
         }
         if let Some(item) = raw.strip_prefix("  - ") {
             let key = current.ok_or_else(|| format!("stray list item {raw:?}"))?;
-            // A `tests:` item is a mapping whose `name:` is the identifier; every
-            // other sequence carries bare scalars.
             let value = match item.trim().strip_prefix("name:") {
                 Some(name) if key == "tests" => parse_item(name.trim())?,
                 _ => parse_item(item.trim())?,
@@ -482,8 +475,6 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
             continue;
         }
         if raw.starts_with(' ') {
-            // A continuation line of a `tests:` mapping item carries its `given`
-            // and `expect` flow values, read with the directive value grammar.
             if current == Some("tests") {
                 if let Some((key, value)) = raw.trim().split_once(':') {
                     if let Some(case) = out.front_cases.last_mut() {
@@ -508,8 +499,6 @@ fn parse_frontmatter(front: &str) -> std::result::Result<Frontmatter, String> {
                 if out.module.is_some() {
                     return Err("duplicate `module:` key".into());
                 }
-                // The key rides the diagnostic so a reader can be pointed at the
-                // physical line it sits on rather than at the file's first line.
                 out.module = Some(
                     parse_item(value)
                         .map_err(|why| format!("the `module:` value is not a name: {why}"))?,

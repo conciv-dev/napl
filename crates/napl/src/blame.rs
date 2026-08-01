@@ -37,9 +37,7 @@ pub fn blame(revisions: &[Revision]) -> Vec<BlameLine> {
         let mut next_owners: Vec<String> = Vec::with_capacity(next.len());
         for edit in diff_lines(&current, &next) {
             match edit {
-                // A surviving line keeps the ancestry it already had.
                 Edit::Keep(old_index, _) => next_owners.push(owners[old_index].clone()),
-                // A written line belongs to the transition that wrote it.
                 Edit::Insert(_) => next_owners.push(revision.transition.clone()),
                 Edit::Delete(_) => {}
             }

@@ -129,8 +129,6 @@ fn build_module(
     let mut record = committed_attribution(store, state)?;
     let drift = working_drift(workspace, store, state)?;
     let committed_body = committed_body(store, state)?;
-    // A whole claim stores no numbers, so the reader that serves line ranges
-    // derives them here, against the bytes it is about to serve and nothing else.
     if let Some(record) = record.as_mut() {
         let body = if working_tree {
             source.map(|s| s.normalized_body.clone()).unwrap_or_default()
@@ -305,9 +303,6 @@ fn committed_docs(
     }
     let bytes = get_blob(store, prompt)?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
-    // Where the frontmatter ends is the source reader's own answer, so the two
-    // can never disagree about it. What follows the closing fence is the
-    // physical body, the coordinate system docs payloads speak.
     let Ok(front) = crate::source::frontmatter_text("<committed prompt>", &text) else {
         return Ok((Vec::new(), None));
     };
@@ -317,8 +312,6 @@ fn committed_docs(
     let Ok(split) = crate::directive::split_docs(&physical) else {
         return Ok((Vec::new(), None));
     };
-    // The module preamble is a fence standing before the first heading, which
-    // the document already knows how to find.
     let first_heading = outline(&physical)
         .first()
         .and_then(|heading| heading["line"].as_u64())
@@ -527,8 +520,6 @@ fn build_sections(
         ));
     }
 
-    // A directive case intersecting no attribution entry lands in a synthetic
-    // section that owns no file.
     for (idx, case) in cases.iter().enumerate() {
         if covered[idx] {
             continue;
@@ -620,10 +611,6 @@ fn build_working_tree_sections(
 ) -> Vec<Value> {
     let entries: &[Entry] = record.map(|r| r.entries.as_slice()).unwrap_or(&[]);
     let map = line_map(committed_body, body);
-    // Each recorded claim is carried once, up front, so every block reads the
-    // same verdict and no block can disagree with another about one claim.
-    // A whole-prompt claim names no lines, so no diff can move it: it still
-    // claims the whole pending body, which is every block of it.
     let body_lines = body.lines().count() as u32;
     let carried: Vec<(&Entry, Transported)> = entries
         .iter()
@@ -648,8 +635,6 @@ fn build_working_tree_sections(
         let proven: Vec<&Entry> = carried
             .iter()
             .filter(|(entry, outcome)| match outcome.proven() {
-                // A whole-body claim covers this block because it covers every
-                // block; a numeric claim has to sit inside it.
                 Some(range) => entry.whole_prompt || (range.start >= start && range.end <= end),
                 None => false,
             })
@@ -786,10 +771,6 @@ fn build_history(
         let transition = get_json(store, &transition_id, ObjectKind::Transition)?;
         let receipt = transition["receipt"].as_str().unwrap_or_default();
         let usage = usage_by_receipt.get(receipt).cloned().unwrap_or(Value::Null);
-        // A transition that only moved prose says so, so history never confuses
-        // prose with semantics: a reader scanning outcomes sees the difference
-        // without joining anything, and a docs-only entry carries no receipt
-        // because it drafted none.
         let kind = transition["kind"].as_str();
         entries.push(json!({
             "kind": kind,

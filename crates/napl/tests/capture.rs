@@ -185,8 +185,6 @@ fn proxy_log(ws: &Path) {
     );
 }
 
-// ------------------------------------------------------------------ the cases
-
 #[test]
 fn an_edit_with_a_valid_code_to_prompt_reference_stages_and_commits_in_one_call() {
     let (_scratch, ws) = fixture_two_modules("capture-installed");
@@ -264,8 +262,6 @@ fn the_same_edit_call_twice_produces_byte_identical_records() {
         heads.push(head(&ws));
         views.push(read(&ws.join(".napl/attribution/base.yaml")));
         let mut body = payload(&result);
-        // The staged record's path names the scratch directory, which is unique
-        // per run by construction; every other field is content.
         if let Some(object) = body.as_object_mut() {
             object.remove("staged");
         }
@@ -345,7 +341,6 @@ fn an_ambiguous_old_string_without_replace_all_refuses_as_edit_mismatch() {
     assert_eq!(body["applied"], json!(false));
     assert_eq!(read(&ws.join(API)), before_code, "every file is byte-identical");
 
-    // The same call with --replace-all is not ambiguous and lands.
     let allowed = edit(
         &ws,
         &[
@@ -429,17 +424,10 @@ fn an_edit_touching_a_referenced_line_reads_stale_on_both_endpoints_afterward() 
     );
     assert_eq!(recorded.exit_code, 0, "{}", payload(&recorded));
 
-    // The document and the language server are one analysis: a verb-recorded
-    // reference carries the content hash of each endpoint's post-edit bytes, and
-    // while the working tree still holds exactly those bytes it reads fresh here
-    // exactly as it reads fresh in the editor and in status. The verb's own edit
-    // is never debt the verb created.
     let after = recorded_section(&ws);
     assert_eq!(after["referenceStatus"], json!("fresh"));
     assert_eq!(after["staleEndpoints"], json!([]));
 
-    // A further plain edit on the referenced line reads the same way and records
-    // nothing about it.
     let before_head = head(&ws);
     let plain = edit(
         &ws,
@@ -495,12 +483,10 @@ fn a_session_window_from_the_environment_is_recorded_as_the_usage_reference() {
         "the window is a reference, never an aggregate: {usage}"
     );
 
-    // Model and timestamp come from the window's own log lines.
     let provenance = recorded_section(&ws)["provenance"].clone();
     assert_eq!(provenance["model"], json!("claude-opus-4-8"));
     assert_eq!(provenance["timestamp"], json!("2026-07-29T10:02:00Z"));
 
-    // The pricing the record refused to do is available lazily at read time.
     let priced = napl_json(&ws, &["cost", "--session", "s1"]);
     assert_eq!(
         priced["lines"].as_array().map(Vec::len),
