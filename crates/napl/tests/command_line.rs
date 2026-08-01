@@ -972,7 +972,7 @@ fn status_module_answers_live_state_and_the_derived_projection() {
     assert!(state["pending"].is_boolean(), "{payload}");
     assert!(state["staleReferences"].is_number(), "{payload}");
     // The plan is still there, in the same payload.
-    assert!(payload["plan"]["ownedGlobs"].as_array().unwrap().len() >= 1);
+    assert!(!payload["plan"]["ownedGlobs"].as_array().unwrap().is_empty());
     assert!(payload["plan"]["wave"].is_number());
 
     // The projection is served with its path and its exact content.

@@ -107,6 +107,7 @@ pub fn build_document_view(workspace: &Path, working_tree: bool) -> Result<Value
     Ok(document)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_module(
     workspace: &Path,
     store: &Store,
@@ -725,9 +726,15 @@ fn build_history(
         let transition = get_json(store, &transition_id, ObjectKind::Transition)?;
         let receipt = transition["receipt"].as_str().unwrap_or_default();
         let usage = usage_by_receipt.get(receipt).cloned().unwrap_or(Value::Null);
+        // A transition that only moved prose says so, so history never confuses
+        // prose with semantics: a reader scanning outcomes sees the difference
+        // without joining anything, and a docs-only entry carries no receipt
+        // because it drafted none.
+        let kind = transition["kind"].as_str();
         entries.push(json!({
+            "kind": kind,
             "module": transition["module"],
-            "outcome": "installed",
+            "outcome": kind.unwrap_or("installed"),
             "receipt": receipt,
             "target": transition["target"],
             "transition": transition_id,

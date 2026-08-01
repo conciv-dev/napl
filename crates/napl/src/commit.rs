@@ -81,16 +81,30 @@ pub fn commit(
     } else {
         AttributionMode::Prove
     };
-    commit_with_mode(workspace, receipt_path, candidate_dir, attribution_path, mode)
+    commit_with_mode(
+        workspace,
+        receipt_path,
+        candidate_dir,
+        attribution_path,
+        mode,
+        None,
+    )
 }
 
 /// Run a commit under an explicit attribution mode.
+///
+/// `staged_prompt` is the module's prompt file as `add` captured it. A record
+/// staged through `add` always carries one, and commit installs those bytes, so
+/// a prompt edited between add and commit is not absorbed unjudged. A caller
+/// with no staged copy, which is every capture verb, passes `None` and the
+/// working tree answers.
 pub fn commit_with_mode(
     workspace: &Path,
     receipt_path: &Path,
     candidate_dir: &Path,
     attribution_path: Option<&Path>,
     mode: AttributionMode,
+    staged_prompt: Option<&Path>,
 ) -> CommitReport {
     let mut published = Published::default();
     match run(
@@ -99,6 +113,7 @@ pub fn commit_with_mode(
         candidate_dir,
         attribution_path,
         mode,
+        staged_prompt,
         &mut published,
     ) {
         Ok(payload) => CommitReport {
@@ -112,12 +127,14 @@ pub fn commit_with_mode(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     workspace: &Path,
     receipt_path: &Path,
     candidate_dir: &Path,
     attribution_path: Option<&Path>,
     mode: AttributionMode,
+    staged_prompt: Option<&Path>,
     published: &mut Published,
 ) -> Result<Value> {
     let store = disk::init(workspace)?;
@@ -152,19 +169,79 @@ fn run(
         mode,
     )?;
 
-    // 3. Extract the surface and derive the whole transition.
-    let derived = derive_commit(&target, &root, &receipt, &candidate, built.as_ref())?;
+    // 3. Extract the surface and derive the whole transition. The module's
+    //    prompt object is the blob of its whole prompt file, frontmatter
+    //    included, so the state records the bytes an author wrote beside the
+    //    semantic bytes it was keyed on. It has to be the whole file: a docs
+    //    record proves that only prose moved, and a frontmatter the store never
+    //    kept a copy of is a frontmatter nothing can prove held still.
+    let source = sources.iter().find(|s| s.module == receipt.module);
+    let prompt_file = match (staged_prompt, source) {
+        (Some(staged), _) => Some(std::fs::read(staged).map_err(|e| disk::io(staged, &e))?),
+        (None, Some(src)) => {
+            let path = workspace.join(&src.path);
+            Some(std::fs::read(&path).map_err(|e| disk::io(&path, &e))?)
+        }
+        (None, None) => None,
+    };
+    // The bytes about to become the prompt object are parsed before they are
+    // recorded, and they have to declare this module. A record is transient
+    // coordination state anyone can edit, so a hand-edited one must not be able
+    // to install a prompt object that is not this module's prompt.
+    if let Some(bytes) = &prompt_file {
+        let spelled = source.map(|src| src.path.clone()).unwrap_or_default();
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            error(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "the staged prompt for module {:?} is not valid UTF-8",
+                    receipt.module
+                ),
+            )
+        })?;
+        let parsed = crate::source::parse_source(&spelled, text)?;
+        if parsed.module != receipt.module {
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!(
+                    "the staged prompt declares module {:?} but this record commits {:?}",
+                    parsed.module, receipt.module
+                ),
+            ));
+        }
+    }
+    let prompt_object = prompt_file.as_ref().map(|bytes| {
+        napl_store::store_hash::object_name(napl_store::store_hash::ObjectKind::Blob, bytes)
+    });
+    let derived = derive_commit(
+        &target,
+        &root,
+        &receipt,
+        &candidate,
+        built.as_ref(),
+        prompt_object,
+    )?;
 
     // 4. Publish blobs and provenance outside any lock.
     publish_all(&store, &derived.objects, &derived.transition_id)?;
-    // The module's committed prompt bytes ride along as a content-addressed
-    // blob named by the prompt hash the attribution already records, so
-    // `napl prompt` materializes spec prose from the snapshot, never the tree.
+    // The module's committed prompt bytes ride along as content-addressed blobs:
+    // the semantic body named by the prompt hash the attribution records, so
+    // `napl prompt` materializes spec prose from the snapshot rather than the
+    // tree, and the whole prompt file named by the state's prompt object, so a
+    // docs-only edit has a committed baseline to differ from.
     if let Some(src) = sources.iter().find(|s| s.module == receipt.module) {
         disk::publish(
             &store,
             napl_store::store_hash::ObjectKind::Blob,
             src.normalized_body.as_bytes(),
+            &derived.transition_id,
+        )?;
+    }
+    if let Some(bytes) = &prompt_file {
+        disk::publish(
+            &store,
+            napl_store::store_hash::ObjectKind::Blob,
+            bytes,
             &derived.transition_id,
         )?;
     }
@@ -279,6 +356,300 @@ fn locked_install(
     disk::delete_marker(store, &accepted.snapshot)?;
 
     Ok(success_payload(derived, &accepted))
+}
+
+/// Install a docs record: write the new prompt object and re-point the module's
+/// prompt at it, while every derived fact holds.
+///
+/// The module keeps its inputKey, its attribution map, its endpoints, its surface
+/// and its output tree, because none of them is a function of prose. What moves
+/// is the state's prompt object and the head that names the state. The transition
+/// says `docs-only`, so history never confuses prose with semantics.
+pub fn commit_docs(workspace: &Path, record: &Path) -> CommitReport {
+    let mut published = Published::default();
+    match run_docs(workspace, record, &mut published) {
+        Ok(payload) => CommitReport {
+            outcome: OutcomeCode::Success,
+            payload,
+        },
+        Err(err) => CommitReport {
+            outcome: err.code,
+            payload: error_payload(&err, published.blobs, published.provenance),
+        },
+    }
+}
+
+fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Result<Value> {
+    let store = disk::init(workspace)?;
+    recover(&store)?;
+
+    let record_dir = crate::staging::record_directory(record)?;
+    let meta = crate::staging::record_meta(&record_dir)?;
+    let module = meta["module"].as_str().unwrap_or_default().to_string();
+    let target_name = meta["target"].as_str().unwrap_or("rust").to_string();
+    builtin_target(&target_name)?;
+    let prompt_path = meta["promptPath"].as_str().unwrap_or_default().to_string();
+    // The record names the base it was drafted against. Everything below is
+    // derived from that state, never from whatever the head happens to be now,
+    // so a record staged against a state the module has since moved past fails
+    // on mismatch rather than quietly re-deriving itself onto the new one.
+    let base_state_key = meta["baseStateKey"].as_str().unwrap_or_default().to_string();
+    if base_state_key.is_empty() {
+        return Err(error(
+            OutcomeCode::InvalidReceipt,
+            format!("the staged docs record for module {module:?} names no base state; re-run `napl add {prompt_path}`"),
+        ));
+    }
+
+    // Re-read and re-parse the staged bytes rather than the working tree: the
+    // record is the immutable truth of what add judged, so editing the prompt
+    // after add cannot change what commit installs.
+    let staged = record_dir.join(crate::staging::DOCS_PROMPT_FILE);
+    let bytes = std::fs::read(&staged).map_err(|e| disk::io(&staged, &e))?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        error(
+            OutcomeCode::InvalidCandidate,
+            format!("the staged prompt for module {module:?} is not valid UTF-8"),
+        )
+    })?;
+    let parsed = crate::source::parse_source(&prompt_path, &text)?;
+    if parsed.module != module {
+        return Err(error(
+            OutcomeCode::InvalidCandidate,
+            format!(
+                "the staged prompt declares module {:?} but the record names {module:?}",
+                parsed.module
+            ),
+        ));
+    }
+
+    let object =
+        napl_store::store_hash::object_name(napl_store::store_hash::ObjectKind::Blob, text.as_bytes());
+
+    // Success by equivalence, checked before the base: if the committed prompt
+    // already is these bytes, the work this record describes is done, whoever
+    // did it. Saying so and sweeping is the honest answer, and it is what keeps
+    // a stale docs record from being a permanent refusal with no verb to clear
+    // it. Nothing is published and the head does not move, because there is
+    // nothing left to move it for.
+    let head = store.head()?;
+    let committed_now = crate::porcelain::committed_state(&store, &target_name, &module)?;
+    if committed_now.as_ref().and_then(|s| s.prompt.as_deref()) == Some(object.as_str()) {
+        return Ok(serde_json::json!({
+            "alreadyRecorded": true,
+            "blobsPublished": false,
+            "contractVersion": crate::version::CONTRACT_VERSION,
+            "detail": "the committed prompt already is these bytes, so this record had nothing left to install and was swept",
+            "head": head,
+            "installed": [],
+            // No transition was created, so there is no kind to report. Naming
+            // one would claim a history entry that does not exist.
+            "kind": Value::Null,
+            "module": module,
+            "outcome": "success",
+            "prompt": object,
+            "promptPath": prompt_path,
+            "provenancePublished": false,
+            "semanticStatePublished": false,
+            "target": target_name,
+        }));
+    }
+
+    // The docs gate, re-run at install exactly as the parse gate is re-run for a
+    // candidate, against the base state the record names: prose may move through
+    // this door and nothing else may.
+    let state = crate::objects::read_module_state(&store, &base_state_key)?;
+    let Some(baseline) = &state.prompt else {
+        return Err(error(
+            OutcomeCode::InvalidCandidate,
+            format!("the base state of module {module:?} names no prompt object, so there is no committed prompt to prove this docs edit against"),
+        ));
+    };
+    let committed = crate::staging::committed_prompt(&store, baseline, &module)?;
+    match crate::staging::judge_prompt(&prompt_path, &committed, &text)? {
+        crate::staging::PromptDrift::DocsOnly => {}
+        other => {
+            return Err(error(
+                OutcomeCode::InvalidCandidate,
+                format!("the staged prompt for module {module:?} is not a docs-only edit against the base state it names ({other:?}), and no docs record may install one"),
+            ));
+        }
+    }
+
+    let new_state = crate::objects::ModuleState {
+        prompt: Some(object.clone()),
+        ..state
+    };
+    let new_state_key = crate::objects::module_state_hash(&new_state);
+    let transition = crate::objects::Transition {
+        module: module.clone(),
+        target: target_name.clone(),
+        input_key: new_state.input_key.clone().unwrap_or_default(),
+        base_state_key: base_state_key.clone(),
+        new_state: new_state_key.clone(),
+        // A docs record carries no candidate, so it drafts no receipt.
+        receipt: String::new(),
+        surface: new_state.surface_hash.clone(),
+        footprint: crate::objects::Footprint {
+            read_set: vec![format!("prompt:{baseline}")],
+            write_set: vec![crate::objects::state_write_key(&target_name, &module)],
+            derived_projections: Vec::new(),
+            install_paths: Vec::new(),
+        },
+        kind: Some(crate::objects::DOCS_ONLY.to_string()),
+        prompt: Some(object.clone()),
+    };
+    let transition_id = crate::objects::transition_hash(&transition);
+
+    let objects = vec![
+        PendingObject {
+            name: object.clone(),
+            kind: napl_store::store_hash::ObjectKind::Blob,
+            payload: text.as_bytes().to_vec(),
+        },
+        json_pending(
+            napl_store::store_hash::ObjectKind::ModuleState,
+            &crate::objects::module_state_json(&new_state),
+        ),
+        json_pending(
+            napl_store::store_hash::ObjectKind::Transition,
+            &crate::objects::transition_json(&transition),
+        ),
+    ];
+    publish_all(&store, &objects, &transition_id)?;
+    published.blobs = true;
+    published.provenance = true;
+
+    let payload = install_docs(
+        &store,
+        &target_name,
+        &module,
+        &base_state_key,
+        &new_state_key,
+        &transition_id,
+        &object,
+        &prompt_path,
+    )?;
+    Ok(payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_docs(
+    store: &Store,
+    target_name: &str,
+    module: &str,
+    base_state_key: &str,
+    new_state_key: &str,
+    transition_id: &str,
+    prompt_object: &str,
+    prompt_path: &str,
+) -> Result<Value> {
+    let module_lock = disk::take_lock(store, &lock_key(target_name, module))?;
+    let pointer_lock = match disk::take_lock(store, POINTER_LOCK) {
+        Ok(guard) => guard,
+        Err(err) => {
+            disk::release_lock(module_lock)?;
+            return Err(err);
+        }
+    };
+    let outcome = locked_docs_install(
+        store,
+        target_name,
+        module,
+        base_state_key,
+        new_state_key,
+        transition_id,
+        prompt_object,
+        prompt_path,
+    );
+    disk::release_lock(pointer_lock)?;
+    disk::release_lock(module_lock)?;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn locked_docs_install(
+    store: &Store,
+    target_name: &str,
+    module: &str,
+    base_state_key: &str,
+    new_state_key: &str,
+    transition_id: &str,
+    prompt_object: &str,
+    prompt_path: &str,
+) -> Result<Value> {
+    let head = store.head()?;
+    let mut states = head_states(store, head.as_deref())?;
+    // The one recheck a docs record needs: the state it re-points must still be
+    // the state the record read. Anything else installing under it is a
+    // write-conflict on the same key, exactly as it is for a candidate.
+    let key = (target_name.to_string(), module.to_string());
+    if states.get(&key).map(String::as_str) != Some(base_state_key) {
+        return Err(error(
+            OutcomeCode::WriteConflict,
+            format!("module {module:?} moved under this docs record; re-run `napl add {prompt_path}`"),
+        ));
+    }
+    states.insert(key, new_state_key.to_string());
+
+    let parents: Vec<String> = match head.as_deref() {
+        Some(snapshot) => vec![crate::objects::snapshot_event(store, snapshot)?],
+        None => Vec::new(),
+    };
+    let event = crate::objects::event_hash(transition_id, &parents);
+    let snapshot = crate::objects::snapshot_hash(&event, &states);
+    publish_all(
+        store,
+        &[
+            json_pending(
+                napl_store::store_hash::ObjectKind::Event,
+                &crate::objects::event_json(transition_id, &parents),
+            ),
+            json_pending(
+                napl_store::store_hash::ObjectKind::Snapshot,
+                &crate::objects::snapshot_json(&event, &states),
+            ),
+        ],
+        transition_id,
+    )?;
+
+    // A docs record installs no file, so the marker carries no steps: the prompt
+    // an author edited is already the prompt on disk.
+    let marker = CommitMarker {
+        domain: module.to_string(),
+        owner: transition_id.to_string(),
+        snapshot: snapshot.clone(),
+        steps: Vec::new(),
+    };
+    disk::write_marker(store, &marker)?;
+    disk::compare_and_set_head(store, head.as_deref(), &snapshot)?;
+    disk::delete_marker(store, &snapshot)?;
+
+    Ok(serde_json::json!({
+        "attribution": "fresh",
+        "blobsPublished": true,
+        "contractVersion": crate::version::CONTRACT_VERSION,
+        "head": snapshot,
+        "installed": [],
+        "kind": crate::objects::DOCS_ONLY,
+        "module": module,
+        "outcome": "success",
+        "prompt": prompt_object,
+        "promptPath": prompt_path,
+        "provenancePublished": true,
+        "semanticStatePublished": true,
+        "target": target_name,
+        "transition": transition_id,
+    }))
+}
+
+fn json_pending(kind: napl_store::store_hash::ObjectKind, value: &Value) -> PendingObject {
+    let (name, payload) = crate::canon::hash_json(kind, value);
+    PendingObject {
+        name,
+        kind,
+        payload,
+    }
 }
 
 /// Roll every recoverable commit marker forward, then drop it.
