@@ -86,8 +86,6 @@ pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
         ));
     }
 
-    // A working-tree ref names no snapshot, so committed lookups it still needs
-    // (a file ref, law closure) read the current head.
     let head = match &refs[0].head {
         Some(head) => {
             let heads: std::collections::BTreeSet<&str> =
@@ -109,10 +107,6 @@ pub(crate) fn run_prompt(cwd: &Path, args: &[String]) -> Result<CliResult> {
             }
         }
     }
-    // Staleness is judged against the current prompt bodies, and a stale module
-    // refuses by default with its fix directive. A working-tree ref asked for
-    // the pending bytes by name, so there is no committed association to
-    // distrust and nothing to refuse.
     if !allow_stale && !working_tree {
         for module in &touched {
             if module_stale(&store, &head, module, &sources)? {
@@ -194,7 +188,6 @@ fn ref_module(
         return Ok(Some(module.clone()));
     }
     if r.is_prompt {
-        // Fall back to matching the prompt path against a discovered source.
         return Ok(sources
             .iter()
             .find(|s| s.path == r.path)
@@ -203,7 +196,6 @@ fn ref_module(
     if head.is_empty() {
         return Ok(None);
     }
-    // A file ref: find the committed module whose output owns the path.
     for ((_, module), state_hash) in snapshot_states(store, head)? {
         let state = read_module_state(store, &state_hash)?;
         if !has_object(store, &state.output_tree) {
@@ -364,8 +356,6 @@ fn law_closure(store: &Store, head: &str, touched: &[String]) -> Result<String> 
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        // A law spelled whole claims the whole committed body, so its prose is
-        // resolved against those same bytes before any of it is sliced out.
         attribution::resolve_whole(
             &mut record,
             text.lines().count() as u32,

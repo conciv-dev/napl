@@ -127,9 +127,6 @@ fn a_cli_line_inside_an_example_fence_must_parse_under_the_live_command_grammar(
 
 #[test]
 fn an_example_lang_attribute_selects_the_validator() {
-    // The body reads like a CLI invocation, and under the inspection heuristic an
-    // unlabelled block would be judged as one. `lang="napl"` says what it is, so
-    // the napl validator judges it and refuses it as prompt source.
     let body = "::: example{lang=\"napl\"}\nnapl status --module base\n:::\n";
     let err = parse_source("crates/base/base.napl", &prompt(body))
         .expect_err("the declared language selects the napl validator");
@@ -139,7 +136,6 @@ fn an_example_lang_attribute_selects_the_validator() {
         err.detail
     );
 
-    // The same bytes under `lang="cli"` are a live invocation and pass.
     let cli = "::: example{lang=\"cli\"}\nnapl status --module base\n:::\n";
     parse_source("crates/base/base.napl", &prompt(cli))
         .expect("the same body under lang=cli is a live invocation");
@@ -147,9 +143,6 @@ fn an_example_lang_attribute_selects_the_validator() {
 
 #[test]
 fn a_declared_lang_never_switches_off_a_validation_a_block_asked_for() {
-    // A `napl` block inside a fence that declares `lang="cli"` keeps the napl
-    // validator its own info string named. Routing it into the CLI branch would
-    // pass vacuously and let the block rot.
     let body = "::: example{lang=\"cli\"}\nRun this, then read the prompt it writes:\n\n```napl\nthis prompt has no frontmatter at all\n```\n:::\n";
     let err = parse_source("crates/base/base.napl", &prompt(body))
         .expect_err("the block keeps the validator it named");
@@ -160,22 +153,16 @@ fn a_declared_lang_never_switches_off_a_validation_a_block_asked_for() {
     );
     assert!(err.detail.contains("body line 4"), "names the block: {}", err.detail);
 
-    // The declared lang still covers content that annotates nothing: a bare
-    // block inside a `lang="napl"` fence is prompt source.
     let bare = "::: example{lang=\"napl\"}\n```\nthis prompt has no frontmatter at all\n```\n:::\n";
     let err = parse_source("crates/base/base.napl", &prompt(bare))
         .expect_err("an unannotated block defers to the declared lang");
     assert!(err.detail.contains("does not pass check"), "{}", err.detail);
 
-    // And so does a fence that carries no code block at all: the body is then
-    // the block, judged whole.
     let blockless = "::: example{lang=\"napl\"}\nthis prompt has no frontmatter at all\n:::\n";
     let err = parse_source("crates/base/base.napl", &prompt(blockless))
         .expect_err("a block-less declared fence is judged whole");
     assert!(err.detail.contains("does not pass check"), "{}", err.detail);
 
-    // A block naming a language the toolchain does not judge keeps that answer,
-    // whatever the fence declared.
     let carried = "::: example{lang=\"napl\"}\n```rust\nfn main() { not napl at all }\n```\n:::\n";
     parse_source("crates/base/base.napl", &prompt(carried))
         .expect("a rust block is carried without judgment");
@@ -262,8 +249,6 @@ fn a_docs_only_prompt_edit_stages_and_commits_as_a_docs_record() {
         "the recorded edit is no longer waiting: {after_module}"
     );
 
-    // The history says docs-only, so a reader scanning outcomes never confuses
-    // prose with semantics.
     let history = napl_json(&ws, &["q", "."])["history"]
         .as_array()
         .expect("history is a list")
@@ -304,7 +289,6 @@ fn status_reports_docs_drift_so_a_clean_status_and_a_silent_teacher_agree() {
         serde_json::json!(true),
         "the single-module reading agrees"
     );
-    // The teacher agrees, which is the promise the two share.
     assert_eq!(
         napl_json(&ws, &["commit"])["docsDriftedPrompts"]
             .as_array()
@@ -354,8 +338,6 @@ fn a_module_add_supersedes_a_staged_docs_record_for_the_same_module() {
     let staged = napl_json(&ws, &["add", "crates/base/base.napl"]);
     let docs_record = staged["record"].as_str().unwrap().to_string();
 
-    // The module door carries the same prompt with it, so it replaces the docs
-    // record rather than racing it for the head.
     assert_eq!(napl(&ws, &["add", "--module", "base"]).exit_code, 0);
     assert!(
         !ws.join(&docs_record).exists(),
@@ -375,9 +357,6 @@ fn a_docs_add_beside_a_staged_module_record_is_refused_as_already_carried() {
     let (_scratch, ws) = committed_with_docs("docs-record-already-carried");
     write(&ws.join("crates/base/base.napl"), PROMPT_WITH_DOCS);
 
-    // The module door first. Its record already carries this prompt, so the
-    // docs door has nothing to add and says so instead of staging a second
-    // record that could only lose a race.
     let module_record = napl_json(&ws, &["add", "--module", "base"])["record"]
         .as_str()
         .unwrap()
@@ -393,8 +372,6 @@ fn a_docs_add_beside_a_staged_module_record_is_refused_as_already_carried() {
         "{payload}"
     );
 
-    // And the staging area is not wedged: the one record commits, the prose
-    // lands with it, and nothing is left waiting.
     let landed = napl_json(&ws, &["commit"]);
     assert_eq!(landed["installed"], serde_json::json!(1), "{landed}");
     let after = napl_json(&ws, &["status"]);
@@ -416,9 +393,6 @@ fn a_docs_record_whose_work_is_already_committed_resolves_instead_of_wedging() {
         .to_string();
     let record_dir = ws.join(&record);
 
-    // Set it aside and land the same prose through the module door, then put it
-    // back: this is the shape any stale docs record has after its work reached
-    // the store by another path.
     let aside = scratch.root.join("aside");
     std::fs::create_dir_all(&aside).unwrap();
     for name in ["record.json", "prompt.napl"] {
@@ -482,8 +456,6 @@ fn a_module_record_installs_the_prompt_it_captured_not_a_later_edit() {
 
     write(&prompt_path, staged_prose);
     assert_eq!(napl(&ws, &["add", "--module", "base"]).exit_code, 0);
-    // The edit lands between add and commit. Commit reads the staged bytes,
-    // never the source files, so it installs what was staged.
     write(&prompt_path, later_prose);
     assert_eq!(napl_json(&ws, &["commit"])["installed"], serde_json::json!(1));
 
@@ -508,8 +480,6 @@ fn one_add_naming_a_prompt_and_its_code_reports_one_record_that_exists() {
         "pub fn greet() {}\npub fn farewell() {}\n",
     );
 
-    // The module record carries the prompt, docs fences included, so naming both
-    // in one invocation is one record and not two.
     let staged = napl_json(
         &ws,
         &["add", "crates/base/base.napl", "crates/base/src/api.rs"],
@@ -522,7 +492,6 @@ fn one_add_naming_a_prompt_and_its_code_reports_one_record_that_exists() {
         "the reported record exists: {record}"
     );
 
-    // And the path it handed back is one `commit --staged` accepts.
     let installed = napl_json(&ws, &["commit", "--staged", &record]);
     assert_eq!(installed["outcome"], serde_json::json!("success"), "{installed}");
     let after = napl_json(&ws, &["status"]);
@@ -546,10 +515,6 @@ fn a_docs_record_names_its_base_and_fails_on_mismatch() {
         "the record names the base it was drafted against"
     );
 
-    // Set the record aside, then move the module's state out from under it with
-    // different prose: a second agent committing the same module while this
-    // record sits staged is exactly the race the named base exists to catch, and
-    // the prose differs so the equivalence answer cannot apply.
     let aside = scratch.root.join("aside");
     std::fs::create_dir_all(&aside).unwrap();
     for name in ["record.json", "prompt.napl"] {
@@ -605,7 +570,6 @@ fn a_frontmatter_edit_refuses_because_it_is_not_a_docs_edit() {
         serde_json::json!("napl add --module base"),
         "{payload}"
     );
-    // And the teacher never advertises it as docs drift.
     assert_eq!(
         napl_json(&ws, &["commit"])["docsDriftedPrompts"],
         serde_json::json!([]),
@@ -919,8 +883,6 @@ const PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS: &str = "---\nmodule: base\nde
 fn committed_docs_are_split_not_re_judged_so_a_moved_grammar_erases_no_prose() {
     let (_scratch, ws) = committed_with_recorded_docs("committed-docs-moved-grammar");
 
-    // The door's opinion of these bytes first, so the case cannot pass by the
-    // grammar having quietly accepted them after all.
     write(&ws.join("crates/base/base.napl"), PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS);
     let refused = napl(&ws, &["check", "crates/base/base.napl"]);
     let checked: serde_json::Value =
@@ -931,8 +893,6 @@ fn committed_docs_are_split_not_re_judged_so_a_moved_grammar_erases_no_prose() {
         "for the reason the case is about: {checked}"
     );
 
-    // The working tree goes back to bytes the door likes, and the store keeps the
-    // ones it would not: only the committed reader is under test.
     write(&ws.join("crates/base/base.napl"), PROMPT_DOCS_RECORDED);
     repoint_the_prompt_object(&ws, Some(PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS));
 

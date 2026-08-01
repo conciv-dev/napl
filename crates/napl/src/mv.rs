@@ -106,10 +106,6 @@ fn prepare(
     let receipt_path = store.root.join("tmp").join(format!("mv-{scratch}.json"));
     write_file(&receipt_path, &crate::canon::canonical_bytes(&receipt))?;
 
-    // A relocation recomputes only the path prefix of a mapping, never its line
-    // content: the committed attribution rides along with each file re-rooted
-    // from the old placement to the destination. A module that never attributed
-    // has nothing to carry, so the relocation rides the escape hatch.
     let (attribution_path, no_verify) =
         match crate::porcelain::committed_attribution_yaml(&store, target_name, module)? {
             Some(bytes) => {

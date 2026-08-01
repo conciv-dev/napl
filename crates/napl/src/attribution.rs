@@ -609,7 +609,6 @@ pub fn parse_detailed(text: &str) -> std::result::Result<Attribution, MapParseEr
                     entry_indent = None;
                     let value = value.trim();
                     if !value.is_empty() {
-                        // The whole sequence in flow form: one line, the same map.
                         for item in flow_items(value).ok_or_else(|| {
                             MapParseError::at(
                                 line,
@@ -624,10 +623,6 @@ pub fn parse_detailed(text: &str) -> std::result::Result<Attribution, MapParseEr
                         in_entries = false;
                     }
                 }
-                // A key this reader does not know is not a construct it failed
-                // on: records carry producer-supplied blocks beside the map, and
-                // ignoring them is how a record written by a later writer still
-                // reads here.
                 _ => {}
             }
             pending_key = None;
@@ -737,7 +732,6 @@ fn append_field(
         return Ok(());
     }
     if value.starts_with('[') {
-        // The flow spelling of a sequence, which is the block spelling's equal.
         let items = flow_items(value).ok_or_else(|| {
             MapParseError::at(
                 line,
@@ -901,9 +895,6 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
     let mut window_line_end: Option<u32> = None;
     for (key, values) in fields {
         match key.as_str() {
-            // An endpoint spelled `whole` carries no numbers at all, and an
-            // endpoint whose key is simply absent means the same thing: naming a
-            // file with no line numbers claims all of it.
             "promptLines" => {
                 saw_prompt_key = true;
                 if is_whole(values) {
@@ -947,9 +938,6 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             _ => {}
         }
     }
-    // A complete window supersedes a bare envelope reference: the five keys only
-    // ever appear together, written by a capture verb, and a partial set is not a
-    // window at all rather than a window with invented fields.
     if let (Some(media_type), Some(log_path), Some(session), Some(start), Some(end)) = (
         window_media_type,
         window_log_path,
@@ -965,23 +953,18 @@ fn build_entry(fields: &[(String, Vec<String>)]) -> Option<Entry> {
             line_end: end,
         }));
     }
-    // An absent key is the whole spelling written by omission, which is what
-    // "naming a file with no numbers claims all of it" means literally.
     if !saw_prompt_key {
         whole_prompt = true;
     }
     if !saw_lines_key && !law {
         whole_file = true;
     }
-    // A whole endpoint stores no numbers; the placeholder keeps the record's
-    // in-memory shape uniform until a reader resolves it against real content.
     let (prompt_start, prompt_end) = match prompt {
         Some(pair) => pair,
         None if whole_prompt => (1, 1),
         None => return None,
     };
     if law {
-        // A law entry owns no file and carries no code line range.
         return Some(Entry {
             prompt_start,
             prompt_end,
@@ -1082,8 +1065,6 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
     out.push_str(&format!("stale: {}\n", attribution.stale));
     out.push_str("entries:\n");
     for entry in &attribution.entries {
-        // A whole endpoint is written whole, never resolved into the numbers it
-        // happens to mean today: that is what lets it survive the content growing.
         if entry.whole_prompt {
             out.push_str(&format!("  - promptLines: {WHOLE}\n"));
         } else {
@@ -1105,9 +1086,6 @@ pub fn to_yaml(attribution: &Attribution) -> Vec<u8> {
             None => out.push_str("    law: true\n"),
         }
         out.push_str(&format!("    note: {}\n", quoted(&sanitize_note(&entry.note))));
-        // The self-affirming evidence a capture verb records: the content hash of
-        // each endpoint's post-edit bytes. Written only when a recorder actually
-        // owned the bytes, so a hand-authored map never carries an invented one.
         if let Some(code_hash) = &entry.code_hash {
             out.push_str(&format!("    codeHash: {}\n", quoted(code_hash)));
         }
@@ -1231,9 +1209,6 @@ pub fn validate(
         )));
     }
     for entry in &attribution.entries {
-        // The prompt endpoint. A whole claim has no numbers to check: its bound is
-        // derived from the body, so the only thing that can be wrong is that there
-        // is no body. A numeric claim is judged exactly as it always was.
         if entry.whole_prompt {
             if prompt_body_lines == 0 {
                 return Err(bad(format!(
@@ -1255,7 +1230,6 @@ pub fn validate(
                 )));
             }
         }
-        // A law entry owns no file: its prompt range is the whole claim.
         let Some(file) = &entry.file else {
             continue;
         };
@@ -1270,7 +1244,6 @@ pub fn validate(
             )));
         };
         let lines = line_count(&String::from_utf8_lossy(bytes));
-        // The code endpoint, under the same rule as the prompt endpoint.
         if entry.whole_file {
             if lines == 0 {
                 return Err(bad(format!(

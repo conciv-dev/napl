@@ -138,8 +138,6 @@ fn run(
     published: &mut Published,
 ) -> Result<Value> {
     let store = disk::init(workspace)?;
-    // A crashed predecessor's marker is rolled forward before this commit reads
-    // anything, so it never observes a half-applied head.
     recover(&store)?;
 
     let receipt_bytes =
@@ -148,17 +146,12 @@ fn run(
     let target = builtin_target(&receipt.target)?;
     let sources = discover_sources(workspace)?;
 
-    // 1. Ingest. Every later step reads these bytes, never the candidate
-    //    directory, so tampering with the directory afterwards changes nothing.
     let candidate = ingest(&scan_candidate(candidate_dir)?, default_limits())?;
     let root = placement_of(&sources, &receipt.module)?;
     check_candidate_shape(&target, &root, &candidate)?;
 
-    // 2. Verify against independently recomputed identities, before publishing.
     crate::transaction::verify_receipt(&store, &sources, &receipt, &candidate)?;
 
-    // 2b. Prove the attribution update the candidate carries, or refuse to
-    //     install without one. The escape hatch installs it unproven and stale.
     let built = build_attribution(
         &sources,
         &receipt,
@@ -169,12 +162,6 @@ fn run(
         mode,
     )?;
 
-    // 3. Extract the surface and derive the whole transition. The module's
-    //    prompt object is the blob of its whole prompt file, frontmatter
-    //    included, so the state records the bytes an author wrote beside the
-    //    semantic bytes it was keyed on. It has to be the whole file: a docs
-    //    record proves that only prose moved, and a frontmatter the store never
-    //    kept a copy of is a frontmatter nothing can prove held still.
     let source = sources.iter().find(|s| s.module == receipt.module);
     let prompt_file = match (staged_prompt, source) {
         (Some(staged), _) => Some(std::fs::read(staged).map_err(|e| disk::io(staged, &e))?),
@@ -184,10 +171,6 @@ fn run(
         }
         (None, None) => None,
     };
-    // The bytes about to become the prompt object are parsed before they are
-    // recorded, and they have to declare this module. A record is transient
-    // coordination state anyone can edit, so a hand-edited one must not be able
-    // to install a prompt object that is not this module's prompt.
     if let Some(bytes) = &prompt_file {
         let spelled = source.map(|src| src.path.clone()).unwrap_or_default();
         let text = std::str::from_utf8(bytes).map_err(|_| {
@@ -222,13 +205,7 @@ fn run(
         prompt_object,
     )?;
 
-    // 4. Publish blobs and provenance outside any lock.
     publish_all(&store, &derived.objects, &derived.transition_id)?;
-    // The module's committed prompt bytes ride along as content-addressed blobs:
-    // the semantic body named by the prompt hash the attribution records, so
-    // `napl prompt` materializes spec prose from the snapshot rather than the
-    // tree, and the whole prompt file named by the state's prompt object, so a
-    // docs-only edit has a committed baseline to differ from.
     if let Some(src) = sources.iter().find(|s| s.module == receipt.module) {
         disk::publish(
             &store,
@@ -248,13 +225,9 @@ fn run(
     published.blobs = true;
     published.provenance = true;
 
-    // 5. The bounded critical section.
     let mut payload =
         install(&store, workspace, &target, &root, &receipt, &sources, &candidate, &derived)?;
 
-    // 6. The automatic repack, after the critical section and outside every
-    //    lock. Nobody is required to type `gc`: a store whose loose-object count
-    //    crossed the compiled-in bound packs itself here and says what it packed.
     if let Some(repack) = crate::porcelain::repack_if_loose(&store)? {
         payload["repack"] = repack;
     }
@@ -300,8 +273,6 @@ fn locked_install(
 ) -> Result<Value> {
     let head = store.head()?;
 
-    // The footprint recheck: identities recomputed at the head that actually
-    // won, never at the head the receipt assumed.
     let head_slice = slice_at(
         store,
         sources,
@@ -342,8 +313,6 @@ fn locked_install(
     )?;
     publish_all(store, &accepted.objects, &derived.transition_id)?;
 
-    // The marker is durable before the pointer moves, so a crash anywhere after
-    // this point leaves a plan recovery derives from content alone.
     let marker = CommitMarker {
         domain: receipt.module.clone(),
         owner: derived.transition_id.clone(),
@@ -389,10 +358,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
     let target_name = meta["target"].as_str().unwrap_or("rust").to_string();
     builtin_target(&target_name)?;
     let prompt_path = meta["promptPath"].as_str().unwrap_or_default().to_string();
-    // The record names the base it was drafted against. Everything below is
-    // derived from that state, never from whatever the head happens to be now,
-    // so a record staged against a state the module has since moved past fails
-    // on mismatch rather than quietly re-deriving itself onto the new one.
     let base_state_key = meta["baseStateKey"].as_str().unwrap_or_default().to_string();
     if base_state_key.is_empty() {
         return Err(error(
@@ -401,9 +366,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
         ));
     }
 
-    // Re-read and re-parse the staged bytes rather than the working tree: the
-    // record is the immutable truth of what add judged, so editing the prompt
-    // after add cannot change what commit installs.
     let staged = record_dir.join(crate::staging::DOCS_PROMPT_FILE);
     let bytes = std::fs::read(&staged).map_err(|e| disk::io(&staged, &e))?;
     let text = String::from_utf8(bytes).map_err(|_| {
@@ -426,12 +388,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
     let object =
         napl_store::store_hash::object_name(napl_store::store_hash::ObjectKind::Blob, text.as_bytes());
 
-    // Success by equivalence, checked before the base: if the committed prompt
-    // already is these bytes, the work this record describes is done, whoever
-    // did it. Saying so and sweeping is the honest answer, and it is what keeps
-    // a stale docs record from being a permanent refusal with no verb to clear
-    // it. Nothing is published and the head does not move, because there is
-    // nothing left to move it for.
     let head = store.head()?;
     let committed_now = crate::porcelain::committed_state(&store, &target_name, &module)?;
     if committed_now.as_ref().and_then(|s| s.prompt.as_deref()) == Some(object.as_str()) {
@@ -442,8 +398,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
             "detail": "the committed prompt already is these bytes, so this record had nothing left to install and was swept",
             "head": head,
             "installed": [],
-            // No transition was created, so there is no kind to report. Naming
-            // one would claim a history entry that does not exist.
             "kind": Value::Null,
             "module": module,
             "outcome": "success",
@@ -455,9 +409,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
         }));
     }
 
-    // The docs gate, re-run at install exactly as the parse gate is re-run for a
-    // candidate, against the base state the record names: prose may move through
-    // this door and nothing else may.
     let state = crate::objects::read_module_state(&store, &base_state_key)?;
     let Some(baseline) = &state.prompt else {
         return Err(error(
@@ -487,7 +438,6 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
         input_key: new_state.input_key.clone().unwrap_or_default(),
         base_state_key: base_state_key.clone(),
         new_state: new_state_key.clone(),
-        // A docs record carries no candidate, so it drafts no receipt.
         receipt: String::new(),
         surface: new_state.surface_hash.clone(),
         footprint: crate::objects::Footprint {
@@ -580,9 +530,6 @@ fn locked_docs_install(
 ) -> Result<Value> {
     let head = store.head()?;
     let mut states = head_states(store, head.as_deref())?;
-    // The one recheck a docs record needs: the state it re-points must still be
-    // the state the record read. Anything else installing under it is a
-    // write-conflict on the same key, exactly as it is for a candidate.
     let key = (target_name.to_string(), module.to_string());
     if states.get(&key).map(String::as_str) != Some(base_state_key) {
         return Err(error(
@@ -613,8 +560,6 @@ fn locked_docs_install(
         transition_id,
     )?;
 
-    // A docs record installs no file, so the marker carries no steps: the prompt
-    // an author edited is already the prompt on disk.
     let marker = CommitMarker {
         domain: module.to_string(),
         owner: transition_id.to_string(),

@@ -236,8 +236,6 @@ fn longest_run(moved: &[Option<u32>]) -> Option<Range> {
     best
 }
 
-// ------------------------------------------------ transporting a whole record
-
 /// The four texts a record is transported between: the prompt body as recorded
 /// and as it stands pending, and the module's output as committed and as staged.
 ///
@@ -433,9 +431,6 @@ pub fn transport_attribution(record: &Attribution, inputs: &TransportInputs) -> 
     let mut refusals: Vec<ClaimRefusal> = Vec::new();
 
     for (index, entry) in record.entries.iter().enumerate() {
-        // Both ends are judged, always and independently. Stopping at the first
-        // refusal would throw away a verdict the transport is about to compute
-        // anyway and would send the author to re-derive a range already proven.
         let prompt = prompt_endpoint(entry, &prompt_map);
         let code = code_endpoint(entry, inputs);
 

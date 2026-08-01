@@ -35,7 +35,6 @@ fn commit_installs_a_valid_candidate_against_an_unmoved_head() {
     assert!(head(&ws).is_some(), "head advanced");
     assert_eq!(read(&ws.join("crates/base/src/api.rs")), BASE_LIB);
     assert_eq!(read(&ws.join("crates/base/src/lib.rs")), "pub mod api;\n");
-    // The manifest is a user-owned seam: the toolchain never writes one.
     assert!(!ws.join("Cargo.toml").exists(), "the toolchain wrote no manifest");
 }
 
@@ -45,7 +44,6 @@ fn a_recorded_surface_reextracts_byte_identically_from_committed_output() {
     let candidate = rust_candidate(&scratch, "base", "base", BASE_LIB);
     let payload = commit_ok(&scratch, &ws, "base", "base", &candidate);
 
-    // Re-extract from what was installed, not from what was submitted.
     let installed = rust_candidate(
         &scratch,
         "reextract",
@@ -93,11 +91,9 @@ fn a_moved_head_with_disjoint_footprints_rebases_and_installs() {
     let base = rust_candidate(&scratch, "base", "base", BASE_LIB);
     commit_ok(&scratch, &ws, "base", "base", &base);
 
-    // Draft against the head the consumer's producer saw...
     let consumer = rust_candidate(&scratch, "consumer", "consumer", CONSUMER_LIB);
     let receipt = draft(&scratch, &ws, "consumer", "consumer", &consumer, None);
 
-    // ...then let an unrelated module land underneath it.
     napl_source(&ws, "other", &[], "An unrelated module.");
     let other = rust_candidate(&scratch, "other", "other", "pub fn other() {}\n");
     commit_ok(&scratch, &ws, "other", "other", &other);
@@ -111,8 +107,6 @@ fn a_moved_head_with_disjoint_footprints_rebases_and_installs() {
     );
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(payload["rebased"], json!(true));
-    // The lib.rs projection was re-derived from the merged head; the manifest is
-    // a user-owned seam the toolchain never touches.
     assert_eq!(read(&ws.join("crates/consumer/src/lib.rs")), "pub mod api;\n");
     assert!(!ws.join("Cargo.toml").exists(), "the toolchain wrote no manifest");
 }
@@ -132,7 +126,6 @@ fn two_concurrent_disjoint_commits_land_in_either_order_and_neither_touches_a_ma
             let candidate = rust_candidate(&scratch, module, module, lib);
             commit_ok(&scratch, &ws, module, module, &candidate);
         }
-        // Both landed, and the toolchain wrote no manifest in either order.
         assert!(!ws.join("Cargo.toml").exists(), "no workspace manifest is written");
         installed.push((
             read(&ws.join("crates/base/src/api.rs")),
@@ -158,7 +151,6 @@ fn a_direct_dependencys_moved_surface_returns_stale_input() {
     let middle = rust_candidate(&scratch, "middle", "middle", "pub fn middle() {}\n");
     let receipt = draft(&scratch, &ws, "middle", "middle", &middle, None);
 
-    // The leaf's public surface moves underneath the drafted receipt.
     let leaf2 = rust_candidate(&scratch, "leaf2", "leaf", "pub fn new_name() {}\n");
     commit_ok(&scratch, &ws, "leaf2", "leaf", &leaf2);
     let before = head(&ws);
@@ -178,7 +170,6 @@ fn a_modules_own_moved_output_returns_base_output_changed() {
     let first = rust_candidate(&scratch, "first", "base", BASE_LIB);
     let second = rust_candidate(&scratch, "second", "base", "pub fn greet() -> u8 { 7 }\n");
 
-    // Both receipts are drafted against the same empty base.
     let stale_receipt = draft(&scratch, &ws, "second", "base", &second, None);
     commit_ok(&scratch, &ws, "first", "base", &first);
 
@@ -211,7 +202,6 @@ fn a_glob_reexport_is_rejected_as_mapping_integrity_publishing_no_semantic_state
 #[test]
 fn a_candidate_outside_its_placement_root_is_an_invalid_candidate() {
     let (scratch, ws) = two_modules("outside");
-    // The candidate claims to be `base` but writes into `elsewhere`.
     let dir = rust_candidate(&scratch, "outside", "elsewhere", BASE_LIB);
     let result = commit(&scratch, &ws, "outside", "base", &dir);
     assert_eq!(result.exit_code, 20, "invalid-candidate exits 20");
@@ -270,15 +260,12 @@ fn tampering_the_candidate_after_ingestion_never_mixes_into_the_install() {
     let candidate = rust_candidate(&scratch, "base", "base", BASE_LIB);
     let receipt = draft(&scratch, &ws, "base", "base", &candidate, None);
 
-    // The bytes the producer signed for are replaced before commit reads them.
     write(
         &candidate.join("crates/base/src/api.rs"),
         "pub fn greet() -> &'static str { \"tampered\" }\n",
     );
 
     let result = commit_receipt(&ws, &receipt, &candidate);
-    // Either the receipt no longer describes the candidate, or the candidate
-    // installs from immutable blobs; the one outcome ruled out is a mix.
     assert!(
         result.exit_code == 21 || result.exit_code == 0,
         "{}",
@@ -349,10 +336,6 @@ fn the_compile_derivation_never_writes_to_the_store() {
 fn an_unknown_command_is_reported_rather_than_guessed() {
     let (_scratch, ws) = two_modules("unknown");
     let result = napl(&ws, &["frobnicate"]);
-    // An unknown command is a usage error: the pinned code 2, canonical JSON on
-    // stderr, and nothing on stdout, so a caller piping output never mistakes a
-    // refusal for a result. The stderr bytes are asserted end to end in
-    // tests/command_line.rs against the real binary.
     assert_eq!(result.exit_code, 2);
     assert!(result.stdout.is_empty(), "a usage error writes no stdout");
 }

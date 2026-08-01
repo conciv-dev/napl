@@ -130,8 +130,6 @@ fn a_migrated_workspace_answers_identically_and_leaves_the_tracked_files_alone()
     let findings: Value = serde_json::from_slice(&fsck.stdout).unwrap();
     assert_eq!(findings["findings"], json!([]));
 
-    // Reading through the git provider proves the objects, not the files: the
-    // whole point of the flip is that these bytes no longer need the tree.
     let head = std::fs::read_to_string(ws.join(".napl/store/HEAD")).unwrap();
     let shown = napl(&ws, &["cat-file", head.trim()]);
     assert_eq!(shown.exit_code, 0, "the head object reads back out of git");

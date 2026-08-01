@@ -143,10 +143,6 @@ fn load_records(workspace: &Path) -> Vec<Attribution> {
     for name in names {
         if let Ok(text) = std::fs::read_to_string(dir.join(&name)) {
             if let Some(mut record) = parse_attribution(&text) {
-                // A whole claim stores no line numbers, so the server resolves
-                // them against the bytes an editor is looking at: the prompt body
-                // and the files as they sit in the working tree. A file it cannot
-                // read contributes nothing rather than an invented bound.
                 let body_lines = sources
                     .iter()
                     .find(|source| source.module == record.module)
@@ -420,7 +416,6 @@ fn generated_entries<'a>(
     let mut out: Vec<(&Attribution, &Entry)> = Vec::new();
     for record in records {
         for entry in &record.entries {
-            // A law entry owns no file, so it never resolves from a generated line.
             let Some(entry_file) = &entry.file else {
                 continue;
             };
@@ -766,10 +761,6 @@ fn document_diagnostics(
             0
         };
         let drifted_prompt = prompt_drift.get(&record.module).copied().unwrap_or(false);
-        // A verb-recorded reference carries the content hash of each endpoint's
-        // post-edit bytes, and freshness reads those first here exactly as status
-        // reads them: one derivation, so the editor can never mark stale what the
-        // command line calls fresh.
         let pending = pending_body(workspace, prompt_rel.map(String::as_str));
         for entry in &record.entries {
             let drifted_code = entry_code_drift(entry, code_drift);

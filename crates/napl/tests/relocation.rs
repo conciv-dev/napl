@@ -8,8 +8,6 @@ use napl::mv::{relative_dir, relocate_files};
 
 #[test]
 fn relocate_files_re_roots_a_modules_source_tree() {
-    // Manifests are user-owned seams and never appear in committed output, so a
-    // relocation only re-roots the source tree; it rewrites no manifest.
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     files.insert("napl/src/lib.rs".to_string(), b"pub fn x() {}\n".to_vec());
     files.insert("napl/src/api.rs".to_string(), b"pub fn y() {}\n".to_vec());

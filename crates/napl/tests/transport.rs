@@ -87,8 +87,6 @@ fn two_committed_modules(label: &str) -> (Scratch, PathBuf) {
     write(&beta_candidate.join("crates/beta/src/api.rs"), BETA_API);
     commit_candidate(&ws, &scratch, "beta", &beta_candidate, BETA_MAP);
 
-    // The committed bytes are the working tree now, which is what the
-    // working-tree add forms stage from.
     assert_eq!(read(&ws.join("crates/alpha/src/api.rs")), ALPHA_API);
     assert_eq!(read(&ws.join("crates/beta/src/api.rs")), BETA_API);
     (scratch, ws)
@@ -149,8 +147,6 @@ fn module_of<'a>(document: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("the document has no module {name}"))
 }
 
-// ------------------------------------------------- the working-tree add forms
-
 /// `napl add <path>` stages the owning module's committed output with exactly the
 /// named file overlaid: no `--module`, and the files nobody named stay at their
 /// committed bytes even when the working tree has moved on.
@@ -161,7 +157,6 @@ fn add_of_one_working_tree_path_stages_the_committed_state_with_that_file_overla
         &ws.join("crates/alpha/src/api.rs"),
         "pub fn one() -> u32 {\n    1\n}\n\n// tail edited\n",
     );
-    // extra.rs also drifts, and is deliberately not named.
     write(
         &ws.join("crates/alpha/src/extra.rs"),
         "pub fn two() -> u32 {\n    22\n}\n",
@@ -282,7 +277,6 @@ fn tampering_the_working_tree_after_a_working_tree_add_never_mixes_into_the_inst
     assert_eq!(code, 0, "{err}{out}");
     let record = json(&out)["record"].as_str().unwrap().to_string();
 
-    // The working tree moves on after the bytes were ingested.
     write(
         &ws.join("crates/alpha/src/api.rs"),
         "pub fn one() -> u32 {\n    1\n}\n\n// tampered after add\n",
@@ -310,14 +304,11 @@ fn clustered_short_flags_are_outside_the_contract_and_refuse_as_undeclared() {
     assert_eq!(payload["command"], "q");
 }
 
-// ------------------------------------------------------ attribution transport
-
 /// A pure line shift transports the whole map: no `--attribution`, no counting,
 /// and the recorded ranges move by exactly the delta.
 #[test]
 fn a_pure_line_shift_transports_the_whole_map_with_no_attribution_flag() {
     let (_scratch, ws) = two_committed_modules("pure-shift");
-    // Two lines enter above everything the map points at.
     write(
         &ws.join("crates/alpha/alpha.napl"),
         &ALPHA_PROMPT.replace("---\n# alpha", "---\nA new opening paragraph.\n\n# alpha"),
@@ -401,7 +392,6 @@ fn affirmations_layer_over_the_transported_remainder_and_stage() {
             .replace("---\n# alpha", "---\nA new opening paragraph.\n\n# alpha")
             .replace("More prose about alpha.", "Something else entirely, reworded."),
     );
-    // One entry, for the one listed claim, at its new position.
     let affirmation = scratch.root.join("affirm.yaml");
     write(
         &affirmation,
@@ -443,8 +433,6 @@ fn affirmations_layer_over_the_transported_remainder_and_stage() {
     );
 }
 
-// -------------------------------------------------------- status judges both ends
-
 /// Status reports the code side beside the prompt side: a hand edit to a
 /// referenced line drifts the module and stales exactly one reference, while the
 /// prompt stays fresh. Status can never read clean while the query surface reads
@@ -464,7 +452,6 @@ fn status_reports_code_side_drift_and_stale_references_beside_prompt_freshness()
     assert_eq!(alpha["drift"], false);
     assert_eq!(alpha["staleReferences"], 0);
 
-    // One referenced line of api.rs is edited by hand.
     write(
         &ws.join("crates/alpha/src/api.rs"),
         "pub fn one() -> u32 {\n    111\n}\n\n// tail\n",
@@ -488,7 +475,6 @@ fn status_reports_code_side_drift_and_stale_references_beside_prompt_freshness()
         "the prompt side never moved: {alpha}"
     );
 
-    // The query surface agrees, which is the invariant that matters.
     let (code, out, err) = run(
         &ws,
         &[
@@ -499,8 +485,6 @@ fn status_reports_code_side_drift_and_stale_references_beside_prompt_freshness()
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), "1", "status and q report the same staleness");
 }
-
-// -------------------------------------------------------------- query additions
 
 /// `-r` emits string results raw, exactly as jq does, so a pipeline never needs a
 /// dequoting round trip. The long spelling is the same read.
@@ -519,7 +503,6 @@ fn q_raw_output_emits_string_contents_without_quotes() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(quoted, "\"alpha\"\n", "without the flag it stays JSON");
 
-    // A non-string result has no raw form to invent.
     let (code, structured, err) = run(&ws, &["q", ".modules[0].outline | length", "-r"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(structured.trim(), "2");
@@ -540,7 +523,6 @@ fn the_document_serves_a_heading_outline_with_body_line_numbers() {
         ])
     );
 
-    // The working-tree document serves the pending headings instead.
     write(
         &ws.join("crates/alpha/alpha.napl"),
         &format!("{ALPHA_PROMPT}\n## added later\n\nPending prose.\n"),
@@ -605,7 +587,6 @@ fn a_transported_section_keeps_its_files_and_a_rewritten_one_serves_none_unprove
         serde_json::json!([]),
         "an unproven association serves no files: {rewritten}"
     );
-    // The file the rewritten section used to own is not re-attached anywhere.
     let attached: Vec<&str> = sections
         .iter()
         .flat_map(|section| section["files"].as_array().unwrap())
@@ -638,13 +619,10 @@ fn notes_add_in_a_headless_workspace_answers_with_the_prerequisite_sequence() {
     assert_eq!(payload["missing"], "head");
     assert_eq!(payload["command"], "napl notes add");
 
-    // `log` and `show` keep their committed contracts and answer honestly.
     let (code, out, err) = run(&ws, &["log"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(json(&out)["entries"], serde_json::json!([]));
 }
-
-// ------------------------------------------- the cold path and whole claims
 
 /// The whole cold path, from an empty directory to a verified first commit,
 /// through the real binary and nothing else.
@@ -662,8 +640,6 @@ fn a_cold_workspace_reaches_a_verified_first_commit_with_no_attribution_flag() {
     let (code, out, err) = run(&ws, &["init"]);
     assert_eq!(code, 0, "{err}");
     let steps = json(&out)["nextSteps"].clone();
-    // init teaches this exact sequence, and the sequence ends by pointing at the
-    // one prerequisite lint will later refuse without.
     let sequence: Vec<String> = steps["sequence"]
         .as_array()
         .unwrap()
@@ -694,7 +670,6 @@ fn a_cold_workspace_reaches_a_verified_first_commit_with_no_attribution_flag() {
     assert_eq!(staged["outcome"], "staged");
     let record = staged["record"].as_str().unwrap().to_string();
 
-    // The map is recorded as whole claims: no line count was ever transcribed.
     let map = read(&ws.join(&record).join("attribution.yaml"));
     assert!(map.contains("promptLines: whole"), "{map}");
     assert!(map.contains("lines: whole"), "{map}");
@@ -731,8 +706,6 @@ fn a_whole_claim_survives_the_file_growing() {
     let first = json(&out)["record"].as_str().unwrap().to_string();
     assert_eq!(run(&ws, &["commit", "--staged", &first]).0, 0);
 
-    // The file more than doubles. A numeric claim would now be out of date; a
-    // whole claim is still exactly as true as it was.
     write(
         &ws.join("crates/solo/src/api.rs"),
         "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n\npub fn three() -> u32 {\n    3\n}\n",
@@ -757,7 +730,6 @@ fn add_check_reports_the_verdict_and_writes_nothing() {
     let (_scratch, ws) = two_committed_modules("check-dry");
     let before_store = footprint_of(&ws.join(".napl"));
 
-    // A clean transport: the dry run says it would stage, and stages nothing.
     let (code, out, err) = run(&ws, &["add", "--module", "beta", "--check"]);
     assert_eq!(code, 0, "{err}{out}");
     let payload = json(&out);
@@ -765,8 +737,6 @@ fn add_check_reports_the_verdict_and_writes_nothing() {
     assert_eq!(payload["staged"], serde_json::json!(false));
     assert_eq!(footprint_of(&ws.join(".napl")), before_store, "the dry run wrote nothing");
 
-    // A refusing transport: the dry run reports the same listing the real add
-    // would, and still writes nothing.
     write(
         &ws.join("crates/alpha/alpha.napl"),
         "---\nmodule: alpha\ndeps: []\ntargets: [rust]\n---\n# alpha rewritten\n\nCompletely different prose.\n\n## details\n\nMore prose about alpha.\n",
@@ -794,7 +764,6 @@ fn add_check_reports_the_verdict_and_writes_nothing() {
 fn an_explicit_module_stages_a_new_path_in_a_shared_crate() {
     let (_scratch, ws) = shared_crate_two_modules("shared-explicit");
 
-    // Without `--module` the path is genuinely ambiguous and add says so.
     write(&ws.join("crates/shared/src/fresh.rs"), "pub fn fresh() -> u32 {\n    3\n}\n");
     let (code, _, err) = run(&ws, &["add", "crates/shared/src/fresh.rs"]);
     assert_eq!(code, 2, "an unattributable path is a usage error");
@@ -803,7 +772,6 @@ fn an_explicit_module_stages_a_new_path_in_a_shared_crate() {
         "the refusal names the owned globs that exist: {err}"
     );
 
-    // Named explicitly, it stages under exactly that module.
     let (code, out, err) = run(
         &ws,
         &["add", "crates/shared/src/fresh.rs", "--module", "two"],
@@ -833,15 +801,11 @@ fn an_explicit_module_stages_a_new_path_in_a_shared_crate() {
 #[test]
 fn a_bare_commit_installs_every_staged_record_in_wave_order() {
     let (_scratch, ws) = two_committed_modules("bare-commit");
-    // The fixture's own records are still staged: commit installs a record, it
-    // does not sweep it. Sweeping first is what makes this batch exactly the two
-    // records under test.
     assert_eq!(run(&ws, &["gc", "--apply"]).0, 0);
 
     write(&ws.join("crates/alpha/src/api.rs"), "pub fn one() -> u32 {\n    1\n}\n\n// tail, edited\n");
     write(&ws.join("crates/beta/src/api.rs"), "pub fn beta() -> u32 {\n    9\n}\n\n// tail, edited\n");
 
-    // One add per module, then one commit for both.
     for module in ["alpha", "beta"] {
         let (code, out, err) = run(&ws, &["add", "--module", module]);
         assert_eq!(code, 0, "{err}{out}");
@@ -862,7 +826,6 @@ fn a_bare_commit_installs_every_staged_record_in_wave_order() {
         .collect();
     assert_eq!(order, vec!["alpha", "beta"], "wave order, not filesystem order: {payload}");
 
-    // Both are installed and nothing is left pending.
     let (code, out, _) = run(&ws, &["status"]);
     assert_eq!(code, 0);
     assert_eq!(json(&out)["pending"], serde_json::json!([]));
@@ -894,8 +857,6 @@ fn gc_reports_staged_records_and_apply_sweeps_them() {
     assert_eq!(code, 0, "{err}");
     assert!(!ws.join(&record).exists(), "--apply sweeps the staging directory");
 
-    // Nothing reachable was touched: the store is still healthy and the
-    // committed modules are still committed.
     let (code, _, err) = run(&ws, &["fsck"]);
     assert_eq!(code, 0, "the store stays healthy: {err}");
     let (code, out, _) = run(&ws, &["status"]);

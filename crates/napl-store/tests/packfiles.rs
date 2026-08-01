@@ -127,9 +127,6 @@ fn a_reader_mid_repack_finds_every_object_loose_or_packed_never_absent() {
     let root = &scratch.root;
     let names = seed(root, &["red\n", "green\n", "blue\n"]);
 
-    // The instant after the pack and its index are linked in and before a single
-    // loose file is removed: every object is present twice, and that duplication
-    // is health, not damage.
     let members: BTreeMap<String, Vec<u8>> = names
         .iter()
         .map(|name| (name.clone(), read_object(root, name).unwrap().unwrap()))

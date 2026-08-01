@@ -88,8 +88,6 @@ fn module_state(workspace: &std::path::Path, module: &str) -> serde_json::Value 
 #[test]
 fn a_pending_module_names_dependency_surface_moved_as_its_reason() {
     let (scratch, ws) = chain_three("dep-surface");
-    // The leaf's public surface moves under a module that already committed
-    // against the old one.
     let leaf = rust_candidate(&scratch, "leaf2", "leaf", LEAF_NEW);
     land(&scratch, &ws, "leaf2", "leaf", &leaf);
 
@@ -110,8 +108,6 @@ fn a_pending_undrifted_module_says_the_landing_re_stamps_identical_bytes() {
     assert_eq!(state["drift"], json!(false));
     assert_eq!(state["relandIdenticalBytes"], json!(true));
 
-    // Drift is what makes a landing stamp new bytes, and it is the only thing
-    // that does: touch the owned file and the same module stops promising it.
     write(&ws.join("crates/middle/src/api.rs"), "pub fn middle() { }\n");
     let drifted = module_state(&ws, "middle");
     assert_eq!(drifted["drift"], json!(true));
@@ -144,8 +140,6 @@ fn a_prompt_edit_reads_pending_as_source_changed() {
 
 #[test]
 fn a_dependent_of_a_pending_module_names_the_dependency_as_its_reason() {
-    // `top` is pending only because `middle` is in flight: its own key never
-    // moved, and the reason it reads says exactly that rather than nothing.
     let (_scratch, ws) = chain_three("propagated");
     napl_source(&ws, "middle", &["leaf"], "The middle, restated.");
 

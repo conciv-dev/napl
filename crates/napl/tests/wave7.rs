@@ -137,8 +137,6 @@ fn committed_root_workspace(label: &str) -> (Scratch, PathBuf) {
     (scratch, ws)
 }
 
-// ---------------------------------------------- 1. the target lint's exit code
-
 /// Source syntax findings are facts, not proposals. A target scan carrying any
 /// finding exits 1 so automation can never read broken source as success, and a
 /// clean scan exits 0.
@@ -205,8 +203,6 @@ fn the_target_lint_exit_code_holds_at_the_empty_placement_root() {
     assert_eq!(findings[0]["file"], "src/tiny.rs");
 }
 
-// ------------------------------------------- 2. the empty bare commit teaches
-
 /// A bare commit that finds nothing staged names that zero records were staged,
 /// and names every drifted module beside the exact `napl add` that stages it.
 #[test]
@@ -239,8 +235,6 @@ fn a_bare_commit_with_nothing_staged_names_the_drifted_modules_and_their_add_com
         "the detail says it plainly: {out}"
     );
 
-    // Running exactly what it named lands the work, and the next bare commit has
-    // nothing drifted left to report.
     let (code, out, err) = run(&ws, &["add", "--module", "base"]);
     assert_eq!(code, 0, "{err}{out}");
     let (code, out, err) = run(&ws, &["commit"]);
@@ -256,8 +250,6 @@ fn a_bare_commit_with_nothing_staged_names_the_drifted_modules_and_their_add_com
         "nothing drifts once the named command ran: {out}"
     );
 }
-
-// ------------------------------------- 3. the capture verbs spell the sequence
 
 /// Applying a file and advancing the committed baseline are different acts, so
 /// both verbs name both commands in order, referenced apply and plain alike.
@@ -329,8 +321,6 @@ fn assert_names_add_then_commit(payload: &Value, raw: &str) {
     assert!(detail.contains("napl commit"), "{raw}");
 }
 
-// --------------------------------------------- 4. blame admits what it read
-
 /// Blame reads committed bytes only, and a drifted path says so, naming
 /// `napl diff` as where the uncommitted change lives.
 #[test]
@@ -371,8 +361,6 @@ fn blame_over_a_drifted_path_names_the_drift_and_points_at_diff() {
     );
 }
 
-// --------------------------------- 5. a transport refusal names its claims
-
 /// Each listed claim carries its index in the recorded map and its note
 /// verbatim, so an affirmation is written against named prose rather than
 /// positional trust or a separate query join.
@@ -385,7 +373,6 @@ fn a_transport_refusal_lists_each_claim_with_its_map_index_and_note() {
         ),
     );
 
-    // Rewrite exactly the attributed region, which has nowhere to transport to.
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn renamed(input: u32) -> u32 {\n    input + 41\n}\n\n// tail\n",

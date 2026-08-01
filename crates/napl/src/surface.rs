@@ -439,8 +439,6 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------- Rust
-
 fn extract_rust(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
     let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
     let mut trees: Vec<(usize, tree_sitter::Tree)> = Vec::new();
@@ -448,9 +446,6 @@ fn extract_rust(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
         trees.push((index, parse(&language, file)?));
     }
 
-    // A file's items are public only when every `mod` on the way to it was
-    // declared `pub`. Reachability runs over the declared chain, never over the
-    // directory layout.
     let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (index, tree) in &trees {
         let file = &sources[*index];
@@ -475,11 +470,6 @@ fn extract_rust(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
         reachable.insert(String::new());
         queue.push_back(String::new());
     } else {
-        // The crate root `lib.rs` is a derived projection excluded from a
-        // module's owned files, and it declares every top-level source file
-        // `pub mod`. With no crate-root file present, reachability is therefore
-        // rooted at each top-level module file; nested modules still flow only
-        // through the `pub mod` chains their parents declare.
         for file in sources {
             if !file.prefix.is_empty() && !file.prefix.contains("::") && reachable.insert(file.prefix.clone()) {
                 queue.push_back(file.prefix.clone());
@@ -503,7 +493,6 @@ fn extract_rust(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
         let file = &sources[*index];
         reject_public_macros(tree.root_node(), file)?;
         if !reachable.contains(&file.prefix) {
-            // The grammar still binds an unreachable file; it records nothing.
             continue;
         }
         walk_rust_items(tree.root_node(), file, &file.prefix, &mut items)?;
@@ -550,8 +539,6 @@ fn walk_rust_items(
                     kind: "mod".into(),
                     signature: format!("pub mod {name}"),
                 });
-                // An inline module extends the visible path; an external
-                // declaration is answered by that module's own file.
                 if let Some(body) = node.child_by_field_name("body") {
                     walk_rust_items(body, file, &join_path(prefix, &name), items)?;
                 }
@@ -610,7 +597,6 @@ fn walk_rust_items(
                 });
             }
             "impl_item" => {
-                // A trait impl adds no independently addressable public item.
                 if node.child_by_field_name("trait").is_some() {
                     continue;
                 }
@@ -675,8 +661,6 @@ fn collect_use_bindings(
     let Some(argument) = node.child_by_field_name("argument") else {
         return Ok(());
     };
-    // A named `pub use` records the written binding, never a resolved signature:
-    // resolving it would need name resolution the grammar deliberately excludes.
     let written = text_of(node, &file.text);
     let mut names: Vec<String> = Vec::new();
     collect_use_names(argument, &file.text, &mut names);
@@ -757,8 +741,6 @@ fn signature_without_body(node: Node, file: &SourceFile) -> String {
         .to_string()
 }
 
-// ---------------------------------------------------------- TypeScript
-
 fn extract_typescript(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
     let language: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
     let mut items: Vec<SurfaceItem> = Vec::new();
@@ -779,7 +761,6 @@ fn extract_typescript(sources: &[SourceFile]) -> Result<Vec<SurfaceItem>> {
 fn extract_ts_export(node: Node, file: &SourceFile, items: &mut Vec<SurfaceItem>) -> Result<()> {
     let raw = &file.text[node.byte_range()];
     if contains_kind(node, "export_clause") {
-        // `export { a, b }` and `export { a } from "x"`: explicit named bindings.
         let written = normalize_ws(raw);
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {

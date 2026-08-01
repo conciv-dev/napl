@@ -20,7 +20,6 @@ fn the_crate_root_lib_is_a_projection_and_never_owned() {
     );
     assert!(!is_owned_path(&target, "crates/base", "crates/base/src/lib.rs"));
     assert!(is_owned_path(&target, "crates/base", "crates/base/src/api.rs"));
-    // The manifest is a user-owned seam, never a module output.
     assert!(!is_owned_path(&target, "crates/base", "crates/base/Cargo.toml"));
     assert!(is_owned_path(
         &target,
@@ -135,8 +134,6 @@ fn a_candidate_that_writes_the_projection_lib_is_rejected() {
     write(&dir.join("crates/base/src/lib.rs"), "pub mod api;\n");
     write(&dir.join("crates/base/src/api.rs"), "pub fn a() {}\n");
 
-    // A well-formed receipt for the candidate carries the pipeline past receipt
-    // parsing and into the candidate-shape check that rejects the projection.
     let receipt = draft(&scratch, &ws, "base", "base", &dir, None);
     let result = commit_receipt(&ws, &receipt, &dir);
     assert_eq!(result.exit_code, 20, "invalid-candidate exits 20");
@@ -155,15 +152,10 @@ fn an_unknown_command_names_itself_and_a_known_command_dispatches() {
     std::fs::create_dir_all(&ws).unwrap();
     napl_prompt(&ws, "crates/base", "base");
 
-    // An unknown command is a usage error: the pinned code 2, canonical JSON on
-    // stderr, nothing on stdout. The stderr body is asserted end to end in
-    // tests/command_line.rs against the real binary.
     let unknown = napl(&ws, &["frobnicate"]);
     assert_eq!(unknown.exit_code, 2);
     assert!(unknown.stdout.is_empty());
 
-    // A known command reaches its handler: status emits a report, proof the
-    // registry dispatched rather than falling through to the unknown arm.
     let reported = napl(&ws, &["status", "rust"]);
     assert_eq!(reported.exit_code, 0);
 }
@@ -204,9 +196,6 @@ fn co_located_modules_share_a_crate_without_manifest_agreement() {
     let scratch = scratch("co-located");
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
-    // Two modules share one crate directory. With manifests out of the record
-    // system there is no byte-identity guard, so a shared crate can never
-    // deadlock a dependency change.
     napl_prompt(&ws, "crates/shared", "left");
     napl_prompt(&ws, "crates/shared", "right");
 
@@ -215,7 +204,6 @@ fn co_located_modules_share_a_crate_without_manifest_agreement() {
     let right = commit_shared(&scratch, &ws, "right", "pub fn right() {}\n");
     assert_eq!(right.exit_code, 0, "{}", String::from_utf8_lossy(&right.stdout));
 
-    // The derived lib.rs lists both modules' files, and no manifest is written.
     let lib = read(&ws.join("crates/shared/src/lib.rs"));
     assert!(lib.contains("pub mod left;") && lib.contains("pub mod right;"), "{lib}");
     assert!(!ws.join("crates/shared/Cargo.toml").exists());

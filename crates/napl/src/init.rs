@@ -70,9 +70,6 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
         });
     }
     disk::init(&dir)?;
-    // The records skeleton is what init created; the scaffold is reported under
-    // its own key because those files are the user's, not records, and the
-    // pinned contract for `created` names the store alone.
     let scaffold = scaffold_agent_glue(&dir)?;
     let mut payload = json!({
         "contractVersion": crate::version::CONTRACT_VERSION,
@@ -83,8 +80,6 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
         "scaffold": scaffold,
         "workspaceRoot": display_path(&dir),
     });
-    // Outside a git repository the store branch does not exist as a concept, so
-    // none of this appears: not in the payload, not on disk.
     if let Some(travel) = scaffold_store_travel(&dir)? {
         payload["storeBranch"] = travel;
     }

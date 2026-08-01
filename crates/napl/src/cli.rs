@@ -270,8 +270,6 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
             nearest(&command, &names).as_deref(),
         )));
     };
-    // Help is answered ahead of the command and is a pure read: no store
-    // access, no filesystem write, no state change of any kind.
     if wants_help(&spec, args) {
         return Ok(help_result(
             args,
@@ -279,9 +277,6 @@ fn dispatch(cwd: &Path, args: &[String]) -> Result<CliResult> {
             render_help_command(&spec),
         ));
     }
-    // A passthrough command's grammar is the program it forwards to, so its
-    // arguments reach that program exactly as typed and neither strict parsing
-    // nor clap normalization touches them.
     let arguments: Vec<String> = if spec.passthrough {
         args.to_vec()
     } else {
@@ -428,10 +423,6 @@ fn strict_parse(spec: &CommandSpec, args: &[String]) -> Option<Value> {
         if arg == "--" {
             return None;
         }
-        // A lone `-` is the stdin operand, never a flag. Anything else that
-        // leads with a dash is a flag spelling, long or short, and the pre-pass
-        // owns the refusal either way: clustering is outside the contract, so a
-        // clustered short token is simply undeclared.
         if !arg.starts_with('-') || arg == "-" {
             index += 1;
             continue;
@@ -973,8 +964,6 @@ fn is_flag(arg: &str) -> bool {
 /// anywhere is a switch everywhere.
 fn is_switch(arg: &str) -> bool {
     let name = arg.split('=').next().unwrap_or(arg);
-    // The help flags and the two help renderings take no value, so an argument
-    // walk never mistakes the token after one for its value.
     if HELP_FLAGS.contains(&name) || name == HUMAN_FLAG || name == JSON_FLAG {
         return true;
     }

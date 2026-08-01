@@ -108,8 +108,6 @@ pub fn check_candidate_shape(
     }
     let projections = projection_owned_paths(target, root);
     for path in candidate.manifest.keys() {
-        // The manifest is a user-owned glue seam: a candidate that carries one is
-        // rejected rather than installed, because the toolchain never owns it.
         if is_manifest_path(target, path) {
             return Err(error(
                 OutcomeCode::InvalidCandidate,
@@ -210,14 +208,8 @@ pub fn derive_commit(
     built: Option<&BuiltAttribution>,
     prompt: Option<String>,
 ) -> Result<DerivedCommit> {
-    // Commit re-runs the parse gate when it recomputes the staged record, so
-    // bytes that do not parse can never install through any door: not through a
-    // record staged before the gate existed, and not through a staged blob
-    // tampered with after add ingested it.
     crate::surface::parse_gate(target, root, &candidate.files)?;
     let items = extract_surface(target, root, &candidate.files)?;
-    // Extraction is claimed to be a pure function of the bytes; a second pass
-    // over the same ingested bytes is the cheapest way to keep that claim honest.
     if items != extract_surface(target, root, &candidate.files)? {
         return Err(error(
             OutcomeCode::MappingIntegrity,
@@ -351,12 +343,6 @@ pub fn accept(
         json_object(ObjectKind::Snapshot, &snapshot_json(&event, &states)),
     ];
 
-    // The crate's shared entry file is a derived projection: the crate root
-    // `lib.rs` is recomputed from the union of the crate's committed module file
-    // sets and the command tables those modules expose, so no module owns it.
-    // It is re-derived from the merged head, never reused across a rebase. The
-    // workspace and crate manifests are user-owned seams and are never derived,
-    // installed, or recorded here.
     let (crate_files, providers) = crate_module_facts(source, target, &states, root)?;
     let (projection_path, projection_bytes) =
         derive_lib_projection(target, root, &crate_files, &providers);
@@ -365,13 +351,7 @@ pub fn accept(
     let lib_bytes = projection_bytes.clone();
     let crate_projections = projection_owned_paths(target, root);
 
-    // Diffing the committed output tree against the candidate tree is what
-    // bounds the critical section: the steps are counted before the lock, and
-    // applying one never hashes content.
     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
-    // A module with no committed output has an output tree that was never
-    // published; there is nothing to diff against, which is exactly "no old
-    // side" rather than a missing object.
     let previous_root = load_tree_objects(source, &previous.output_tree, &mut trees)
         .ok()
         .map(|()| previous.output_tree.clone());
@@ -390,25 +370,14 @@ pub fn accept(
         )
     })?
     .into_iter()
-    // A projection path never rides the owned diff: an earlier regime may have
-    // installed it as an owned file, and its removal from this module's output
-    // must not delete the projection the same plan is about to write.
     .filter(|change| !crate_projections.iter().any(|p| p == change_path(change)))
-    // A manifest never rides the owned diff either. A module committed under the
-    // old regime carried its crate manifest in its output; dropping it from the
-    // new output must never delete the user-owned manifest from the working tree.
     .filter(|change| !is_manifest_path(target, change_path(change)))
     .collect();
-    // The crate root `lib.rs` is the one derived projection: it rides the plan
-    // as an ordinary owned-class write authored here rather than by any module.
     changes.push(TreeChange::Added {
         path: lib_path.clone(),
         hash: napl_store::store_hash::object_name(ObjectKind::Blob, &lib_bytes),
         mode: FILE_MODE,
     });
-    // The attribution view rides the same install plan as an owned-class write,
-    // materialized from the record blob the derivation already published, so a
-    // crash between the pointer swap and the write recovers it deterministically.
     if let Some((view_path, record)) = &derived.attribution_install {
         changes.push(TreeChange::Added {
             path: view_path.clone(),

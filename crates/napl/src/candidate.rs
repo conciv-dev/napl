@@ -111,8 +111,6 @@ pub fn ingest(entries: &[ScannedEntry], limits: Limits) -> Result<Candidate> {
     let mut total = 0usize;
     let mut manifest: BTreeMap<String, String> = BTreeMap::new();
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    // Sorted iteration: the resource-limit verdict must not depend on the order
-    // the filesystem happened to enumerate.
     let mut sorted: Vec<&ScannedEntry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     for entry in sorted {

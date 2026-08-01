@@ -13,8 +13,6 @@ use serde_json::{json, Value};
 use crate::error::Result;
 use crate::store_view::ObjectSource;
 
-// ------------------------------------------------------------------- gc
-
 /// Every object reachable from a named head.
 ///
 /// Reachability is the whole safety argument for `gc`: the sweep is the
@@ -165,8 +163,6 @@ pub fn repack_json(outcome: &napl_store::store_io::RepackOutcome) -> Value {
     })
 }
 
-// ----------------------------------------------------------------- fsck
-
 /// One integrity failure.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FsckFinding {
@@ -259,13 +255,6 @@ fn structural_refs(kind: ObjectKind, value: &Value) -> BTreeSet<String> {
         ObjectKind::ModuleState => {
             take(value["outputTree"].as_str());
             take(value["surfaceHash"].as_str());
-            // The attribution record and the prompt blob it was proven against
-            // are deliberately absent here even though `gc` keeps both. Every
-            // reader of them already degrades to empty on an absent record, by
-            // the attribution contract, so demanding they resolve would report a
-            // store as broken over an object whose absence is a defined state.
-            // The law the amendment pins runs the other way and holds: what fsck
-            // demands, gc keeps.
         }
         ObjectKind::Transition => {
             for key in ["newState", "receipt", "surface"] {
@@ -311,8 +300,6 @@ pub fn fsck_json(findings: &[FsckFinding]) -> Value {
         "healthy": findings.is_empty(),
     })
 }
-
-// -------------------------------------------------------------- restore
 
 /// One `path -> blob` fact, from the committed state or from the working tree.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

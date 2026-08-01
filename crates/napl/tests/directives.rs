@@ -33,7 +33,6 @@ fn an_unclosed_directive_block_is_a_compile_error_naming_its_opener() {
     let body = "Prose.\n\n::: test\nname: x\nexpect: { a: 1 }\n";
     let err = extract_cases(body).expect_err("an unclosed block is rejected");
     assert_eq!(err.code, OutcomeCode::MappingIntegrity);
-    // The opener sits on body line 3.
     assert!(err.detail.contains("body line 3"), "{}", err.detail);
     assert!(err.detail.contains("never closed"), "{}", err.detail);
 }
@@ -49,7 +48,6 @@ fn an_unknown_directive_name_is_a_compile_error_never_prose() {
 #[test]
 fn a_duplicate_case_name_across_frontmatter_and_body_errors() {
     let body = "Prose.\n\n::: test\nname: alpha\nexpect: { ok: true }\n:::\n";
-    // The frontmatter already declared a case named alpha.
     let err = extract_validated(body, &["alpha".to_string()])
         .expect_err("a duplicate across positions is rejected");
     assert_eq!(err.code, OutcomeCode::MappingIntegrity);
@@ -58,8 +56,6 @@ fn a_duplicate_case_name_across_frontmatter_and_body_errors() {
 
 #[test]
 fn a_malformed_directive_block_fails_workspace_discovery() {
-    // The parser is wired into source parsing: a malformed block is a compile
-    // error surfaced through discovery, naming the prompt path and body line.
     let scratch = scratch("directive-parse");
     let ws = scratch.root.join("ws");
     std::fs::create_dir_all(ws.join(".napl")).unwrap();
@@ -95,7 +91,6 @@ fn add_stages_a_valid_candidate_and_commit_installs_it() {
     let candidate = rust_candidate(&scratch, "base", "base", "pub fn greet() {}\n");
     let attribution = valid_attribution(&scratch);
 
-    // add stages...
     let staged = napl_json(
         &ws,
         &[
@@ -110,7 +105,6 @@ fn add_stages_a_valid_candidate_and_commit_installs_it() {
     assert_eq!(staged["outcome"], json!("staged"));
     let record = staged["record"].as_str().expect("add names its record");
 
-    // ...and commit --staged installs.
     let result = napl(&ws, &["commit", "--staged", record]);
     assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&result.stdout));
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -174,7 +168,6 @@ fn status_module_reports_an_invariant_plan() {
     }
     assert_eq!(body["placementRoot"], json!("crates/base"));
     assert_eq!(body["ownedGlobs"], json!(["crates/base/src/**"]));
-    // Candidate-dependent facts belong to add, never the plan.
     assert!(plan.get("inputKey").is_none(), "no candidate-dependent field");
     assert!(body.get("inputKey").is_none());
 }

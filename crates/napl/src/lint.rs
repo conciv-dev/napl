@@ -98,8 +98,6 @@ pub fn lint(graph: &Graph, input: &LintInput) -> LintReport {
         let names = input.referenced_names.get(module).cloned().unwrap_or_default();
         for dep in &declared.deps {
             let exposed = input.surface_names.get(dep).cloned().unwrap_or_default();
-            // A dependency with an empty surface is not evidence of disuse: there
-            // is nothing it could have exposed to be named.
             if !exposed.is_empty() && exposed.is_disjoint(&names) {
                 findings.push(Finding::UnusedDependency {
                     module: module.clone(),
@@ -206,9 +204,6 @@ pub fn refusal_json(source_scan: Value) -> Value {
         "missing": "roots",
         "outcome": "usage",
         "scope": GRAPH_SCOPE,
-        // The source-language scan is a different question needing no roots, so
-        // its answer is served even here: refusing one scope never silently
-        // discards the other's findings.
         "sourceSyntax": source_scan,
         "unreachableAnalysis": "refused",
     })

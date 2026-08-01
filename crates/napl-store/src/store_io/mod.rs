@@ -145,8 +145,6 @@ pub fn read_object(root: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreIoEr
     Ok(None)
 }
 
-// ------------------------------------------------------------------- packs
-
 /// Where one member's envelope sits inside a pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackSlice {

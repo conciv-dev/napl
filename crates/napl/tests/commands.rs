@@ -40,8 +40,6 @@ fn collect(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
     }
 }
 
-// ------------------------------------------------------------------ init
-
 #[test]
 fn init_in_an_empty_directory_creates_the_store_skeleton_with_no_head() {
     let scratch = scratch("init-empty");
@@ -146,11 +144,6 @@ fn scaffolded_teaching_never_spells_a_bare_napl_q() {
     );
 }
 
-// The `q` surface moved to the `query` module and is a jaq engine now, proven
-// by tests/query.rs; the old `q <operation>` spellings are gone.
-
-// ------------------------------------------------- init: the store's travel
-
 /// A fresh git repository of this test's own, never this checkout: every case
 /// below reads and writes hooks, so nothing may depend on the repository the
 /// suite happens to run inside.
@@ -179,10 +172,6 @@ fn init_inside_a_git_repository_writes_the_pre_push_hook_and_teaches_the_protect
         body.contains("refs/heads/napl-store"),
         "the hook pushes the store branch: {body}"
     );
-    // A pre-push hook runs before the push it guards, so "first" means exactly
-    // this: the only push the hook performs is the store branch's, and a failure
-    // there refuses the user's push instead of letting code land without its
-    // records.
     let pushes: Vec<&str> = body.lines().filter(|line| line.contains("git push")).collect();
     assert_eq!(pushes.len(), 1, "the hook pushes exactly once: {body}");
     assert!(
@@ -255,8 +244,6 @@ fn init_outside_a_git_repository_scaffolds_no_hook_and_teaches_no_git_rules() {
     );
 }
 
-// ----------------------------------------------------------------- watch
-
 #[test]
 fn watch_recompiles_when_a_prompt_changes_and_publishes_nothing_semantic() {
     let (_scratch, ws) = two_modules("watch-recompile");
@@ -268,12 +255,10 @@ fn watch_recompiles_when_a_prompt_changes_and_publishes_nothing_semantic() {
     assert!(value.get("waves").is_some(), "the emitted value is a compile artifact");
     assert!(value.get("diagnostic").is_none());
 
-    // A save that leaves bytes identical produces no recompile.
     let (same_digest, again) = napl::watch::poll(&ws, &digest);
     assert_eq!(same_digest, digest);
     assert!(again.is_none(), "identical bytes produce no recompile");
 
-    // Touching the leaf prompt changes the digest and recompiles.
     napl_source(&ws, "leaf", &[], "The leaf, reworded.");
     let (moved, changed) = napl::watch::poll(&ws, &digest);
     assert_ne!(moved, digest, "the content digest moved");
@@ -285,7 +270,6 @@ fn watch_recompiles_when_a_prompt_changes_and_publishes_nothing_semantic() {
 #[test]
 fn watch_survives_a_malformed_prompt_and_reports_it_instead_of_dying() {
     let (_scratch, ws) = two_modules("watch-malformed");
-    // Break the leaf prompt's frontmatter.
     write(
         &ws.join("crates/leaf/leaf.napl"),
         "---\nmodule: leaf\ndeps: [\ntargets: [rust]\n---\nbroken.\n",

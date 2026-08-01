@@ -94,11 +94,6 @@ pub(crate) fn run_write(cwd: &Path, args: &[String]) -> Result<CliResult> {
             "napl write reads the file's full content from stdin, which could not be read",
         )));
     }
-    // A forgotten pipe reaches here as empty stdin, and truncating the target
-    // silently would make the commonest mistake the most destructive one. Writing
-    // nothing is a legitimate intent, so it has a spelling: `--empty` authorizes
-    // it explicitly and empty stdin alone never does. The refusal is a usage
-    // error under the command line contract and applies nothing.
     if bytes.is_empty() && !has_switch(args, "--empty") {
         return Err(crate::cli::usage(
             "napl write takes the file's full content from stdin, and stdin was empty: \
@@ -171,17 +166,12 @@ fn capture(
 ) -> Result<CliResult> {
     let sources = discover_sources(workspace)?;
 
-    // A prompt target's RESULT is validated first, by the same reader `check` and
-    // `add` use. A result that fails refuses and applies nothing.
     if is_prompt(&application.path) {
         if let Err(err) = validate_prompt(&application.path, &application.bytes) {
             return Ok(refusal(&err));
         }
     }
 
-    // The reference is validated against the bytes that will exist after the
-    // edit, which is the content it is a claim about. It is validated
-    // referentially only, exactly as strong as attribution validation.
     let claim = match reference {
         None => None,
         Some(text) => match parse_reference(text) {
@@ -197,16 +187,9 @@ fn capture(
         },
     };
 
-    // Every validation passed, so the working tree may be touched.
     write_file(&workspace.join(&application.path), &application.bytes)?;
 
     let Some(resolved) = resolved else {
-        // A call without a reference is a plain edit: apply, no record, no store
-        // touch. Any existing reference whose endpoint this moved needs no
-        // marking, because both-ends staleness is computed at read time.
-        // A written or edited file is working-tree drift until it is staged and
-        // committed, so the success payload spells the sequence that performs
-        // the second act: `napl add` for the module, then `napl commit`.
         let sequence = add_then_commit(&sources, &application.path);
         return Ok(ok_payload(json!({
             "applied": true,
@@ -223,8 +206,6 @@ fn capture(
 
     record_reference(workspace, &resolved, session)
 }
-
-// --------------------------------------------------------------- the edit rule
 
 /// Replace an exact occurrence, or refuse.
 ///
@@ -291,8 +272,6 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     out
 }
 
-// ------------------------------------------------------------- prompt validity
-
 fn is_prompt(path: &str) -> bool {
     path.ends_with(&format!(".{}", crate::source::SOURCE_EXTENSION))
 }
@@ -312,8 +291,6 @@ fn validate_prompt(path: &str, bytes: &[u8]) -> Result<()> {
         )
     })
 }
-
-// ------------------------------------------------------------- the reference
 
 /// A reference exactly as a caller spells it: a direction and both endpoints.
 struct ReferenceClaim {
@@ -483,8 +460,6 @@ fn resolve_reference(
         )));
     }
 
-    // The prompt endpoint is judged against the prompt as it will be, which is
-    // the edited bytes when the edit is the prompt's own.
     let body = if application.path == source.path {
         let text = std::str::from_utf8(&application.bytes).map_err(|_| {
             bad(format!("the result for {:?} is not valid UTF-8", source.path))
@@ -501,7 +476,6 @@ fn resolve_reference(
         &format!("the normalized body of {:?}", source.path),
     )?;
 
-    // The code endpoint is judged the same way, against post-edit bytes.
     let code_bytes = if application.path == claim.file {
         application.bytes.clone()
     } else {
@@ -520,11 +494,6 @@ fn resolve_reference(
         &format!("the post-edit bytes of {:?}", claim.file),
     )?;
 
-    // A reference the verb records is evidence, and evidence serves itself: the
-    // record names the content hash of each endpoint's post-edit bytes, the file
-    // as this verb wrote it and the normalized body it validated against. Every
-    // later reader judges freshness from these first, and the next add affirms
-    // this region from them instead of demanding a hand-authored map.
     let code_hash = object_name(ObjectKind::Blob, &code_bytes);
     let prompt_hash = object_name(ObjectKind::Blob, body.as_bytes());
 
@@ -540,8 +509,6 @@ fn resolve_reference(
             note: claim.note.clone(),
             direction: claim.direction,
             provenance: Provenance::default(),
-            // A captured reference names both endpoints explicitly: the verbs
-            // record the bytes the caller pointed at, never a whole file.
             whole_prompt: false,
             whole_file: false,
             code_hash: Some(code_hash),
@@ -562,8 +529,6 @@ fn check_range(start: u32, end: u32, available: u32, what: &str) -> Result<()> {
     }
     Ok(())
 }
-
-// ------------------------------------------------------------ the capture step
 
 /// Stage a reference-only record and commit it through the guarded transaction,
 /// in the same invocation.
@@ -590,8 +555,6 @@ fn record_reference(
             )
         })?;
 
-    // Materialize the committed output as the candidate. The reference-only
-    // transition changes the attribution record and nothing else.
     let scratch = store
         .root
         .join("tmp")
@@ -613,8 +576,6 @@ fn record_reference(
         write_file(&scratch.join(path), &get_blob(&store, blob)?)?;
     }
 
-    // Carry the module's recorded references forward and add this one, with the
-    // provenance the session window supplies.
     let mut entry = resolved.entry.clone();
     let provenance = window_provenance(workspace, session);
     entry.provenance = provenance.clone();
@@ -641,10 +602,6 @@ fn record_reference(
     }
     let yaml = attribution::to_yaml(&record);
 
-    // Stage exactly as `add` stages, then commit exactly as `commit --staged`
-    // commits. The staged record carries the mode, so the reference the verb
-    // already proved is installed fresh rather than judged a second time against
-    // bytes it never claimed anything about.
     let candidate = crate::candidate::ingest(
         &crate::workspace::scan_candidate(&scratch)?,
         crate::candidate::default_limits(),
@@ -656,10 +613,6 @@ fn record_reference(
     for (path, bytes) in &candidate.files {
         write_file(&record_dir.join("candidate").join(path), bytes)?;
     }
-    // The staged record reports its session window, never a total: the window is
-    // the reference, and `napl cost` sums the log's lines at read time. Reported
-    // telemetry never enters a receipt's semantic identity, so this changes what
-    // the record says it cost and nothing about what it installs.
     let mut receipt = crate::authoring::draft_receipt(
         workspace,
         &target,
@@ -694,11 +647,6 @@ fn record_reference(
     if let Some(object) = payload.as_object_mut() {
         object.insert("applied".to_string(), Value::Bool(true));
         object.insert("recorded".to_string(), Value::Bool(true));
-        // Recording a reference and advancing the committed baseline are
-        // different acts. The transition installed here carries the reference and
-        // no output-tree change at all, so the file the caller just edited is
-        // still working-tree drift. Saying it in the payload is what stops
-        // `recorded: true` from being read as "committed".
         object.insert(
             "editedPathState".to_string(),
             Value::String("working-tree drift".to_string()),
@@ -711,8 +659,6 @@ fn record_reference(
             )),
         );
         object.insert("outputTreeChanged".to_string(), Value::Bool(false));
-        // The payload spells the act that advances the baseline, so nobody reads
-        // `recorded: true` as committed and nobody feeds a bare commit nothing.
         let sequence = sequence_for_module(&resolved.module);
         object.insert("nextSteps".to_string(), Value::Array(sequence.steps));
         object.insert("sequence".to_string(), Value::String(sequence.detail));
@@ -727,8 +673,6 @@ fn record_reference(
         exit_code: crate::error::outcome_exit_code(report.outcome),
     })
 }
-
-// -------------------------------------------------------------- the window
 
 /// The session window a call records, read from the log the usage proxy appends
 /// to.
@@ -759,8 +703,6 @@ fn window_provenance(workspace: &Path, session: Option<&str>) -> Provenance {
             None => (number, number),
             Some((start, _)) => (start, number),
         });
-        // The window's own lines name the model and the moment; the later line
-        // wins, so the record names the call this edit most closely followed.
         if let Some(named) = reported(&value["model"]) {
             model = Some(named);
         }
@@ -795,8 +737,6 @@ fn session_id(session: Option<&str>) -> Option<String> {
         }
         return None;
     }
-    // The one environment read in the toolchain, and the contract names it: a
-    // call made under `napl agent` carries its window with no extra argument.
     let inherited = std::env::var(SESSION_VARIABLE).ok()?;
     let trimmed = inherited.trim();
     if trimmed.is_empty() {
@@ -816,8 +756,6 @@ fn reported(value: &Value) -> Option<String> {
         Some(text.to_string())
     }
 }
-
-// ---------------------------------------------------------------- plumbing
 
 /// The workspace-relative path a verb targets, refused when it escapes the
 /// workspace.
@@ -876,9 +814,6 @@ struct AddThenCommit {
 fn add_then_commit(sources: &[SourceModule], path: &str) -> AddThenCommit {
     match owning_module(sources, path) {
         Some(module) => sequence_from(format!("napl add --module {module}")),
-        // A path no single module owns is still stageable by name, and the path
-        // form resolves the owner the same way add does, so that is the honest
-        // spelling here rather than a guessed module.
         None => sequence_from(format!("napl add {path}")),
     }
 }

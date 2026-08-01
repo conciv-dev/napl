@@ -21,8 +21,6 @@ use napl::textdiff::{render_drift, render_patch};
 use napl_store::store_hash::ObjectKind;
 use serde_json::json;
 
-// ---------------------------------------------------------------- source
-
 #[test]
 fn a_body_normalizes_to_lf_with_one_trailing_newline() {
     assert_eq!(normalize_body("a  \r\nb\t\n\n\n"), "a\nb\n");
@@ -96,8 +94,6 @@ fn rewriting_deps_edits_one_line_and_removes_none() {
     );
 }
 
-// ----------------------------------------------------------------- graph
-
 #[test]
 fn reachability_runs_only_over_declared_edges() {
     let target = builtin_target("rust").unwrap();
@@ -115,8 +111,6 @@ fn reachability_runs_only_over_declared_edges() {
         ["main_module".to_string()].into_iter().collect()
     );
 }
-
-// ----------------------------------------------------------- projections
 
 #[test]
 fn the_crate_lib_projection_is_order_free_over_its_inputs() {
@@ -137,8 +131,6 @@ fn the_crate_lib_projection_is_order_free_over_its_inputs() {
     assert!(text.contains("pub mod a;"));
     assert!(text.contains("pub mod b;"));
 }
-
-// ----------------------------------------------------------------- diff
 
 #[test]
 fn a_patch_is_empty_when_nothing_drifted() {
@@ -174,8 +166,6 @@ fn drift_renders_every_changed_path_in_path_order() {
     assert!(patch.find("a/src/lib.rs").unwrap() < patch.find("b/src/lib.rs").unwrap());
     assert_eq!(patch, render_drift(&committed, &working));
 }
-
-// ---------------------------------------------------------------- blame
 
 #[test]
 fn surviving_lines_trace_through_accepted_patches() {
@@ -223,8 +213,6 @@ fn a_blame_report_is_byte_stable() {
     let report = blame_json("a/src/lib.rs", &blame(&revisions));
     assert_eq!(canonical_bytes(&report), canonical_bytes(&report));
 }
-
-// ----------------------------------------------------------------- lint
 
 fn lint_input(roots: Option<Vec<String>>) -> LintInput {
     LintInput {
@@ -275,7 +263,6 @@ fn declared_roots_yield_an_unreachable_proposal_with_a_cascade_preview() {
         unreachable!()
     };
     assert_eq!(cascade, &vec!["orphan_user".to_string()]);
-    // A proposal, never an application.
     assert!(!is_auto_fixable(orphan));
     assert_eq!(
         napl::lint::finding_json(orphan)["autoFixable"],
@@ -376,8 +363,6 @@ fn a_moved_input_key_is_reported_as_module_staleness() {
         .contains(&Finding::StaleModule { module: "m".into() }));
 }
 
-// ----------------------------------------------------------------- cost
-
 #[test]
 fn a_cost_report_is_byte_identical_across_runs() {
     let known = line_from_reported(
@@ -446,8 +431,6 @@ fn a_usage_block_missing_its_counts_is_an_invalid_receipt() {
     .unwrap_err();
     assert_eq!(error.code, OutcomeCode::InvalidReceipt);
 }
-
-// ---------------------------------------------------------- maintenance
 
 #[test]
 fn a_sweep_is_the_complement_of_reachability() {

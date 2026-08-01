@@ -107,7 +107,6 @@ pub fn extract_cases(normalized_body: &str) -> Result<Vec<DirectiveCase>> {
             continue;
         };
         if rest.is_empty() {
-            // A closer with no opener is a misplaced directive marker.
             diags.push(Diag {
                 rank: 2,
                 line: lineno,
@@ -125,7 +124,6 @@ pub fn extract_cases(normalized_body: &str) -> Result<Vec<DirectiveCase>> {
             i += 1;
             continue;
         }
-        // A `::: test` opener: scan to the closer.
         let opener = lineno;
         let mut j = i + 1;
         let mut nested: Option<u32> = None;
@@ -595,7 +593,6 @@ fn parse_flow_key(chars: &[char], pos: usize, no: u32) -> std::result::Result<(S
 }
 
 fn parse_quoted(chars: &[char], pos: usize, no: u32) -> std::result::Result<(Value, usize), Diag> {
-    // Consume a JSON string starting at the opening quote, honoring escapes.
     let mut end = pos + 1;
     while end < chars.len() {
         match chars[end] {
@@ -689,8 +686,6 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
             i += 1;
             continue;
         }
-        // Four spaces of indentation is an indented code block, so nothing in it
-        // is a block marker of any kind.
         if indent >= 4 {
             i += 1;
             continue;
@@ -733,11 +728,6 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
                 for line in removed.iter_mut().take(i + 1).skip(frame.line as usize - 1) {
                     *line = true;
                 }
-                // A fence standing in its own paragraph takes its trailing blank
-                // line with it, so cutting it out leaves the surrounding prose
-                // exactly as it reads without it. This is what makes adding a
-                // docs fence anywhere in a body a true no-op on the semantic
-                // bytes rather than a no-op only at the end of one.
                 let opener = frame.line as usize - 1;
                 let standalone = opener == 0
                     || removed[opener - 1]
@@ -763,9 +753,6 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
         }
         let top = stack.is_empty();
         if top && raw == "::: test" {
-            // A test block's grammar is the case grammar, judged over the
-            // semantic body where the block still stands. Skip it whole so the
-            // fence stack never speaks for it.
             let mut j = i + 1;
             while j < lines.len() && lines[j] != ":::" {
                 j += 1;
@@ -824,9 +811,6 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
         }
         anchors.push(seen);
     }
-    // The semantic line a fence follows, clamped to the body that survives
-    // normalization: a fence trailing a body's last blank line still belongs to
-    // the section that body's last real line sits in.
     let semantic_lines = semantic.lines().count() as u32;
     for fence in &mut docs {
         fence.anchor = anchors[fence.line_start as usize - 1].min(semantic_lines);

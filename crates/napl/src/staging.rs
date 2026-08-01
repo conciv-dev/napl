@@ -87,19 +87,9 @@ pub fn add(
     let root = placement_root(prompt);
     let store = disk::open(workspace);
 
-    // Resolve the source to entries, then ingest once into immutable bytes;
-    // every later step reads these, never the files they came from.
     let entries = scan_source(workspace, &store, &target, module, &sources, source)?;
     let candidate = ingest(&entries, default_limits())?;
     check_candidate_shape(&target, &root, &candidate)?;
-    // The parse gate, before anything reads the bytes as a surface: every staged
-    // file the target claims as source has to parse under the target's pinned
-    // grammar, or the record refuses naming the file, the first error's line, and
-    // the malformed region. Syntax only; everything past it is the battery's job.
-    //
-    // The refusal enumerates the same validations a passing `--check` verdict
-    // enumerates, so the reader learns which gate stopped them in the same
-    // vocabulary that would have told them everything passed.
     if let Err(err) = crate::surface::parse_gate(&target, &root, &candidate.files) {
         let mut data = match err.data {
             Some(Value::Object(map)) => map,
@@ -118,14 +108,8 @@ pub fn add(
         ));
     }
 
-    // The receipt is drafted against the ingested copy, not against files on
-    // disk, so the whole verdict is computable before anything is written. That
-    // is what makes `--check` a real dry run rather than a staged record deleted
-    // afterwards.
     let receipt = draft_receipt_for(workspace, target_name, module, &candidate, usage_path)?;
 
-    // Resolve the attribution update: transported where the diffs prove it,
-    // affirmed where they do not, refused when neither.
     let attribution_bytes = resolve_attribution(
         workspace,
         &store,
@@ -139,15 +123,6 @@ pub fn add(
     )?;
 
     if check {
-        // The dry run has now run the entire pipeline, transport verdict and
-        // refusal listing included, and it writes nothing: no staged record, no
-        // entry in the staging directory, no store byte touched.
-        //
-        // And it says exactly what it judged. `would-stage` is a verdict about a
-        // record, not about code: the staged bytes could be a file that does not
-        // parse in the target language and this command would still, correctly,
-        // answer would-stage. Enumerating the validations that ran beside the one
-        // that deliberately did not is what keeps the two from being confused.
         return Ok(json!({
             "checked": true,
             "contractVersion": crate::version::CONTRACT_VERSION,
@@ -160,11 +135,6 @@ pub fn add(
         }));
     }
 
-    // A module record carries the whole prompt with it: commit records the
-    // working-tree prompt file as the module's prompt object, docs fences
-    // included. A docs record staged for the same module is therefore redundant
-    // the moment this one exists, and leaving both staged would make a bare
-    // commit's ordering decide which prose lands. The module door supersedes it.
     sweep_docs_records(workspace, module, target_name)?;
     let record_dir = record_dir(workspace, module, &candidate.tree_hash);
     if record_dir.exists() {
@@ -179,11 +149,6 @@ pub fn add(
         &record_dir.join("receipt.json"),
         &crate::canon::canonical_bytes(&receipt),
     )?;
-    // The module's prompt rides the record as staged bytes, exactly as its code
-    // does. Commit installs these, so a prompt edited between add and commit is
-    // the next record's business rather than something this one absorbs
-    // unjudged: commit reads the staged bytes, never the source files, and the
-    // prompt is no exception to that law.
     let prompt_path = workspace.join(&prompt.path);
     write_file(
         &record_dir.join(DOCS_PROMPT_FILE),
@@ -309,10 +274,6 @@ pub fn add_working_tree_paths(
     let mut prompts: Vec<SourceModule> = Vec::new();
     for raw in given {
         let path = workspace_relative(workspace, cwd, raw);
-        // A module's own prompt path is the one path add accepts that no owned
-        // glob names, and it is accepted for exactly one purpose: recording a
-        // docs edit. Naming it under `--module` is a different sentence and stays
-        // an unowned path, because the docs door is the path alone.
         if explicit_module.is_none() {
             if let Some(prompt) = sources.iter().find(|source| source.path == path) {
                 prompts.push(prompt.clone());
@@ -332,11 +293,6 @@ pub fn add_working_tree_paths(
         grouped.entry(owner).or_default().push(path);
     }
 
-    // One invocation naming a module's prompt beside that module's code is one
-    // record, not two. The module record carries the prompt with it, docs fences
-    // included, so the prompt folds into it silently rather than staging a docs
-    // record the same invocation would then supersede and report a path for that
-    // no longer exists.
     prompts.retain(|prompt| !grouped.contains_key(&prompt.module));
 
     let mut records: Vec<Value> = Vec::new();
@@ -415,9 +371,6 @@ pub fn judge_prompt(path: &str, committed: &str, working: &str) -> Result<Prompt
     if committed_front != working_front {
         let (line, was, is) = first_difference(&committed_front, &working_front);
         return Ok(PromptDrift::Frontmatter {
-            // Reported as a line of the file, which is the only coordinate an
-            // author can act on: the frontmatter region starts one line past the
-            // opening fence, and a third coordinate system is one too many.
             line: line + 1,
             committed: was,
             working: is,
@@ -513,12 +466,6 @@ fn add_docs(
     check: bool,
 ) -> Result<Value> {
     let store = disk::open(workspace);
-    // The two doors supersede each other rather than stack. A staged module
-    // record already carries this prompt, so a docs record beside it would be a
-    // second record speaking for one module's prompt: the commit that lands
-    // first would leave the other conflicting against a base it can no longer
-    // reach. Refusing here is what makes the wedge unreachable by any ordering
-    // of ordinary commands.
     if let Some(carrier) = module_record_for(workspace, &prompt.module, target_name)? {
         return Err(crate::error::error_with(
             OutcomeCode::InvalidCandidate,
@@ -619,19 +566,11 @@ fn add_docs(
 
     let object =
         napl_store::store_hash::object_name(napl_store::store_hash::ObjectKind::Blob, &bytes);
-    // One module has at most one staged docs record. Two edits in a row would
-    // otherwise leave two records keyed by two different prompt hashes, and a
-    // bare commit would install them in whatever order their names sort in,
-    // letting the older prose win. Re-running add replaces the record it
-    // supersedes, exactly as re-running add over a candidate does.
     sweep_docs_records(workspace, &prompt.module, target_name)?;
     let record_dir = record_dir(workspace, &prompt.module, &object);
     if record_dir.exists() {
         std::fs::remove_dir_all(&record_dir).map_err(|e| disk::io(&record_dir, &e))?;
     }
-    // The staged bytes are the whole prompt file, so commit re-parses what add
-    // read rather than trusting a body add derived: the ingest law holds for the
-    // docs door exactly as it holds for the other three.
     write_file(&record_dir.join(DOCS_PROMPT_FILE), &bytes)?;
     let record = json!({
         "baseStateKey": base_state_key,
@@ -725,8 +664,6 @@ pub fn staged_payload(target_name: &str, records: Vec<Value>) -> Value {
         "contractVersion".into(),
         json!(crate::version::CONTRACT_VERSION),
     );
-    // A dry run reports the verdict it would have staged under, never `staged`,
-    // because nothing was.
     let checked = records
         .iter()
         .all(|record| record["checked"].as_bool().unwrap_or(false));
@@ -745,8 +682,6 @@ pub fn staged_payload(target_name: &str, records: Vec<Value>) -> Value {
         if let Some(record) = records[0].get("record") {
             payload.insert("record".into(), record.clone());
         }
-        // A dry run's verdict is the whole point of the invocation, so it is
-        // read at the top level and never dug out of the array.
         for key in ["validations", "notJudged"] {
             if let Some(value) = records[0].get(key) {
                 payload.insert(key.into(), value.clone());
@@ -878,8 +813,6 @@ fn scan_source(
                     Ok(bytes) => {
                         staged.insert(path.clone(), bytes);
                     }
-                    // A named path that is gone is a deletion, which is a real
-                    // staged state and not an error.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         staged.remove(path);
                     }
@@ -1105,26 +1038,17 @@ fn resolve_attribution(
         None => None,
     };
     if no_verify {
-        // The escape hatch proves nothing and says so: the record installs
-        // marked stale, and an absent map stays absent.
         return Ok(supplied);
     }
 
     let transported = transport_for(workspace, store, target, module, prompt, candidate)?;
 
     match (transported, supplied) {
-        // Nothing recorded to carry: the map is the author's to supply, exactly
-        // as it was before transport existed.
         (None, Some(bytes)) => {
             let map = parse_map(&bytes)?;
             attribution::validate(target, root, module, &candidate.files, body_lines, &map)?;
             Ok(Some(bytes))
         }
-        // A module's first add has no committed map to transport, and it demands
-        // no hand-authored one either: the trivial whole map claims every staged
-        // file in full by the whole prompt body. It is honestly coarse, it is
-        // present and fresh rather than absent, and it is why the cold path to a
-        // verified first commit never needs `--no-verify`.
         (None, None) => {
             let whole = attribution::whole_map(module, &target.name, &candidate.files);
             attribution::validate(target, root, module, &candidate.files, body_lines, &whole)?;
@@ -1137,12 +1061,6 @@ fn resolve_attribution(
             Ok(Some(attribution::to_yaml(&layered)))
         }
         (Some(outcome), None) => {
-            // Transport seeds from the evidence a capture verb already recorded:
-            // a claim refusing in a rewritten region is affirmed automatically
-            // when a reference covering that region carries endpoint hashes that
-            // still match the staged bytes, because the tool that applied the
-            // edit owns its diff. A recorded reference whose hashes no longer
-            // match affirms nothing and stays listed.
             let (outcome, affirmed) =
                 self_affirm(outcome, &candidate.files, &prompt.normalized_body);
             if !outcome.complete() {
@@ -1230,7 +1148,6 @@ fn self_affirm(
     pending_body: &str,
 ) -> (TransportOutcome, usize) {
     let body_lines = pending_body.lines().count() as u32;
-    // The references whose evidence still holds, by the file they name.
     let mut evidence: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
     for entry in &outcome.record.entries {
         let Some(file) = &entry.file else { continue };
@@ -1390,9 +1307,6 @@ pub fn staged_records(workspace: &Path) -> Result<Vec<StagedRecord>> {
             paths.push(entry.path());
         }
     }
-    // The directory hands entries back in whatever order the filesystem holds
-    // them, which is exactly the ambient enumeration order the determinism
-    // contract excludes: sort before anything reads them.
     paths.sort();
     for path in paths {
         let bytes = std::fs::read(path.join("record.json"))
@@ -1431,26 +1345,16 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
     let ordered = in_wave_order(workspace, records)?;
     let mut outcomes: Vec<Value> = Vec::new();
     let mut exit_code = 0;
-    // Set once an earlier record in this invocation has moved the head. Only
-    // then is a later record's write-conflict or stale-input this invocation's
-    // own doing, and only then is re-deriving it the tool's job rather than a
-    // report the caller has to act on.
     let mut head_moved = false;
     for record in &ordered {
         let mut report = commit_staged(workspace, &record.path);
         let mut retried = false;
-        if head_moved && retryable_against_a_moved_head(report.outcome) {
-            // Re-derive exactly what re-running `add` would produce now: the
-            // record's own ingested bytes, re-drafted against the head this
-            // invocation just advanced, with its resolved attribution carried
-            // back in as affirmations. Modules sharing one crate overlap on the
-            // crate's ownership write key, so the second one always arrives
-            // against a head the first one moved; the retry is what makes that
-            // pair one invocation instead of a hand-ordered sequence.
-            if rederive_against_head(workspace, record).is_ok() {
-                retried = true;
-                report = commit_staged(workspace, &record.path);
-            }
+        if head_moved
+            && retryable_against_a_moved_head(report.outcome)
+            && rederive_against_head(workspace, record).is_ok()
+        {
+            retried = true;
+            report = commit_staged(workspace, &record.path);
         }
         if report.outcome != OutcomeCode::Success && exit_code == 0 {
             exit_code = crate::error::outcome_exit_code(report.outcome);
@@ -1476,15 +1380,8 @@ pub fn commit_all(workspace: &Path) -> Result<(Value, i32)> {
             .collect::<Vec<Value>>(),
         "outcomes": outcomes,
     });
-    // A bare commit that found nothing staged says so instead of dressing
-    // emptiness as success, and it names the work that is actually waiting: every
-    // module carrying working-tree drift, beside the exact `napl add` invocation
-    // that would stage it. The empty commit is the teacher, never the trap.
     if ordered.is_empty() {
         let drifted = drifted_modules(workspace)?;
-        // The teacher includes docs drift: a prompt whose bytes moved is work
-        // waiting exactly as drifted code is, and the invocation that records it
-        // is the prompt path itself.
         let docs_drifted = docs_drifted_prompts(workspace)?;
         if let Some(object) = payload.as_object_mut() {
             object.insert("stagedRecords".to_string(), json!(0));
@@ -1540,8 +1437,6 @@ fn drifted_modules(workspace: &Path) -> Result<Vec<Value>> {
         let mut paths: Vec<String> = Vec::new();
         for (path, (blob, _mode)) in flatten_tree(&store, &state.output_tree)? {
             let bytes = std::fs::read(workspace.join(&path)).ok();
-            // An unreadable working file is not drift: the reader knows nothing
-            // about it, so it claims nothing, exactly as status does.
             if attribution::code_drifted(Some(blob.as_str()), bytes.as_deref()) {
                 paths.push(path);
             }
@@ -1578,10 +1473,6 @@ pub fn docs_drift(workspace: &Path) -> Result<BTreeSet<(String, String)>> {
     for source in discover_sources(workspace)? {
         let written = std::fs::read(workspace.join(&source.path)).ok();
         for target in &source.targets {
-            // Work a staged record already carries is staged, not waiting. Both
-            // doors carry the prompt, so either kind of record silences this,
-            // and the reader that tells a user to run `add` never tells them to
-            // run it twice.
             if staged.get(&(target.clone(), source.module.clone())) == written.as_ref() {
                 continue;
             }
@@ -1729,8 +1620,6 @@ fn in_wave_order(workspace: &Path, records: Vec<StagedRecord>) -> Result<Vec<Sta
 /// transition against a head that has already moved past it. Nobody should ever
 /// hand-edit `.napl` to be rid of one, and nobody should have to.
 pub fn commit_staged(workspace: &Path, record: &Path) -> CommitReport {
-    // A docs record installs through its own door: it carries no candidate and
-    // drafts no receipt, so the candidate pipeline has nothing to read.
     let report = match record_kind(record) {
         Ok(Some(kind)) if kind == DOCS_RECORD => crate::commit::commit_docs(workspace, record),
         Ok(_) => match resolve(record) {
@@ -1814,7 +1703,6 @@ fn resolve(record: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>, Attribut
         Some("pre-proven") => AttributionMode::PreProven,
         Some("escape") => AttributionMode::Escape,
         Some("prove") => AttributionMode::Prove,
-        // A record written before modes existed says only whether it escaped.
         _ if no_verify => AttributionMode::Escape,
         _ => AttributionMode::Prove,
     };

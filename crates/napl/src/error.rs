@@ -18,12 +18,10 @@ pub enum OutcomeCode {
     /// malformed flag value. It is a grammar failure rather than a compilation
     /// outcome, so it records nothing and carries the pinned code 2.
     Usage,
-    // Concurrency outcomes, in decision-table order.
     StaleInput,
     BaseOutputChanged,
     WriteConflict,
     LockContended,
-    // Terminal outcomes, in contract order.
     InvalidCandidate,
     InvalidReceipt,
     MappingIntegrity,

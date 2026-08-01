@@ -51,8 +51,6 @@ fn parse(value: &Value) -> Result<Receipt, napl::error::CompilerError> {
     parse_receipt(&canonical_bytes(value))
 }
 
-// ------------------------------------------------------------- receipts
-
 #[test]
 fn a_receipt_round_trips_its_required_fields() {
     let receipt = parse(&receipt_value(json!({}))).unwrap();
@@ -99,9 +97,7 @@ fn telemetry_differences_never_change_transition_identity() {
     })))
     .unwrap();
 
-    // The recorded receipt objects differ, because the provenance differs.
     assert_ne!(receipt_hash(&without), receipt_hash(&with));
-    // The identity a transition names them by does not.
     assert_eq!(
         receipt_semantic_hash(&without),
         receipt_semantic_hash(&with)
@@ -113,8 +109,6 @@ fn telemetry_differences_never_change_transition_identity() {
     let b = derive_commit(&target, "crates/base", &with, &candidate, None, None).unwrap();
     assert_eq!(a.transition_id, b.transition_id);
 }
-
-// ------------------------------------------------------------- evidence
 
 fn evidence(media_type: &str, body: &str) -> EvidenceItem {
     EvidenceItem {
@@ -195,11 +189,8 @@ fn a_receipt_exceeding_evidence_bounds_is_rejected_before_anything_publishes() {
         .collect();
     let error = parse(&receipt_value(json!({ "evidence": oversized }))).unwrap_err();
     assert_eq!(error.code, OutcomeCode::ResourceLimit);
-    // The bound is enforced during parsing, which happens before ingestion.
     assert_eq!(outcome_exit_code(error.code), 23);
 }
-
-// ------------------------------------------------------- candidate shape
 
 #[test]
 fn a_parent_escaping_path_is_an_invalid_candidate() {
@@ -312,8 +303,6 @@ fn a_candidate_writing_outside_its_allowed_outputs_is_rejected() {
 
 #[test]
 fn a_candidate_containing_a_manifest_is_rejected() {
-    // Manifests are user-owned glue seams: a candidate that carries one is
-    // rejected rather than installed, never required.
     let target = builtin_target("rust").unwrap();
     let candidate = entries_candidate(&[
         ("crates/base/Cargo.toml".to_string(), "[package]\n".to_string()),
@@ -345,8 +334,6 @@ fn ingestion_is_independent_of_scan_order() {
         ingest(&backward, default_limits()).unwrap()
     );
 }
-
-// ------------------------------------------------------- decision table
 
 fn arriving(input: &str, base_state: &str, snapshot: Option<&str>) -> Arriving {
     Arriving {
@@ -422,7 +409,6 @@ fn an_overlapping_write_set_is_a_write_conflict() {
 
 #[test]
 fn a_stale_input_is_reported_before_a_moved_base_output() {
-    // Both moved; the table's order decides which the caller is told about.
     let decision = decide(
         &arriving(HASH_A, HASH_B, Some(HASH_C)),
         &head(HASH_D, HASH_D, Some(HASH_C), &[]),
