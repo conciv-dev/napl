@@ -533,7 +533,11 @@ fn documented(label: &str) -> (Scratch, PathBuf) {
         &ws.join("crates/base/base.napl"),
         concat!(
             "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\n",
-            "::: docs{title=\"Greeting\" description=\"How the greeting works\"}\n",
+            "::: docs\n",
+            "# Greeting\n",
+            "\n",
+            "How the greeting works.\n",
+            "\n",
             "The module a reader meets first.\n",
             ":::\n",
             "\n",
@@ -583,12 +587,12 @@ fn a_sections_docs_payloads_arrive_in_order_with_their_bodies_verbatim() {
             assert!(payload.get(key).is_some(), "{key} is served: {payload}");
         }
     }
-    assert_eq!(payloads[0]["lines"], json!([9, 11]));
-    assert_eq!(payloads[1]["lines"], json!([13, 15]));
+    assert_eq!(payloads[0]["lines"], json!([13, 15]));
+    assert_eq!(payloads[1]["lines"], json!([17, 19]));
 }
 
 #[test]
-fn a_module_preamble_fence_serves_title_and_description_in_module_docs() {
+fn a_module_preamble_fence_serves_its_markdown_and_carries_no_metadata_attributes() {
     let (_s, ws) = documented("doc-preamble");
     let document = build_document(&ws).expect("the document builds");
     let docs = module_named(&document, "base")["docs"]
@@ -596,9 +600,12 @@ fn a_module_preamble_fence_serves_title_and_description_in_module_docs() {
         .cloned()
         .expect("module docs is a list");
     assert_eq!(docs.len(), 1, "the preamble fence is served beside the sections");
-    assert_eq!(docs[0]["attrs"]["title"], json!("Greeting"));
-    assert_eq!(docs[0]["attrs"]["description"], json!("How the greeting works"));
-    assert_eq!(docs[0]["body"], json!("The module a reader meets first.\n"));
+    assert_eq!(docs[0]["attrs"], json!({}), "metadata is never spelled outside the prose");
+    assert_eq!(
+        docs[0]["body"],
+        json!("# Greeting\n\nHow the greeting works.\n\nThe module a reader meets first.\n"),
+        "the heading and the paragraph under it are the title and the description"
+    );
 }
 
 #[test]

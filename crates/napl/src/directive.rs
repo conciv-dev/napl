@@ -661,6 +661,11 @@ struct Frame {
 /// with it. Code blocks suspend the stack, both fenced and indented, so a block
 /// may show `:::` lines freely. Only top-level fences carry payloads; an inner
 /// fence rides verbatim inside the outer body, unparsed.
+///
+/// An unclosed fence is refused naming its opening line. Where that strictness
+/// trips differs by fence kind: a heading inside an open example fence refuses on
+/// sight, while inside an open docs fence it is prose and the refusal waits for
+/// the end of the body, which is where a docs fence provably cannot close.
 pub fn split_docs(normalized_body: &str) -> Result<BodySplit> {
     split_body(normalized_body).map_err(|diag| compile_error(&diag))
 }
@@ -696,7 +701,7 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
             continue;
         }
         if let Some(frame) = stack.last() {
-            if section_heading(trimmed) {
+            if section_heading(trimmed) && !holds_prose(&frame.name) {
                 return Err(Diag {
                     rank: 1,
                     line: frame.line,
@@ -843,10 +848,22 @@ fn code_fence(text: &str) -> Option<(char, usize, &str)> {
     Some((fence_char, len, info))
 }
 
-/// True for the heading that ends a section, which is where an open fence has
-/// run out of room.
+/// True for the heading that ends a section, which is where an open fence that
+/// holds no prose has run out of room.
 fn section_heading(text: &str) -> bool {
     text.starts_with("# ") || text.starts_with("## ")
+}
+
+/// True for the one fence whose whole purpose is prose, and where a heading is
+/// therefore a heading rather than the proof that a fence was left open.
+///
+/// Where strictness trips differs by fence kind. A `# ` or `## ` line inside an
+/// open example or test fence still refuses immediately, because nothing but
+/// directive content belongs there. Inside an open docs fence the same line is
+/// markdown the document renders, so the unclosed refusal fires where the fence
+/// provably cannot close: at the end of the body, naming the opening line.
+fn holds_prose(name: &str) -> bool {
+    name == "docs"
 }
 
 /// The leading colon run of a fence line and the text after it.

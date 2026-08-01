@@ -14,6 +14,7 @@ pub mod cost;
 pub mod decision;
 pub mod directive;
 pub mod disk;
+pub mod docs;
 pub mod document;
 pub mod error;
 pub mod evidence;

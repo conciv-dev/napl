@@ -1,0 +1,145 @@
+---
+module: serve
+deps: [napl, query]
+targets: [rust]
+---
+:::docs
+# The napl server
+
+napl serve exposes everything napl knows over local HTTP, with a spec
+the server generates from itself.
+
+`napl serve` runs a local HTTP server over the workspace. Everything
+`napl q` can tell you, the server serves, byte-identical, plus a live
+event stream and a machine-readable spec of its own API. Tooling that
+would rather call an endpoint than spawn a process, an SDK, a docs
+site's dev loop, an editor, connects here.
+:::
+
+# serve: the local API server
+
+`napl serve` joins the derived registry like every other command. It
+binds `127.0.0.1` only, never any other interface, because the server
+is a local reading of a local workspace and network exposure is
+somebody else's deliberate act, not a default. There is no
+authentication in v1 for the same reason there is none on `napl q`:
+the boundary is the machine.
+
+Startup: the verb opens the workspace exactly as `napl q` does and
+fails the same way when there is none. `--port <n>` picks the port;
+the default is 0, the OS assigns one, because a fixed default invites
+collisions between workspaces and the parent that spawned the server
+reads the port from the announcement rather than guessing it. On
+success the server prints exactly one line to stdout, canonical JSON
+`{port, workspace}` with the workspace path workspace-relative to
+nothing, absolute, the one deliberate exception to the no-absolute-
+paths law because the announcement's consumer is the process that
+spawned it and needs to know what it is attached to. A requested port
+already in use is a canonical JSON error on stderr with the usage
+exit code. SIGINT and SIGTERM shut the server down cleanly with exit
+0.
+
+## The routes
+
+Four routes in v1, nothing else; an unknown path is a canonical JSON
+404 body. Every response that exists on the CLI is BYTE-IDENTICAL to
+its CLI spelling, because two serializations of the same truth is one
+serialization too many:
+
+- `GET /doc` serves the canonical document, the same bytes
+  `napl q '.'` emits. `?workingTree=true` serves the working-tree
+  reading, the same bytes as `--working-tree`.
+- `GET /docs/markdown` serves the docs envelope, the same bytes as
+  `napl q . --output=markdown`. `?module=<name>`, repeatable, narrows
+  it to the named modules exactly as an expression selecting those
+  modules would; an unknown module name is a canonical JSON 404
+  naming it. `?workingTree=true` composes.
+- `GET /events` is a server-sent-events stream. The server watches
+  the store and the workspace prompt files; a store head change
+  emits `{kind: "store", head}` and a prompt file content change
+  emits `{kind: "prompt", promptPath}` with the workspace-relative
+  path. Events coalesce: a burst of writes may emit one event, and a
+  consumer treats any event as "re-read what you care about", never
+  as a delta. A comment heartbeat keeps the connection alive through
+  proxies every thirty seconds.
+- `GET /openapi.json` serves the server's OpenAPI 3 description,
+  generated at compile time from the same route and type definitions
+  that serve the other three routes, so the spec cannot disagree
+  with the server it describes. The document is byte-stable for a
+  given binary and carries the toolchain version.
+
+Errors map the CLI's canonical JSON error shape onto HTTP: the body
+is the same error object the CLI would print on stderr, the status is
+400 for what the CLI calls usage, 404 for a name that does not
+exist, 500 for what the CLI would call a runtime error. No route
+ever writes to the store or the working tree: the server is a
+reader, and staying one is what makes no-auth-on-localhost sane.
+
+## The spec is pinned
+
+The generated `openapi.json` is a conformance golden: a surface
+change, a new route, a renamed field, a type change, lands as a
+golden diff that review sanctions explicitly, exactly like CLI
+output goldens. The SDK's types are generated from this spec, so
+the chain from prompt law to Rust types to spec to SDK types has no
+hand-maintained link anywhere.
+
+::: test
+name: serve announces its port and workspace as one canonical json line
+given: { workspace: fixture_two_modules, flags: ["--port", "0"] }
+expect: { stdout_lines: 1, announcement_fields: [port, workspace], port_nonzero: true }
+:::
+
+::: test
+name: the doc route serves the q document byte for byte
+given: { workspace: fixture_two_modules }
+expect: { route_doc_equals_cli_q_dot: true, working_tree_param_equals_cli_flag: true }
+:::
+
+::: test
+name: the markdown route serves the docs envelope byte for byte
+given: { workspace: fixture_two_modules }
+expect: { route_equals_cli_output_markdown: true }
+:::
+
+::: test
+name: the module param narrows the envelope and an unknown module is a 404 naming it
+given: { workspace: fixture_two_modules, requests: ["/docs/markdown?module=leaf", "/docs/markdown?module=ghost"] }
+expect: { statuses: [200, 404], narrowed_module_counts: [1], error_names_module: ghost }
+:::
+
+::: test
+name: a store commit emits a store event on the stream
+given: { workspace: fixture_two_modules, action: commit_during_stream }
+expect: { event_kind: store, event_carries_head: true }
+:::
+
+::: test
+name: a prompt file edit emits a prompt event with the workspace relative path
+given: { workspace: fixture_two_modules, action: edit_prompt_during_stream }
+expect: { event_kind: prompt, prompt_path_workspace_relative: true }
+:::
+
+::: test
+name: the server binds localhost only and refuses a taken port canonically
+given: { workspace: fixture_two_modules, second_server_same_port: true }
+expect: { bound_interface: "127.0.0.1", second_exit_code: 2, error_canonical_json: true }
+:::
+
+::: test
+name: the openapi document is byte stable and pinned as a golden
+given: { workspace: fixture_two_modules, runs: 2 }
+expect: { bytes_equal: true, golden_pinned: true, spec_names_all_routes: [/doc, /docs/markdown, /events, /openapi.json] }
+:::
+
+::: test
+name: no route writes to the store or the working tree
+given: { workspace: fixture_two_modules, requests: all_routes }
+expect: { store_bytes_unchanged: true, working_tree_unchanged: true }
+:::
+
+::: test
+name: an unknown route is a canonical json 404
+given: { workspace: fixture_two_modules, request: "/nope" }
+expect: { status: 404, body_canonical_json: true }
+:::

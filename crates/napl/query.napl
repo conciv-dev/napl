@@ -3,7 +3,11 @@ module: query
 deps: [napl]
 targets: [rust]
 ---
-:::docs{title="Querying the store" description="Read everything napl knows with one verb."}
+:::docs
+# Querying the store
+
+Read everything napl knows with one verb.
+
 Everything napl knows lives in one canonical JSON document: modules,
 sections, owned files, attribution, test cases, history. `napl q`
 evaluates a jq expression against that document, and `napl prompt`
@@ -325,6 +329,122 @@ expect: { output: leaf_unquoted, trailing_newline: true }
 name: the document serves a heading outline with body line numbers
 given: { workspace: fixture_two_modules }
 expect: { outline_present: true, outline_entry_fields: [level, line, text], lines_body_normalized: true }
+:::
+
+## The docs envelope: napl q --output=markdown
+
+`napl q --output=markdown` renders the canonical document's docs as
+markdown, packaged in one JSON envelope, because every docs consumer
+(a site, a README generator, an editor) wants the same three things at
+once: prose as markdown, sections with stable identities, and the code
+each section attributes. Assembling those client-side from the raw
+document means re-deriving serialization the language already owns,
+and every past attempt to regex prose into markdown outside the
+toolchain produced escaping defects the emitter cannot, because the
+emitter walks recorded structure, the fence split and the outline,
+never text.
+
+The flag composes with the document form only; with `-` or a file
+input it is exit 2, usage, teaching that markdown rendering is a
+reading of the store, not a jq transformation. The expression stays
+required and selects modules: it is evaluated against the canonical
+document first, and its result must be the document itself, one module
+value, or an array of module values; any other result is exit 2 naming
+the three accepted shapes. `napl q . --output=markdown` renders every
+module.
+
+The envelope is `{docsVersion: 1, head, modules}` under the same
+canonical serialization law as the document: sorted keys, total array
+orderings, no absolute paths, one trailing newline, byte-stable across
+machines. Each envelope module carries `name`, `promptPath`, `title`
+(the text of the first heading inside the module's preamble docs
+fence), `description` (the first paragraph after that heading), both
+served empty when the preamble or its parts are absent, `markdown`
+(the preamble fence rendered), and `sections`.
+
+Envelope sections regroup the document's one-section-per-file-ref
+shape into prose shape: entries sharing an identical line range merge
+into one envelope section whose `files` concatenate deduplicated by
+path and lines, whose `referenceStatus` is stale when any constituent
+is stale, and whose provenance keeps every constituent record. A
+case-only group, one with empty files, whose range sits strictly
+inside exactly one surviving section joins that section, and the join
+carries everything the group owned: cases append, files and staleness
+merge, nothing is dropped on the floor because a guarantee that
+arrives without its provenance reads fresher than the store knows it
+to be. Each envelope section carries `id`, the string
+`<module>-<start>-<end>` from its body-normalized line range, stable
+across heading renames because no heading text participates; `lines`;
+`markdown`, the section's docs fences rendered in order; `cases`
+verbatim from the document; and `files`, where each file ref carries
+the document's fields plus `excerpt`, the claimed span's bytes read
+from the committed blob at the ref's recorded head, the whole file
+when the claim is `whole`, verbatim to the byte.
+
+Rendered markdown is CommonMark plus GFM, nothing else: no JSX, no
+raw HTML, no directive syntax survives into it. A docs fence body
+passes through as the prose it already is. A note or warning directive
+renders as a GFM alert blockquote, `> [!NOTE]` or `> [!WARNING]`. An
+example directive renders as a fenced code block whose info string is
+the example's lang plus `title="<name>"`, and the fence run is one
+backtick longer than the longest backtick run inside the body, so an
+example that itself contains fences nests without truncation.
+Guarantees stay data: the envelope serves cases, never a rendered
+table, because tables want anchors and interaction and those belong to
+whatever renders the envelope, not to the language.
+
+::: test
+name: the docs envelope is byte-stable and canonically shaped
+given: { workspace: fixture_two_modules, invocation: "q . --output=markdown", runs: 2 }
+expect: { bytes_equal: true, top_level_keys: [docsVersion, head, modules], docs_version: 1 }
+:::
+
+::: test
+name: the expression selects which modules the envelope renders
+given: { workspace: fixture_two_modules, invocations: ["q '.modules[0]' --output=markdown", "q '.modules' --output=markdown"] }
+expect: { module_counts: [1, 2], exit_codes: [0, 0] }
+:::
+
+::: test
+name: a scalar expression result refuses markdown output naming the accepted shapes
+given: { workspace: fixture_two_modules, expr: ".head", flags: ["--output=markdown"] }
+expect: { exit_code: 2, error_names_shapes: [document, module, module_array] }
+:::
+
+::: test
+name: markdown output refuses stdin and file inputs
+given: { stdin: "{}", invocations: ["q . --output=markdown -", "q . --output=markdown some.json"] }
+expect: { exit_codes: [2, 2] }
+:::
+
+::: test
+name: envelope sections merge same-range entries and keep every provenance record
+given: { workspace: fixture_overlapping_attribution }
+expect: { same_range_entries_merged: true, files_deduped_by_path_and_lines: true, stale_when_any_constituent_stale: true, provenance_records_kept: all }
+:::
+
+::: test
+name: a contained case-only group joins its section carrying files and staleness
+given: { workspace: fixture_with_directive_case }
+expect: { case_only_group_joined: true, joined_cases_appended: true, joined_files_merged: true, joined_staleness_merged: true }
+:::
+
+::: test
+name: rendered markdown carries no jsx html or directive syntax
+given: { workspace: fixture_two_modules, invocation: "q . --output=markdown" }
+expect: { markdown_contains_jsx: false, markdown_contains_raw_html: false, markdown_contains_directive_fences: false }
+:::
+
+::: test
+name: an example containing fences renders inside a longer fence run
+given: { docs_body_with: "an example whose body holds a three-backtick fence" }
+expect: { outer_fence_run: 4, body_verbatim: true }
+:::
+
+::: test
+name: a file ref excerpt is the committed span byte for byte
+given: { workspace: fixture_two_modules }
+expect: { excerpt_equals_committed_blob_span: true, whole_claim_serves_whole_file: true }
 :::
 
 ## napl prompt

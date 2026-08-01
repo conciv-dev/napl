@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::canon::canonical_bytes;
 use crate::cli::{
-    has_switch, resolve_workspace, switch, switch_short, CliResult, CommandSpec, FlagSpec,
-    WORKSPACE_FLAG,
+    flag, has_switch, resolve_workspace, switch, switch_short, value, CliResult, CommandSpec,
+    FlagSpec, WORKSPACE_FLAG,
 };
 use crate::document::build_document_view;
 use crate::error::Result;
@@ -68,6 +68,10 @@ pub(crate) const IMPURE_FUNS: [&str; 6] = [
 /// the surviving defs never reference a fun that is no longer registered.
 pub(crate) const IMPURE_DEFS: [&str; 3] = ["debug", "stderr", "halt_error"];
 
+/// The one rendering `--output` names. Anything else is a usage error, because
+/// the flag is a reading of the store rather than an open format negotiation.
+const MARKDOWN_OUTPUT: &str = "markdown";
+
 const Q_FLAGS: &[FlagSpec] = &[
     switch_short(
         "--compact-output",
@@ -78,6 +82,10 @@ const Q_FLAGS: &[FlagSpec] = &[
         "--raw-output",
         "-r",
         "emit string results as their raw contents, exactly as jq does",
+    ),
+    value(
+        "--output",
+        "render the selected modules' docs as one markdown envelope instead of JSON results",
     ),
     switch("--working-tree", "read the working tree's prompts instead of the committed records"),
     WORKSPACE_FLAG,
@@ -104,7 +112,7 @@ pub fn commands() -> &'static [CommandSpec] {
             name: "q",
             example: "napl q '.modules[].name'",
             summary: "evaluate a jq expression over the canonical document",
-            usage: "napl q <expression> [<input-file>|-] [-c|--compact-output] [-r|--raw-output] [--working-tree]",
+            usage: "napl q <expression> [<input-file>|-] [-c|--compact-output] [-r|--raw-output] [--output=markdown] [--working-tree]",
             flags: Q_FLAGS,
             passthrough: false,
             run: run_q,
@@ -157,6 +165,25 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
             &format!("impure builtin {builtin:?} is not permitted"),
         ));
     }
+    let markdown = match flag(args, "--output")? {
+        Some(rendering) if rendering == MARKDOWN_OUTPUT => true,
+        Some(rendering) => {
+            return Ok(fail(
+                2,
+                "usage",
+                &format!("unknown output rendering {rendering:?}: --output names {MARKDOWN_OUTPUT}"),
+            ))
+        }
+        None => false,
+    };
+    if markdown {
+        if input.is_some() {
+            return Ok(fail(2, "usage", MARKDOWN_READS_THE_STORE));
+        }
+        let workspace = resolve_workspace(cwd, args)?;
+        let document = build_document_view(&workspace, has_switch(args, "--working-tree"))?;
+        return run_markdown(&workspace, &expr, &document);
+    }
     let input_bytes = match &input {
         None => {
             let workspace = resolve_workspace(cwd, args)?;
@@ -185,13 +212,39 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
     }
 }
 
-/// Evaluate the expression over one JSON value or a stream of values, emitting
-/// each result canonically, one per line, under the output ceiling.
-fn evaluate(
-    expr: &str,
-    input_bytes: &[u8],
-    raw: bool,
-) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
+/// The detail a markdown invocation carrying an input operand is refused with:
+/// rendering docs is a reading of the store, never a jq transformation of bytes
+/// somebody piped in.
+const MARKDOWN_READS_THE_STORE: &str =
+    "--output=markdown renders the canonical document and takes no input operand: it is a reading of the store, not a transformation of stdin or a file";
+
+/// Render the docs envelope for whatever the expression selects.
+fn run_markdown(workspace: &Path, expr: &str, document: &Value) -> Result<CliResult> {
+    let bytes = canonical_bytes(document);
+    let values = match evaluate_values(expr, &bytes) {
+        Ok(values) => values,
+        Err((code, kind, msg)) => return Ok(fail(code, kind, &msg)),
+    };
+    let selected = match crate::docs::select_modules(&values) {
+        Ok(selected) => selected,
+        Err(msg) => return Ok(fail(2, "usage", &msg)),
+    };
+    let envelope = crate::docs::build_envelope(workspace, &document["head"], &selected)?;
+    Ok(CliResult {
+        stdout: canonical_bytes(&envelope),
+        exit_code: 0,
+    })
+}
+
+/// The compiled filter for one expression, with every impure builtin removed
+/// from the definition and function sets by construction.
+fn compile_filter<'a>(
+    expr: &'a str,
+    arena: &'a Arena,
+) -> std::result::Result<
+    jaq_core::Filter<data::JustLut<Val>>,
+    (i32, &'static str, String),
+> {
     let defs = jaq_core::defs()
         .chain(jaq_std::defs().filter(|d| !IMPURE_DEFS.contains(&d.name)))
         .chain(jaq_json::defs());
@@ -199,14 +252,46 @@ fn evaluate(
         .chain(jaq_std::funs().filter(|f| !IMPURE_FUNS.contains(&f.0)))
         .chain(jaq_json::funs());
     let loader = Loader::new(defs);
-    let arena = Arena::default();
     let modules = loader
-        .load(&arena, File { code: expr, path: () })
+        .load(arena, File { code: expr, path: () })
         .map_err(|errs| (3, "expression", format!("invalid expression: {errs:?}")))?;
-    let filter = Compiler::default()
+    Compiler::default()
         .with_funs(funs)
         .compile(modules)
-        .map_err(|errs| (3, "expression", format!("invalid expression: {errs:?}")))?;
+        .map_err(|errs| (3, "expression", format!("invalid expression: {errs:?}")))
+}
+
+/// Evaluate the expression and collect its results as JSON values, the shape the
+/// envelope classifies rather than re-parses out of emitted bytes.
+fn evaluate_values(
+    expr: &str,
+    input_bytes: &[u8],
+) -> std::result::Result<Vec<Value>, (i32, &'static str, String)> {
+    let arena = Arena::default();
+    let filter = compile_filter(expr, &arena)?;
+    let mut out: Vec<Value> = Vec::new();
+    for input in jaq_json::read::parse_many(input_bytes) {
+        let input = input.map_err(|e| (4, "input", format!("invalid input: {e:?}")))?;
+        let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+        for result in filter.id.run((ctx, input)).map(unwrap_valr) {
+            let value = result.map_err(|e| (5, "runtime", format!("runtime error: {e:?}")))?;
+            let mut buf: Vec<u8> = Vec::new();
+            let _ = jaq_json::write::write(&mut buf, &jaq_json::write::Pp::default(), 0, &value);
+            out.push(serde_json::from_slice(&buf).unwrap_or(Value::Null));
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate the expression over one JSON value or a stream of values, emitting
+/// each result canonically, one per line, under the output ceiling.
+fn evaluate(
+    expr: &str,
+    input_bytes: &[u8],
+    raw: bool,
+) -> std::result::Result<Vec<u8>, (i32, &'static str, String)> {
+    let arena = Arena::default();
+    let filter = compile_filter(expr, &arena)?;
 
     let mut out: Vec<u8> = Vec::new();
     for input in jaq_json::read::parse_many(input_bytes) {
@@ -343,7 +428,7 @@ fn parse_argv(args: &[String]) -> std::result::Result<(String, Option<Input>), S
             i += 1;
             continue;
         }
-        if !past_dashdash && arg == "--workspace" {
+        if !past_dashdash && (arg == "--workspace" || arg == "--output") {
             i += 2;
             continue;
         }

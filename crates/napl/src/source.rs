@@ -124,6 +124,27 @@ pub fn check_module_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The semantic body of a prompt's bytes: the fence split and nothing else.
+///
+/// A committed prompt is history. Its bytes were judged by the door that recorded
+/// them, and the door moves: an example language is renamed, an attribute is
+/// retired. Asking what a recorded prompt's semantic body is must never re-run
+/// those judgments, or a grammar that tightened today would make yesterday's
+/// record unreadable and every docs edit against it refuse. The split is a pure
+/// fact about the bytes, so it is all this reads.
+pub fn semantic_body(path: &str, text: &str) -> Result<String> {
+    let reject = |why: String| error(OutcomeCode::MappingIntegrity, format!("{path}: {why}"));
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let rest = unified
+        .strip_prefix("---\n")
+        .ok_or_else(|| reject("missing opening frontmatter fence".into()))?;
+    let fence = find_fence(rest).ok_or_else(|| reject("missing closing frontmatter fence".into()))?;
+    let physical = normalize_body(&rest[fence.1..]);
+    let split = crate::directive::split_docs(&physical)
+        .map_err(|err| error(OutcomeCode::MappingIntegrity, format!("{path}: {}", err.detail)))?;
+    Ok(split.semantic)
+}
+
 /// Parse one `.napl` file already read into memory.
 pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
     let reject = |why: String| error(OutcomeCode::MappingIntegrity, format!("{path}: {why}"));
@@ -166,6 +187,9 @@ pub fn parse_source(path: &str, text: &str) -> Result<SourceModule> {
     for fence in &split.docs {
         if fence.directive == "example" {
             validate_example(path, fence)?;
+        }
+        if fence.directive == "docs" {
+            validate_no_attributes(path, fence)?;
         }
     }
     let preamble = split
@@ -233,6 +257,27 @@ fn first_heading(body: &str) -> u32 {
         }
     }
     body.lines().count() as u32 + 1
+}
+
+/// Prove a docs fence carries no attributes, naming the first one it does.
+///
+/// A docs fence's markdown already says everything about it a renderer needs: its
+/// first heading is the display title and the first paragraph after that heading
+/// is the description. Metadata spelled outside the prose would be a second way to
+/// say what the markdown already says, so the docs fence accepts no attributes at
+/// all. This is a door judgment, not a splitting fact: bytes recorded when the
+/// attributes were legal still split into the prose they always carried.
+fn validate_no_attributes(path: &str, fence: &crate::directive::DocsFence) -> Result<()> {
+    let Some(named) = fence.attrs.as_object().and_then(|attrs| attrs.keys().next()) else {
+        return Ok(());
+    };
+    Err(error(
+        OutcomeCode::MappingIntegrity,
+        format!(
+            "{path}: body line {}: the docs fence carries the attribute {named:?}; a docs fence accepts no attributes, and its title and description come from its own markdown",
+            fence.line_start
+        ),
+    ))
 }
 
 /// What an example body is, and therefore which validator judges it.

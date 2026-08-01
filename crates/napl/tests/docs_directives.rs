@@ -62,8 +62,56 @@ fn a_four_colon_docs_fence_closes_around_a_three_colon_example_per_remark() {
 }
 
 #[test]
+fn a_heading_inside_a_docs_fence_is_prose_not_an_unclosed_fence() {
+    let body = "::: docs\n# Title\n\nProse.\n\n## Sub\n\nMore prose.\n:::\n\nSemantic prose.\n";
+    let split = split_docs(body).expect("a heading inside a docs fence is markdown, not a refusal");
+    assert_eq!(split.docs.len(), 1, "one payload: {:?}", split.docs);
+    assert!(
+        split.docs[0].body.contains("# Title") && split.docs[0].body.contains("## Sub"),
+        "the headings ride inside the docs body: {}",
+        split.docs[0].body
+    );
+    assert_eq!(
+        split.semantic, "Semantic prose.\n",
+        "and the semantic body excludes them, headings and all"
+    );
+}
+
+#[test]
+fn a_heading_inside_an_example_or_test_fence_still_refuses_immediately() {
+    let err = split_docs("::: example\n# Title\nnapl status\n:::\n")
+        .expect_err("nothing but directive content belongs in an example fence");
+    assert!(err.detail.contains("body line 1"), "names the opener: {}", err.detail);
+    assert!(err.detail.contains("never closed"), "{}", err.detail);
+
+    let nested = "::: docs\nprose\n::: example\n# Title\n:::\n:::\n";
+    let err = split_docs(nested).expect_err("the innermost open fence decides");
+    assert!(err.detail.contains("body line 3"), "names the example opener: {}", err.detail);
+}
+
+#[test]
+fn an_unclosed_docs_fence_refuses_at_the_end_of_the_body_naming_its_opener() {
+    let body = "Prose.\n\n::: docs\n# Title\n\n## The next section\n\nnever closed\n";
+    let err = split_docs(body).expect_err("a docs fence that cannot close is still refused");
+    assert!(err.detail.contains("body line 3"), "names the opener: {}", err.detail);
+    assert!(err.detail.contains("never closed"), "{}", err.detail);
+    assert!(err.detail.contains("docs"), "names the fence kind: {}", err.detail);
+}
+
+#[test]
+fn a_docs_fence_accepts_no_attributes_and_the_refusal_names_the_one_it_carried() {
+    let body = "::: docs{title=\"Querying the store\"}\nprose\n:::\n";
+    let err = parse_source("crates/base/base.napl", &prompt(body))
+        .expect_err("a docs fence carries no metadata beside its prose");
+    assert!(err.detail.contains("title"), "names the attribute: {}", err.detail);
+    assert!(err.detail.contains("body line 1"), "names the fence line: {}", err.detail);
+
+    split_docs(body).expect("the split itself is a fact about the bytes, not a judgment");
+}
+
+#[test]
 fn attribute_spellings_are_equivalent_and_shorthands_accumulate() {
-    let body = "::: docs{a .one b=bare .two c=\"quoted\" #first d='single' #last}\nx\n:::\n";
+    let body = "::: x-tabs{a .one b=bare .two c=\"quoted\" #first d='single' #last}\nx\n:::\n";
     let split = split_docs(body).expect("the attribute block parses");
     let attrs = &split.docs[0].attrs;
     assert_eq!(attrs["a"], serde_json::json!(""), "a bare attribute is present and empty");
@@ -912,5 +960,32 @@ fn committed_docs_are_split_not_re_judged_so_a_moved_grammar_erases_no_prose() {
     assert!(
         directives.contains(&serde_json::json!("example")),
         "including the very fence the door would refuse: {directives:?}"
+    );
+}
+
+/// A preamble that says what it is in markdown: a heading and the paragraph
+/// under it, which is where the display title and the description now come from.
+const PROMPT_PREAMBLE_MARKDOWN: &str = "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\n::: docs\n# Reading the store\n\nOne verb reads everything.\n:::\n\nExpose a greeting.\n";
+
+#[test]
+fn the_preamble_title_and_description_come_from_its_markdown() {
+    let (_scratch, ws) = committed_with_docs("preamble-markdown-metadata");
+    write(&ws.join("crates/base/base.napl"), PROMPT_PREAMBLE_MARKDOWN);
+    let staged = napl_json(&ws, &["add", "crates/base/base.napl"]);
+    let record = staged["record"].as_str().expect("a docs record is staged").to_string();
+    let installed = napl_json(&ws, &["commit", "--staged", &record]);
+    assert_eq!(installed["outcome"], serde_json::json!("success"), "{installed}");
+
+    let envelope = napl_json(&ws, &["q", ".", "--output=markdown"]);
+    let module = &envelope["modules"][0];
+    assert_eq!(module["title"], serde_json::json!("Reading the store"));
+    assert_eq!(module["description"], serde_json::json!("One verb reads everything."));
+
+    let document = napl_json(&ws, &["q", "."]);
+    assert_eq!(
+        document["modules"][0]["docs"][0]["attrs"],
+        serde_json::json!({}),
+        "and no attribute says either of them: {}",
+        document["modules"][0]["docs"][0]
     );
 }
