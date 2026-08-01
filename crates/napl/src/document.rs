@@ -143,10 +143,14 @@ fn build_module(
             &served_file_lines(workspace, store, state, working_tree)?,
         );
     }
-    // Docs payloads live only in the working tree: the committed prompt blob is
-    // the semantic body, which by law carries no docs fence at all.
-    let docs: Vec<DocsFence> = source.map(|s| s.docs.clone()).unwrap_or_default();
-    let preamble = source.and_then(|s| s.preamble.clone());
+    let (docs, preamble) = if working_tree {
+        (
+            source.map(|s| s.docs.clone()).unwrap_or_default(),
+            source.and_then(|s| s.preamble.clone()),
+        )
+    } else {
+        committed_docs(store, state)?
+    };
     let pending_body = source.map(|s| s.normalized_body.clone()).unwrap_or_default();
     let verdicts = Verdicts {
         record_stale: record.as_ref().map(|r| r.stale).unwrap_or(false),
@@ -269,6 +273,62 @@ fn committed_body(store: &Store, state: Option<&ModuleState>) -> Result<Option<S
     }
     let bytes = get_blob(store, &attribution.prompt_hash)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The docs payloads of the committed document: the fences of the whole prompt
+/// file the module's state names, never of the file on disk.
+///
+/// The committed document is what the store recorded, and a docs edit that has
+/// not passed through the docs record does not exist to it, so a renderer serving
+/// this view shows exactly the prose a `docs-only` or module transition installed.
+/// `lines` are physical lines of the committed prompt's body, which is the same
+/// coordinate system the working-tree view speaks, read off different bytes.
+///
+/// Reading these bytes is the fence split alone. The example validation that
+/// guards the door at commit time is not re-run here: the bytes already passed
+/// it when they were recorded, and judging them again against a grammar that has
+/// since moved would let a flag rename silently erase prose the store holds.
+///
+/// A state recorded before prompt objects existed names no prompt, and one whose
+/// prompt object is absent from the store, is not a prompt file, or carries a
+/// fence the split cannot close cannot be read: all of them serve empty docs
+/// rather than guessing from the working tree.
+fn committed_docs(
+    store: &Store,
+    state: Option<&ModuleState>,
+) -> Result<(Vec<DocsFence>, Option<DocsFence>)> {
+    let Some(prompt) = state.and_then(|s| s.prompt.as_ref()) else {
+        return Ok((Vec::new(), None));
+    };
+    if !has_object(store, prompt) {
+        return Ok((Vec::new(), None));
+    }
+    let bytes = get_blob(store, prompt)?;
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+    // Where the frontmatter ends is the source reader's own answer, so the two
+    // can never disagree about it. What follows the closing fence is the
+    // physical body, the coordinate system docs payloads speak.
+    let Ok(front) = crate::source::frontmatter_text("<committed prompt>", &text) else {
+        return Ok((Vec::new(), None));
+    };
+    let after = &text["---\n".len() + front.len()..];
+    let body = after.strip_prefix("---\n").or_else(|| after.strip_prefix("---")).unwrap_or("");
+    let physical = crate::source::normalize_body(body);
+    let Ok(split) = crate::directive::split_docs(&physical) else {
+        return Ok((Vec::new(), None));
+    };
+    // The module preamble is a fence standing before the first heading, which
+    // the document already knows how to find.
+    let first_heading = outline(&physical)
+        .first()
+        .and_then(|heading| heading["line"].as_u64())
+        .unwrap_or(physical.lines().count() as u64 + 1);
+    let preamble = split
+        .docs
+        .first()
+        .filter(|fence| u64::from(fence.line_start) < first_heading)
+        .cloned();
+    Ok((split.docs, preamble))
 }
 
 /// Working-tree drift per owned path: true when the bytes on disk no longer hash
