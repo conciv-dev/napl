@@ -252,6 +252,13 @@ export const joinContainedCases = (merged: MergedSection[]): MergedSection[] => 
       seenCases.add(c.name)
       best.cases.push(c)
     }
+    const seenFiles = new Set(best.files.map(fileKey))
+    for (const file of caseOnly.files) {
+      if (seenFiles.has(fileKey(file))) continue
+      seenFiles.add(fileKey(file))
+      best.files.push(file)
+    }
+    if (caseOnly.stale) best.stale = true
   }
   return merged
 }
@@ -366,6 +373,15 @@ const buildFixture = async (): Promise<ReferenceFixture | null> => {
 
 const serialize = (fixture: ReferenceFixture): string => `${JSON.stringify(fixture, null, 2)}\n`
 
+const isCommitReachable = async (sha: string): Promise<boolean> => {
+  try {
+    await run('git', ['cat-file', '-e', `${sha}^{commit}`], {cwd: repoRoot})
+    return true
+  } catch {
+    return false
+  }
+}
+
 const runCheck = async (): Promise<void> => {
   const fixture = await buildFixture()
   if (fixture === null) {
@@ -380,10 +396,18 @@ const runCheck = async (): Promise<void> => {
   } catch {
     committed = ''
   }
+  const pinnedSha = /"gitSha": "([^"]*)"/.exec(committed)?.[1] ?? null
+  if (!pinnedSha || !(await isCommitReachable(pinnedSha))) {
+    process.stderr.write(
+      `generate-reference --check: pinned gitSha ${pinnedSha ?? '(missing)'} is not a commit reachable in this repo\n`,
+    )
+    process.exitCode = 1
+    return
+  }
   const freshWithoutSha = fresh.replace(/"gitSha": "[^"]*"/, '"gitSha": "<pinned>"')
   const committedWithoutSha = committed.replace(/"gitSha": "[^"]*"/, '"gitSha": "<pinned>"')
   if (freshWithoutSha === committedWithoutSha) {
-    process.stdout.write('generate-reference --check: fixture is up to date\n')
+    process.stdout.write(`generate-reference --check: fixture is up to date (pinned gitSha ${pinnedSha})\n`)
     return
   }
   process.stderr.write(
@@ -423,7 +447,9 @@ const main = async (): Promise<void> => {
   await runWrite()
 }
 
-main().catch((error: unknown) => {
-  process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`)
-  process.exitCode = 1
-})
+if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? '')) {
+  main().catch((error: unknown) => {
+    process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`)
+    process.exitCode = 1
+  })
+}

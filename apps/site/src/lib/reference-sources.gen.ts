@@ -2,6 +2,8 @@
 // REFERENCE_SOURCES_GEN_SERVER_ONLY_SENTINEL: this file is server-only. It carries full source-code excerpts and must
 // never appear in a client bundle. See test/validators/reference-sources-server-only.test.ts.
 
+import '@tanstack/react-start/server-only'
+
 export interface ReferenceSource {
   path: string
   lines: [number, number] | null
@@ -11,8 +13,6 @@ export interface ReferenceSource {
   claim: 'whole' | 'range'
   stale: boolean
 }
-
-export const gitSha = "53c90e4e51ad75528118d7daf09b8bb980ac7a3e"
 
 export const sectionSources: Record<string, ReferenceSource[]> = {
   "commands-9-124": [{"path":"crates/napl/src/init.rs","lines":null,"code":"use std::path::Path;\n\nuse serde_json::{json, Value};\n\nuse crate::canon::canonical_bytes;\nuse crate::cli::{CliResult, CommandSpec, FlagSpec, WORKSPACE_FLAG};\nuse crate::disk;\nuse crate::error::Result;\nuse crate::source::{MINIMAL_PROMPT, SOURCE_EXTENSION};\nuse crate::workspace::find_workspace_root;\n\nconst WATCH_FLAGS: &[FlagSpec] = &[WORKSPACE_FLAG];\n\n/// The command table the `commands` module contributes to the derived registry:\n/// `init` and `watch`. The query surface that used to live here belongs to the\n/// `query` module now.\n///\n/// `init` declares an empty flag table. Like `git init`, the directory it runs\n/// in is the whole story: there is nothing to configure, so anything beyond the\n/// shared help flag is a usage error the dispatch loop refuses before `init`\n/// runs.\npub fn commands() -> &'static [CommandSpec] {\n    &[\n        CommandSpec {\n            name: \"init\",\n            example: \"napl init\",\n            summary: \"bootstrap a workspace in this directory, creating the records skeleton\",\n            usage: \"napl init\",\n            flags: &[],\n            passthrough: false,\n            run: run_init,\n        },\n        CommandSpec {\n            name: \"watch\",\n            example: \"napl watch\",\n            summary: \"re-derive the compile output whenever a prompt's content changes\",\n            usage: \"napl watch [--workspace <path>]\",\n            flags: WATCH_FLAGS,\n            passthrough: false,\n            run: crate::watch::run_watch,\n","truncated":true,"truncatedAtLine":40,"claim":"whole","stale":false}],

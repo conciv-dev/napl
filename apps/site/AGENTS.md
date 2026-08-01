@@ -29,13 +29,27 @@ node --experimental-strip-types apps/site/scripts/generate-mdx.ts
 ```
 
 `reference-sources.gen.ts` carries full source-code excerpts and must stay
-server-only: it is imported exclusively by `src/lib/reference-sources.ts`'s
-`createServerFn`, never by a client-facing component. The gate is
+server-only: it carries the `@tanstack/react-start/server-only` import
+marker, and `src/lib/reference-sources.ts`'s `createServerFn` handler is the
+only place that imports it, via a dynamic `import()` inside the handler
+body so the excerpt corpus never enters the client's static import graph.
+The pinned commit sha used for GitHub links lives in the separate,
+client-safe `src/lib/reference-git-sha.gen.ts` instead, since it has no
+excerpt content to protect. The gate is
 `test/validators/reference-sources-server-only.test.ts` (requires a
 production build first: `pnpm --filter site run build`), which greps every
-`dist/client` asset for the excerpt text and fails if any of it leaked.
+`dist/client` asset for excerpt text drawn from the generated corpus and
+fails if any of it leaked.
 `test/validators/reference-mdx-staleness.test.ts` runs the generator in
 `--check` mode the same way the fixture gate does.
+
+The `HoverBlock` wrapper (`src/lib/remark-reference-directives.ts`) renders
+a `role="button"` div around each hoverable block inside `<ReferenceHover>`.
+A markdown link nested inside that block would nest an interactive element
+inside another, an accessibility violation, so
+`remarkWrapReferenceHoverBlocks` refuses to wrap any block that contains a
+link and throws naming the offending section id instead of silently
+emitting broken markup.
 
 The granular hover popup (`src/components/reference/reference-hover.tsx`)
 is built on `fumadocs-twoslash`'s `Popup`/`PopupTrigger`/`PopupContent`

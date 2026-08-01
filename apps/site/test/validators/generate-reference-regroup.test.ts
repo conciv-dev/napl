@@ -71,4 +71,28 @@ describe('joinContainedCases folds nested case-only entries into their most spec
     const orphan = merged.find((group) => group.lines[0] === 1 && group.lines[1] === 10)
     expect(orphan?.cases.map((c) => c.name)).toEqual(['orphan case'])
   })
+
+  it("merges a contained group's files and stale flag into the surviving enclosing group", () => {
+    const sections: DocumentSection[] = [
+      {
+        module: 'm',
+        lines: [47, 52],
+        docs: [],
+        files: [{path: 'nested.rs', claim: 'range', lines: [1, 2], head: 'h'}],
+        cases: [{name: 'nested case'}],
+        referenceStatus: 'stale',
+      },
+      {
+        module: 'm',
+        lines: [45, 55],
+        docs: [doc([46, 47])],
+        files: [{path: 'a.rs', claim: 'range', lines: [1, 2], head: 'h'}],
+        cases: [{name: 'direct case'}],
+      },
+    ]
+    const merged = joinContainedCases(regroupSections(sections))
+    const rendered = merged.find((group) => group.docs.length > 0)
+    expect(rendered?.files.map((f) => f.path).toSorted()).toEqual(['a.rs', 'nested.rs'])
+    expect(rendered?.stale).toBe(true)
+  })
 })

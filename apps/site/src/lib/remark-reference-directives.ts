@@ -108,10 +108,29 @@ function wrapInHoverBlock(node: MdNode): MdNode {
   }
 }
 
+function containsLink(node: MdNode): boolean {
+  if (node.type === 'link' || node.type === 'linkReference') return true
+  return (node.children ?? []).some(containsLink)
+}
+
+function sectionIdOf(node: MdNode): string {
+  const attributes = node.attributes as Array<{name?: string; value?: unknown}> | undefined
+  const sectionIdAttr = attributes?.find((attribute) => attribute.name === 'sectionId')
+  return typeof sectionIdAttr?.value === 'string' ? sectionIdAttr.value : '(unknown section)'
+}
+
 function wrapReferenceHoverChildren(node: MdNode): void {
   for (const child of node.children ?? []) wrapReferenceHoverChildren(child)
   if (node.type !== 'mdxJsxFlowElement' || node.name !== 'ReferenceHover') return
-  node.children = (node.children ?? []).map((child) => (isHoverable(child) ? wrapInHoverBlock(child) : child))
+  node.children = (node.children ?? []).map((child) => {
+    if (!isHoverable(child)) return child
+    if (containsLink(child)) {
+      throw new Error(
+        `remarkWrapReferenceHoverBlocks: section ${sectionIdOf(node)} wraps a link inside a role="button" HoverBlock, nesting interactive elements`,
+      )
+    }
+    return wrapInHoverBlock(child)
+  })
 }
 
 export function remarkWrapReferenceHoverBlocks() {
