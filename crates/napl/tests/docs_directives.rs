@@ -712,9 +712,245 @@ fn a_docs_only_edit_changes_prompt_bytes_but_no_key_pending_or_endpoint() {
         "and moves no attribution endpoint"
     );
     assert_eq!(
-        after_doc["sections"][0]["docs"][0]["directive"],
-        serde_json::json!("docs"),
-        "while the payload is served: {}",
+        after_doc["sections"][0]["docs"],
+        serde_json::json!([]),
+        "the payload is display content the store has not been told about yet, so the committed document does not serve it: {}",
         after_doc["sections"][0]
+    );
+    let working = module_of(&napl_json(&ws, &["q", ".", "--working-tree"]));
+    assert_eq!(
+        working["sections"][0]["docs"][0]["directive"],
+        serde_json::json!("docs"),
+        "while the working-tree view serves the payload: {}",
+        working["sections"][0]
+    );
+}
+
+/// The prose the store records, and the prose only the working tree has seen.
+/// Two spellings of one fence, so the two views are told apart by their words
+/// rather than by a fence being present in one of them and absent in the other.
+const PROMPT_DOCS_RECORDED: &str = "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\nExpose a greeting.\n\n::: docs\nThe prose the store recorded.\n:::\n";
+const PROMPT_DOCS_EDITED: &str = "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\nExpose a greeting.\n\n::: docs\nThe prose only the working tree has seen.\n:::\n";
+
+/// A committed workspace whose prompt object already carries a docs fence, the
+/// baseline a divergence case edits away from.
+fn committed_with_recorded_docs(label: &str) -> (common::Scratch, std::path::PathBuf) {
+    let (scratch, ws) = committed_with_docs(label);
+    write(&ws.join("crates/base/base.napl"), PROMPT_DOCS_RECORDED);
+    let staged = napl_json(&ws, &["add", "crates/base/base.napl"]);
+    let record = staged["record"].as_str().expect("a docs record is staged").to_string();
+    let installed = napl_json(&ws, &["commit", "--staged", &record]);
+    assert_eq!(installed["outcome"], serde_json::json!("success"), "{installed}");
+    (scratch, ws)
+}
+
+/// The body of a module's preamble docs payload in one view of the document.
+fn preamble_body(document: &serde_json::Value) -> String {
+    document["modules"][0]["docs"][0]["body"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the module serves a docs payload: {}", document["modules"][0]["docs"]))
+        .to_string()
+}
+
+/// Every section's semantic endpoints, the shape a docs-only edit must leave
+/// exactly where it found it.
+fn section_lines(document: &serde_json::Value) -> Vec<serde_json::Value> {
+    document["modules"][0]["sections"]
+        .as_array()
+        .expect("sections are a list")
+        .iter()
+        .map(|section| section["lines"].clone())
+        .collect()
+}
+
+#[test]
+fn the_committed_document_serves_the_docs_the_store_recorded_not_the_working_tree() {
+    let (_scratch, ws) = committed_with_recorded_docs("committed-docs-divergence");
+    write(&ws.join("crates/base/base.napl"), PROMPT_DOCS_EDITED);
+
+    let committed = napl_json(&ws, &["q", "."]);
+    let served = preamble_body(&committed);
+    assert!(
+        served.contains("The prose the store recorded."),
+        "the committed document serves the recorded prose: {served:?}"
+    );
+    assert!(
+        !served.contains("only the working tree"),
+        "and an unrecorded docs edit does not exist to it: {served:?}"
+    );
+
+    let working = napl_json(&ws, &["q", ".", "--working-tree"]);
+    let pending = preamble_body(&working);
+    assert!(
+        pending.contains("The prose only the working tree has seen."),
+        "the working-tree view still reads the file on disk: {pending:?}"
+    );
+
+    assert_ne!(
+        committed["modules"][0]["sections"][0]["docs"],
+        working["modules"][0]["sections"][0]["docs"],
+        "section payloads diverge with the module's"
+    );
+    let status = napl_json(&ws, &["status"]);
+    assert_eq!(
+        status["modules"][0]["docsDrift"],
+        serde_json::json!(true),
+        "the edit is waiting at the docs record, which is what drift means"
+    );
+    assert_eq!(status["pending"], serde_json::json!([]), "and it re-keys nothing");
+}
+
+#[test]
+fn a_docs_only_commit_moves_the_committed_docs_and_nothing_else_in_the_module() {
+    let (_scratch, ws) = committed_with_recorded_docs("committed-docs-move");
+    let before_doc = napl_json(&ws, &["q", "."]);
+    let before_status = napl_json(&ws, &["status"]);
+    let before_lines = section_lines(&before_doc);
+
+    write(&ws.join("crates/base/base.napl"), PROMPT_DOCS_EDITED);
+    assert_eq!(
+        napl_json(&ws, &["q", "."])["modules"][0]["docs"],
+        before_doc["modules"][0]["docs"],
+        "the unrecorded edit moves nothing"
+    );
+
+    let staged = napl_json(&ws, &["add", "crates/base/base.napl"]);
+    let record = staged["record"].as_str().expect("a docs record is staged").to_string();
+    let installed = napl_json(&ws, &["commit", "--staged", &record]);
+    assert_eq!(installed["kind"], serde_json::json!("docs-only"), "{installed}");
+
+    let after_doc = napl_json(&ws, &["q", "."]);
+    let after_status = napl_json(&ws, &["status"]);
+    assert!(
+        preamble_body(&after_doc).contains("The prose only the working tree has seen."),
+        "the record moved the committed prose"
+    );
+    assert_eq!(section_lines(&after_doc), before_lines, "no endpoint moved");
+    assert_eq!(
+        after_doc["modules"][0]["outline"], before_doc["modules"][0]["outline"],
+        "the semantic body is the same body"
+    );
+    assert_eq!(
+        after_status["modules"][0]["inputKey"], before_status["modules"][0]["inputKey"],
+        "prose never re-keys a module"
+    );
+    assert_eq!(
+        after_status["modules"][0]["docsDrift"],
+        serde_json::json!(false),
+        "and nothing is left waiting"
+    );
+    assert_ne!(after_doc["head"], before_doc["head"], "the head moved");
+}
+
+/// Point the module state's prompt object somewhere else, republishing the
+/// state, the snapshot that names it, and the head that names the snapshot.
+///
+/// `None` forgets the prompt object entirely, which is a state recorded before
+/// prompt objects existed: it names a module, an output tree, and an attribution,
+/// and no baseline prompt at all. Passing bytes installs them as the committed
+/// prompt without asking the commit door's opinion of them, which is the only way
+/// to hold bytes the door would have judged differently than it does today.
+/// Nothing else about the store changes either way.
+fn repoint_the_prompt_object(ws: &std::path::Path, text: Option<&str>) {
+    use napl::store_view::ObjectSource;
+    use napl_store::store_hash::ObjectKind;
+
+    let store = napl::disk::open(ws);
+    let head = store.head().expect("the head is readable").expect("a committed head");
+    let snapshot = napl::store_view::get_json(&store, &head, ObjectKind::Snapshot)
+        .expect("the head names a snapshot");
+
+    let state_name = snapshot["states"][0]["state"].as_str().expect("one state").to_string();
+    let state = napl::objects::read_module_state(&store, &state_name).expect("the state parses");
+    assert!(state.prompt.is_some(), "the fixture starts with a prompt object");
+    let prompt = text.map(|text| {
+        napl::disk::publish(&store, ObjectKind::Blob, text.as_bytes(), "test")
+            .expect("the prompt blob publishes")
+    });
+    let stripped = napl::objects::ModuleState { prompt, ..state };
+    let state_json = napl::objects::module_state_json(&stripped);
+    let (new_state, state_bytes) = napl::canon::hash_json(ObjectKind::ModuleState, &state_json);
+    napl::disk::publish(&store, ObjectKind::ModuleState, &state_bytes, "test")
+        .expect("the state publishes");
+
+    let mut next = snapshot.clone();
+    next["states"][0]["state"] = serde_json::json!(new_state);
+    let (new_head, snapshot_bytes) = napl::canon::hash_json(ObjectKind::Snapshot, &next);
+    napl::disk::publish(&store, ObjectKind::Snapshot, &snapshot_bytes, "test")
+        .expect("the snapshot publishes");
+    napl::disk::compare_and_set_head(&store, Some(&head), &new_head).expect("the head moves");
+}
+
+#[test]
+fn a_state_without_a_prompt_baseline_serves_empty_docs_rather_than_guessing() {
+    let (_scratch, ws) = committed_with_recorded_docs("committed-docs-no-baseline");
+    repoint_the_prompt_object(&ws, None);
+
+    let committed = napl_json(&ws, &["q", "."]);
+    assert_eq!(
+        committed["modules"][0]["docs"],
+        serde_json::json!([]),
+        "no baseline, no docs: {}", committed["modules"][0]
+    );
+    for section in committed["modules"][0]["sections"].as_array().expect("sections are a list") {
+        assert_eq!(
+            section["docs"],
+            serde_json::json!([]),
+            "and no section guesses either: {section}"
+        );
+    }
+
+    let working = napl_json(&ws, &["q", ".", "--working-tree"]);
+    assert!(
+        preamble_body(&working).contains("The prose the store recorded."),
+        "while the working-tree view still reads the file on disk"
+    );
+}
+
+/// A committed prompt carrying an example fence the door would refuse today.
+///
+/// `lang="rust"` is not one of the example languages the current grammar knows,
+/// so `napl check` and `napl add` both reject these bytes on sight. That is
+/// exactly the shape a flag rename leaves behind: bytes the door accepted when
+/// they were recorded and would not accept now.
+const PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS: &str = "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\nExpose a greeting.\n\n::: docs\nThe prose the store recorded.\n:::\n\n::: example{lang=\"rust\"}\nfn main() {}\n:::\n";
+
+#[test]
+fn committed_docs_are_split_not_re_judged_so_a_moved_grammar_erases_no_prose() {
+    let (_scratch, ws) = committed_with_recorded_docs("committed-docs-moved-grammar");
+
+    // The door's opinion of these bytes first, so the case cannot pass by the
+    // grammar having quietly accepted them after all.
+    write(&ws.join("crates/base/base.napl"), PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS);
+    let refused = napl(&ws, &["check", "crates/base/base.napl"]);
+    let checked: serde_json::Value =
+        serde_json::from_slice(&refused.stdout).expect("check emits JSON");
+    assert_eq!(checked["valid"], serde_json::json!(false), "the door refuses them: {checked}");
+    assert!(
+        checked["findings"][0]["detail"].as_str().expect("a finding").contains("lang=\"rust\""),
+        "for the reason the case is about: {checked}"
+    );
+
+    // The working tree goes back to bytes the door likes, and the store keeps the
+    // ones it would not: only the committed reader is under test.
+    write(&ws.join("crates/base/base.napl"), PROMPT_DOCS_RECORDED);
+    repoint_the_prompt_object(&ws, Some(PROMPT_WITH_A_LANG_THE_DOOR_NO_LONGER_KNOWS));
+
+    let committed = napl_json(&ws, &["q", "."]);
+    assert!(
+        preamble_body(&committed).contains("The prose the store recorded."),
+        "the reader splits fences and never re-runs the door's validation: {}",
+        committed["modules"][0]["docs"]
+    );
+    let directives: Vec<serde_json::Value> = committed["modules"][0]["sections"]
+        .as_array()
+        .expect("sections are a list")
+        .iter()
+        .flat_map(|section| section["docs"].as_array().cloned().unwrap_or_default())
+        .map(|fence| fence["directive"].clone())
+        .collect();
+    assert!(
+        directives.contains(&serde_json::json!("example")),
+        "including the very fence the door would refuse: {directives:?}"
     );
 }
