@@ -1,9 +1,13 @@
 import type {ReactElement} from 'react'
 import {Check} from 'lucide-react'
 import defaultMdxComponents from 'fumadocs-ui/mdx'
-import type {ReferenceGuarantee} from '@/lib/reference'
 
 const Table = defaultMdxComponents.table
+
+export interface ReferenceGuarantee {
+  name: string
+  id: string
+}
 
 export interface ReferenceGuaranteesProps {
   guarantees: ReferenceGuarantee[]

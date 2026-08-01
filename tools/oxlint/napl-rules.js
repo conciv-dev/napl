@@ -21,6 +21,7 @@ const APPROVED_REACT_HOOKS_ALLOWLIST = new Set([
   'apps/site/src/components/tutorial/tutorial-nav-sheet.tsx',
   'packages/napl-editor/src/napl-editor.tsx',
   'packages/napl-editor/src/playground-shell.tsx',
+  'apps/site/src/components/reference/reference-hover.tsx',
 ])
 
 function normalizeAllowlistPath(filename) {

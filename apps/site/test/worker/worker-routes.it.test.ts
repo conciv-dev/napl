@@ -53,7 +53,7 @@ function servedByWorker(response: Response): boolean {
   return response.headers.get('etag') === null && response.headers.get('cf-cache-status') === null
 }
 
-const INDEX_ROUTES: ReadonlySet<string> = new Set(['/docs', '/docs/reference'])
+const INDEX_ROUTES: ReadonlySet<string> = new Set(['/docs'])
 
 async function markdownRoutes(): Promise<string[]> {
   const response = await fetch(`${ORIGIN}/llms.txt`)

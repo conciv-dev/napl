@@ -35,7 +35,7 @@ const siteRoot = resolve(here, '..')
 const repoRoot = resolve(here, '../../..')
 const outFile = join(siteRoot, 'src/fixtures/reference.json')
 const naplBin = process.env.NAPL_BIN ?? 'napl'
-const PREVIEW_LINES = 12
+const WHOLE_FILE_PREVIEW_LINES = 40
 export const REGEN_COMMAND = 'node --experimental-strip-types apps/site/scripts/generate-reference.ts'
 
 interface DocsPayload {
@@ -50,6 +50,7 @@ interface DocumentFileRef {
   promptPath?: string
   claim: 'whole' | 'range'
   lines?: [number, number]
+  head?: string
 }
 
 interface DocumentSection {
@@ -58,6 +59,7 @@ interface DocumentSection {
   docs: DocsPayload[]
   files: DocumentFileRef[]
   cases: Array<{name: string}>
+  referenceStatus?: string
 }
 
 interface DocumentOutlineEntry {
@@ -83,7 +85,8 @@ interface ReferenceFileRef {
   path: string
   claim: 'whole' | 'range'
   lines: [number, number] | null
-  preview: string | null
+  code: string | null
+  truncated: boolean
 }
 
 interface ReferenceToc {
@@ -98,11 +101,13 @@ interface ReferenceGuarantee {
 }
 
 interface ReferenceSection {
+  id: string
   heading: {text: string; level: number; id: string} | null
   lines: [number, number]
   docs: DocsPayload[]
   guarantees: ReferenceGuarantee[]
   files: ReferenceFileRef[]
+  stale: boolean
 }
 
 interface ReferenceModule {
@@ -115,6 +120,7 @@ interface ReferenceModule {
   deps: string[]
   toc: ReferenceToc[]
   sections: ReferenceSection[]
+  mergedSectionCount: number
 }
 
 interface ReferenceFixture {
@@ -124,15 +130,15 @@ interface ReferenceFixture {
 }
 
 const naplQ = async (expr: string): Promise<unknown> => {
-  const {stdout} = await run(naplBin, ['q', expr, '--working-tree'], {
+  const {stdout} = await run(naplBin, ['q', expr], {
     cwd: repoRoot,
     maxBuffer: 64 * 1024 * 1024,
   })
   return JSON.parse(stdout)
 }
 
-const naplPromptBytes = async (path: string, lines: [number, number]): Promise<string> =>
-  runWithStdin(naplBin, ['prompt', '--bytes', '--working-tree'], repoRoot, `${JSON.stringify({path, lines})}\n`)
+const naplPromptBytes = async (path: string, lines: [number, number], head: string): Promise<string> =>
+  runWithStdin(naplBin, ['prompt', '--bytes'], repoRoot, `${JSON.stringify({path, lines, head})}\n`)
 
 const gitHead = async (): Promise<string> => {
   const {stdout} = await run('git', ['rev-parse', 'HEAD'], {cwd: repoRoot})
@@ -170,23 +176,91 @@ const topoOrder = (modules: DocumentModule[]): string[] => {
   return order
 }
 
-const previewRange = (lines: [number, number]): [number, number] => [
-  lines[0],
-  Math.min(lines[1], lines[0] + PREVIEW_LINES - 1),
-]
+interface MergedSection {
+  lines: [number, number]
+  docs: DocsPayload[]
+  files: DocumentFileRef[]
+  cases: Array<{name: string}>
+  stale: boolean
+}
+
+const docsKey = (docs: DocsPayload): string => `${docs.directive}:${docs.lines[0]}-${docs.lines[1]}`
+const fileKey = (file: DocumentFileRef): string =>
+  `${file.path ?? file.promptPath ?? ''}:${file.claim}:${file.lines ? file.lines.join('-') : 'whole'}`
+
+const regroupSections = (sections: DocumentSection[]): MergedSection[] => {
+  const order: string[] = []
+  const byKey = new Map<string, MergedSection>()
+  for (const section of sections) {
+    const key = `${section.lines[0]}-${section.lines[1]}`
+    let merged = byKey.get(key)
+    if (!merged) {
+      merged = {lines: section.lines, docs: [], files: [], cases: [], stale: false}
+      byKey.set(key, merged)
+      order.push(key)
+    }
+    const seenDocs = new Set(merged.docs.map(docsKey))
+    for (const doc of section.docs) {
+      if (seenDocs.has(docsKey(doc))) continue
+      seenDocs.add(docsKey(doc))
+      merged.docs.push(doc)
+    }
+    const seenFiles = new Set(merged.files.map(fileKey))
+    for (const file of section.files) {
+      if (seenFiles.has(fileKey(file))) continue
+      seenFiles.add(fileKey(file))
+      merged.files.push(file)
+    }
+    const seenCases = new Set(merged.cases.map((c) => c.name))
+    for (const c of section.cases) {
+      if (seenCases.has(c.name)) continue
+      seenCases.add(c.name)
+      merged.cases.push(c)
+    }
+    if (section.referenceStatus && section.referenceStatus !== 'fresh') merged.stale = true
+  }
+  return order.map((key) => {
+    const merged = byKey.get(key)
+    if (!merged) throw new Error(`regroupSections: missing key ${key}`)
+
+    merged.files = [...merged.files].toSorted((a, b) => {
+      const lenA = a.lines ? a.lines[1] - a.lines[0] : Number.POSITIVE_INFINITY
+      const lenB = b.lines ? b.lines[1] - b.lines[0] : Number.POSITIVE_INFINITY
+      if (lenA !== lenB) return lenA - lenB
+      const pathA = a.path ?? a.promptPath ?? ''
+      const pathB = b.path ?? b.promptPath ?? ''
+      if (pathA !== pathB) return pathA < pathB ? -1 : 1
+      const startA = a.lines ? a.lines[0] : 0
+      const startB = b.lines ? b.lines[0] : 0
+      return startA - startB
+    })
+    return merged
+  })
+}
 
 const buildFileRefs = async (files: DocumentFileRef[], context: string): Promise<ReferenceFileRef[]> => {
   const out: ReferenceFileRef[] = []
   for (const file of files) {
     const path = file.path ?? file.promptPath
     if (!path) continue
+    const blobHead = file.head
+    if (!blobHead) {
+      throw new Error(`${context}: ${path} carries no blob head, cannot read committed bytes`)
+    }
     if (file.claim === 'whole' || !file.lines) {
-      out.push({path, claim: 'whole', lines: null, preview: null})
+      try {
+        const headLines: [number, number] = [1, WHOLE_FILE_PREVIEW_LINES]
+        const preview = await naplPromptBytes(path, headLines, blobHead)
+        out.push({path, claim: 'whole', lines: null, code: preview, truncated: true})
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new Error(`${context}: failed to retrieve head of ${path}: ${detail}`, {cause: error})
+      }
       continue
     }
     try {
-      const preview = await naplPromptBytes(path, previewRange(file.lines))
-      out.push({path, claim: 'range', lines: file.lines, preview})
+      const code = await naplPromptBytes(path, file.lines, blobHead)
+      out.push({path, claim: 'range', lines: file.lines, code, truncated: false})
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(`${context}: failed to retrieve ${path}:${file.lines[0]}-${file.lines[1]}: ${detail}`, {
@@ -202,23 +276,26 @@ const buildModule = async (module: DocumentModule): Promise<ReferenceModule> => 
   const slugger = new GithubSlugger()
   const toc: ReferenceToc[] = []
   const sections: ReferenceSection[] = []
-  for (const section of module.sections) {
-    if (section.docs.length === 0) continue
-    const rawHeading = headingFor(module.outline, section.lines[0])
+  const merged = regroupSections(module.sections)
+  for (const group of merged) {
+    if (group.docs.length === 0) continue
+    const rawHeading = headingFor(module.outline, group.lines[0])
     const heading = rawHeading
       ? {text: rawHeading.text, level: rawHeading.level, id: slugger.slug(rawHeading.text)}
       : null
     if (heading) toc.push({title: heading.text, url: `#${heading.id}`, depth: heading.level})
-    const context = `module "${module.name}", section "${heading?.text ?? `lines ${section.lines[0]}-${section.lines[1]}`}"`
+    const context = `module "${module.name}", section "${heading?.text ?? `lines ${group.lines[0]}-${group.lines[1]}`}"`
     sections.push({
+      id: `${module.name}-${group.lines[0]}-${group.lines[1]}`,
       heading,
-      lines: section.lines,
-      docs: section.docs,
-      guarantees: section.cases.map((c) => ({
+      lines: group.lines,
+      docs: group.docs,
+      guarantees: group.cases.map((c) => ({
         name: c.name,
         id: slugger.slug(`${heading?.id ?? module.name}-${c.name}`),
       })),
-      files: await buildFileRefs(section.files, context),
+      files: await buildFileRefs(group.files, context),
+      stale: group.stale,
     })
   }
   return {
@@ -231,6 +308,7 @@ const buildModule = async (module: DocumentModule): Promise<ReferenceModule> => 
     deps: module.deps,
     toc,
     sections,
+    mergedSectionCount: merged.length,
   }
 }
 
@@ -294,12 +372,14 @@ const runWrite = async (): Promise<void> => {
   await writeFile(outFile, serialize(fixture))
 
   const sectionCount = fixture.modules.reduce((sum, module) => sum + module.sections.length, 0)
+  const mergedCount = fixture.modules.reduce((sum, module) => sum + module.mergedSectionCount, 0)
   const payloadCount = fixture.modules.reduce(
     (sum, module) => sum + module.sections.reduce((inner, section) => inner + section.docs.length, 0),
     0,
   )
   process.stdout.write(
-    `generate-reference: wrote ${fixture.modules.length} module(s), ${sectionCount} section(s), ${payloadCount} docs payload(s)\n`,
+    `generate-reference: wrote ${fixture.modules.length} module(s), ${sectionCount} rendered section(s) ` +
+      `(${mergedCount} merged committed group(s)), ${payloadCount} docs payload(s)\n`,
   )
 }
 
