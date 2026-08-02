@@ -18,8 +18,13 @@ const KNOWN_GHOST_COMMANDS: ReadonlyArray<{file: string; command: string}> = [
   {file: 'docs/quickstart.mdx', command: 'gen'},
 ]
 
+const FORWARDING_COMMANDS: ReadonlyArray<string> = ['agent']
+
+const FORWARDS_VERBATIM = /forwarded verbatim/
+
 interface CommandSummary {
   name: string
+  usage: string
 }
 
 interface FlagSummary {
@@ -89,6 +94,7 @@ const at = (spelling: Spelling): string => `${spelling.file}:${spelling.line}`
 
 describe('documented napl commands exist in the binary', () => {
   let realCommands: ReadonlySet<string>
+  const usageByCommand = new Map<string, string>()
   const flagsByCommand = new Map<string, FlagSummary[]>()
   let spellings: Spelling[] = []
 
@@ -101,8 +107,10 @@ describe('documented napl commands exist in the binary', () => {
     }
     const parsed = JSON.parse(rootHelp) as {commands: CommandSummary[]}
     realCommands = new Set(parsed.commands.map((command) => command.name))
+    for (const command of parsed.commands) usageByCommand.set(command.name, command.usage)
     spellings = mdxFiles(contentDir).flatMap(spellingsIn)
-    for (const command of new Set(spellings.map((spelling) => spelling.command))) {
+    const spelled = new Set([...spellings.map((spelling) => spelling.command), ...FORWARDING_COMMANDS])
+    for (const command of spelled) {
       if (!realCommands.has(command)) continue
       const help = (await run(naplBin, [command, '--help'])).stdout
       flagsByCommand.set(command, (JSON.parse(help) as {flags: FlagSummary[]}).flags)
@@ -121,9 +129,18 @@ describe('documented napl commands exist in the binary', () => {
     expect(ghosts.map(key).toSorted()).toStrictEqual(KNOWN_GHOST_COMMANDS.map(key).toSorted())
   })
 
-  it('spells only flags the command actually accepts', () => {
+  it('exempts only the verbs the binary forwards verbatim, which own no flag table to check against', () => {
+    for (const command of FORWARDING_COMMANDS) {
+      expect(realCommands.has(command)).toBe(true)
+      expect(usageByCommand.get(command)).toMatch(FORWARDS_VERBATIM)
+      expect(flagsByCommand.get(command)).toStrictEqual([])
+    }
+  })
+
+  it('spells only flags the command actually accepts, except after a verb that forwards them elsewhere', () => {
     const invalid: string[] = []
     for (const spelling of spellings) {
+      if (FORWARDING_COMMANDS.includes(spelling.command)) continue
       const flags = flagsByCommand.get(spelling.command)
       if (!flags) continue
       const accepted = new Set<string>(ALWAYS_VALID_FLAGS)

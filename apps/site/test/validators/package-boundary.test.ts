@@ -6,10 +6,7 @@ const siteRoot = resolve(import.meta.dirname, '../..')
 const SCANNED_DIRS = ['src', 'scripts']
 const SOURCE_EXTENSIONS = ['.ts', '.tsx']
 
-const ALLOWLISTED_FILES: ReadonlySet<string> = new Set([
-  'scripts/cross-package-reads-pending-napl-q-s2.ts',
-  'scripts/generate-reference.ts',
-])
+const ALLOWLISTED_FILES: ReadonlySet<string> = new Set(['scripts/cross-package-reads-pending-napl-q-s2.ts'])
 
 const FS_ACCESS =
   /(from\s+['"]node:fs(\/promises)?['"]|require\(['"](node:)?fs['"]\)|\b(readFile|readFileSync|readdir|readdirSync|writeFile|writeFileSync|existsSync|statSync|rm|mkdir|copyFile|createReadStream|opendirSync|globSync|realpathSync)\s*\()/
