@@ -17,24 +17,31 @@ const banner = `/** Generated from a running napl server's own /openapi.json. Do
 
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-const startServer = async (workspace: string): Promise<ServeProcess> => {
+const missingBinaryNotice = (error: unknown): string =>
+  `@napl-lang/sdk cannot generate its types without a napl binary: set NAPL_BIN to one or run cargo build --release -p napl (${reason(error)})\n`
+
+const startServer = async (workspace: string, optional: boolean): Promise<ServeProcess | null> => {
   try {
     return await startNaplServe({cwd: workspace})
   } catch (error) {
-    process.stderr.write(
-      `@napl-lang/sdk cannot generate its types without a napl binary: set NAPL_BIN to one or run cargo build --release -p napl (${reason(error)})\n`,
-    )
+    if (optional) {
+      process.stderr.write(missingBinaryNotice(error))
+      return null
+    }
+    process.stderr.write(missingBinaryNotice(error))
     process.exit(1)
   }
 }
 
 const main = async (): Promise<void> => {
-  if (process.argv.includes('--if-missing') && existsSync(output)) {
+  const ifMissing = process.argv.includes('--if-missing')
+  if (ifMissing && existsSync(output)) {
     process.stdout.write(`${output} is already generated\n`)
     return
   }
   const workspace = process.env.NAPL_WORKSPACE ?? join(packageRoot, '..', '..')
-  const server = await startServer(workspace)
+  const server = await startServer(workspace, ifMissing)
+  if (!server) return
   try {
     const response = await fetch(`${server.baseUrl}/openapi.json`)
     if (!response.ok) {

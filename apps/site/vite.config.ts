@@ -19,12 +19,30 @@ function dropWasmFromServerBundle(): Plugin {
   }
 }
 
+const SHIKI_GRAMMAR = /[\\/]@shikijs[\\/]langs[\\/]dist[\\/](?!index\.)[^\\/]+\.mjs$/
+const SHIKI_ONIGURUMA_WASM = /[\\/]@shikijs[\\/]engine-oniguruma[\\/]dist[\\/]wasm-inlined\.mjs$/
+
+function dropShikiHighlighterFromServerBundle(): Plugin {
+  return {
+    name: 'drop-shiki-highlighter-from-server-bundle',
+    apply: 'build',
+    enforce: 'pre',
+    load(id) {
+      if (this.environment.name !== 'ssr') return null
+      if (SHIKI_GRAMMAR.test(id)) return 'export default []\n'
+      if (SHIKI_ONIGURUMA_WASM.test(id)) return 'export default new Uint8Array()\n'
+      return null
+    },
+  }
+}
+
 export default defineConfig({
   server: {
     port: 3002,
   },
   plugins: [
     dropWasmFromServerBundle(),
+    dropShikiHighlighterFromServerBundle(),
     cloudflare({
       viteEnvironment: {name: 'ssr'},
       config: (config) => ({
