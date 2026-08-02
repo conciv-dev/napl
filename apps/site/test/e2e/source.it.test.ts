@@ -81,21 +81,21 @@ describe('/source workbench interactions', () => {
     await page.close()
   })
 
-  it('resizes panels by dragging the divider', async () => {
+  it('lets a keyboard user widen, narrow, and collapse the prompt pane from the divider', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     const divider = page.getByRole('separator', {name: 'Resize prompt and generated source'})
-    const before = await divider.boundingBox()
-    expect(before).not.toBeNull()
-    const midX = before!.x + before!.width / 2
-    const midY = before!.y + before!.height / 2
-    await page.mouse.move(midX, midY)
-    await page.mouse.down()
-    await page.mouse.move(midX + 160, midY, {steps: 12})
-    await page.mouse.up()
-    await expect
-      .poll(async () => (await divider.boundingBox())?.x ?? 0, {timeout: 10_000})
-      .toBeGreaterThan(before!.x + 40)
+    await expect(divider).toHaveAttribute('aria-valuenow', '52', {timeout: 15_000})
+    await divider.focus()
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await expect(divider).toHaveAttribute('aria-valuenow', '62', {timeout: 10_000})
+    await page.keyboard.press('ArrowLeft')
+    await expect(divider).toHaveAttribute('aria-valuenow', '57', {timeout: 10_000})
+    await page.keyboard.press('Home')
+    await expect(divider).toHaveAttribute('aria-valuenow', '28', {timeout: 10_000})
+    await expect(promptEditor(page)).toBeVisible()
+    await expect(generatedPaneHeader(page)).toBeVisible()
     await page.close()
   })
 
