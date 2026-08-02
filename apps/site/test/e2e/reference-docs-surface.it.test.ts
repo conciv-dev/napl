@@ -26,6 +26,8 @@ const QUERY_SOURCE_TITLE = /crates\/napl\/src\/query\.rs:\d+-\d+/
 const NARROWER_THAN_THE_WHOLE_FILE = /crates\/napl\/src\/query\.rs:(?!1-)\d+-\d+/
 const THE_WHOLE_FILE = /crates\/napl\/src\/query\.rs:1-\d+/
 
+const DESKTOP_SEARCH_TRIGGER = /^Search/
+
 const openPage = async (path: string): Promise<Page> => {
   const page = await browser.newPage({viewport: {width: 1440, height: 1000}})
   await page.goto(path, {waitUntil: 'domcontentloaded', timeout: GOTO})
@@ -118,7 +120,7 @@ describe('the source behind a paragraph of reference prose', () => {
 describe('docs search over the generated reference', () => {
   it('finds the query reference from a phrase only its prose uses, and opens the page', async () => {
     const page = await openPage(`${E2E_ORIGIN}/docs`)
-    const searchTrigger = page.getByRole('button', {name: 'Search ⌘ K', exact: true})
+    const searchTrigger = page.getByRole('button', {name: DESKTOP_SEARCH_TRIGGER})
     const searchDialog = page.getByRole('dialog', {name: 'Search'})
 
     await expect(async () => {

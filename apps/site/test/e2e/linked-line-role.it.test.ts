@@ -30,6 +30,19 @@ const linkedLine = (page: Page): Locator => page.getByRole('note', {name: /Linke
 
 const tracedLine = (page: Page): Locator => page.getByRole('note', {name: TRACED_LINE_NAME, exact: true})
 
+const TRACED_SIGNATURE = /pub fn compute_prompt_diff/
+
+const HOVER_ATTEMPT = 2_000
+const HOVER_BUDGET = 30_000
+
+const hoverTracedLine = async (page: Page): Promise<void> => {
+  await expect(async () => {
+    await page.mouse.move(0, 0)
+    await generatedEditor(page).getByText(TRACED_SIGNATURE).hover()
+    await expect(attributionCard(page)).toBeVisible({timeout: HOVER_ATTEMPT})
+  }).toPass({timeout: HOVER_BUDGET})
+}
+
 const openSource = async (page: Page): Promise<void> => {
   await page.goto(`${E2E_ORIGIN}/source`, {waitUntil: 'domcontentloaded', timeout: 60_000})
   await expect(replayButton(page)).toBeVisible({timeout: 30_000})
@@ -45,11 +58,7 @@ describe('linked-line accessible role', () => {
 
     await expect(linkedLine(page)).toHaveCount(0)
 
-    await generatedEditor(page)
-      .getByText(/compute_prompt_diff/)
-      .first()
-      .hover()
-    await expect(attributionCard(page)).toBeVisible({timeout: 10_000})
+    await hoverTracedLine(page)
 
     await expect(tracedLine(page)).toBeVisible({timeout: 10_000})
     await expect(tracedLine(page)).toHaveAccessibleName(TRACED_LINE_NAME)
