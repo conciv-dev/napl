@@ -4,7 +4,13 @@ import {accessSync, constants} from 'node:fs'
 import {dirname, join} from 'node:path'
 import process from 'node:process'
 
-const here = dirname(fileURLToPath(import.meta.url))
+const resolveHere = (): string => {
+  try {
+    return dirname(fileURLToPath(import.meta.url))
+  } catch {
+    return process.cwd()
+  }
+}
 
 const BINARY_NAME = process.platform === 'win32' ? 'napl.exe' : 'napl'
 
@@ -37,7 +43,7 @@ const ancestors = (from: string): string[] => {
 }
 
 const buildOutput = (from: string): string | null => {
-  const searched = [...ancestors(here), ...ancestors(from)]
+  const searched = [...ancestors(resolveHere()), ...ancestors(from)]
   for (const ancestor of searched) {
     for (const profile of ['release', 'debug']) {
       const candidate = join(ancestor, 'target', profile, BINARY_NAME)

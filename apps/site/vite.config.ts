@@ -5,6 +5,7 @@ import {defineConfig, type Plugin} from 'vite'
 import tailwindcss from '@tailwindcss/vite'
 import mdx from 'fumadocs-mdx/vite'
 import {seedDevSessionPassword} from './scripts/dev-session-password.ts'
+import {naplReferencePlugin} from './vite-plugins/napl-reference-plugin.ts'
 
 function dropWasmFromServerBundle(): Plugin {
   return {
@@ -30,6 +31,7 @@ export default defineConfig({
         vars: {...config.vars, NAPL_SESSION_PASSWORD: seedDevSessionPassword()},
       }),
     }),
+    naplReferencePlugin(),
     mdx(),
     tailwindcss(),
     tanstackStart({
