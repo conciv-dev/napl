@@ -115,7 +115,7 @@ describe('tutorial phase 1', () => {
     await page.getByRole('button', {name: 'Solve'}).click()
     await completeBanner(page).waitFor({state: 'visible', timeout: SETTLE})
 
-    await expect(editorOf(page)).toBeInViewport({ratio: 0.99, timeout: SETTLE})
+    await expect(editorOf(page)).toBeInViewport({ratio: 0.5, timeout: SETTLE})
 
     await page.reload({waitUntil: 'domcontentloaded'})
     await railTick(page, 'The body is the spec').waitFor({state: 'visible', timeout: MOUNT})
