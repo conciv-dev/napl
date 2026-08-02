@@ -3,8 +3,9 @@
 //! One JSON envelope carrying every docs consumer's three needs at once: prose
 //! rendered as markdown, sections with stable identities, and the code each
 //! section attributes. Everything here is a pure read over the canonical
-//! document and the committed blobs it names: no store writes, no clock, no
-//! network.
+//! document, the committed blobs it names, and, where the document was itself
+//! read off the working tree, that same working tree's prompts: no store writes,
+//! no clock, no network.
 //!
 //! Rendering walks recorded structure, the fence split and the document's own
 //! payloads, and never regexes prose. What it emits is CommonMark plus GFM and
@@ -55,11 +56,28 @@ fn is_module(value: &Value) -> bool {
 
 /// Build the envelope for the selected modules, reading every excerpt from the
 /// committed blob its reference names.
-pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Result<Value> {
+///
+/// A fence's anchor comes from the split of the very bytes the fence was cut out
+/// of: the committed prompt for a committed document, the working tree's prompt
+/// for a document read with `--working-tree`. Resolving a working-tree fence
+/// against the committed split would hand a moved fence that happens to reuse a
+/// committed physical range the departed fence's anchor, and answer the hover
+/// with somebody else's claims.
+pub fn build_envelope(
+    workspace: &Path,
+    head: &Value,
+    modules: &[Value],
+    working_tree: bool,
+) -> Result<Value> {
     let store = disk::open(workspace);
     let states = match head.as_str() {
         Some(head) => snapshot_states(&store, head)?,
         None => BTreeMap::new(),
+    };
+    let sources = if working_tree {
+        crate::workspace::discover_sources(workspace)?
+    } else {
+        Vec::new()
     };
     let mut rendered: Vec<Value> = Vec::new();
     for module in modules {
@@ -75,12 +93,14 @@ pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Resu
                     blobs.insert(path, blob);
                 }
             }
-            let (fences, _preamble) = crate::document::committed_docs(&store, Some(&state))?;
-            for fence in &fences {
-                anchors.insert(
-                    (u64::from(fence.line_start), u64::from(fence.line_end)),
-                    u64::from(fence.anchor),
-                );
+            if !working_tree {
+                let (fences, _preamble) = crate::document::committed_docs(&store, Some(&state))?;
+                record_anchors(&mut anchors, &fences);
+            }
+        }
+        if working_tree {
+            if let Some(source) = sources.iter().find(|source| source.module == name) {
+                record_anchors(&mut anchors, &source.docs);
             }
         }
         rendered.push(build_module(&store, &blobs, &anchors, module)?);
@@ -90,6 +110,16 @@ pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Resu
         "head": head,
         "modules": rendered,
     }))
+}
+
+/// Index one split's fences by the physical range the document serves them under.
+fn record_anchors(into: &mut BTreeMap<(u64, u64), u64>, fences: &[crate::directive::DocsFence]) {
+    for fence in fences {
+        into.insert(
+            (u64::from(fence.line_start), u64::from(fence.line_end)),
+            u64::from(fence.anchor),
+        );
+    }
 }
 
 fn build_module(
@@ -120,10 +150,9 @@ fn build_module(
 /// than inventing a name for the module out of some other line.
 fn title_and_description(body: &str) -> (String, String) {
     let lines: Vec<&str> = body.lines().collect();
-    let Some(index) = lines.iter().position(|line| heading_text(line).is_some()) else {
+    let Some((index, title)) = first_heading(&lines) else {
         return (String::new(), String::new());
     };
-    let title = heading_text(lines[index]).unwrap_or_default();
     let mut rest = lines[index + 1..].iter().skip_while(|line| line.trim().is_empty());
     let mut paragraph: Vec<&str> = Vec::new();
     for line in rest.by_ref() {
@@ -133,6 +162,53 @@ fn title_and_description(body: &str) -> (String, String) {
         paragraph.push(line.trim());
     }
     (title, paragraph.join(" "))
+}
+
+/// The first ATX heading of a body and the line it sits on, walked the way the
+/// body split walks: code blocks suspend the search, both fenced and indented.
+///
+/// A preamble that opens with an example showing `# something` is showing an
+/// example, and a title scraped out of it would name the module after somebody
+/// else's sample. Only a heading the renderer will render as a heading counts.
+fn first_heading(lines: &[&str]) -> Option<(usize, String)> {
+    let mut open: Option<(char, usize)> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let indent = raw.chars().take_while(|c| *c == ' ').count();
+        let trimmed = &raw[indent.min(raw.len())..];
+        if let Some((open_char, open_len)) = open {
+            if let Some((fence_char, fence_len, info)) = code_fence(trimmed) {
+                if fence_char == open_char && fence_len >= open_len && info.is_empty() {
+                    open = None;
+                }
+            }
+            continue;
+        }
+        if indent >= 4 {
+            continue;
+        }
+        if let Some((fence_char, fence_len, _)) = code_fence(trimmed) {
+            open = Some((fence_char, fence_len));
+            continue;
+        }
+        if let Some(text) = heading_text(trimmed) {
+            return Some((index, text));
+        }
+    }
+    None
+}
+
+/// A markdown code fence: its character, its length, and its info string.
+fn code_fence(text: &str) -> Option<(char, usize, &str)> {
+    let fence_char = text.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = text.chars().take_while(|c| *c == fence_char).count();
+    if len < 3 {
+        return None;
+    }
+    let info = text[len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    Some((fence_char, len, info))
 }
 
 /// The text of an ATX heading, one to six hashes and a space, or `None`.
@@ -330,9 +406,9 @@ fn span(text: &str, start: u64, end: u64) -> String {
 ///
 /// Docs `lines` are physical prompt coordinates and every attribution range is
 /// semantic, so resolution needs the fence's anchor: the semantic line the fence
-/// was cut out of. The committed prompt's own split carries it. A fence the split
-/// cannot be matched against, which is what a document read off working-tree
-/// bytes yields, resolves at its section's start rather than inventing a line.
+/// was cut out of. The split of the same bytes the document was read from carries
+/// it. A fence that split holds no entry for resolves at its section's start
+/// rather than inventing a line.
 fn fence_anchor(anchors: &BTreeMap<(u64, u64), u64>, fence: &Value) -> Option<u64> {
     let start = fence["lines"][0].as_u64()?;
     let end = fence["lines"][1].as_u64()?;
@@ -382,14 +458,35 @@ fn fence_sources(
 }
 
 /// The sort key of one attribution entry as a fence source: span length, then
-/// path, then start line, then note. A law owns no file and sorts under the
-/// empty path.
-fn entry_order(entry: &Value) -> (u64, String, u64, String) {
+/// path, then start line, then note. A law owns no file and sorts under the empty
+/// path.
+///
+/// Those four alone are not a total order: two entries may agree on all of them
+/// and still differ, in the file range they claim or in whether that reference is
+/// fresh, and equal keys leave the envelope's array ordering at the mercy of the
+/// input order. The key is therefore completed: the claimed file range's width,
+/// then the reference status, then the entry's own canonical bytes. The last
+/// component alone would decide every tie, and it decides them the way the
+/// serialization law already decides everything else; the two before it are named
+/// so the completion reads as the intent it is rather than as a hash.
+fn entry_order(entry: &Value) -> (u64, String, u64, String, u64, String, String) {
     let start = entry["lines"][0].as_u64().unwrap_or(0);
     let end = entry["lines"][1].as_u64().unwrap_or(0);
     let path = entry["files"][0]["path"].as_str().unwrap_or_default().to_string();
     let note = entry["note"].as_str().unwrap_or_default().to_string();
-    (end.saturating_sub(start), path, start, note)
+    let file_start = entry["files"][0]["lines"][0].as_u64().unwrap_or(0);
+    let file_end = entry["files"][0]["lines"][1].as_u64().unwrap_or(0);
+    let status = entry["referenceStatus"].as_str().unwrap_or_default().to_string();
+    let canonical = String::from_utf8_lossy(&crate::canon::canonical_bytes(entry)).into_owned();
+    (
+        end.saturating_sub(start),
+        path,
+        start,
+        note,
+        file_end.saturating_sub(file_start),
+        status,
+        canonical,
+    )
 }
 
 /// The section's markdown: its already-rendered fences in order, one blank line
@@ -450,11 +547,23 @@ fn code_block(attrs: &Value, body: &str) -> String {
         info.push(lang.to_string());
     }
     if let Some(name) = attrs["name"].as_str().filter(|name| !name.is_empty()) {
-        info.push(format!("title=\"{name}\""));
+        info.push(format!("title=\"{}\"", escape_info_value(name)));
     }
     let run = "`".repeat(longest_backtick_run(body).max(2) + 1);
     let body = body.trim_end_matches('\n');
     format!("{run}{}\n{body}\n{run}\n", info.join(" "))
+}
+
+/// One quoted value inside an info string, with the two characters that would end
+/// the quoted run early spelled as escapes: a backslash becomes two, a double
+/// quote becomes a backslashed one.
+///
+/// An example name is free text. The attribute grammar reaches it through a
+/// single-quoted or a bare value, both of which admit a double quote, so a name
+/// that carries one would otherwise close `title="` in the middle of itself and
+/// emit an info string no reader can parse.
+fn escape_info_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn longest_backtick_run(body: &str) -> usize {

@@ -137,10 +137,86 @@ fn with_directive_case(label: &str) -> (Scratch, PathBuf) {
     (scratch, ws)
 }
 
+/// A module whose two note fences sit at different semantic anchors, and whose
+/// second one shares no physical range with anything the working tree will hold.
+const ANCHORED_PROMPT: &str = "---\nmodule: anchored\ndeps: []\ntargets: [rust]\n---\n# anchored\n\nAlpha prose.\n\n:::note\nThe alpha caveat.\n:::\n\n## beta\n\nBeta prose.\n\n:::note\nThe beta caveat.\n:::\n";
+
+/// The same module after a working-tree edit that moves the alpha caveat down to
+/// exactly the physical range the committed beta caveat occupies, by growing a
+/// docs fence above it. Only docs fences moved, so the semantic body, and every
+/// attribution endpoint over it, is byte for byte the committed one.
+const ANCHORED_MOVED: &str = "---\nmodule: anchored\ndeps: []\ntargets: [rust]\n---\n# anchored\n\nAlpha prose.\n\n:::docs\nFiller one.\nFiller two.\nFiller three.\nFiller four.\nFiller five.\nFiller six.\n:::\n:::note\nThe alpha caveat.\n:::\n\n## beta\n\nBeta prose.\n";
+
+const ANCHORED_MAP: &str = "module: anchored\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 4\n    file: crates/anchored/src/api.rs\n    lines: whole\n    note: the alpha claim\n  - promptLines:\n      - 5\n      - 7\n    file: crates/anchored/src/api.rs\n    lines: whole\n    note: the beta claim\n";
+
+fn anchored(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    write(&ws.join("crates/anchored/anchored.napl"), ANCHORED_PROMPT);
+    install(
+        &scratch,
+        &ws,
+        "anchored",
+        &[("crates/anchored/src/api.rs", BASE_API)],
+        ANCHORED_MAP,
+    );
+    (scratch, ws)
+}
+
+/// Two claims a fence resolves that agree on span, path, start line, and note,
+/// and differ only in the file range each one claims.
+const TIED_MAP: &str = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 4\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 3\n    note: the same note\n  - promptLines:\n      - 1\n      - 4\n    file: crates/base/src/api.rs\n    lines:\n      - 2\n      - 2\n    note: the same note\n";
+
+fn tied_attribution(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    write(&ws.join("crates/base/base.napl"), BASE_PROMPT);
+    install(&scratch, &ws, "base", &[("crates/base/src/api.rs", BASE_API)], TIED_MAP);
+    (scratch, ws)
+}
+
+/// A module whose preamble opens with a code block showing a heading, and whose
+/// example is named with free text carrying a double quote.
+const QUOTED_PROMPT: &str = "---\nmodule: quoted\ndeps: []\ntargets: [rust]\n---\n:::docs\n```md\n# Not the title\n```\n\n# The real title\n\nThe description paragraph.\n:::\n# quoted\n\nExpose a greeting.\n\n:::example{lang=\"cli\" name='the \"quoted\" name'}\nnapl status\n:::\n";
+
+const QUOTED_MAP: &str = "module: quoted\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 3\n    file: crates/quoted/src/api.rs\n    lines: whole\n    note: the greeting\n";
+
+fn quoted(label: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch(label);
+    let ws = scratch.root.join("ws");
+    std::fs::create_dir_all(ws.join(".napl")).unwrap();
+    write(&ws.join("crates/quoted/quoted.napl"), QUOTED_PROMPT);
+    install(
+        &scratch,
+        &ws,
+        "quoted",
+        &[("crates/quoted/src/api.rs", BASE_API)],
+        QUOTED_MAP,
+    );
+    (scratch, ws)
+}
+
 fn envelope(ws: &Path, expr: &str) -> Value {
     let (code, out, err) = run(ws, &["q", expr, "--output=markdown"], None);
     assert_eq!(code, 0, "{expr} failed: {err}");
     serde_json::from_str(&out).expect("the envelope is JSON")
+}
+
+fn working_tree_envelope(ws: &Path, expr: &str) -> Value {
+    let (code, out, err) = run(ws, &["q", expr, "--output=markdown", "--working-tree"], None);
+    assert_eq!(code, 0, "{expr} failed: {err}");
+    serde_json::from_str(&out).expect("the envelope is JSON")
+}
+
+fn source_notes(fence: &Value) -> Vec<Value> {
+    fence["sources"]
+        .as_array()
+        .expect("sources are a list")
+        .iter()
+        .map(|source| source["note"].clone())
+        .collect()
 }
 
 fn module_of<'a>(envelope: &'a Value, name: &str) -> &'a Value {
@@ -439,6 +515,71 @@ fn an_example_fence_info_string_carries_its_lang_before_its_title() {
         section["markdown"].as_str().unwrap().contains("```cli title=\"read the status\"\n"),
         "and the section carries the same bytes: {}",
         section["markdown"]
+    );
+}
+
+#[test]
+fn a_working_tree_fence_resolves_against_the_working_tree_split_not_the_committed_one() {
+    let (_scratch, ws) = anchored("envelope-working-tree-anchor");
+    let committed = envelope(&ws, ".");
+    let base = module_of(&committed, "anchored");
+    assert_eq!(
+        source_notes(fence_with(section_at(base, 5, 7), "> [!NOTE]")),
+        vec![json!("the beta claim")],
+        "committed, the fence at that physical range is the beta caveat"
+    );
+
+    write(&ws.join("crates/anchored/anchored.napl"), ANCHORED_MOVED);
+    let working = working_tree_envelope(&ws, ".");
+    let moved = module_of(&working, "anchored");
+    assert_eq!(
+        source_notes(fence_with(section_at(moved, 1, 4), "> [!NOTE]")),
+        vec![json!("the alpha claim")],
+        "in the working tree the same physical range holds the alpha caveat, and it \
+         resolves against the split of the bytes it came from: {}",
+        moved["sections"]
+    );
+}
+
+#[test]
+fn fence_sources_that_tie_on_span_path_start_and_note_still_order_totally() {
+    let (_scratch, ws) = tied_attribution("envelope-total-order");
+    let value = envelope(&ws, ".");
+    let section = section_at(module_of(&value, "base"), 1, 4);
+    let sources = fence_with(section, "> [!NOTE]")["sources"]
+        .as_array()
+        .expect("sources are a list")
+        .clone();
+    let ranges: Vec<Value> = sources.iter().map(|source| source["files"][0]["lines"].clone()).collect();
+    assert_eq!(
+        ranges,
+        vec![json!([2, 2]), json!([1, 3])],
+        "the completed key breaks the tie on the claimed file range's width: {sources:?}"
+    );
+}
+
+#[test]
+fn a_heading_shown_inside_a_preamble_code_block_is_not_the_module_title() {
+    let (_scratch, ws) = quoted("envelope-preamble-title");
+    let value = envelope(&ws, ".");
+    let module = module_of(&value, "quoted");
+    assert_eq!(module["title"], json!("The real title"), "{}", module["markdown"]);
+    assert_eq!(module["description"], json!("The description paragraph."));
+}
+
+#[test]
+fn an_example_name_carrying_a_double_quote_is_escaped_in_the_info_string() {
+    let (_scratch, ws) = quoted("envelope-quoted-name");
+    let value = envelope(&ws, ".");
+    let section = section_at(module_of(&value, "quoted"), 1, 3);
+    let fence = fence_with(section, "napl status");
+    assert!(
+        fence["markdown"]
+            .as_str()
+            .expect("a fence renders to a string")
+            .starts_with("```cli title=\"the \\\"quoted\\\" name\"\n"),
+        "the quote inside the name cannot end the info string early: {}",
+        fence["markdown"]
     );
 }
 

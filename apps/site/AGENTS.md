@@ -24,18 +24,3 @@ animations all come from base-ui and the fumadocs theme tokens. The surface is
 styled with Tailwind utilities carrying the same values twoslash's
 `.fd-twoslash-popover` rule used, since the tailwind-only-classnames rule bans
 that class in site source.
-
-## Reference fixture regeneration
-
-`src/fixtures/reference.json` is generated, not authored. Regenerate it
-with:
-
-```
-node --experimental-strip-types apps/site/scripts/generate-reference.ts
-```
-
-Run from the repo root with `NAPL_BIN` pointing at a built `napl` binary
-(or `napl` on `PATH`). The staleness gate (`test/validators/*-staleness*`)
-runs the same generator in `--check` mode and fails the build if the
-committed fixture no longer matches what the binary would produce; its
-failure message prints this exact command.

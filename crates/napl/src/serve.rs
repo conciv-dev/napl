@@ -607,7 +607,10 @@ static STDERR_CAPTURE: Mutex<()> = Mutex::new(());
 /// there.
 ///
 /// The capture file is unlinked the moment it is opened, so the bytes live only
-/// on the descriptor and no path is left behind whatever happens next.
+/// on the descriptor and no path is left behind whatever happens next. The
+/// redirection is undone by a guard rather than by a straight line, so an
+/// invocation that panics mid-capture still hands the process its own error
+/// descriptor back instead of leaving it pointed at a file nobody can reach.
 #[cfg(unix)]
 fn with_captured_stderr<T>(body: impl FnOnce() -> T) -> (T, Vec<u8>) {
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -631,17 +634,39 @@ fn with_captured_stderr<T>(body: impl FnOnce() -> T) -> (T, Vec<u8>) {
         unsafe { libc::close(saved) };
         return (body(), Vec::new());
     }
+    let restore = RestoreStderr { descriptor, saved };
     let out = body();
-    let _ = std::io::stderr().flush();
-    unsafe {
-        libc::dup2(saved, descriptor);
-        libc::close(saved);
-    }
+    drop(restore);
     let mut written: Vec<u8> = Vec::new();
     if sink.seek(SeekFrom::Start(0)).is_ok() {
         let _ = sink.read_to_end(&mut written);
     }
     (out, written)
+}
+
+/// The saved error descriptor, put back and closed when this value falls out of
+/// scope however it falls out of it.
+///
+/// A dispatch that panics unwinds past every remaining statement, so a restore
+/// spelled as one would never run: the process would keep writing its errors into
+/// an unlinked file for the rest of its life and the saved descriptor would leak
+/// with it. Spelled as a drop, the restore is owed on both paths.
+#[cfg(unix)]
+struct RestoreStderr {
+    descriptor: i32,
+    saved: i32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreStderr {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+        unsafe {
+            libc::dup2(self.saved, self.descriptor);
+            libc::close(self.saved);
+        }
+    }
 }
 
 /// The invisible file one capture writes into: created under the platform's
@@ -912,5 +937,55 @@ mod tests {
         ]);
         assert_eq!(changed_prompts(&before, &after), vec!["b.napl".to_string()]);
         assert_eq!(changed_prompts(&after, &before), vec!["b.napl".to_string()]);
+    }
+
+    /// Write straight at the descriptor the capture redirects. The test harness
+    /// intercepts `eprint!` above the descriptor, so a macro would prove nothing
+    /// about the thing under test; a served refusal reaches the descriptor, and so
+    /// does this.
+    #[cfg(unix)]
+    fn write_to_stderr_descriptor(bytes: &[u8]) {
+        let written =
+            unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize, "the descriptor takes the whole write");
+    }
+
+    /// What file the process's error descriptor currently names, as the pair the
+    /// filesystem identifies a file by. The capture file is unlinked, so a
+    /// descriptor left pointing at one reads as a different pair than the
+    /// descriptor the process was started with.
+    #[cfg(unix)]
+    fn stderr_identity() -> (i64, u64) {
+        unsafe {
+            let mut info: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(libc::STDERR_FILENO, &mut info), 0);
+            (i64::from(info.st_dev), info.st_ino)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_panicking_invocation_leaves_the_error_descriptor_and_the_next_capture_intact() {
+        let before = stderr_identity();
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let outcome = std::panic::catch_unwind(|| {
+            with_captured_stderr(|| panic!("the dispatch fails while the descriptor is redirected"))
+        });
+        std::panic::set_hook(hook);
+        assert!(outcome.is_err(), "the panic propagates rather than being swallowed");
+        assert_eq!(
+            stderr_identity(),
+            before,
+            "the process keeps the error descriptor it started with"
+        );
+
+        let (out, written) = with_captured_stderr(|| {
+            write_to_stderr_descriptor(b"the refusal after the panic");
+            7u32
+        });
+        assert_eq!(out, 7);
+        assert_eq!(String::from_utf8_lossy(&written), "the refusal after the panic");
+        assert_eq!(stderr_identity(), before, "and keeps it after the next capture too");
     }
 }

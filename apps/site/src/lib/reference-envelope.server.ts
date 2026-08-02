@@ -19,6 +19,7 @@ type ReferenceState = {
   session: Promise<Napl> | null
   resolvedSession: Napl | null
   devMode: boolean
+  devModeDecided: boolean
   shutdownRegistered: boolean
 }
 
@@ -32,6 +33,7 @@ function referenceState(): ReferenceState {
     session: null,
     resolvedSession: null,
     devMode: false,
+    devModeDecided: false,
     shutdownRegistered: false,
   }
   host[STATE_KEY] = created
@@ -39,7 +41,10 @@ function referenceState(): ReferenceState {
 }
 
 export function setReferenceDevMode(value: boolean): void {
-  referenceState().devMode = value
+  const state = referenceState()
+  if (state.devModeDecided) return
+  state.devModeDecided = true
+  state.devMode = value
 }
 
 function killResolvedSessionSync(): void {
@@ -77,18 +82,24 @@ function ensureSession(): Promise<Napl> {
   return state.session
 }
 
+async function queryEnvelope(napl: Napl): Promise<DocsEnvelope> {
+  const answer = await napl.client.q({
+    expr: '.',
+    output: 'markdown',
+    workingTree: referenceState().devMode,
+  })
+  if (!isDocsEnvelope(answer)) {
+    throw new Error('napl q . --output=markdown answered something that is not a docs envelope')
+  }
+  return answer
+}
+
 export async function fetchEnvelopeDirect(): Promise<DocsEnvelope> {
+  const state = referenceState()
+  if (state.session !== null) return await queryEnvelope(await state.session)
   const napl = await createNapl({cwd: repoRoot})
   try {
-    const answer = await napl.client.q({
-      expr: '.',
-      output: 'markdown',
-      workingTree: referenceState().devMode,
-    })
-    if (!isDocsEnvelope(answer)) {
-      throw new Error('napl q . --output=markdown answered something that is not a docs envelope')
-    }
-    return answer
+    return await queryEnvelope(napl)
   } finally {
     await napl.close()
   }

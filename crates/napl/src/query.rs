@@ -181,8 +181,9 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
             return Ok(fail(2, "usage", MARKDOWN_READS_THE_STORE));
         }
         let workspace = resolve_workspace(cwd, args)?;
-        let document = build_document_view(&workspace, has_switch(args, "--working-tree"))?;
-        return run_markdown(&workspace, &expr, &document);
+        let working_tree = has_switch(args, "--working-tree");
+        let document = build_document_view(&workspace, working_tree)?;
+        return run_markdown(&workspace, &expr, &document, working_tree);
     }
     let input_bytes = match &input {
         None => {
@@ -218,8 +219,14 @@ fn run_q(cwd: &Path, args: &[String]) -> Result<CliResult> {
 const MARKDOWN_READS_THE_STORE: &str =
     "--output=markdown renders the canonical document and takes no input operand: it is a reading of the store, not a transformation of stdin or a file";
 
-/// Render the docs envelope for whatever the expression selects.
-fn run_markdown(workspace: &Path, expr: &str, document: &Value) -> Result<CliResult> {
+/// Render the docs envelope for whatever the expression selects, resolving fence
+/// anchors against the same bytes the document was read from.
+fn run_markdown(
+    workspace: &Path,
+    expr: &str,
+    document: &Value,
+    working_tree: bool,
+) -> Result<CliResult> {
     let bytes = canonical_bytes(document);
     let values = match evaluate_values(expr, &bytes) {
         Ok(values) => values,
@@ -229,7 +236,8 @@ fn run_markdown(workspace: &Path, expr: &str, document: &Value) -> Result<CliRes
         Ok(selected) => selected,
         Err(msg) => return Ok(fail(2, "usage", &msg)),
     };
-    let envelope = crate::docs::build_envelope(workspace, &document["head"], &selected)?;
+    let envelope =
+        crate::docs::build_envelope(workspace, &document["head"], &selected, working_tree)?;
     Ok(CliResult {
         stdout: canonical_bytes(&envelope),
         exit_code: 0,

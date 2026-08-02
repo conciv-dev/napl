@@ -1,8 +1,13 @@
 import {mkdir, readdir, rm, writeFile} from 'node:fs/promises'
 import {dirname, join, resolve} from 'node:path'
 import {existsSync} from 'node:fs'
-import {fetchEnvelopeDirect} from './reference-envelope.server'
-import {parseReferenceModules, referenceModuleTitle, type ReferenceModule} from './reference-envelope-types'
+import type {DocsEnvelope} from '@napl-lang/sdk'
+import {
+  parseReferenceModules,
+  referenceModuleTitle,
+  type ReferenceFence,
+  type ReferenceModule,
+} from './reference-envelope-types'
 import {REFERENCE_SECTION_CLOSE, referenceSectionOpen} from './remark-reference-hover'
 
 function findRepoRoot(from: string): string {
@@ -45,23 +50,25 @@ function modulePreamble(module: ReferenceModule): string {
   return rest.slice(skipBlankLines(rest, end)).join('\n').trim()
 }
 
+export function wrappedReferenceFences(modules: readonly ReferenceModule[]): ReferenceFence[] {
+  return modules.flatMap((module) =>
+    module.sections.flatMap((section) => section.fences.filter((fence) => fence.markdown.trim().length > 0)),
+  )
+}
+
 function sectionBody(module: ReferenceModule): string {
   const parts: string[] = []
   const preamble = modulePreamble(module)
   if (preamble.length > 0) parts.push(preamble)
-  for (const section of module.sections) {
-    for (const fence of section.fences) {
-      const body = fence.markdown.trim()
-      if (body.length === 0) continue
-      parts.push(`${referenceSectionOpen(fence.id)}\n\n${body}\n\n${REFERENCE_SECTION_CLOSE}`)
-    }
+  for (const fence of wrappedReferenceFences([module])) {
+    parts.push(`${referenceSectionOpen(fence.id)}\n\n${fence.markdown.trim()}\n\n${REFERENCE_SECTION_CLOSE}`)
   }
   return `${parts.join('\n\n')}\n`
 }
 
 function isDocumented(module: ReferenceModule): boolean {
   if (modulePreamble(module).length > 0) return true
-  return module.sections.some((section) => section.fences.some((fence) => fence.markdown.trim().length > 0))
+  return wrappedReferenceFences([module]).length > 0
 }
 
 function moduleFile(module: ReferenceModule): string {
@@ -95,8 +102,7 @@ function metaFile(modules: readonly ReferenceModule[]): string {
   return `{\n  "title": "Reference",\n  "pages": [${pages}]\n}\n`
 }
 
-export async function writeReferenceContent(): Promise<ReferenceModule[]> {
-  const envelope = await fetchEnvelopeDirect()
+export async function writeReferenceContent(envelope: DocsEnvelope): Promise<ReferenceModule[]> {
   const modules = parseReferenceModules(envelope).filter(isDocumented)
   await mkdir(referenceDir, {recursive: true})
   const existing = await readdir(referenceDir).catch(() => [])

@@ -664,8 +664,9 @@ struct Frame {
 ///
 /// An unclosed fence is refused naming its opening line. Where that strictness
 /// trips differs by fence kind: a heading inside an open example fence refuses on
-/// sight, while inside an open docs fence it is prose and the refusal waits for
-/// the end of the body, which is where a docs fence provably cannot close.
+/// sight, while inside an open prose fence, docs, note, or warning, it is prose
+/// and the refusal waits for the end of the body, which is where a prose fence
+/// provably cannot close.
 pub fn split_docs(normalized_body: &str) -> Result<BodySplit> {
     split_body(normalized_body).map_err(|diag| compile_error(&diag))
 }
@@ -858,16 +859,17 @@ fn section_heading(text: &str) -> bool {
     text.starts_with("# ") || text.starts_with("## ")
 }
 
-/// True for the one fence whose whole purpose is prose, and where a heading is
-/// therefore a heading rather than the proof that a fence was left open.
+/// True for the prose fences, docs, note, and warning, the family whose whole
+/// purpose is prose, and where a heading is therefore a heading rather than the
+/// proof that a fence was left open.
 ///
 /// Where strictness trips differs by fence kind. A `# ` or `## ` line inside an
 /// open example or test fence still refuses immediately, because nothing but
-/// directive content belongs there. Inside an open docs fence the same line is
+/// directive content belongs there. Inside an open prose fence the same line is
 /// markdown the document renders, so the unclosed refusal fires where the fence
 /// provably cannot close: at the end of the body, naming the opening line.
 fn holds_prose(name: &str) -> bool {
-    name == "docs"
+    matches!(name, "docs" | "note" | "warning")
 }
 
 /// The leading colon run of a fence line and the text after it.

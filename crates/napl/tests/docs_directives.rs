@@ -50,19 +50,41 @@ fn a_four_colon_docs_fence_wrapping_a_three_colon_example_refuses_the_same_way()
 }
 
 #[test]
-fn a_heading_inside_a_docs_fence_is_prose_not_an_unclosed_fence() {
-    let body = "::: docs\n# Title\n\nProse.\n\n## Sub\n\nMore prose.\n:::\n\nSemantic prose.\n";
-    let split = split_docs(body).expect("a heading inside a docs fence is markdown, not a refusal");
-    assert_eq!(split.docs.len(), 1, "one payload: {:?}", split.docs);
+fn a_heading_inside_a_prose_fence_is_prose_not_an_unclosed_fence() {
+    let body = "::: docs\n# Title\n\nProse.\n\n## Sub\n\nMore prose.\n:::\n\n::: note\n## Sub\n\nA caveat.\n:::\n\n::: warning\n## Sub\n\nA hazard.\n:::\n\nSemantic prose.\n";
+    let split = split_docs(body).expect("a heading inside a prose fence is markdown, not a refusal");
+    assert_eq!(split.docs.len(), 3, "three payloads: {:?}", split.docs);
+    assert_eq!(
+        split.docs.iter().map(|fence| fence.directive.as_str()).collect::<Vec<&str>>(),
+        vec!["docs", "note", "warning"],
+        "the whole prose family tolerates the heading"
+    );
     assert!(
         split.docs[0].body.contains("# Title") && split.docs[0].body.contains("## Sub"),
         "the headings ride inside the docs body: {}",
         split.docs[0].body
     );
+    assert!(
+        split.docs[1].body.contains("## Sub") && split.docs[2].body.contains("## Sub"),
+        "and inside the note and the warning bodies: {} / {}",
+        split.docs[1].body,
+        split.docs[2].body
+    );
     assert_eq!(
         split.semantic, "Semantic prose.\n",
         "and the semantic body excludes them, headings and all"
     );
+}
+
+#[test]
+fn an_unclosed_note_or_warning_fence_still_refuses_at_the_end_of_the_body() {
+    for directive in ["note", "warning"] {
+        let body = format!("Prose.\n\n::: {directive}\n## The next section\n\nnever closed\n");
+        let err = split_docs(&body).expect_err("a prose fence that cannot close is still refused");
+        assert!(err.detail.contains("body line 3"), "names the opener: {}", err.detail);
+        assert!(err.detail.contains("never closed"), "{}", err.detail);
+        assert!(err.detail.contains(directive), "names the fence kind: {}", err.detail);
+    }
 }
 
 #[test]
