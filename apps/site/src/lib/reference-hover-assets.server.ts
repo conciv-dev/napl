@@ -41,19 +41,19 @@ function toSource(file: ReferenceFile, stale: boolean): ReferenceSource {
   return {path: file.path, lines: file.lines, code, stale, truncated: truncatedAtLine !== null, truncatedAtLine}
 }
 
+function fenceFiles(fence: ReferenceFence): ReferenceFile[] {
+  return fence.sources.flatMap((source) => [...source.files])
+}
+
+function staleIdentities(fence: ReferenceFence): ReadonlySet<string> {
+  const stale = fence.sources.filter((source) => source.referenceStatus === 'stale')
+  return new Set(stale.flatMap((source) => source.files.map(fileIdentity)))
+}
+
 export function referenceFenceSources(fence: ReferenceFence): ReferenceSource[] {
-  const staleness = new Map<string, boolean>()
-  const files: ReferenceFile[] = []
-  for (const source of fence.sources) {
-    for (const file of source.files) {
-      files.push(file)
-      const identity = fileIdentity(file)
-      const stale = source.referenceStatus === 'stale'
-      staleness.set(identity, (staleness.get(identity) ?? false) || stale)
-    }
-  }
-  return dedupeFiles(files)
+  const stale = staleIdentities(fence)
+  return dedupeFiles(fenceFiles(fence))
     .filter((file) => file.path.length > 0)
     .toSorted((a, b) => specificity(a) - specificity(b))
-    .map((file) => toSource(file, staleness.get(fileIdentity(file)) ?? false))
+    .map((file) => toSource(file, stale.has(fileIdentity(file))))
 }

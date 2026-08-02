@@ -11,9 +11,11 @@ interface DiscoveryResult {
   output: string
 }
 
+const combinedOutput = (stdout: string | null, stderr: string | null): string => `${stdout ?? ''}${stderr ?? ''}`
+
 const runNaplStatus = (cwd: string): DiscoveryResult => {
   const proc = spawnSync('napl', ['status'], {cwd, encoding: 'utf8'})
-  return {code: proc.status ?? 1, output: `${proc.stdout ?? ''}${proc.stderr ?? ''}`}
+  return {code: proc.status ?? 1, output: combinedOutput(proc.stdout, proc.stderr)}
 }
 
 const resolveOnPath = (name: string): string | null => {
@@ -89,27 +91,44 @@ const resolveNaplBinary = (): string => {
   throw new Error(`napl on PATH resolved to ${real}, which is neither a native binary nor a Node shim`)
 }
 
-const verifyBinaryAnswersAsNapl = (): void => {
-  const binaryPath = resolveNaplBinary()
+interface HelpRun {
+  stdout: string
+  output: string
+}
+
+const runHelp = (binaryPath: string): HelpRun => {
   const proc = spawnSync(binaryPath, ['--help'], {encoding: 'utf8'})
-  const output = `${proc.stdout ?? ''}${proc.stderr ?? ''}`
+  const output = combinedOutput(proc.stdout, proc.stderr)
   if (proc.status !== 0) {
     throw new Error(`${binaryPath} --help exited ${proc.status ?? 'without a status'}\n${output}`)
   }
-  let parsed: unknown
+  return {stdout: proc.stdout ?? '', output}
+}
+
+interface HelpTable {
+  contractVersion?: unknown
+  commands?: unknown
+}
+
+const parseHelp = (binaryPath: string, help: HelpRun): HelpTable => {
   try {
-    parsed = JSON.parse(proc.stdout ?? '')
+    return JSON.parse(help.stdout) as HelpTable
   } catch (error) {
-    throw new Error(`${binaryPath} --help did not print JSON\n${output}`, {cause: error})
+    throw new Error(`${binaryPath} --help did not print JSON\n${help.output}`, {cause: error})
   }
-  const help = parsed as {contractVersion?: unknown; commands?: unknown}
+}
+
+const verifyBinaryAnswersAsNapl = (): void => {
+  const binaryPath = resolveNaplBinary()
+  const run = runHelp(binaryPath)
+  const help = parseHelp(binaryPath, run)
   if (typeof help.contractVersion !== 'number') {
     throw new Error(
-      `${binaryPath} --help printed JSON without a numeric contractVersion, so it is not a napl binary\n${output}`,
+      `${binaryPath} --help printed JSON without a numeric contractVersion, so it is not a napl binary\n${run.output}`,
     )
   }
   if (!Array.isArray(help.commands) || help.commands.length === 0) {
-    throw new Error(`${binaryPath} --help printed no command table, so it is not a napl binary\n${output}`)
+    throw new Error(`${binaryPath} --help printed no command table, so it is not a napl binary\n${run.output}`)
   }
 }
 

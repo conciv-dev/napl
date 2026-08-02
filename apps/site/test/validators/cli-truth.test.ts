@@ -92,6 +92,23 @@ const spellingsIn = (file: string): Spelling[] => {
 
 const at = (spelling: Spelling): string => `${spelling.file}:${spelling.line}`
 
+const acceptedFlagNames = (flags: readonly FlagSummary[]): ReadonlySet<string> => {
+  const accepted = new Set<string>(ALWAYS_VALID_FLAGS)
+  for (const flag of flags) {
+    accepted.add(flag.name)
+    if (flag.short !== null) accepted.add(flag.short)
+  }
+  return accepted
+}
+
+const misspelledFlags = (spelling: Spelling, flags: readonly FlagSummary[]): string[] => {
+  const accepted = acceptedFlagNames(flags)
+  return spelling.flags
+    .map((spelled) => spelled.split('=')[0] ?? spelled)
+    .filter((name) => !accepted.has(name))
+    .map((name) => `${at(spelling)} napl ${spelling.command} ${name}`)
+}
+
 describe('documented napl commands exist in the binary', () => {
   let realCommands: ReadonlySet<string>
   const usageByCommand = new Map<string, string>()
@@ -138,21 +155,11 @@ describe('documented napl commands exist in the binary', () => {
   })
 
   it('spells only flags the command actually accepts, except after a verb that forwards them elsewhere', () => {
-    const invalid: string[] = []
-    for (const spelling of spellings) {
-      if (FORWARDING_COMMANDS.includes(spelling.command)) continue
+    const invalid = spellings.flatMap((spelling) => {
       const flags = flagsByCommand.get(spelling.command)
-      if (!flags) continue
-      const accepted = new Set<string>(ALWAYS_VALID_FLAGS)
-      for (const flag of flags) {
-        accepted.add(flag.name)
-        if (flag.short !== null) accepted.add(flag.short)
-      }
-      for (const spelled of spelling.flags) {
-        const name = spelled.split('=')[0] ?? spelled
-        if (!accepted.has(name)) invalid.push(`${at(spelling)} napl ${spelling.command} ${name}`)
-      }
-    }
+      if (!flags || FORWARDING_COMMANDS.includes(spelling.command)) return []
+      return misspelledFlags(spelling, flags)
+    })
     expect(invalid).toStrictEqual([])
   })
 

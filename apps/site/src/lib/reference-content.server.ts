@@ -34,19 +34,28 @@ function skipBlankLines(lines: readonly string[], from: number): number {
   return cursor
 }
 
-function modulePreamble(module: ReferenceModule): string {
-  const lines = module.markdown.trim().split('\n')
-  const afterTitle = skipBlankLines(lines, lines[0]?.startsWith('# ') === true ? 1 : 0)
-  const rest = lines.slice(afterTitle)
-  const description = module.description.trim()
-  if (description.length === 0) return rest.join('\n').trim()
-  const blank = rest.findIndex((line) => line.trim() === '')
-  const end = blank === -1 ? rest.length : blank
-  const firstParagraph = rest
+function linesAfterTitle(markdown: string): readonly string[] {
+  const lines = markdown.trim().split('\n')
+  const start = lines[0]?.startsWith('# ') === true ? 1 : 0
+  return lines.slice(skipBlankLines(lines, start))
+}
+
+function firstParagraph(lines: readonly string[]): {text: string; end: number} {
+  const blank = lines.findIndex((line) => line.trim() === '')
+  const end = blank === -1 ? lines.length : blank
+  const text = lines
     .slice(0, end)
     .map((line) => line.trim())
     .join(' ')
-  if (firstParagraph !== description) return rest.join('\n').trim()
+  return {text, end}
+}
+
+function modulePreamble(module: ReferenceModule): string {
+  const rest = linesAfterTitle(module.markdown)
+  const description = module.description.trim()
+  if (description.length === 0) return rest.join('\n').trim()
+  const {text, end} = firstParagraph(rest)
+  if (text !== description) return rest.join('\n').trim()
   return rest.slice(skipBlankLines(rest, end)).join('\n').trim()
 }
 

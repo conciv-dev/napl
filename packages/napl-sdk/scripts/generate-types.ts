@@ -10,6 +10,7 @@ import {startNaplServe, type ServeProcess} from '../src/serve-process.ts'
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const output = join(packageRoot, 'src', 'generated', 'openapi.ts')
+const workspaceRoot = process.env.NAPL_WORKSPACE ?? join(packageRoot, '..', '..')
 
 const banner = `/** Generated from a running napl server's own /openapi.json. Do not edit. */
 
@@ -33,25 +34,28 @@ const startServer = async (workspace: string, optional: boolean): Promise<ServeP
   }
 }
 
+const writeGeneratedTypes = async (baseUrl: string): Promise<void> => {
+  const response = await fetch(`${baseUrl}/openapi.json`)
+  if (!response.ok) {
+    throw new Error(`the server answered ${String(response.status)} for its own description`)
+  }
+  const spec = Buffer.from(await response.text(), 'utf8')
+  const ast = await openapiTS(spec)
+  mkdirSync(dirname(output), {recursive: true})
+  writeFileSync(output, `${banner}${astToString(ast)}`)
+  process.stdout.write(`wrote ${output}\n`)
+}
+
 const main = async (): Promise<void> => {
   const ifMissing = process.argv.includes('--if-missing')
   if (ifMissing && existsSync(output)) {
     process.stdout.write(`${output} is already generated\n`)
     return
   }
-  const workspace = process.env.NAPL_WORKSPACE ?? join(packageRoot, '..', '..')
-  const server = await startServer(workspace, ifMissing)
+  const server = await startServer(workspaceRoot, ifMissing)
   if (!server) return
   try {
-    const response = await fetch(`${server.baseUrl}/openapi.json`)
-    if (!response.ok) {
-      throw new Error(`the server answered ${String(response.status)} for its own description`)
-    }
-    const spec = Buffer.from(await response.text(), 'utf8')
-    const ast = await openapiTS(spec)
-    mkdirSync(dirname(output), {recursive: true})
-    writeFileSync(output, `${banner}${astToString(ast)}`)
-    process.stdout.write(`wrote ${output}\n`)
+    await writeGeneratedTypes(server.baseUrl)
   } finally {
     await server.close()
   }

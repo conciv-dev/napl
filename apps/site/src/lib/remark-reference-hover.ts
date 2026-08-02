@@ -46,27 +46,34 @@ function toReferenceHover(sectionId: string, children: readonly RootContent[]): 
   }
 }
 
+interface CollapseState {
+  out: RootContent[]
+  openId: string | null
+  buffer: RootContent[]
+}
+
+function openSection(state: CollapseState, child: RootContent): void {
+  const sectionId = openedSectionId(child)
+  if (sectionId === null) state.out.push(child)
+  else state.openId = sectionId
+}
+
+function closeSection(state: CollapseState): void {
+  if (state.openId === null) return
+  state.out.push(toReferenceHover(state.openId, state.buffer))
+  state.openId = null
+  state.buffer = []
+}
+
 function collapseSections(children: readonly RootContent[]): RootContent[] {
-  const out: RootContent[] = []
-  let openId: string | null = null
-  let buffer: RootContent[] = []
+  const state: CollapseState = {out: [], openId: null, buffer: []}
   for (const child of children) {
-    if (openId === null) {
-      const sectionId = openedSectionId(child)
-      if (sectionId === null) out.push(child)
-      else openId = sectionId
-      continue
-    }
-    if (isCloseMarker(child)) {
-      out.push(toReferenceHover(openId, buffer))
-      openId = null
-      buffer = []
-      continue
-    }
-    buffer.push(child)
+    if (state.openId === null) openSection(state, child)
+    else if (isCloseMarker(child)) closeSection(state)
+    else state.buffer.push(child)
   }
-  if (openId !== null) out.push(toReferenceHover(openId, buffer))
-  return out
+  closeSection(state)
+  return state.out
 }
 
 export function remarkWrapReferenceHoverBlocks() {

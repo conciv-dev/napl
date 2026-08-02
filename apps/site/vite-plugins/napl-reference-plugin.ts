@@ -9,10 +9,10 @@ import type {ReferenceModule} from '../src/lib/reference-envelope-types'
 import {referenceFenceSources} from '../src/lib/reference-hover-assets.server'
 import {wrappedReferenceFences, writeReferenceContent} from '../src/lib/reference-content.server'
 
+const REFERENCE_SOURCE_URL = /^\/reference-sources\/([^/?]+)\.json(?:\?|$)/
+
 function fenceIdFromUrl(url: string | undefined): string | null {
-  if (!url) return null
-  const match = /^\/reference-sources\/([^/]+)\.json$/.exec(url.split('?')[0] ?? '')
-  return match?.[1] ?? null
+  return REFERENCE_SOURCE_URL.exec(url ?? '')?.[1] ?? null
 }
 
 export function naplReferencePlugin(): Plugin {

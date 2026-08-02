@@ -47,11 +47,19 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+function asArray(value: unknown): readonly unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function asReferenceStatus(value: unknown): 'fresh' | 'stale' {
+  return value === 'stale' ? 'stale' : 'fresh'
+}
+
 function asLines(value: unknown): readonly [number, number] | null {
-  if (!Array.isArray(value) || value.length !== 2) return null
-  const [start, end] = value as unknown[]
-  if (typeof start !== 'number' || typeof end !== 'number') return null
-  return [start, end]
+  const entries = asArray(value)
+  const [start, end] = entries
+  if (entries.length !== 2) return null
+  return typeof start === 'number' && typeof end === 'number' ? [start, end] : null
 }
 
 function parseFile(value: unknown): ReferenceFile {
@@ -70,12 +78,12 @@ function parseFenceSource(value: unknown): ReferenceFenceSource {
   return {
     lines: asLines(fields.lines),
     note: asString(fields.note),
-    referenceStatus: fields.referenceStatus === 'stale' ? 'stale' : 'fresh',
-    files: Array.isArray(fields.files) ? fields.files.map(parseFile) : [],
+    referenceStatus: asReferenceStatus(fields.referenceStatus),
+    files: asArray(fields.files).map(parseFile),
   }
 }
 
-export function referenceFenceId(sectionId: string, index: number): string {
+function referenceFenceId(sectionId: string, index: number): string {
   return `${sectionId}-f${String(index)}`
 }
 
@@ -85,36 +93,32 @@ function parseFence(sectionId: string, value: unknown, index: number): Reference
     id: referenceFenceId(sectionId, index),
     lines: asLines(fields.lines),
     markdown: asString(fields.markdown),
-    sources: Array.isArray(fields.sources) ? fields.sources.map(parseFenceSource) : [],
+    sources: asArray(fields.sources).map(parseFenceSource),
   }
 }
 
 function parseSection(value: unknown): ReferenceSection {
   const fields = asRecord(value)
-  const lines = asLines(fields.lines) ?? [0, 0]
-  const files = Array.isArray(fields.files) ? fields.files.map(parseFile) : []
   const id = asString(fields.id)
-  const fences = Array.isArray(fields.fences) ? fields.fences.map((fence, index) => parseFence(id, fence, index)) : []
   return {
     id,
-    lines,
+    lines: asLines(fields.lines) ?? [0, 0],
     markdown: asString(fields.markdown),
-    files,
-    fences,
-    referenceStatus: fields.referenceStatus === 'stale' ? 'stale' : 'fresh',
+    files: asArray(fields.files).map(parseFile),
+    fences: asArray(fields.fences).map((fence, index) => parseFence(id, fence, index)),
+    referenceStatus: asReferenceStatus(fields.referenceStatus),
   }
 }
 
 function parseModule(value: unknown): ReferenceModule {
   const fields = asRecord(value)
-  const sections = Array.isArray(fields.sections) ? fields.sections.map(parseSection) : []
   return {
     name: asString(fields.name),
     title: asString(fields.title),
     description: asString(fields.description),
     markdown: asString(fields.markdown),
     promptPath: asString(fields.promptPath),
-    sections,
+    sections: asArray(fields.sections).map(parseSection),
   }
 }
 

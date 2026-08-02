@@ -20,31 +20,36 @@ const parseEvent = (data: string): NaplEvent | null => {
   }
 }
 
+const takeLines = (buffered: string): {lines: string[]; rest: string} => {
+  const parts = buffered.split('\n')
+  const rest = parts.pop() ?? ''
+  return {lines: parts.map((line) => line.replace(/\r$/, '')), rest}
+}
+
+const foldLine = (pending: {data: string}, line: string): NaplEvent | null => {
+  if (line.length === 0) {
+    const event = parseEvent(pending.data)
+    pending.data = ''
+    return event
+  }
+  if (line.startsWith('data:')) pending.data += line.slice('data:'.length).replace(/^ /, '')
+  return null
+}
+
 export const readEventStream = async function* (body: ReadableStream<Uint8Array>): AsyncGenerator<NaplEvent> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
+  const pending = {data: ''}
   let buffered = ''
-  let data = ''
   try {
     while (true) {
       const {done, value} = await reader.read()
       if (done) return
-      buffered += decoder.decode(value, {stream: true})
-      while (true) {
-        const end = buffered.indexOf('\n')
-        if (end === -1) break
-        const line = buffered.slice(0, end).replace(/\r$/, '')
-        buffered = buffered.slice(end + 1)
-        if (line.length === 0) {
-          const event = parseEvent(data)
-          data = ''
-          if (event !== null) yield event
-          continue
-        }
-        if (line.startsWith(':')) continue
-        if (line.startsWith('data:')) {
-          data += line.slice('data:'.length).replace(/^ /, '')
-        }
+      const {lines, rest} = takeLines(buffered + decoder.decode(value, {stream: true}))
+      buffered = rest
+      for (const line of lines) {
+        const event = foldLine(pending, line)
+        if (event !== null) yield event
       }
     }
   } finally {

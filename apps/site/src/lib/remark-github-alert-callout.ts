@@ -1,5 +1,6 @@
 import type {Blockquote, Root, RootContent} from 'mdast'
 import type {MdxJsxFlowElement} from 'mdast-util-mdx-jsx'
+import {childrenOf} from './mdast-children'
 
 const CALLOUT_TYPE_BY_ALERT: Record<string, string> = {
   note: 'info',
@@ -9,24 +10,35 @@ const CALLOUT_TYPE_BY_ALERT: Record<string, string> = {
   caution: 'error',
 }
 
+const ALERT_CLASS = 'markdown-alert'
+const ALERT_PREFIX = `${ALERT_CLASS}-`
+const ALERT_TITLE_CLASS = `${ALERT_PREFIX}title`
+
+function hastClassName(node: RootContent): unknown {
+  const data = node.data as {hProperties?: {className?: unknown}} | undefined
+  return data?.hProperties?.className
+}
+
 function classNames(node: RootContent): readonly string[] {
-  const properties = (node.data as {hProperties?: {className?: unknown}} | undefined)?.hProperties
-  const value = properties?.className
+  const value = hastClassName(node)
   if (Array.isArray(value)) return value.filter((entry): entry is string => typeof entry === 'string')
   return typeof value === 'string' ? value.split(' ') : []
 }
 
+function alertName(node: RootContent): string {
+  const names = classNames(node)
+  if (!names.includes(ALERT_CLASS)) return ''
+  const marker = names.find((name) => name.startsWith(ALERT_PREFIX) && name !== ALERT_TITLE_CLASS)
+  return marker === undefined ? '' : marker.slice(ALERT_PREFIX.length)
+}
+
 function alertType(node: RootContent): string | null {
   if (node.type !== 'blockquote') return null
-  const names = classNames(node)
-  if (!names.includes('markdown-alert')) return null
-  const marker = names.find((name) => name.startsWith('markdown-alert-') && name !== 'markdown-alert-title')
-  const alert = marker?.slice('markdown-alert-'.length) ?? ''
-  return CALLOUT_TYPE_BY_ALERT[alert] ?? null
+  return CALLOUT_TYPE_BY_ALERT[alertName(node)] ?? null
 }
 
 function isInjectedTitle(node: RootContent): boolean {
-  return classNames(node).includes('markdown-alert-title')
+  return classNames(node).includes(ALERT_TITLE_CLASS)
 }
 
 function toCallout(node: Blockquote, type: string): MdxJsxFlowElement {
@@ -39,9 +51,9 @@ function toCallout(node: Blockquote, type: string): MdxJsxFlowElement {
 }
 
 function convert(node: Root | RootContent): void {
-  const children = 'children' in node ? node.children : undefined
-  if (!Array.isArray(children)) return
-  const converted = (children as RootContent[]).map((child) => {
+  const children = childrenOf(node)
+  if (children.length === 0) return
+  const converted = children.map((child) => {
     const type = alertType(child)
     return type === null ? child : toCallout(child as Blockquote, type)
   })

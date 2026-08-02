@@ -1,13 +1,12 @@
 import type {Code, Root, RootContent} from 'mdast'
+import {childrenOf} from './mdast-children'
 
 function visitCodeNodes(node: RootContent | Root, visit: (code: Code) => void): void {
   if (node.type === 'code') {
     visit(node)
     return
   }
-  const children = 'children' in node ? node.children : undefined
-  if (!Array.isArray(children)) return
-  for (const child of children as RootContent[]) visitCodeNodes(child, visit)
+  for (const child of childrenOf(node)) visitCodeNodes(child, visit)
 }
 
 export function remarkFixMetaOnlyFences() {

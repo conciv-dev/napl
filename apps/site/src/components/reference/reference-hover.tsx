@@ -61,27 +61,35 @@ const shikiLangForPath = (path: string): string => {
 const sourceTitle = (source: ReferenceSource): string =>
   `${source.path}${source.lines ? `:${source.lines[0]}-${source.lines[1]}` : ''}`
 
+function SourceBadges({source}: {source: ReferenceSource}): ReactElement {
+  return (
+    <>
+      {source.truncated ? (
+        <span
+          className="text-[10px] text-[var(--fd-muted-foreground)]"
+          title="This file is claimed as a whole; only its opening lines are previewed here"
+        >
+          truncated at {source.truncatedAtLine ?? '?'} lines
+        </span>
+      ) : null}
+      {source.stale ? (
+        <span
+          className="rounded-full bg-[var(--fd-warning,theme(colors.amber.500))]/20 px-1.5 py-0.5 text-[10px] font-medium text-[var(--fd-warning,theme(colors.amber.700))]"
+          title="This attribution entry is not marked fresh against its source"
+        >
+          stale
+        </span>
+      ) : null}
+    </>
+  )
+}
+
 function SourceEntry({source}: {source: ReferenceSource}): ReactElement {
   return (
     <div className="border-b border-[var(--fd-border)] py-2 last:border-b-0 last:pb-0">
       <div className="mb-1 flex items-center gap-2 px-1">
         <span className="text-xs font-medium text-[var(--fd-muted-foreground)]">{sourceTitle(source)}</span>
-        {source.truncated ? (
-          <span
-            className="text-[10px] text-[var(--fd-muted-foreground)]"
-            title="This file is claimed as a whole; only its opening lines are previewed here"
-          >
-            truncated at {source.truncatedAtLine ?? '?'} lines
-          </span>
-        ) : null}
-        {source.stale ? (
-          <span
-            className="rounded-full bg-[var(--fd-warning,theme(colors.amber.500))]/20 px-1.5 py-0.5 text-[10px] font-medium text-[var(--fd-warning,theme(colors.amber.700))]"
-            title="This attribution entry is not marked fresh against its source"
-          >
-            stale
-          </span>
-        ) : null}
+        <SourceBadges source={source} />
       </div>
       {source.code !== null ? (
         <DynamicCodeBlock lang={shikiLangForPath(source.path)} code={source.code} />
