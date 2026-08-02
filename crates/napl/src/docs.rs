@@ -65,6 +65,7 @@ pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Resu
     for module in modules {
         let name = module["name"].as_str().unwrap_or_default();
         let mut blobs: BTreeMap<String, String> = BTreeMap::new();
+        let mut anchors: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         if let Some(state) = states.get(&("rust".to_string(), name.to_string())) {
             let state = read_module_state(&store, state)?;
             if has_object(&store, &state.output_tree) {
@@ -74,8 +75,15 @@ pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Resu
                     blobs.insert(path, blob);
                 }
             }
+            let (fences, _preamble) = crate::document::committed_docs(&store, Some(&state))?;
+            for fence in &fences {
+                anchors.insert(
+                    (u64::from(fence.line_start), u64::from(fence.line_end)),
+                    u64::from(fence.anchor),
+                );
+            }
         }
-        rendered.push(build_module(&store, &blobs, module)?);
+        rendered.push(build_module(&store, &blobs, &anchors, module)?);
     }
     Ok(json!({
         "docsVersion": DOCS_VERSION,
@@ -87,6 +95,7 @@ pub fn build_envelope(workspace: &Path, head: &Value, modules: &[Value]) -> Resu
 fn build_module(
     store: &Store,
     blobs: &BTreeMap<String, String>,
+    anchors: &BTreeMap<(u64, u64), u64>,
     module: &Value,
 ) -> Result<Value> {
     let name = module["name"].as_str().unwrap_or_default();
@@ -95,7 +104,7 @@ fn build_module(
         .and_then(|fence| fence["body"].as_str())
         .unwrap_or_default();
     let (title, description) = title_and_description(body);
-    let sections = build_sections(store, blobs, name, module)?;
+    let sections = build_sections(store, blobs, anchors, name, module)?;
     Ok(json!({
         "description": description,
         "markdown": preamble.map(render_fence).unwrap_or_default(),
@@ -190,6 +199,7 @@ fn push_unique(into: &mut Vec<Value>, value: &Value, key: impl Fn(&Value) -> Val
 fn build_sections(
     store: &Store,
     blobs: &BTreeMap<String, String>,
+    anchors: &BTreeMap<(u64, u64), u64>,
     module: &str,
     module_value: &Value,
 ) -> Result<Vec<Value>> {
@@ -253,12 +263,22 @@ fn build_sections(
         for file in &group.files {
             files.push(with_excerpt(store, blobs, file)?);
         }
+        let mut fences: Vec<Value> = Vec::new();
+        for fence in &group.docs {
+            let anchor = fence_anchor(anchors, fence).unwrap_or(group.start);
+            fences.push(json!({
+                "lines": fence["lines"],
+                "markdown": render_fence(fence),
+                "sources": fence_sources(store, blobs, sections, anchor)?,
+            }));
+        }
         served.push(json!({
             "cases": group.cases,
+            "fences": fences,
             "files": files,
             "id": format!("{module}-{}-{}", group.start, group.end),
             "lines": [group.start, group.end],
-            "markdown": render_fences(&group.docs),
+            "markdown": render_fences(&fences),
             "provenance": group.provenance,
             "referenceStatus": if group.stale { "stale" } else { "fresh" },
         }));
@@ -305,9 +325,83 @@ fn span(text: &str, start: u64, end: u64) -> String {
         .collect()
 }
 
-/// Every docs payload of one section rendered in order, one blank line apart.
-fn render_fences(docs: &[Value]) -> String {
-    docs.iter().map(render_fence).collect::<Vec<String>>().join("\n")
+/// The semantic line a docs fence sits at, looked up by the physical range the
+/// document serves it under.
+///
+/// Docs `lines` are physical prompt coordinates and every attribution range is
+/// semantic, so resolution needs the fence's anchor: the semantic line the fence
+/// was cut out of. The committed prompt's own split carries it. A fence the split
+/// cannot be matched against, which is what a document read off working-tree
+/// bytes yields, resolves at its section's start rather than inventing a line.
+fn fence_anchor(anchors: &BTreeMap<(u64, u64), u64>, fence: &Value) -> Option<u64> {
+    let start = fence["lines"][0].as_u64()?;
+    let end = fence["lines"][1].as_u64()?;
+    anchors.get(&(start, end)).copied()
+}
+
+/// Every attribution entry whose prompt range contains one fence, narrowest
+/// claim first.
+///
+/// Resolution runs over the module's whole entry set, not the entries of the
+/// envelope section the fence happens to sit in, because a wider law and a
+/// narrower file claim can both speak about the same paragraph and a hover that
+/// answers with only one of them answers a question nobody asked. The order is
+/// span length ascending, then path, then start line, then note, which is total
+/// over any entry set. Each source carries the entry's files with their
+/// excerpts, exactly as section files do.
+fn fence_sources(
+    store: &Store,
+    blobs: &BTreeMap<String, String>,
+    entries: &[Value],
+    anchor: u64,
+) -> Result<Vec<Value>> {
+    let mut hits: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            let start = entry["lines"][0].as_u64().unwrap_or(0);
+            let end = entry["lines"][1].as_u64().unwrap_or(0);
+            start <= anchor && anchor <= end
+        })
+        .collect();
+    hits.sort_by_key(|entry| entry_order(entry));
+    let empty: Vec<Value> = Vec::new();
+    let mut served: Vec<Value> = Vec::new();
+    for entry in hits {
+        let mut files: Vec<Value> = Vec::new();
+        for file in entry["files"].as_array().unwrap_or(&empty) {
+            files.push(with_excerpt(store, blobs, file)?);
+        }
+        served.push(json!({
+            "files": files,
+            "lines": entry["lines"],
+            "note": entry["note"],
+            "referenceStatus": entry["referenceStatus"],
+        }));
+    }
+    Ok(served)
+}
+
+/// The sort key of one attribution entry as a fence source: span length, then
+/// path, then start line, then note. A law owns no file and sorts under the
+/// empty path.
+fn entry_order(entry: &Value) -> (u64, String, u64, String) {
+    let start = entry["lines"][0].as_u64().unwrap_or(0);
+    let end = entry["lines"][1].as_u64().unwrap_or(0);
+    let path = entry["files"][0]["path"].as_str().unwrap_or_default().to_string();
+    let note = entry["note"].as_str().unwrap_or_default().to_string();
+    (end.saturating_sub(start), path, start, note)
+}
+
+/// The section's markdown: its already-rendered fences in order, one blank line
+/// apart. The section text and the per-fence text are the same bytes in the same
+/// order because the section text is built from the fence list, never rendered a
+/// second time.
+fn render_fences(fences: &[Value]) -> String {
+    fences
+        .iter()
+        .map(|fence| fence["markdown"].as_str().unwrap_or_default())
+        .collect::<Vec<&str>>()
+        .join("\n")
 }
 
 /// One docs payload as CommonMark plus GFM.

@@ -767,15 +767,19 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
         }
         let parsed = parse_opener(rest, lineno);
         if !top {
-            match parsed {
-                Ok((name, attrs)) => stack.push(Frame { name, attrs, count, line: lineno }),
-                Err(_) => {
-                    i += 1;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
+            let Ok((name, _)) = parsed else {
+                i += 1;
+                continue;
+            };
+            let open = stack.last().expect("a line below the top always has an open frame");
+            return Err(Diag {
+                rank: 3,
+                line: lineno,
+                msg: format!(
+                    "the `{name}` fence opened here nests inside the `{}` fence opened at body line {}, and directive fences do not nest",
+                    open.name, open.line
+                ),
+            });
         }
         let (name, attrs) = parsed?;
         if !is_docs_directive(&name) {

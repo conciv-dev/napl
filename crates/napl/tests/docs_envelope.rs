@@ -37,7 +37,7 @@ fn run(ws: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
 
 const BASE_PROMPT: &str = "---\nmodule: base\ndeps: []\ntargets: [rust]\n---\n:::docs\n### The base module\n\nOne greeting, exposed once.\n:::\n# base\n\nExpose a greeting.\n\n:::note\nThe greeting never throws.\n:::\n\n::: test\nname: base greets\ngiven: { workspace: fixture_two_modules }\nexpect: { greeting: true }\n:::\n";
 
-const CONSUMER_PROMPT: &str = "---\nmodule: consumer\ndeps: []\ntargets: [rust]\n---\n:::docs\n### The consumer module\n\nIt shouts what base greets with.\n:::\n# consumer\n\nShout the greeting.\n\n:::example{name=\"read the status\"}\nnapl status\n:::\n\nThe shout is loud.\n";
+const CONSUMER_PROMPT: &str = "---\nmodule: consumer\ndeps: []\ntargets: [rust]\n---\n:::docs\n### The consumer module\n\nIt shouts what base greets with.\n:::\n# consumer\n\nShout the greeting.\n\n:::example{lang=\"cli\" name=\"read the status\"}\nnapl status\n:::\n\nThe shout is loud.\n";
 
 const BASE_API: &str = "pub fn greet() -> &'static str {\n    \"hello\"\n}\n";
 const BASE_WHOLE: &str = "pub fn farewell() {}\n";
@@ -93,8 +93,13 @@ fn two_modules(label: &str) -> (Scratch, PathBuf) {
 
 const OVERLAPPING_MAP: &str = "module: base\ntarget: rust\nentries:\n  - promptLines:\n      - 1\n      - 4\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 2\n    note: the greeting\n  - promptLines:\n      - 1\n      - 4\n    file: crates/base/src/whole.rs\n    lines:\n      - 1\n      - 1\n    note: the farewell beside it\n  - promptLines:\n      - 1\n      - 4\n    file: crates/base/src/api.rs\n    lines:\n      - 1\n      - 2\n    note: the same span claimed twice\n";
 
+/// Two further claims over the same prompt, one narrower than the merged range
+/// and one wider, so a fence sitting inside all of them resolves entries that
+/// live beyond the envelope section it is served in.
+const OVERLAPPING_EXTRA: &str = "  - promptLines:\n      - 4\n      - 4\n    file: crates/base/src/whole.rs\n    lines:\n      - 1\n      - 1\n    note: the narrowest claim over the note\n  - promptLines:\n      - 1\n      - 9\n    law: true\n    note: the module law over everything\n";
+
 /// One module whose map claims the same prompt range three times, twice over the
-/// same span of the same file.
+/// same span of the same file, plus one narrower and one wider claim.
 fn overlapping_attribution(label: &str) -> (Scratch, PathBuf) {
     let scratch = scratch(label);
     let ws = scratch.root.join("ws");
@@ -108,7 +113,7 @@ fn overlapping_attribution(label: &str) -> (Scratch, PathBuf) {
             ("crates/base/src/api.rs", BASE_API),
             ("crates/base/src/whole.rs", BASE_WHOLE),
         ],
-        OVERLAPPING_MAP,
+        &format!("{OVERLAPPING_MAP}{OVERLAPPING_EXTRA}"),
     );
     (scratch, ws)
 }
@@ -325,6 +330,115 @@ fn an_example_containing_fences_renders_inside_a_longer_fence_run() {
     assert!(
         rendered.contains("```\nnapl status\n```"),
         "the body rides verbatim: {rendered:?}"
+    );
+}
+
+/// The fence of one envelope section whose rendered markdown holds the marker.
+fn fence_with<'a>(section: &'a Value, marker: &str) -> &'a Value {
+    section["fences"]
+        .as_array()
+        .expect("fences are a list")
+        .iter()
+        .find(|fence| fence["markdown"].as_str().unwrap_or_default().contains(marker))
+        .unwrap_or_else(|| panic!("a fence carrying {marker}: {}", section["fences"]))
+}
+
+#[test]
+fn a_fence_resolves_every_containing_entry_narrowest_first() {
+    let (_scratch, ws) = overlapping_attribution("envelope-fence-sources");
+    let value = envelope(&ws, ".");
+    let base = module_of(&value, "base");
+    let section = section_at(base, 1, 4);
+    let fence = fence_with(section, "> [!NOTE]");
+
+    let sources = fence["sources"].as_array().expect("sources are a list");
+    let shape: Vec<(Value, Value, Value)> = sources
+        .iter()
+        .map(|source| {
+            (
+                source["lines"].clone(),
+                source["files"][0]["path"].clone(),
+                source["note"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (json!([4, 4]), json!("crates/base/src/whole.rs"), json!("the narrowest claim over the note")),
+            (json!([1, 4]), json!("crates/base/src/api.rs"), json!("the greeting")),
+            (json!([1, 4]), json!("crates/base/src/api.rs"), json!("the same span claimed twice")),
+            (json!([1, 4]), json!("crates/base/src/whole.rs"), json!("the farewell beside it")),
+            (json!([1, 9]), Value::Null, json!("the module law over everything")),
+        ],
+        "span ascending, then path, then start line, then note: {sources:?}"
+    );
+
+    let beyond: Vec<&Value> = sources
+        .iter()
+        .filter(|source| source["lines"] != section["lines"])
+        .collect();
+    assert_eq!(
+        beyond.len(),
+        2,
+        "the narrower claim and the module law both live beyond the owning section: {beyond:?}"
+    );
+    assert_eq!(
+        sources[0]["files"][0]["excerpt"],
+        json!(BASE_WHOLE),
+        "a source carries its files with their excerpts, exactly as section files do"
+    );
+    assert_eq!(
+        sources[4]["files"].as_array().map(|files| files.len()),
+        Some(0),
+        "a law owns no file and still speaks: {}",
+        sources[4]
+    );
+}
+
+#[test]
+fn fence_markdown_concatenated_in_order_equals_the_section_markdown() {
+    let (_scratch, ws) = two_modules("envelope-fence-concat");
+    let value = envelope(&ws, ".");
+    let mut counted = 0usize;
+    for module in value["modules"].as_array().expect("modules are a list") {
+        for section in module["sections"].as_array().expect("sections are a list") {
+            let fences = section["fences"].as_array().expect("fences are a list");
+            let concatenated: Vec<&str> = fences
+                .iter()
+                .map(|fence| fence["markdown"].as_str().expect("a fence renders to a string"))
+                .collect();
+            assert_eq!(
+                json!(concatenated.join("\n")),
+                section["markdown"],
+                "the section's markdown is its fences in order: {}",
+                section["id"]
+            );
+            counted += fences.len();
+        }
+    }
+    assert!(counted >= 2, "the fixture serves fences to compare, not an empty walk");
+}
+
+#[test]
+fn an_example_fence_info_string_carries_its_lang_before_its_title() {
+    let (_scratch, ws) = two_modules("envelope-info-string");
+    let value = envelope(&ws, ".");
+    let consumer = module_of(&value, "consumer");
+    let section = section_at(consumer, 1, 5);
+    let fence = fence_with(section, "napl status");
+    assert!(
+        fence["markdown"]
+            .as_str()
+            .expect("a fence renders to a string")
+            .starts_with("```cli title=\"read the status\"\n"),
+        "the declared lang leads the info string: {}",
+        fence["markdown"]
+    );
+    assert!(
+        section["markdown"].as_str().unwrap().contains("```cli title=\"read the status\"\n"),
+        "and the section carries the same bytes: {}",
+        section["markdown"]
     );
 }
 

@@ -34,31 +34,19 @@ fn a_docs_fence_containing_a_code_fence_containing_three_colons_parses_as_one_fe
 }
 
 #[test]
-fn a_same_count_example_fence_inside_a_docs_fence_rides_verbatim_in_one_payload() {
+fn a_same_count_example_fence_inside_a_docs_fence_is_a_compile_error_naming_its_line() {
     let body = "::: docs\nprose\n::: example\nnapl status\n:::\n:::\n";
-    let split = split_docs(body).expect("same-count nesting is legal");
-    assert_eq!(split.docs.len(), 1, "only the top-level fence carries a payload");
-    assert_eq!(split.docs[0].directive, "docs");
-    assert_eq!(
-        split.docs[0].body, "prose\n::: example\nnapl status\n:::\n",
-        "the inner fence rides verbatim, unparsed"
-    );
-    assert_eq!(split.semantic, "", "the whole body was display content");
+    let err = split_docs(body).expect_err("directive fences do not nest");
+    assert!(err.detail.contains("body line 3"), "names the inner fence line: {}", err.detail);
+    assert!(err.detail.contains("do not nest"), "says why: {}", err.detail);
 }
 
 #[test]
-fn a_four_colon_docs_fence_closes_around_a_three_colon_example_per_remark() {
+fn a_four_colon_docs_fence_wrapping_a_three_colon_example_refuses_the_same_way() {
     let body = "::::docs\nprose\n:::example{name=\"read the head\"}\nnapl q '.head'\n:::\n::::\n";
-    let split = split_docs(body).expect("more colons outside is the remark spelling");
-    assert_eq!(split.docs.len(), 1);
-    assert_eq!(split.docs[0].directive, "docs");
-    assert_eq!(split.docs[0].line_start, 1);
-    assert_eq!(split.docs[0].line_end, 6);
-    assert!(
-        split.docs[0].body.contains(":::example{name=\"read the head\"}"),
-        "the inner fence rides verbatim: {}",
-        split.docs[0].body
-    );
+    let err = split_docs(body).expect_err("a wider opener buys no nesting either");
+    assert!(err.detail.contains("body line 3"), "names the inner fence line: {}", err.detail);
+    assert!(err.detail.contains("do not nest"), "says why: {}", err.detail);
 }
 
 #[test]
