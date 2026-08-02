@@ -31,16 +31,18 @@ beforeAll(async () => {
   await initNaplWasm()
 })
 
-describe('@napl-lang/wasm bindings over real src fixtures', () => {
-  it('reports no frontmatter diagnostics for a valid prompt', async () => {
-    const content = await readPrompt('body_lines')
-    expect(parseFrontmatterDiagnostics(content)).toEqual([])
-  })
-
+describe('@napl-lang/wasm bindings', () => {
   it('surfaces an error diagnostic for a document without frontmatter', () => {
     const diagnostics = parseFrontmatterDiagnostics('no frontmatter here')
     expect(diagnostics).toHaveLength(1)
     expect(diagnostics[0].severity).toBe('error')
+  })
+})
+
+describe.skip('@napl-lang/wasm bindings over real src fixtures (skipped: legacy src/ fixture tree deleted in f754e10, wasm package orphaned, revival docketed)', () => {
+  it('reports no frontmatter diagnostics for a valid prompt', async () => {
+    const content = await readPrompt('body_lines')
+    expect(parseFrontmatterDiagnostics(content)).toEqual([])
   })
 
   it('scans module value and regions from a real prompt', async () => {

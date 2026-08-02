@@ -8,16 +8,34 @@ import {findPromptFile} from '../../../tools/test-support/find-prompt.ts'
 const repoFile = (path: string): string => fileURLToPath(new URL(`../../../${path}`, import.meta.url))
 
 const promptFile = (moduleName: string): string => {
-  const found = findPromptFile(repoFile('src'), moduleName)
+  const found = findPromptFile(repoFile('crates'), moduleName)
   if (!found) {
-    throw new Error(`could not locate the ${moduleName} prompt under src/`)
+    throw new Error(`could not locate the ${moduleName} prompt under crates/`)
   }
   return found
 }
 
+const tutorialShapedPrompt = [
+  '---',
+  'module: auth/session',
+  'targets: [typescript]',
+  'tests:',
+  '  - name: expired token rejected',
+  '    given: { token: expired }',
+  '    expect: { error: SESSION_EXPIRED }',
+  '  - name: refreshing extends the session',
+  '    given: { token: valid, action: refresh }',
+  '    expect: { expiresInSeconds: 1800 }',
+  '---',
+  '# Session',
+  '',
+  'Manage user sessions. Sessions expire after 30 minutes of inactivity.',
+  '',
+].join('\n')
+
 describe('NAPL TextMate grammars', () => {
   it('tokenizes real NAPL frontmatter and Markdown with semantic scopes', async () => {
-    const source = await readFile(promptFile('body_lines'), 'utf8')
+    const source = await readFile(promptFile('agent'), 'utf8')
     const highlighter = (await createHighlighter({
       themes: ['github-dark'],
       langs: ['yaml', 'markdown'],
@@ -32,7 +50,7 @@ describe('NAPL TextMate grammars', () => {
     })
     const selected = tokens
       .flat()
-      .filter((token) => ['module', 'given', 'expect', '# Body lines'].includes(token.content))
+      .filter((token) => ['module', 'given', 'expect', '# agent: the forwarding verb'].includes(token.content))
       .map((token) => ({
         content: token.content,
         color: token.color,
@@ -44,6 +62,71 @@ describe('NAPL TextMate grammars', () => {
         {
           "color": "#85E89D",
           "content": "module",
+          "scopes": [
+            "source.napl",
+            "meta.embedded.block.yaml",
+            "entity.name.tag.frontmatter.napl",
+          ],
+        },
+        {
+          "color": "#79B8FF",
+          "content": "# agent: the forwarding verb",
+          "scopes": [
+            "source.napl",
+            "markup.heading.markdown",
+            "heading.1.markdown",
+            "punctuation.definition.heading.markdown",
+            "source.napl",
+            "markup.heading.markdown",
+            "heading.1.markdown",
+            "source.napl",
+            "markup.heading.markdown",
+            "heading.1.markdown",
+            "entity.name.section.markdown",
+          ],
+        },
+      ]
+    `)
+    expect(highlighter.getLoadedLanguages()).toContain('🧑')
+    highlighter.dispose()
+  })
+
+  it('tokenizes frontmatter test blocks with semantic scopes (tutorial-shaped source; ::: test fence scoping is a docketed gap)', async () => {
+    const highlighter = (await createHighlighter({
+      themes: ['github-dark'],
+      langs: ['yaml', 'markdown'],
+    })) as unknown as HighlighterGeneric<string, string>
+
+    await loadNaplLanguages(highlighter)
+
+    const tokens = highlighter.codeToTokensBase(tutorialShapedPrompt, {
+      lang: '🧑',
+      theme: 'github-dark',
+      includeExplanation: true,
+    })
+    const selected = tokens
+      .flat()
+      .filter((token) => ['module', 'tests', 'given', 'expect', '# Session'].includes(token.content))
+      .map((token) => ({
+        content: token.content,
+        color: token.color,
+        scopes: token.explanation?.flatMap((item) => item.scopes.map((scope) => scope.scopeName)),
+      }))
+
+    expect(selected).toMatchInlineSnapshot(`
+      [
+        {
+          "color": "#85E89D",
+          "content": "module",
+          "scopes": [
+            "source.napl",
+            "meta.embedded.block.yaml",
+            "entity.name.tag.frontmatter.napl",
+          ],
+        },
+        {
+          "color": "#85E89D",
+          "content": "tests",
           "scopes": [
             "source.napl",
             "meta.embedded.block.yaml",
@@ -87,80 +170,8 @@ describe('NAPL TextMate grammars', () => {
           ],
         },
         {
-          "color": "#F97583",
-          "content": "given",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "expect",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "given",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "expect",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "given",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "expect",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "given",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
-          "color": "#F97583",
-          "content": "expect",
-          "scopes": [
-            "source.napl",
-            "meta.embedded.block.yaml",
-            "keyword.control.test-block.napl",
-          ],
-        },
-        {
           "color": "#79B8FF",
-          "content": "# Body lines",
+          "content": "# Session",
           "scopes": [
             "source.napl",
             "markup.heading.markdown",

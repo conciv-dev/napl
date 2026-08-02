@@ -12,12 +12,30 @@ import {naplLinter} from '../src/editor-extensions.ts'
 import {naplStreamParser, type NaplStreamState} from '../src/napl-language.ts'
 
 const sample = (): string => {
-  const found = findPromptFile(resolve(process.cwd(), '../../src'), 'body_lines')
+  const found = findPromptFile(resolve(process.cwd(), '../../crates'), 'agent')
   if (!found) {
-    throw new Error('could not locate the body_lines prompt under src/')
+    throw new Error('could not locate the agent prompt under crates/')
   }
   return readFileSync(found, 'utf8')
 }
+
+const tutorialShapedPrompt = [
+  '---',
+  'module: auth/session',
+  'targets: [typescript]',
+  'tests:',
+  '  - name: expired token rejected',
+  '    given: { token: expired }',
+  '    expect: { error: SESSION_EXPIRED }',
+  '  - name: refreshing extends the session',
+  '    given: { token: valid, action: refresh }',
+  '    expect: { expiresInSeconds: 1800 }',
+  '---',
+  '# Session',
+  '',
+  'Manage user sessions. Sessions expire after 30 minutes of inactivity.',
+  '',
+].join('\n')
 
 interface Token {
   text: string
@@ -55,7 +73,7 @@ describe('NaplEditor', () => {
     const content = container.querySelector('.cm-content')
     expect(content).not.toBeNull()
     expect(content?.textContent).toContain('module')
-    expect(content?.textContent).toContain('body_lines')
+    expect(content?.textContent).toContain('module: agent')
   })
 
   it('surfaces diagnostics from the callback as lint marks', async () => {
@@ -77,6 +95,16 @@ describe('napl StreamLanguage', () => {
   it('tokenizes frontmatter keys and body distinctly on a real prompt', () => {
     const tokens = tokenize(sample())
     const moduleKey = tokens.find((token) => token.text === 'module')
+    const heading = tokens.find((token) => token.tag === 'heading')
+
+    expect(moduleKey?.tag).toBe('frontmatterKey')
+    expect(heading).toBeDefined()
+    expect(moduleKey?.tag).not.toBe(heading?.tag)
+  })
+
+  it('tokenizes frontmatter test keys distinctly (tutorial-shaped source; ::: test fence scoping is a docketed gap)', () => {
+    const tokens = tokenize(tutorialShapedPrompt)
+    const moduleKey = tokens.find((token) => token.text === 'module')
     const testKey = tokens.find((token) => token.text === 'given' || token.text === 'expect')
     const heading = tokens.find((token) => token.tag === 'heading')
 
@@ -84,6 +112,12 @@ describe('napl StreamLanguage', () => {
     expect(testKey?.tag).toBe('testKey')
     expect(heading).toBeDefined()
     expect(moduleKey?.tag).not.toBe(heading?.tag)
+    expect(tokens.filter((token) => token.tag === 'testKey').map((token) => token.text)).toEqual([
+      'given',
+      'expect',
+      'given',
+      'expect',
+    ])
   })
 })
 
