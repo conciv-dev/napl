@@ -41,19 +41,30 @@ exit code. SIGINT and SIGTERM shut the server down cleanly with exit
 
 ## The routes
 
-Four routes in v1, nothing else; an unknown path is a canonical JSON
-404 body. Every response that exists on the CLI is BYTE-IDENTICAL to
-its CLI spelling, because two serializations of the same truth is one
-serialization too many:
+The server does not invent an API: its API is the CLI's read grammar
+over HTTP, verb for verb, flag for flag. A client that knows the CLI
+knows the server, and everything the CLI refuses the server refuses
+for the same reason with the same words. Three routes in v1, nothing
+else; an unknown path is a canonical JSON 404 body:
 
-- `GET /doc` serves the canonical document, the same bytes
-  `napl q '.'` emits. `?workingTree=true` serves the working-tree
-  reading, the same bytes as `--working-tree`.
-- `GET /docs/markdown` serves the docs envelope, the same bytes as
-  `napl q . --output=markdown`. `?module=<name>`, repeatable, narrows
-  it to the named modules exactly as an expression selecting those
-  modules would; an unknown module name is a canonical JSON 404
-  naming it. `?workingTree=true` composes.
+- `GET /q` is `napl q`. `expr` carries the expression and is required
+  exactly as the CLI requires it: a bare `/q` is a 400 teaching `.`
+  as the explicit spelling, because a dump nobody asked for is a
+  context bomb over HTTP exactly as it is in a terminal. The CLI's
+  flags ride as parameters of the same names: `output=markdown`
+  selects the docs envelope with the same module-selection law,
+  `workingTree=true` is `--working-tree`, `raw=true` is
+  `--raw-output`. The handler owns none of this: it assembles the
+  argv the parameters spell, exactly the words a terminal invocation
+  would use, and invokes the CLI's own verb dispatch in process, the
+  same registry entry `main` calls. The captured output bytes are the
+  response body and the exit code maps to the status, so the response
+  is the CLI invocation's output not by a parity promise but by
+  construction: there is no second grammar, no second evaluation, no
+  second serialization anywhere in the server. Impure builtins are
+  refused at the same gate with the same error because it is the same
+  gate. There is no stdin form and no file form: the server reads the
+  workspace it announced, nothing else.
 - `GET /events` is a server-sent-events stream. The server watches
   the store and the workspace prompt files; a store head change
   emits `{kind: "store", head}` and a prompt file content change
@@ -91,21 +102,21 @@ expect: { stdout_lines: 1, announcement_fields: [port, workspace], port_nonzero:
 :::
 
 ::: test
-name: the doc route serves the q document byte for byte
-given: { workspace: fixture_two_modules }
-expect: { route_doc_equals_cli_q_dot: true, working_tree_param_equals_cli_flag: true }
+name: the q route serves the same bytes as the cli for the same expression and flags
+given: { workspace: fixture_two_modules, pairs: [["/q?expr=.", "q ."], ["/q?expr=.pending", "q .pending"], ["/q?expr=.&output=markdown", "q . --output=markdown"], ["/q?expr=.modules[0].name&raw=true", "q .modules[0].name -r"], ["/q?expr=.&workingTree=true", "q . --working-tree"]] }
+expect: { all_pairs_byte_identical: true }
 :::
 
 ::: test
-name: the markdown route serves the docs envelope byte for byte
-given: { workspace: fixture_two_modules }
-expect: { route_equals_cli_output_markdown: true }
+name: a bare q route is a 400 teaching the explicit dot
+given: { workspace: fixture_two_modules, request: "/q" }
+expect: { status: 400, error_teaches_dot: true, document_dumped: false }
 :::
 
 ::: test
-name: the module param narrows the envelope and an unknown module is a 404 naming it
-given: { workspace: fixture_two_modules, requests: ["/docs/markdown?module=leaf", "/docs/markdown?module=ghost"] }
-expect: { statuses: [200, 404], narrowed_module_counts: [1], error_names_module: ghost }
+name: the q route refuses impure builtins and narrow selection narrows
+given: { workspace: fixture_two_modules, requests: ["/q?expr=now", "/q?expr=.modules[0]&output=markdown"] }
+expect: { statuses: [400, 200], error_names_builtin: true, narrowed_module_counts: [1] }
 :::
 
 ::: test
@@ -129,7 +140,7 @@ expect: { bound_interface: "127.0.0.1", second_exit_code: 2, error_canonical_jso
 ::: test
 name: the openapi document is byte stable and pinned as a golden
 given: { workspace: fixture_two_modules, runs: 2 }
-expect: { bytes_equal: true, snapshot_pinned: true, spec_names_all_routes: [/doc, /docs/markdown, /events, /openapi.json] }
+expect: { bytes_equal: true, snapshot_pinned: true, spec_names_all_routes: [/q, /events, /openapi.json] }
 :::
 
 ::: test

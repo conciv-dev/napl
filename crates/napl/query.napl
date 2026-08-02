@@ -13,7 +13,21 @@ sections, owned files, attribution, test cases, history. `napl q`
 evaluates a jq expression against that document, and `napl prompt`
 builds agent context from the same tree. There is no other read
 surface to learn.
+
+If you know jq, you already know `napl q`. The only new thing to
+learn is the document's shape, and the document will tell you that
+about itself:
+
 :::
+
+:::example{lang="cli" name="see the document's top level"}
+napl q 'keys'
+:::
+
+:::example{lang="cli" name="one module's whole entry"}
+napl q '.modules[] | select(.name == "query")'
+:::
+
 # query: the canonical document, napl q, and napl prompt
 
 The language answers every question through one query surface and builds
@@ -123,6 +137,66 @@ by path and name; history by transition sequence, transition hash as
 tiebreaker), no absolute paths anywhere (`promptPath` and file paths are
 workspace-relative), one trailing newline. The same committed state
 produces the same document bytes on any machine.
+
+:::docs
+## One document, everything
+
+napl never asks you to learn a second read command. Every fact the
+store holds is a path into one JSON document, and the same four top
+level keys hold all of it: `head` is the snapshot you are reading,
+`modules` is where nearly everything lives, `history` is every
+transition ever committed, `state` is the workspace's bookkeeping.
+
+:::
+
+:::example{lang="cli" name="every module and what it owns"}
+napl q '.modules[] | {name, files: .targets}'
+:::
+
+:::example{lang="cli" name="what is waiting to be committed"}
+napl q '.pending'
+:::
+
+:::docs
+
+Each module entry carries its sections, and a section is the unit
+this whole language runs on: a range of prompt lines, the code files
+that range claims, the test cases that pin it, and the provenance of
+whoever recorded it. Sections are SELF-CONTAINED REFS: one section
+value carries everything needed to retrieve its exact bytes later,
+which is what `napl prompt` consumes.
+
+:::
+
+:::example{lang="cli" name="one module's sections with their claims"}
+napl q '.modules[] | select(.name == "query") | .sections[] | {lines, files: [.files[].path], note}'
+:::
+
+:::note
+Attribution freshness is never invented. A section whose prompt or
+code moved reads `referenceStatus: "stale"` here with the exact
+endpoints, the same verdict the editor squiggle shows. If the
+document says fresh, the pairing was proven, not assumed.
+:::
+
+:::docs
+
+## Reading history and what it cost
+
+Every committed transition is a history entry, and entries recorded
+with usage evidence carry what the work cost in tokens: `usage` holds
+`model`, `input`, `output`, and `cacheRead`, or null when nothing was
+recorded, never a fake zero.
+
+:::
+
+:::example{lang="cli" name="the last five transitions"}
+napl q '.history[-5:] | map({module, outcome})'
+:::
+
+:::example{lang="cli" name="total recorded output tokens, whole store"}
+napl q '[.history[].usage.output // 0] | add'
+:::
 
 ::: test
 name: q with no arguments emits the canonical document byte-stably
@@ -259,22 +333,56 @@ canonical JSON back through an expression works by construction:
 `napl status | napl q '.pending' -`.
 
 :::docs
+## The verb
+
 `napl q` is jq over the store: same expression language, same flags,
 same reflexes. The expression is required; `.` spells the whole
-document explicitly.
+document explicitly, because a bare command that dumps everything is
+a context bomb, not a convenience.
+
 :::
 
-:::example{name="read the head"}
+:::example{lang="cli" name="read the head"}
 napl q '.head'
 :::
 
-:::example{name="list every module"}
+:::example{lang="cli" name="list every module"}
 napl q '.modules[].name'
 :::
 
-:::note
-Piping works by construction: any napl command's JSON output feeds
-back through an expression, as in `napl status | napl q '.pending' -`.
+:::docs
+
+## Flags a jq hand expects
+
+`-r` emits raw string contents without quotes, so a result diffs
+clean against the file it came from and shell pipelines never need a
+dequoting round trip. `-c` is accepted as a harmless synonym of the
+default, because output is already one compact value per line.
+
+:::
+
+:::example{lang="cli" name="a module name, unquoted, script-ready"}
+napl q -r '.modules[0].name'
+:::
+
+:::docs
+
+Errors are canonical JSON on stderr with pinned exit codes: 2 for
+usage, 3 for a broken or impure expression, 4 for unparseable input,
+5 for a runtime error. Impure builtins (`now`, `env`, `input`,
+anything doing I/O or randomness) are refused at compile time, so an
+expression is a pure function of its input, every time.
+
+## Piping
+
+Any napl command's JSON output feeds back through an expression: `-`
+reads stdin, a path reads a JSON file, and streams apply the
+expression per value exactly as jq does.
+
+:::
+
+:::example{lang="cli" name="filter another command's output"}
+napl status | napl q '.pending' -
 :::
 
 ::: test
@@ -393,6 +501,32 @@ Guarantees stay data: the envelope serves cases, never a rendered
 table, because tables want anchors and interaction and those belong to
 whatever renders the envelope, not to the language.
 
+:::docs
+## Docs as data
+
+Everything on this page, the prose you are reading right now, came
+out of `napl q --output=markdown`. The envelope serializes every
+module's docs fences as CommonMark, each section with a stable id,
+its pinned test cases, and the exact code spans its attribution
+claims, which is what makes hovering any paragraph here reveal the
+source it describes.
+
+:::
+
+:::example{lang="cli" name="the whole envelope"}
+napl q '.' --output=markdown
+:::
+
+:::example{lang="cli" name="one module's docs, selected like anything else"}
+napl q '.modules[] | select(.name == "query")' --output=markdown
+:::
+
+:::note
+The markdown inside the envelope is pure CommonMark plus GFM. No
+HTML, no components, no directive syntax survives serialization: a
+renderer owns presentation, the language owns prose.
+:::
+
 ::: test
 name: the docs envelope is byte-stable and canonically shaped
 given: { workspace: fixture_two_modules, invocation: "q . --output=markdown", runs: 2 }
@@ -481,6 +615,47 @@ attribution is stale refuse by default with that module's fix directive;
 headers. Unresolvable refs (absent path, unavailable snapshot) error
 naming the ref's input line.
 
+:::docs
+## Building agent context
+
+`napl prompt` turns refs into context. You select sections or code
+spans with a `napl q` stage, pipe the refs in, and get back markdown
+with provenance headers, ready to paste into an agent session. The
+two verbs compose because sections are self-contained refs: what `q`
+selects, `prompt` can materialize, byte-exact, from the snapshot the
+ref names rather than whatever the tree looks like today.
+
+:::
+
+:::example{lang="cli" name="everything recorded about one topic"}
+napl q '.modules[] | select(.name == "query") | .sections[2]' | napl prompt
+:::
+
+:::docs
+
+Prompt refs yield specification prose; file refs yield code; one
+resolver serves both directions. Every chunk carries a provenance
+header naming `path:start-end`, its module, and the recorded note, so
+an agent reading the context knows where each line came from and a
+human auditing the session can follow it back.
+
+:::
+
+:::warning
+Refs into a module whose attribution is stale refuse by default:
+context built on an untrusted prompt-to-code pairing is worse than no
+context. `--allow-stale` proceeds and stamps `stale` into the
+affected headers, so the doubt travels with the text.
+:::
+
+:::docs
+
+The `law: true` sections of every touched module are appended once at
+the end by default, because agents that receive a spec without its
+laws re-derive them wrong; `--no-laws` opts out when the caller knows
+better.
+:::
+
 ::: test
 name: prompt materializes a prompt ref with a provenance header
 given: { workspace: fixture_two_modules, stdin: section_ref_for_leaf }
@@ -562,6 +737,30 @@ Section-to-file association under a stale attribution behaves exactly as
 today: sections carry their cases, `associationStale: true` marks the
 pairing untrustworthy, and nothing pretends freshness. Reference
 staleness fields serve exactly as in the committed document.
+
+:::docs
+## The editing loop's reads
+
+Editors and tools that amend prompts get the same document with one
+flag: `--working-tree` rebuilds every prompt-derived fact from the
+files on disk instead of the committed blobs, which is the reading
+the language server and the save-edit-check loop want. Store facts
+stay committed; nothing invents a hash for bytes nobody committed,
+and every working-tree section says so explicitly instead of
+impersonating a committed ref.
+
+:::
+
+:::example{lang="cli" name="the pending shape of a prompt mid-edit"}
+napl q --working-tree '.modules[] | select(.name == "query") | .outline'
+:::
+
+:::note
+Honesty over convenience: a section whose range lands in a rewritten
+region serves `files: []` with `associationUnproven: true` rather
+than guessing a mapping from line arithmetic. An overlap that happens
+to exist in pending text is not a claim anyone made.
+:::
 
 `napl prompt --working-tree` resolves `promptPath` refs against the
 on-disk prompt file instead of a committed blob. A working-tree ref
