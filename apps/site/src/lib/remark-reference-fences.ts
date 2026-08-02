@@ -15,7 +15,7 @@ export function remarkFixMetaOnlyFences() {
     visitCodeNodes(tree, (code) => {
       if (!code.lang || !code.lang.includes('=')) return
       code.meta = code.meta ? `${code.lang} ${code.meta}` : code.lang
-      code.lang = null
+      code.lang = 'cli'
     })
   }
 }

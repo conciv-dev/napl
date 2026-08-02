@@ -43,7 +43,8 @@ export default defineConfig({
         light: 'github-light',
         dark: 'github-dark',
       },
-      langs: [naplLanguage, maplLanguage, naplHelpLang, 'yaml', 'markdown'],
+      langs: [naplLanguage, maplLanguage, naplHelpLang, 'bash', 'yaml', 'markdown'],
+      langAlias: {cli: 'bash'},
     },
   },
 })

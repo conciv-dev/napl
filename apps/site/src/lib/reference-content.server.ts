@@ -3,6 +3,7 @@ import {dirname, join, resolve} from 'node:path'
 import {existsSync} from 'node:fs'
 import {fetchEnvelopeDirect} from './reference-envelope.server'
 import {parseReferenceModules, referenceModuleTitle, type ReferenceModule} from './reference-envelope-types'
+import {REFERENCE_SECTION_CLOSE, referenceSectionOpen} from './remark-reference-hover'
 
 function findRepoRoot(from: string): string {
   let dir = from
@@ -51,9 +52,14 @@ function sectionBody(module: ReferenceModule): string {
   for (const section of module.sections) {
     const body = section.markdown.trim()
     if (body.length === 0) continue
-    parts.push(`<ReferenceHover sectionId="${section.id}">\n\n${body}\n\n</ReferenceHover>`)
+    parts.push(`${referenceSectionOpen(section.id)}\n\n${body}\n\n${REFERENCE_SECTION_CLOSE}`)
   }
   return `${parts.join('\n\n')}\n`
+}
+
+function isDocumented(module: ReferenceModule): boolean {
+  if (modulePreamble(module).length > 0) return true
+  return module.sections.some((section) => section.markdown.trim().length > 0)
 }
 
 function moduleFile(module: ReferenceModule): string {
@@ -89,12 +95,12 @@ function metaFile(modules: readonly ReferenceModule[]): string {
 
 export async function writeReferenceContent(): Promise<ReferenceModule[]> {
   const envelope = await fetchEnvelopeDirect()
-  const modules = parseReferenceModules(envelope)
+  const modules = parseReferenceModules(envelope).filter(isDocumented)
   await mkdir(referenceDir, {recursive: true})
   const existing = await readdir(referenceDir).catch(() => [])
   await Promise.all(existing.map((entry) => rm(join(referenceDir, entry))))
   await writeFile(join(referenceDir, 'meta.json'), metaFile(modules))
   await writeFile(join(referenceDir, 'index.mdx'), indexFile(modules))
-  await Promise.all(modules.map((module) => writeFile(join(referenceDir, `${module.name}.mdx`), moduleFile(module))))
+  await Promise.all(modules.map((module) => writeFile(join(referenceDir, `${module.name}.md`), moduleFile(module))))
   return modules
 }

@@ -5,12 +5,25 @@ type HoverableNode = Paragraph | List | Blockquote | Table
 
 const HOVERABLE_TYPES: ReadonlySet<string> = new Set(['paragraph', 'list', 'blockquote', 'table'])
 
+const OPEN_MARKER = /^<!--reference-section:([A-Za-z0-9_-]+)-->$/
+
+export const REFERENCE_SECTION_CLOSE = '<!--/reference-section-->'
+
+export function referenceSectionOpen(sectionId: string): string {
+  return `<!--reference-section:${sectionId}-->`
+}
+
 function isHoverable(node: RootContent): node is HoverableNode {
   return HOVERABLE_TYPES.has(node.type)
 }
 
-function isReferenceHover(node: Root | RootContent): node is MdxJsxFlowElement {
-  return node.type === 'mdxJsxFlowElement' && (node as MdxJsxFlowElement).name === 'ReferenceHover'
+function openedSectionId(node: RootContent): string | null {
+  if (node.type !== 'html') return null
+  return OPEN_MARKER.exec(node.value.trim())?.[1] ?? null
+}
+
+function isCloseMarker(node: RootContent): boolean {
+  return node.type === 'html' && node.value.trim() === REFERENCE_SECTION_CLOSE
 }
 
 function wrapInHoverBlock(node: HoverableNode): MdxJsxFlowElement {
@@ -22,21 +35,42 @@ function wrapInHoverBlock(node: HoverableNode): MdxJsxFlowElement {
   }
 }
 
-function wrapChildren(node: MdxJsxFlowElement): void {
-  node.children = (node.children ?? []).map((child) =>
-    isHoverable(child as RootContent) ? wrapInHoverBlock(child as HoverableNode) : child,
-  )
+type FlowChild = MdxJsxFlowElement['children'][number]
+
+function toReferenceHover(sectionId: string, children: readonly RootContent[]): MdxJsxFlowElement {
+  return {
+    type: 'mdxJsxFlowElement',
+    name: 'ReferenceHover',
+    attributes: [{type: 'mdxJsxAttribute', name: 'sectionId', value: sectionId}],
+    children: children.map((child) => (isHoverable(child) ? wrapInHoverBlock(child) : (child as FlowChild))),
+  }
 }
 
-function walk(node: Root | RootContent): void {
-  if (isReferenceHover(node)) wrapChildren(node)
-  const children = 'children' in node ? node.children : undefined
-  if (!Array.isArray(children)) return
-  for (const child of children as RootContent[]) walk(child)
+function collapseSections(children: readonly RootContent[]): RootContent[] {
+  const out: RootContent[] = []
+  let openId: string | null = null
+  let buffer: RootContent[] = []
+  for (const child of children) {
+    if (openId === null) {
+      const sectionId = openedSectionId(child)
+      if (sectionId === null) out.push(child)
+      else openId = sectionId
+      continue
+    }
+    if (isCloseMarker(child)) {
+      out.push(toReferenceHover(openId, buffer))
+      openId = null
+      buffer = []
+      continue
+    }
+    buffer.push(child)
+  }
+  if (openId !== null) out.push(toReferenceHover(openId, buffer))
+  return out
 }
 
 export function remarkWrapReferenceHoverBlocks() {
   return (tree: Root): void => {
-    walk(tree)
+    tree.children = collapseSections(tree.children)
   }
 }
