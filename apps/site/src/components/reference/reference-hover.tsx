@@ -1,6 +1,6 @@
-import {createContext, useContext, type ReactElement, type ReactNode} from 'react'
+import {createContext, useContext, useMemo, type ReactElement, type ReactNode} from 'react'
 import {useQuery, useQueryClient} from '@tanstack/react-query'
-import {Popup, PopupContent, PopupTrigger} from 'fumadocs-twoslash/ui'
+import {Popover} from '@base-ui/react/popover'
 import {DynamicCodeBlock} from 'fumadocs-ui/components/dynamic-codeblock'
 import {sectionSourcesQueryOptions, githubUrlFor, type ReferenceSource} from '@/lib/reference-sources'
 
@@ -16,6 +16,32 @@ export function ReferenceHover({sectionId, children}: ReferenceHoverProps): Reac
 }
 
 const OPEN_DELAY_MS = 450
+const CLOSE_DELAY_MS = 200
+const CURSOR_ANCHOR_HEIGHT = 22
+const CURSOR_ANCHOR_OFFSET = 10
+
+interface CursorAnchor {
+  element: {getBoundingClientRect: () => DOMRect}
+  captureCursor: (clientX: number, clientY: number) => void
+  captureBlockStart: (rect: DOMRect) => void
+}
+
+const createCursorAnchor = (): CursorAnchor => {
+  const point = {x: 0, y: 0, height: CURSOR_ANCHOR_HEIGHT}
+  return {
+    element: {getBoundingClientRect: () => new DOMRect(point.x, point.y, 1, point.height)},
+    captureCursor(clientX, clientY) {
+      point.x = clientX
+      point.y = clientY - CURSOR_ANCHOR_HEIGHT / 2
+      point.height = CURSOR_ANCHOR_HEIGHT
+    },
+    captureBlockStart(rect) {
+      point.x = rect.left
+      point.y = rect.top
+      point.height = rect.height
+    },
+  }
+}
 
 const LANG_BY_EXTENSION: Record<string, string> = {
   rs: 'rust',
@@ -98,24 +124,42 @@ export interface HoverBlockProps {
 export function HoverBlock({children}: HoverBlockProps): ReactElement {
   const sectionId = useContext(ReferenceHoverContext)
   const queryClient = useQueryClient()
+  const anchor = useMemo(createCursorAnchor, [])
 
   if (!sectionId) return <>{children}</>
 
+  const prefetch = (): void => {
+    void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
+  }
+
   return (
-    <Popup delay={OPEN_DELAY_MS}>
-      <PopupTrigger
+    <Popover.Root>
+      <Popover.Trigger
         nativeButton={false}
+        openOnHover
+        delay={OPEN_DELAY_MS}
+        closeDelay={CLOSE_DELAY_MS}
         render={(triggerProps) => (
           <div
             {...triggerProps}
             role="button"
             tabIndex={0}
             onPointerEnter={(event) => {
-              void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
+              anchor.captureCursor(event.clientX, event.clientY)
+              prefetch()
               triggerProps.onPointerEnter?.(event)
             }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasAttribute('data-popup-open')) {
+                anchor.captureCursor(event.clientX, event.clientY)
+              }
+              triggerProps.onPointerMove?.(event)
+            }}
             onFocus={(event) => {
-              void queryClient.prefetchQuery(sectionSourcesQueryOptions(sectionId))
+              if (event.currentTarget.matches(':focus-visible')) {
+                anchor.captureBlockStart(event.currentTarget.getBoundingClientRect())
+              }
+              prefetch()
               triggerProps.onFocus?.(event)
             }}
             className="block w-full rounded-md text-left transition-colors data-[popup-open]:bg-[var(--fd-accent)]/40 motion-reduce:transition-none"
@@ -124,12 +168,26 @@ export function HoverBlock({children}: HoverBlockProps): ReactElement {
           </div>
         )}
       />
-      <PopupContent side="right" align="start" sideOffset={12} className="w-[min(32rem,calc(100vw-2rem))]">
-        <p className="mb-1 px-1 text-xs font-medium uppercase tracking-wide text-[var(--fd-muted-foreground)]">
-          Source
-        </p>
-        <SourceList sectionId={sectionId} />
-      </PopupContent>
-    </Popup>
+      <Popover.Portal>
+        <Popover.Positioner
+          anchor={anchor.element}
+          side="bottom"
+          align="start"
+          sideOffset={CURSOR_ANCHOR_OFFSET}
+          collisionPadding={16}
+        >
+          <Popover.Popup
+            initialFocus={false}
+            finalFocus={false}
+            className="z-50 w-[min(28rem,calc(100vw-2rem))] origin-[var(--transform-origin)] overflow-auto rounded-xl border border-fd-border bg-fd-popover p-3 text-sm text-fd-popover-foreground shadow-md focus-visible:outline-none max-h-[min(400px,var(--available-height,400px))] data-[open]:animate-fd-popover-in data-[closed]:animate-fd-popover-out [&_.fd-scroll-container]:max-h-none [&_.fd-scroll-container]:overflow-y-visible"
+          >
+            <Popover.Title className="mb-1 px-1 text-xs font-medium uppercase tracking-wide text-[var(--fd-muted-foreground)]">
+              Source
+            </Popover.Title>
+            <SourceList sectionId={sectionId} />
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   )
 }
