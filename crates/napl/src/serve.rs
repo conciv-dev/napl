@@ -1,17 +1,22 @@
-//! `napl serve`: the workspace read over local HTTP.
+//! `napl serve`: the command line's read grammar over local HTTP.
 //!
-//! Everything `napl q` can tell you, this serves byte-identically, plus a live
-//! event stream and an OpenAPI description of itself generated at compile time
-//! from the same route and handler declarations that answer the requests. The
-//! server binds the loopback interface and nothing else, and no route writes to
-//! the store or the working tree: it is a reader, which is what makes an
-//! unauthenticated local port sane.
+//! The server invents no API. `GET /q` assembles the argv its parameters spell
+//! and runs the command line's own verb dispatch in this process, the same
+//! registry entry `main` reaches; the invocation's own output bytes are the
+//! response body and its exit code decides the status. There is no second
+//! grammar, no second evaluation, and no second serialization here, so the
+//! response is the command line's answer by construction rather than by a parity
+//! promise. Alongside it sit a live change stream and an OpenAPI description
+//! generated at compile time from the same route declarations that answer the
+//! requests. The server binds the loopback interface and nothing else, and no
+//! route writes to the store or the working tree: it is a reader, which is what
+//! makes an unauthenticated local port sane.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -25,17 +30,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
-use utoipa::OpenApi;
+use utoipa::{OpenApi, ToSchema};
 
 use crate::canon::canonical_bytes;
 use crate::cli::{
-    flag, resolve_workspace, usage, usage_json, value, CliResult, CommandSpec, FlagSpec,
+    flag, resolve_workspace, run_cli, usage, usage_json, value, CliResult, CommandSpec, FlagSpec,
     WORKSPACE_FLAG,
 };
 use crate::disk;
-use crate::docs::build_envelope;
-use crate::document::build_document_view;
-use crate::error::{error, error_payload, CompilerError, OutcomeCode, Result};
+use crate::error::{error, error_payload, OutcomeCode, Result};
 use crate::source::SOURCE_EXTENSION;
 use crate::store_view::ObjectSource;
 
@@ -50,11 +53,8 @@ pub const BIND_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// rather than guessing it.
 pub const DEFAULT_PORT: u16 = 0;
 
-/// The canonical document, the same bytes `napl q '.'` emits.
-pub const DOC_ROUTE: &str = "/doc";
-
-/// The docs envelope, the same bytes `napl q . --output=markdown` emits.
-pub const MARKDOWN_ROUTE: &str = "/docs/markdown";
+/// `napl q` over HTTP: the parameters spell an argv and the command line answers.
+pub const Q_ROUTE: &str = "/q";
 
 /// The change stream.
 pub const EVENTS_ROUTE: &str = "/events";
@@ -63,16 +63,32 @@ pub const EVENTS_ROUTE: &str = "/events";
 pub const OPENAPI_ROUTE: &str = "/openapi.json";
 
 /// Every route the server answers, in the order the description lists them.
-/// Four in v1, nothing else: an unknown path is a canonical JSON 404.
-pub const ROUTES: [&str; 4] = [DOC_ROUTE, MARKDOWN_ROUTE, EVENTS_ROUTE, OPENAPI_ROUTE];
+/// Three in v1, nothing else: an unknown path is a canonical JSON 404.
+pub const ROUTES: [&str; 3] = [Q_ROUTE, EVENTS_ROUTE, OPENAPI_ROUTE];
 
-/// The query parameter that reads the working tree instead of the committed
-/// records, spelled as the `--working-tree` switch is on the command line.
+/// The command word `/q` invokes. It is looked up in the derived registry rather
+/// than called directly, so the route reaches the verb through the same table
+/// `main` dispatches through.
+const Q_COMMAND: &str = "q";
+
+/// The query parameter carrying the expression, required exactly as the command
+/// line requires it. It is not defaulted here: a bare `/q` assembles an argv with
+/// no operand and the command line refuses it in its own words, teaching `.` as
+/// the explicit spelling of identity, because a dump nobody asked for is a
+/// context bomb over HTTP exactly as it is in a terminal.
+const EXPR_PARAM: &str = "expr";
+
+/// The query parameter spelling `--output`.
+const OUTPUT_PARAM: &str = "output";
+
+/// The query parameter spelling `--working-tree`.
 const WORKING_TREE_PARAM: &str = "workingTree";
 
-/// The repeatable query parameter that narrows the docs envelope to the named
-/// modules.
-const MODULE_PARAM: &str = "module";
+/// The query parameter spelling `--raw-output`.
+const RAW_PARAM: &str = "raw";
+
+/// Every parameter `/q` reads, in the order a refusal lists them.
+const Q_PARAMS: [&str; 4] = [EXPR_PARAM, OUTPUT_PARAM, WORKING_TREE_PARAM, RAW_PARAM];
 
 /// How often the watcher re-reads the store head and the workspace's prompt
 /// bytes. A burst of writes inside one interval coalesces into one observation,
@@ -128,11 +144,8 @@ fn run_serve(cwd: &Path, args: &[String]) -> Result<CliResult> {
 /// The listener is bound before anything else is built, so a port already in use
 /// is refused as a usage error with nothing started and nothing announced.
 fn serve(cwd: &Path, workspace: &Path, port: u16) -> Result<CliResult> {
-    let listener = std::net::TcpListener::bind((BIND_ADDRESS, port)).map_err(|e| {
-        usage(&format!(
-            "cannot bind port {port} on {BIND_ADDRESS}: {e}"
-        ))
-    })?;
+    let listener = std::net::TcpListener::bind((BIND_ADDRESS, port))
+        .map_err(|e| usage(&format!("cannot bind port {port} on {BIND_ADDRESS}: {e}")))?;
     let bound = listener
         .local_addr()
         .map_err(|e| error(OutcomeCode::IoError, format!("the bound port is unreadable: {e}")))?
@@ -145,12 +158,12 @@ fn serve(cwd: &Path, workspace: &Path, port: u16) -> Result<CliResult> {
     watch_workspace(workspace.to_path_buf(), events.clone());
     let stopping = Arc::new(watch::channel(false).0);
     let state = ServeState {
-        workspace: Arc::new(workspace.to_path_buf()),
+        workspace: Arc::new(absolute(cwd, workspace)),
         events,
         stopping: stopping.clone(),
     };
 
-    announce(bound, &absolute(cwd, workspace));
+    announce(bound, &state.workspace);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -193,8 +206,9 @@ fn announce(port: u16, workspace: &Path) {
     let _ = lock.flush();
 }
 
-/// The workspace path as the announcement spells it, anchored to the directory
-/// the process was started in rather than to any ambient state.
+/// The workspace path as the announcement spells it and as every `/q` invocation
+/// names on its command line, anchored to the directory the process was started
+/// in rather than to any ambient state.
 fn absolute(cwd: &Path, workspace: &Path) -> PathBuf {
     if workspace.is_absolute() {
         return workspace.to_path_buf();
@@ -241,12 +255,43 @@ struct ServeState {
 
 fn router(state: ServeState) -> Router {
     Router::new()
-        .route(DOC_ROUTE, get(get_doc))
-        .route(MARKDOWN_ROUTE, get(get_docs_markdown))
+        .route(Q_ROUTE, get(get_q))
         .route(EVENTS_ROUTE, get(get_events))
         .route(OPENAPI_ROUTE, get(get_openapi))
         .fallback(unknown_route)
         .with_state(state)
+}
+
+/// The docs envelope's identifying shape, declared so the generated description
+/// carries a named type for what an `output=markdown` reading answers with and
+/// the SDK's types are generated rather than hand-written.
+///
+/// Only the envelope's own three fields are declared. What sits inside `modules`
+/// is the docs rendering's shape, owned and serialized elsewhere, and restating
+/// it here would be the second declaration this server exists to avoid.
+#[derive(ToSchema)]
+#[schema(rename_all = "camelCase")]
+pub struct DocsEnvelope {
+    /// The envelope contract's version.
+    pub docs_version: u32,
+    /// The store head the excerpts were read at, or null in a workspace with no
+    /// committed head.
+    pub head: Option<String>,
+    /// One rendered entry per selected module.
+    pub modules: Vec<Value>,
+}
+
+/// The canonical error object every refusal carries, the same bytes the command
+/// line would have written on stderr for the same complaint.
+#[derive(ToSchema)]
+#[schema(rename_all = "camelCase")]
+pub struct CanonicalError {
+    /// The contract version the refusal was written under.
+    pub contract_version: u32,
+    /// The sentence naming what is wrong.
+    pub detail: String,
+    /// The stable slug for the outcome, `usage` among them.
+    pub outcome: String,
 }
 
 /// The server's own description, generated from the handler declarations below.
@@ -259,9 +304,10 @@ fn router(state: ServeState) -> Router {
     info(
         title = "napl serve",
         version = env!("CARGO_PKG_VERSION"),
-        description = "the local HTTP reading of one napl workspace"
+        description = "the command line's read grammar over local HTTP, for one napl workspace"
     ),
-    paths(get_doc, get_docs_markdown, get_events, get_openapi)
+    paths(get_q, get_events, get_openapi),
+    components(schemas(CanonicalError, DocsEnvelope))
 )]
 struct ApiDoc;
 
@@ -278,60 +324,44 @@ pub fn openapi_document() -> Value {
 
 #[utoipa::path(
     get,
-    path = "/doc",
+    path = "/q",
+    operation_id = "q",
     params(
-        ("workingTree" = Option<bool>, Query, description = "read the working tree's prompts instead of the committed records")
+        ("expr" = String, Query, description = "the jq expression, required exactly as napl q requires it: identity is spelled '.'"),
+        ("output" = Option<String>, Query, description = "--output: name markdown to read the docs envelope for what the expression selects"),
+        ("workingTree" = Option<bool>, Query, description = "--working-tree: read the working tree's prompts instead of the committed records"),
+        ("raw" = Option<bool>, Query, description = "--raw-output: emit string results as their raw contents, exactly as jq does")
     ),
     responses(
-        (status = 200, description = "the canonical document, the bytes napl q '.' emits", body = Value),
-        (status = 400, description = "a canonical usage error", body = Value),
-        (status = 500, description = "a canonical runtime error", body = Value)
+        (status = 200, description = "the invocation's own output bytes: canonical JSON results, a DocsEnvelope under output=markdown, or raw text under raw=true", body = Value),
+        (status = 400, description = "the invocation the parameters spell is one the command line refuses", body = CanonicalError),
+        (status = 404, description = "the invocation names something that does not exist", body = CanonicalError),
+        (status = 500, description = "the invocation failed at runtime", body = CanonicalError)
     )
 )]
-async fn get_doc(
+async fn get_q(
     State(state): State<ServeState>,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
-    read(move || {
-        let working_tree = working_tree_param(&params, &[WORKING_TREE_PARAM])?;
-        let document = build_document_view(&state.workspace, working_tree).map_err(refuse)?;
-        Ok(canonical_bytes(&document))
-    })
-    .await
-}
-
-#[utoipa::path(
-    get,
-    path = "/docs/markdown",
-    params(
-        ("workingTree" = Option<bool>, Query, description = "read the working tree's prompts instead of the committed records"),
-        ("module" = Option<String>, Query, description = "narrow the envelope to a named module, repeatable")
-    ),
-    responses(
-        (status = 200, description = "the docs envelope, the bytes napl q . --output=markdown emits", body = Value),
-        (status = 400, description = "a canonical usage error", body = Value),
-        (status = 404, description = "a canonical error naming the module that does not exist", body = Value),
-        (status = 500, description = "a canonical runtime error", body = Value)
-    )
-)]
-async fn get_docs_markdown(
-    State(state): State<ServeState>,
-    Query(params): Query<Vec<(String, String)>>,
-) -> Response {
-    read(move || {
-        let working_tree = working_tree_param(&params, &[WORKING_TREE_PARAM, MODULE_PARAM])?;
-        let document = build_document_view(&state.workspace, working_tree).map_err(refuse)?;
-        let selected = narrow(&document, &params)?;
-        let envelope =
-            build_envelope(&state.workspace, &document["head"], &selected).map_err(refuse)?;
-        Ok(canonical_bytes(&envelope))
-    })
-    .await
+    let workspace = state.workspace.clone();
+    let argv = match q_argv(&params, &workspace) {
+        Ok(argv) => argv,
+        Err(refusal) => return refusal.into(),
+    };
+    match tokio::task::spawn_blocking(move || invoke(&workspace, &argv)).await {
+        Ok(answer) => answer.into(),
+        Err(e) => Refusal::from_error(&error(
+            OutcomeCode::IoError,
+            format!("the invocation did not complete: {e}"),
+        ))
+        .into(),
+    }
 }
 
 #[utoipa::path(
     get,
     path = "/events",
+    operation_id = "events",
     responses(
         (status = 200, description = "a server-sent-events stream of store and prompt changes", content_type = "text/event-stream")
     )
@@ -367,6 +397,7 @@ async fn get_events(
 #[utoipa::path(
     get,
     path = "/openapi.json",
+    operation_id = "openapi",
     responses(
         (status = 200, description = "the server's own OpenAPI 3 description", body = Value)
     )
@@ -377,7 +408,7 @@ async fn get_openapi() -> Response {
 
 async fn unknown_route(uri: axum::http::Uri) -> Response {
     let path = uri.path().to_string();
-    let refusal = Refusal {
+    Refusal {
         status: StatusCode::NOT_FOUND,
         body: canonical_bytes(&usage_json(
             None,
@@ -388,15 +419,173 @@ async fn unknown_route(uri: axum::http::Uri) -> Response {
             Some(&path),
             None,
         )),
+    }
+    .into()
+}
+
+/// The argv one `/q` request spells: the words a terminal invocation of the same
+/// reading would carry, in the order the command line's own normalization leaves
+/// them.
+///
+/// Nothing is defaulted and nothing is validated beyond the parameter names
+/// themselves. A missing expression produces an argv with no operand, a second
+/// `expr` produces a second operand, and an `output` nobody offers rides through
+/// verbatim, so each of those is refused by the command line in the command
+/// line's own words rather than judged twice.
+fn q_argv(
+    params: &[(String, String)],
+    workspace: &Path,
+) -> std::result::Result<Vec<String>, Refusal> {
+    let mut operands: Vec<String> = Vec::new();
+    let mut flags: Vec<String> = Vec::new();
+    for (name, given) in params {
+        match name.as_str() {
+            EXPR_PARAM => operands.push(given.clone()),
+            OUTPUT_PARAM => {
+                flags.push("--output".to_string());
+                flags.push(given.clone());
+            }
+            WORKING_TREE_PARAM => {
+                if switch_is_set(name, given)? {
+                    flags.push("--working-tree".to_string());
+                }
+            }
+            RAW_PARAM => {
+                if switch_is_set(name, given)? {
+                    flags.push("--raw-output".to_string());
+                }
+            }
+            other => {
+                return Err(Refusal::usage(&format!(
+                    "unknown query parameter {other:?}: this route reads {}",
+                    Q_PARAMS.join(", ")
+                )))
+            }
+        }
+    }
+    let mut argv = vec![Q_COMMAND.to_string()];
+    argv.extend(operands);
+    argv.extend(flags);
+    argv.push("--workspace".to_string());
+    argv.push(workspace.to_string_lossy().into_owned());
+    Ok(argv)
+}
+
+/// Read a parameter that stands for a command line switch. A switch is present
+/// or absent, so the only two readings that have a spelling on the command line
+/// are the only two accepted.
+fn switch_is_set(name: &str, given: &str) -> std::result::Result<bool, Refusal> {
+    match given {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(Refusal::usage(&format!(
+            "{name} takes true or false, not {other:?}"
+        ))),
+    }
+}
+
+/// Run one invocation through the command line's own dispatch and answer with
+/// what it produced.
+///
+/// The refusal path is why the invocation's stderr is captured: a command line
+/// refusal writes its canonical object to stderr and leaves stdout empty, so the
+/// bytes the response owes its caller are on that descriptor and nowhere else.
+/// Capturing a process-wide descriptor is a process-wide act, so it is
+/// serialized: `/q` reads a workspace, which is what it is here to do slowly and
+/// one at a time anyway.
+fn invoke(workspace: &Path, argv: &[String]) -> Answer {
+    let (result, stderr) = with_captured_stderr(|| run_cli(workspace, argv));
+    if result.exit_code == 0 {
+        return Answer {
+            status: StatusCode::OK,
+            body: result.stdout,
+        };
+    }
+    if stderr.is_empty() {
+        return Answer::from(Refusal::from_error(&error(
+            OutcomeCode::IoError,
+            format!(
+                "the invocation failed with exit code {} and wrote no refusal to read back",
+                result.exit_code
+            ),
+        )));
+    }
+    Answer {
+        status: refusal_status(&stderr),
+        body: stderr,
+    }
+}
+
+/// The status a refusal answers under: what the command line calls a usage
+/// failure is 400, a name that does not exist is 404, and what the command line
+/// would call a runtime failure is 500. The reading is of the refusal object the
+/// command line wrote, never of a second classification of the request.
+fn refusal_status(body: &[u8]) -> StatusCode {
+    let refusal: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if refusal["unknown"].is_string() {
+        return StatusCode::NOT_FOUND;
+    }
+    let fault = match refusal["kind"].as_str() {
+        Some(kind) => kind,
+        None => refusal["outcome"].as_str().unwrap_or_default(),
     };
-    refusal.into()
+    match fault {
+        "usage" | "expression" | "input" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// One answered request: the status and the exact bytes.
+struct Answer {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+impl From<Answer> for Response {
+    fn from(answer: Answer) -> Response {
+        serve_bytes(answer.status, answer.body)
+    }
 }
 
 /// A refused request: the status it answers with and the canonical error object
 /// the command line would have printed on stderr for the same complaint.
+#[derive(Debug)]
 struct Refusal {
     status: StatusCode,
     body: Vec<u8>,
+}
+
+impl Refusal {
+    /// A request the command line would call a usage error.
+    fn usage(detail: &str) -> Refusal {
+        Refusal {
+            status: StatusCode::BAD_REQUEST,
+            body: canonical_bytes(&usage_json(None, detail, None, None)),
+        }
+    }
+
+    /// A failure the server itself reported, under the status its outcome maps
+    /// to: what the command line calls usage is 400 and everything else is a
+    /// runtime failure, 500.
+    fn from_error(err: &crate::error::CompilerError) -> Refusal {
+        let status = match err.code {
+            OutcomeCode::Usage => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Refusal {
+            status,
+            body: canonical_bytes(&error_payload(err, false, false)),
+        }
+    }
+}
+
+impl From<Refusal> for Answer {
+    fn from(refusal: Refusal) -> Answer {
+        Answer {
+            status: refusal.status,
+            body: refusal.body,
+        }
+    }
 }
 
 impl From<Refusal> for Response {
@@ -405,121 +594,84 @@ impl From<Refusal> for Response {
     }
 }
 
-/// A request the command line would call a usage error.
-fn refuse_usage(detail: &str) -> Refusal {
-    Refusal {
-        status: StatusCode::BAD_REQUEST,
-        body: canonical_bytes(&usage_json(None, detail, None, None)),
-    }
-}
-
-/// A request naming something that does not exist.
-fn refuse_missing(detail: &str, unknown: &str) -> Refusal {
-    Refusal {
-        status: StatusCode::NOT_FOUND,
-        body: canonical_bytes(&usage_json(None, detail, Some(unknown), None)),
-    }
-}
-
-/// A failure the compiler itself reported, served under the status its outcome
-/// maps to: what the command line calls usage is 400 and everything else is a
-/// runtime failure, 500.
-fn refuse(err: CompilerError) -> Refusal {
-    let status = match err.code {
-        OutcomeCode::Usage => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    Refusal {
-        status,
-        body: canonical_bytes(&error_payload(&err, false, false)),
-    }
-}
-
-/// Run one blocking read of the workspace off the request threads and serve
-/// whatever it produced. A read that panics is a runtime failure like any other.
-async fn read(
-    body: impl FnOnce() -> std::result::Result<Vec<u8>, Refusal> + Send + 'static,
-) -> Response {
-    match tokio::task::spawn_blocking(body).await {
-        Ok(Ok(bytes)) => serve_bytes(StatusCode::OK, bytes),
-        Ok(Err(refusal)) => refusal.into(),
-        Err(e) => refuse(error(
-            OutcomeCode::IoError,
-            format!("the read did not complete: {e}"),
-        ))
-        .into(),
-    }
-}
-
 fn serve_bytes(status: StatusCode, body: Vec<u8>) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-/// The `workingTree` reading of a query, refusing any parameter the route does
-/// not declare exactly as the command line refuses an undeclared flag.
-fn working_tree_param(
-    params: &[(String, String)],
-    declared: &[&str],
-) -> std::result::Result<bool, Refusal> {
-    let mut working_tree = false;
-    for (name, given) in params {
-        if !declared.contains(&name.as_str()) {
-            return Err(refuse_usage(&format!(
-                "unknown query parameter {name:?}: this route reads {}",
-                declared.join(", ")
-            )));
-        }
-        if name != WORKING_TREE_PARAM {
-            continue;
-        }
-        working_tree = match given.as_str() {
-            "true" => true,
-            "false" => false,
-            other => {
-                return Err(refuse_usage(&format!(
-                    "{WORKING_TREE_PARAM} takes true or false, not {other:?}"
-                )))
-            }
-        };
+/// The lock that makes redirecting the process's error descriptor safe: only one
+/// invocation may hold the descriptor at a time.
+static STDERR_CAPTURE: Mutex<()> = Mutex::new(());
+
+/// Run something with the process's error descriptor pointed at a file nobody
+/// else can see, and answer with what it produced alongside every byte it wrote
+/// there.
+///
+/// The capture file is unlinked the moment it is opened, so the bytes live only
+/// on the descriptor and no path is left behind whatever happens next.
+#[cfg(unix)]
+fn with_captured_stderr<T>(body: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::unix::io::AsRawFd as _;
+
+    let guard = STDERR_CAPTURE.lock();
+    let _held = match guard {
+        Ok(held) => held,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(mut sink) = capture_file() else {
+        return (body(), Vec::new());
+    };
+    let descriptor = libc::STDERR_FILENO;
+    let saved = unsafe { libc::dup(descriptor) };
+    if saved < 0 {
+        return (body(), Vec::new());
     }
-    Ok(working_tree)
+    let _ = std::io::stderr().flush();
+    if unsafe { libc::dup2(sink.as_raw_fd(), descriptor) } < 0 {
+        unsafe { libc::close(saved) };
+        return (body(), Vec::new());
+    }
+    let out = body();
+    let _ = std::io::stderr().flush();
+    unsafe {
+        libc::dup2(saved, descriptor);
+        libc::close(saved);
+    }
+    let mut written: Vec<u8> = Vec::new();
+    if sink.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = sink.read_to_end(&mut written);
+    }
+    (out, written)
 }
 
-/// The modules the envelope renders: every module the document carries, or the
-/// ones the repeated `module` parameter names, sorted by name exactly as an
-/// expression selecting them would leave them. A name no module answers to is a
-/// 404 naming it.
-fn narrow(
-    document: &Value,
-    params: &[(String, String)],
-) -> std::result::Result<Vec<Value>, Refusal> {
-    let mut modules = document["modules"].as_array().cloned().unwrap_or_default();
-    modules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    let wanted: Vec<&str> = params
-        .iter()
-        .filter(|(name, _)| name == MODULE_PARAM)
-        .map(|(_, given)| given.as_str())
-        .collect();
-    if wanted.is_empty() {
-        return Ok(modules);
-    }
-    let mut selected: Vec<Value> = Vec::new();
-    for name in &wanted {
-        let found = modules
-            .iter()
-            .find(|module| module["name"].as_str() == Some(name))
-            .ok_or_else(|| {
-                refuse_missing(
-                    &format!("no module named {name:?} in this workspace"),
-                    name,
-                )
-            })?;
-        if !selected.iter().any(|held| held["name"] == found["name"]) {
-            selected.push(found.clone());
-        }
-    }
-    selected.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(selected)
+/// The invisible file one capture writes into: created under the platform's
+/// temporary directory and unlinked before anything is written to it.
+#[cfg(unix)]
+fn capture_file() -> Option<std::fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        "napl-serve-{}-{}.stderr",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = std::env::temp_dir().join(name);
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(file)
+}
+
+/// Where the process's error descriptor cannot be redirected, an invocation
+/// still runs and still answers; only the refusal bytes are unavailable, and an
+/// unavailable refusal is reported as one rather than invented.
+#[cfg(not(unix))]
+fn with_captured_stderr<T>(body: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    (body(), Vec::new())
 }
 
 /// One event as the stream spells it: canonical JSON on a single line, because
@@ -648,6 +800,13 @@ fn changed_prompts(
 mod tests {
     use super::*;
 
+    fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, given)| ((*name).to_string(), (*given).to_string()))
+            .collect()
+    }
+
     #[test]
     fn the_description_names_exactly_the_routes_the_router_answers() {
         let document = openapi_document();
@@ -680,11 +839,68 @@ mod tests {
     }
 
     #[test]
+    fn the_description_names_the_envelope_the_markdown_reading_answers_with() {
+        let document = openapi_document();
+        let envelope = &document["components"]["schemas"]["DocsEnvelope"]["properties"];
+        assert!(envelope["docsVersion"].is_object(), "{envelope}");
+        assert!(envelope["head"].is_object(), "{envelope}");
+        assert!(envelope["modules"].is_object(), "{envelope}");
+    }
+
+    #[test]
+    fn the_parameters_spell_the_words_a_terminal_invocation_carries() {
+        let argv = q_argv(
+            &params(&[
+                ("expr", ".modules[0].name"),
+                ("raw", "true"),
+                ("workingTree", "false"),
+            ]),
+            Path::new("/w"),
+        )
+        .expect("the parameters spell an invocation");
+        assert_eq!(
+            argv,
+            vec![
+                "q".to_string(),
+                ".modules[0].name".to_string(),
+                "--raw-output".to_string(),
+                "--workspace".to_string(),
+                "/w".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bare_request_spells_an_invocation_with_no_expression_rather_than_identity() {
+        let argv = q_argv(&[], Path::new("/w")).expect("a bare request still spells an invocation");
+        assert_eq!(
+            argv,
+            vec![
+                "q".to_string(),
+                "--workspace".to_string(),
+                "/w".to_string()
+            ],
+            "the route defaults no expression: the command line teaches the explicit dot"
+        );
+    }
+
+    #[test]
     fn an_undeclared_query_parameter_is_refused_as_a_usage_error() {
-        let params = vec![("module".to_string(), "leaf".to_string())];
-        let refusal = working_tree_param(&params, &[WORKING_TREE_PARAM])
-            .expect_err("the doc route reads no module parameter");
+        let refusal = q_argv(&params(&[("module", "leaf")]), Path::new("/w"))
+            .expect_err("this route reads no module parameter");
         assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_refusal_is_read_for_its_status_rather_than_the_request_reclassified() {
+        let usage = canonical_bytes(&json!({"kind": "usage", "outcome": "query-error"}));
+        let expression = canonical_bytes(&json!({"kind": "expression", "outcome": "query-error"}));
+        let runtime = canonical_bytes(&json!({"kind": "runtime", "outcome": "query-error"}));
+        let missing = canonical_bytes(&json!({"outcome": "usage", "unknown": "/nope"}));
+        assert_eq!(refusal_status(&usage), StatusCode::BAD_REQUEST);
+        assert_eq!(refusal_status(&expression), StatusCode::BAD_REQUEST);
+        assert_eq!(refusal_status(&runtime), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(refusal_status(&missing), StatusCode::NOT_FOUND);
     }
 
     #[test]

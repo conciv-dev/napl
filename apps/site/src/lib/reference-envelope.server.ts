@@ -1,7 +1,7 @@
 import {existsSync} from 'node:fs'
 import {dirname, resolve} from 'node:path'
 import process from 'node:process'
-import {createNapl, type DocsEnvelope, type Napl} from '@napl-lang/sdk'
+import {createNapl, isDocsEnvelope, type DocsEnvelope, type Napl} from '@napl-lang/sdk'
 
 function findRepoRoot(from: string): string {
   let dir = from
@@ -80,7 +80,15 @@ function ensureSession(): Promise<Napl> {
 export async function fetchEnvelopeDirect(): Promise<DocsEnvelope> {
   const napl = await createNapl({cwd: repoRoot})
   try {
-    return await napl.client.docsMarkdown({workingTree: referenceState().devMode})
+    const answer = await napl.client.q({
+      expr: '.',
+      output: 'markdown',
+      workingTree: referenceState().devMode,
+    })
+    if (!isDocsEnvelope(answer)) {
+      throw new Error('napl q . --output=markdown answered something that is not a docs envelope')
+    }
+    return answer
   } finally {
     await napl.close()
   }

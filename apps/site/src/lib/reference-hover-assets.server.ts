@@ -1,4 +1,4 @@
-import type {ReferenceFile, ReferenceSection} from './reference-envelope-types'
+import type {ReferenceFence, ReferenceFile} from './reference-envelope-types'
 import type {ReferenceSource} from './reference-sources'
 
 const WHOLE_FILE_PREVIEW_LINES = 40
@@ -10,7 +10,7 @@ function truncate(excerpt: string, limit: number): {code: string; truncatedAtLin
 }
 
 function specificity(file: ReferenceFile): number {
-  if (!file.lines) return Number.POSITIVE_INFINITY
+  if (file.claim === 'whole' || !file.lines) return Number.POSITIVE_INFINITY
   return file.lines[1] - file.lines[0]
 }
 
@@ -41,9 +41,19 @@ function toSource(file: ReferenceFile, stale: boolean): ReferenceSource {
   return {path: file.path, lines: file.lines, code, stale, truncated: truncatedAtLine !== null, truncatedAtLine}
 }
 
-export function referenceSectionSources(section: ReferenceSection): ReferenceSource[] {
-  const ordered = dedupeFiles(section.files)
+export function referenceFenceSources(fence: ReferenceFence): ReferenceSource[] {
+  const staleness = new Map<string, boolean>()
+  const files: ReferenceFile[] = []
+  for (const source of fence.sources) {
+    for (const file of source.files) {
+      files.push(file)
+      const identity = fileIdentity(file)
+      const stale = source.referenceStatus === 'stale'
+      staleness.set(identity, (staleness.get(identity) ?? false) || stale)
+    }
+  }
+  return dedupeFiles(files)
     .filter((file) => file.path.length > 0)
     .toSorted((a, b) => specificity(a) - specificity(b))
-  return ordered.map((file) => toSource(file, section.referenceStatus === 'stale'))
+    .map((file) => toSource(file, staleness.get(fileIdentity(file)) ?? false))
 }

@@ -11,7 +11,7 @@ import {startNaplServe} from '../src/serve-process.ts'
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const output = join(packageRoot, 'src', 'generated', 'openapi.ts')
 
-const banner = `/**
+const banner = `/** Generated from a running napl server's own /openapi.json. Do not edit. */
 
 `
 

@@ -1,5 +1,5 @@
 //! `napl serve`: the ten vectors the serve prompt pins for the local server,
-//! its four routes, its stream, and its generated description.
+//! its three routes, its stream, and its generated description.
 
 mod common;
 
@@ -181,6 +181,12 @@ fn cli(ws: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+/// The command line words one written invocation carries, split the way a shell
+/// splits them, with the single-quoted expression left whole.
+fn words(invocation: &str) -> Vec<&str> {
+    invocation.split(' ').collect()
+}
+
 /// Open the event stream and hand every event it carries to the test thread, so
 /// the test can make the change that produces one while the stream is open.
 fn stream_events(server: &Server) -> mpsc::Receiver<Value> {
@@ -284,56 +290,65 @@ fn serve_announces_its_port_and_workspace_as_one_canonical_json_line() {
 }
 
 #[test]
-fn the_doc_route_serves_the_q_document_byte_for_byte() {
-    let (_scratch, ws) = fixture_two_modules("serve-doc");
+fn the_q_route_serves_the_same_bytes_as_the_cli_for_the_same_expression_and_flags() {
+    let (_scratch, ws) = fixture_two_modules("serve-q-parity");
     let (server, _) = start(&ws, "0");
 
-    let (status, body) = request(&server, "/doc");
-    assert_eq!(status, 200);
-    assert_eq!(body, cli(&ws, &["q", "."]), "GET /doc is napl q '.'");
+    for (route, invocation) in [
+        ("/q?expr=.", "q ."),
+        ("/q?expr=.pending", "q .pending"),
+        ("/q?expr=.&output=markdown", "q . --output=markdown"),
+        ("/q?expr=.modules[0].name&raw=true", "q .modules[0].name -r"),
+        ("/q?expr=.&workingTree=true", "q . --working-tree"),
+    ] {
+        let (status, body) = request(&server, route);
+        assert_eq!(status, 200, "{route} answers");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            String::from_utf8_lossy(&cli(&ws, &words(invocation))),
+            "GET {route} is napl {invocation}"
+        );
+    }
+}
 
-    let (status, working) = request(&server, "/doc?workingTree=true");
-    assert_eq!(status, 200);
-    assert_eq!(
-        working,
-        cli(&ws, &["q", ".", "--working-tree"]),
-        "workingTree=true is --working-tree"
+#[test]
+fn a_bare_q_route_is_a_400_teaching_the_explicit_dot() {
+    let (_scratch, ws) = fixture_two_modules("serve-q-bare");
+    let (server, _) = start(&ws, "0");
+
+    let (status, body) = request(&server, "/q");
+    assert_eq!(status, 400);
+    let refusal: Value = serde_json::from_slice(&body).expect("a canonical refusal");
+    let detail = refusal["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("napl q '.'"),
+        "the refusal teaches the explicit dot: {detail}"
+    );
+    assert!(
+        refusal.get("modules").is_none() && refusal.get("docVersion").is_none(),
+        "a bare request dumps no document: {refusal}"
     );
 }
 
 #[test]
-fn the_markdown_route_serves_the_docs_envelope_byte_for_byte() {
-    let (_scratch, ws) = fixture_two_modules("serve-markdown");
+fn the_q_route_refuses_impure_builtins_and_narrow_selection_narrows() {
+    let (_scratch, ws) = fixture_two_modules("serve-q-narrow");
     let (server, _) = start(&ws, "0");
-    let (status, body) = request(&server, "/docs/markdown");
-    assert_eq!(status, 200);
-    assert_eq!(
-        body,
-        cli(&ws, &["q", ".", "--output=markdown"]),
-        "GET /docs/markdown is napl q . --output=markdown"
+
+    let (status, body) = request(&server, "/q?expr=now");
+    assert_eq!(status, 400, "an impure builtin is refused at the same gate");
+    let refusal: Value = serde_json::from_slice(&body).expect("a canonical refusal");
+    assert!(
+        refusal["detail"].as_str().unwrap_or_default().contains("now"),
+        "the refusal names the builtin: {refusal}"
     );
-}
 
-#[test]
-fn the_module_param_narrows_the_envelope_and_an_unknown_module_is_a_404_naming_it() {
-    let (_scratch, ws) = fixture_two_modules("serve-narrow");
-    let (server, _) = start(&ws, "0");
-
-    let (status, body) = request(&server, "/docs/markdown?module=leaf");
+    let (status, body) = request(&server, "/q?expr=.modules[0]&output=markdown");
     assert_eq!(status, 200);
     let envelope: Value = serde_json::from_slice(&body).expect("an envelope");
     let modules = envelope["modules"].as_array().expect("modules");
-    assert_eq!(modules.len(), 1, "one module was named");
-    assert_eq!(modules[0]["name"], json!("leaf"));
-
-    let (status, body) = request(&server, "/docs/markdown?module=ghost");
-    assert_eq!(status, 404);
-    let refusal: Value = serde_json::from_slice(&body).expect("a canonical error");
-    assert_eq!(refusal["unknown"], json!("ghost"), "the error names it");
-    assert!(refusal["detail"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("ghost"));
+    assert_eq!(modules.len(), 1, "the expression selected one module");
+    assert_eq!(modules[0]["name"], json!("base"));
 }
 
 #[test]
@@ -385,7 +400,7 @@ fn the_server_binds_localhost_only_and_refuses_a_taken_port_canonically() {
         "the only address the server binds"
     );
     let (server, _) = start(&ws, "0");
-    let (status, _) = request(&server, "/doc");
+    let (status, _) = request(&server, "/q?expr=.");
     assert_eq!(status, 200, "the loopback interface answers");
 
     let second = Command::new(BIN)
@@ -446,7 +461,7 @@ fn no_route_writes_to_the_store_or_the_working_tree() {
     let (server, _) = start(&ws, "0");
     let before = tree_digests(&ws);
 
-    for route in ["/doc", "/docs/markdown", "/openapi.json"] {
+    for route in ["/q?expr=.", "/q?expr=.&output=markdown", "/openapi.json"] {
         let (status, _) = request(&server, route);
         assert_eq!(status, 200, "{route} answers");
     }

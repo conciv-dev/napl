@@ -1,30 +1,28 @@
-import type {operations} from './generated/openapi.ts'
+import type {components, operations} from './generated/openapi.ts'
 import {readEventStream, type NaplEvent} from './events.ts'
 
-type DocQuery = NonNullable<operations['get_doc']['parameters']['query']>
-type MarkdownQuery = NonNullable<operations['get_docs_markdown']['parameters']['query']>
+type QQuery = NonNullable<operations['q']['parameters']['query']>
 
-export type DocOptions = {
-  readonly workingTree?: DocQuery['workingTree']
+export type QOptions = {
+  readonly expr: QQuery['expr']
+  readonly output?: QQuery['output']
+  readonly workingTree?: QQuery['workingTree']
+  readonly raw?: QQuery['raw']
   readonly signal?: AbortSignal
 }
 
-export type MarkdownOptions = {
-  readonly workingTree?: MarkdownQuery['workingTree']
-  readonly modules?: readonly NonNullable<MarkdownQuery['module']>[]
-  readonly signal?: AbortSignal
-}
+export type RawQOptions = QOptions & {readonly raw: true}
 
-export type DocsEnvelope = {
-  readonly docsVersion: number
-  readonly head: string | null
-  readonly modules: readonly unknown[]
-}
+export type DocsEnvelope = components['schemas']['DocsEnvelope']
+
+export type CanonicalError = components['schemas']['CanonicalError']
 
 export type NaplClient = {
   readonly baseUrl: string
-  readonly doc: (options?: DocOptions) => Promise<unknown>
-  readonly docsMarkdown: (options?: MarkdownOptions) => Promise<DocsEnvelope>
+  readonly q: {
+    (options: RawQOptions): Promise<string>
+    (options: QOptions): Promise<unknown>
+  }
   readonly openapi: (options?: {readonly signal?: AbortSignal}) => Promise<unknown>
   readonly events: (options?: {readonly signal?: AbortSignal}) => AsyncGenerator<NaplEvent>
 }
@@ -58,9 +56,26 @@ export const isDocsEnvelope = (value: unknown): value is DocsEnvelope => {
   const fields: Record<string, unknown> = {...value}
   return (
     typeof fields.docsVersion === 'number' &&
-    (typeof fields.head === 'string' || fields.head === null) &&
+    (typeof fields.head === 'string' || fields.head === null || fields.head === undefined) &&
     Array.isArray(fields.modules)
   )
+}
+
+const resultsOf = (text: string): unknown => {
+  const values = text
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line): unknown => JSON.parse(line))
+  return values.length === 1 ? values[0] : values
+}
+
+const queryOf = (options: QOptions): URLSearchParams => {
+  const query = new URLSearchParams()
+  query.set('expr', options.expr)
+  if (options.output !== undefined) query.set('output', options.output)
+  if (options.workingTree === true) query.set('workingTree', 'true')
+  if (options.raw === true) query.set('raw', 'true')
+  return query
 }
 
 export const createNaplClient = (options: NaplClientOptions): NaplClient => {
@@ -75,30 +90,19 @@ export const createNaplClient = (options: NaplClientOptions): NaplClient => {
     throw serverError(response.status, detailOf(body, response.status), body)
   }
 
-  const json = async (route: string, query: URLSearchParams, signal?: AbortSignal): Promise<unknown> => {
-    const response = await request(route, query, signal)
-    return response.json()
-  }
-
-  const workingTreeQuery = (workingTree?: boolean): URLSearchParams => {
-    const query = new URLSearchParams()
-    if (workingTree === true) query.set('workingTree', 'true')
-    return query
+  const q = async (given: QOptions): Promise<unknown> => {
+    const response = await request('/q', queryOf(given), given.signal)
+    const text = await response.text()
+    return given.raw === true ? text : resultsOf(text)
   }
 
   return {
     baseUrl,
-    doc: (given = {}) => json('/doc', workingTreeQuery(given.workingTree), given.signal),
-    docsMarkdown: async (given = {}) => {
-      const query = workingTreeQuery(given.workingTree)
-      for (const module of given.modules ?? []) query.append('module', module)
-      const envelope = await json('/docs/markdown', query, given.signal)
-      if (!isDocsEnvelope(envelope)) {
-        throw new Error('the markdown route answered something that is not a docs envelope')
-      }
-      return envelope
+    q: q as NaplClient['q'],
+    openapi: async (given = {}) => {
+      const response = await request('/openapi.json', new URLSearchParams(), given.signal)
+      return response.json()
     },
-    openapi: (given = {}) => json('/openapi.json', new URLSearchParams(), given.signal),
     events: async function* (given = {}) {
       const response = await request('/events', new URLSearchParams(), given.signal)
       if (response.body === null) throw new Error('the event stream carried no body')

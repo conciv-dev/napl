@@ -50,16 +50,18 @@ function sectionBody(module: ReferenceModule): string {
   const preamble = modulePreamble(module)
   if (preamble.length > 0) parts.push(preamble)
   for (const section of module.sections) {
-    const body = section.markdown.trim()
-    if (body.length === 0) continue
-    parts.push(`${referenceSectionOpen(section.id)}\n\n${body}\n\n${REFERENCE_SECTION_CLOSE}`)
+    for (const fence of section.fences) {
+      const body = fence.markdown.trim()
+      if (body.length === 0) continue
+      parts.push(`${referenceSectionOpen(fence.id)}\n\n${body}\n\n${REFERENCE_SECTION_CLOSE}`)
+    }
   }
   return `${parts.join('\n\n')}\n`
 }
 
 function isDocumented(module: ReferenceModule): boolean {
   if (modulePreamble(module).length > 0) return true
-  return module.sections.some((section) => section.markdown.trim().length > 0)
+  return module.sections.some((section) => section.fences.some((fence) => fence.markdown.trim().length > 0))
 }
 
 function moduleFile(module: ReferenceModule): string {

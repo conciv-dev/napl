@@ -7,11 +7,26 @@ export type ReferenceFile = {
   readonly excerpt: string
 }
 
+export type ReferenceFenceSource = {
+  readonly lines: readonly [number, number] | null
+  readonly note: string
+  readonly referenceStatus: 'fresh' | 'stale'
+  readonly files: readonly ReferenceFile[]
+}
+
+export type ReferenceFence = {
+  readonly id: string
+  readonly lines: readonly [number, number] | null
+  readonly markdown: string
+  readonly sources: readonly ReferenceFenceSource[]
+}
+
 export type ReferenceSection = {
   readonly id: string
   readonly lines: readonly [number, number]
   readonly markdown: string
   readonly files: readonly ReferenceFile[]
+  readonly fences: readonly ReferenceFence[]
   readonly referenceStatus: 'fresh' | 'stale'
 }
 
@@ -50,15 +65,42 @@ function parseFile(value: unknown): ReferenceFile {
   }
 }
 
+function parseFenceSource(value: unknown): ReferenceFenceSource {
+  const fields = asRecord(value)
+  return {
+    lines: asLines(fields.lines),
+    note: asString(fields.note),
+    referenceStatus: fields.referenceStatus === 'stale' ? 'stale' : 'fresh',
+    files: Array.isArray(fields.files) ? fields.files.map(parseFile) : [],
+  }
+}
+
+export function referenceFenceId(sectionId: string, index: number): string {
+  return `${sectionId}-f${String(index)}`
+}
+
+function parseFence(sectionId: string, value: unknown, index: number): ReferenceFence {
+  const fields = asRecord(value)
+  return {
+    id: referenceFenceId(sectionId, index),
+    lines: asLines(fields.lines),
+    markdown: asString(fields.markdown),
+    sources: Array.isArray(fields.sources) ? fields.sources.map(parseFenceSource) : [],
+  }
+}
+
 function parseSection(value: unknown): ReferenceSection {
   const fields = asRecord(value)
   const lines = asLines(fields.lines) ?? [0, 0]
   const files = Array.isArray(fields.files) ? fields.files.map(parseFile) : []
+  const id = asString(fields.id)
+  const fences = Array.isArray(fields.fences) ? fields.fences.map((fence, index) => parseFence(id, fence, index)) : []
   return {
-    id: asString(fields.id),
+    id,
     lines,
     markdown: asString(fields.markdown),
     files,
+    fences,
     referenceStatus: fields.referenceStatus === 'stale' ? 'stale' : 'fresh',
   }
 }
