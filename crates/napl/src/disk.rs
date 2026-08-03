@@ -106,8 +106,8 @@ impl ObjectSource for Store {
     }
 }
 
-/// How many loose object files the store holds, the count the automatic repack
-/// threshold is read against.
+/// How many loose object files the store holds, the count that decides whether
+/// the automatic repack has anything to do.
 pub fn loose_object_count(store: &Store) -> Result<usize> {
     store_io::loose_object_count(&store.root).map_err(store_error)
 }

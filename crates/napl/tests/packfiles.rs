@@ -1,8 +1,8 @@
 //! Packfiles end to end against the real binary.
 //!
-//! `gc --apply` repacks, a commit after a repack keeps writing loose objects, a
-//! commit that crosses the compiled-in loose bound repacks itself and says so,
-//! and the pack the automatic path writes is the pack `gc` would have written.
+//! `gc --apply` repacks, every successful commit repacks itself and says so, two
+//! commits in a row each leave one pack and its index, and the pack the
+//! automatic path writes is the pack `gc` would have written.
 
 mod common;
 
@@ -99,6 +99,29 @@ fn pack_bytes(ws: &Path, name: &str) -> Vec<u8> {
     std::fs::read(pack_dir(ws).join(format!("pack-{name}.naplpack"))).expect("the pack is readable")
 }
 
+/// Every file the store's object area holds, relative to `.napl/store`.
+fn store_object_files(ws: &Path) -> Vec<String> {
+    let store = ws.join(".napl/store");
+    let mut names: Vec<String> = Vec::new();
+    let mut stack = vec![store.join("objects")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rest = path.strip_prefix(&store).unwrap().to_string_lossy().into_owned();
+                names.push(rest);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 /// Every loose object file the store holds.
 fn loose(ws: &Path) -> BTreeSet<String> {
     let objects = ws.join(".napl/store/objects");
@@ -118,9 +141,10 @@ fn loose(ws: &Path) -> BTreeSet<String> {
     names
 }
 
-/// Write `count` loose blob objects straight into the store, so a commit that
-/// follows crosses the compiled-in loose bound. They are unreachable by
-/// construction: nothing names them, which is exactly what makes them litter.
+/// Write `count` loose blob objects straight into the store, standing in for
+/// the window between a publication and the commit that lands it. They are
+/// unreachable by construction: nothing names them, which is exactly what makes
+/// them litter.
 fn seed_loose(ws: &Path, count: usize) {
     let objects = ws.join(".napl/store/objects");
     for index in 0..count {
@@ -157,6 +181,7 @@ fn answers(ws: &Path) -> Vec<(String, String)> {
 #[test]
 fn gc_apply_repacks_the_reachable_closure_into_one_pack_and_the_store_still_answers() {
     let (_scratch, ws) = with_history("gc-repack");
+    seed_loose(&ws, 4);
     let before = answers(&ws);
     assert!(!loose(&ws).is_empty(), "the store starts out loose");
 
@@ -186,12 +211,16 @@ fn gc_apply_repacks_the_reachable_closure_into_one_pack_and_the_store_still_answ
 #[test]
 fn the_dry_gc_reports_what_a_repack_would_write_without_writing_it() {
     let (_scratch, ws) = with_history("gc-dry");
+    seed_loose(&ws, 4);
+    let loose_before = loose(&ws);
+    let packs_before = packs(&ws);
     let (code, out, err) = run(&ws, &["gc"]);
     assert_eq!(code, 0, "{err}{out}");
     let planned = json(&out)["repack"].clone();
     assert!(planned["pack"].is_string(), "the dry run names the pack it would write");
     assert_eq!(planned["applied"], Value::Bool(false));
-    assert_eq!(packs(&ws).len(), 0, "and writes nothing");
+    assert_eq!(loose(&ws), loose_before, "and writes nothing");
+    assert_eq!(packs(&ws), packs_before, "and packs nothing");
 
     let (code, out, err) = run(&ws, &["gc", "--apply"]);
     assert_eq!(code, 0, "{err}{out}");
@@ -202,50 +231,8 @@ fn the_dry_gc_reports_what_a_repack_would_write_without_writing_it() {
 }
 
 #[test]
-fn a_commit_after_a_repack_writes_loose_objects_beside_the_pack() {
-    let (_scratch, ws) = with_history("commit-after-repack");
-    assert_eq!(run(&ws, &["gc", "--apply"]).0, 0);
-    let pack = packs(&ws).first().cloned().expect("a pack exists");
-    let before = pack_bytes(&ws, &pack);
-    assert_eq!(loose(&ws).len(), 0);
-
-    write(
-        &ws.join("crates/base/src/api.rs"),
-        "pub fn one() -> u32 { 1 }\npub fn two() -> u32 { 2 }\npub fn four() -> u32 { 4 }\n",
-    );
-    let payload = add_and_commit(&ws, "base");
-    assert_eq!(payload["outcome"], Value::String("success".to_string()));
-    assert!(payload.get("repack").is_none(), "no repack under the bound: {payload}");
-
-    assert!(!loose(&ws).is_empty(), "the new objects landed loose");
-    assert_eq!(packs(&ws), vec![pack.clone()], "the pack is untouched");
-    assert_eq!(pack_bytes(&ws, &pack), before, "byte for byte");
-    assert_eq!(run(&ws, &["fsck"]).0, 0, "a store is the sum of its packs and its loose files");
-}
-
-#[test]
-fn a_commit_below_the_loose_threshold_never_repacks() {
-    let (_scratch, ws) = with_history("below-threshold");
-    let before = packs(&ws);
-    write(
-        &ws.join("crates/base/src/api.rs"),
-        "pub fn one() -> u32 { 1 }\npub fn five() -> u32 { 5 }\n",
-    );
-    let payload = add_and_commit(&ws, "base");
-    assert_eq!(payload["outcome"], Value::String("success".to_string()));
-    assert!(
-        payload.get("repack").is_none(),
-        "a commit under the bound says nothing about packing: {payload}"
-    );
-    assert_eq!(packs(&ws), before, "and packs nothing");
-}
-
-#[test]
-fn a_commit_crossing_the_loose_threshold_repacks_automatically_and_says_so() {
-    let (_scratch, ws) = with_history("above-threshold");
-    seed_loose(&ws, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
-    assert!(loose(&ws).len() > napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD);
-
+fn every_successful_commit_repacks_and_leaves_one_pack_its_index_and_no_reachable_loose() {
+    let (_scratch, ws) = with_history("commit-repacks");
     write(
         &ws.join("crates/base/src/api.rs"),
         "pub fn one() -> u32 { 1 }\npub fn six() -> u32 { 6 }\n",
@@ -256,16 +243,61 @@ fn a_commit_crossing_the_loose_threshold_repacks_automatically_and_says_so() {
     assert!(repack["pack"].is_string(), "the commit says what it packed: {payload}");
     assert!(repack["objectsPacked"].as_u64().unwrap() > 0);
     assert!(
-        repack["swept"].as_u64().unwrap()
-            >= napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD as u64,
+        repack["swept"].is_u64(),
         "and says what it swept beside it, because the repack subsumes the sweep: {payload}"
     );
 
-    assert_eq!(packs(&ws).len(), 1, "one pack");
-    assert_eq!(loose(&ws).len(), 0, "and nothing reachable left loose");
+    let pack = repack["pack"].as_str().unwrap().to_string();
+    assert_eq!(packs(&ws), vec![pack.clone()], "one pack holds the world");
+    assert_eq!(loose(&ws).len(), 0, "and nothing reachable is left loose");
+    assert_eq!(
+        store_object_files(&ws),
+        vec![
+            format!("objects/pack/pack-{pack}.idx"),
+            format!("objects/pack/pack-{pack}.naplpack"),
+        ],
+        "the store a reader sees is the pack and its index"
+    );
+    assert!(ws.join(".napl/store/HEAD").is_file(), "beside HEAD");
+
     let (code, report, err) = run(&ws, &["fsck"]);
     assert_eq!(code, 0, "{err}{report}");
     assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn two_commits_in_a_row_each_land_the_whole_closure_in_one_pack_and_the_store_answers_identically()
+{
+    let (_scratch, ws) = with_history("two-commits");
+    let bodies = [
+        "pub fn one() -> u32 { 1 }\npub fn nine() -> u32 { 9 }\n",
+        "pub fn one() -> u32 { 1 }\npub fn ten() -> u32 { 10 }\n",
+    ];
+    for body in bodies {
+        write(&ws.join("crates/base/src/api.rs"), body);
+        let payload = add_and_commit(&ws, "base");
+        assert_eq!(payload["outcome"], Value::String("success".to_string()));
+        let pack = payload["repack"]["pack"]
+            .as_str()
+            .unwrap_or_else(|| panic!("this commit repacked: {payload}"))
+            .to_string();
+        assert_eq!(packs(&ws), vec![pack.clone()], "one pack after every commit");
+        assert_eq!(loose(&ws).len(), 0, "and no reachable object left loose");
+
+        let before = answers(&ws);
+        let (code, out, err) = run(&ws, &["gc", "--apply"]);
+        assert_eq!(code, 0, "{err}{out}");
+        assert_eq!(
+            json(&out)["repack"]["pack"].as_str().unwrap(),
+            pack,
+            "the commit already wrote the pack gc would write"
+        );
+        assert_eq!(answers(&ws), before, "every command answers identically");
+
+        let (code, report, err) = run(&ws, &["fsck"]);
+        assert_eq!(code, 0, "{err}{report}");
+        assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
+    }
 }
 
 #[test]
@@ -274,7 +306,6 @@ fn the_automatic_repack_writes_the_byte_identical_pack_gc_would_have_written() {
     let (_gc_scratch, explicit) = with_history("gc-pack");
     let last = "pub fn one() -> u32 { 1 }\npub fn seven() -> u32 { 7 }\n";
 
-    seed_loose(&auto, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
     write(&auto.join("crates/base/src/api.rs"), last);
     let payload = add_and_commit(&auto, "base");
     let auto_pack = payload["repack"]["pack"].as_str().expect("the commit repacked").to_string();
@@ -294,8 +325,8 @@ fn the_automatic_repack_writes_the_byte_identical_pack_gc_would_have_written() {
 }
 
 #[test]
-fn a_removal_crossing_the_loose_threshold_repacks_through_the_same_seam() {
-    let (_scratch, ws) = with_history("removal-above-threshold");
+fn a_removal_repacks_through_the_same_seam() {
+    let (_scratch, ws) = with_history("removal-repacks");
     write(
         &ws.join("crates/spare/spare.napl"),
         "---\nmodule: spare\ndeps: []\ntargets: [rust]\n---\n# spare\n\nA module with nothing depending on it.\n",
@@ -303,17 +334,15 @@ fn a_removal_crossing_the_loose_threshold_repacks_through_the_same_seam() {
     write(&ws.join("crates/spare/src/api.rs"), "pub fn spare() -> u32 { 0 }\n");
     add_and_commit(&ws, "spare");
 
-    seed_loose(&ws, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
-    assert!(loose(&ws).len() > napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD);
-
     let (code, out, err) = run(&ws, &["remove", "spare"]);
     assert_eq!(code, 0, "{err}{out}");
     let payload = json(&out);
     let repack = payload["repack"].clone();
     assert!(
         repack["pack"].is_string(),
-        "a removal crosses the same bound through the same seam: {payload}"
+        "a removal packs through the same seam a commit does: {payload}"
     );
+    assert_eq!(packs(&ws).len(), 1, "and leaves one pack");
     assert_eq!(loose(&ws).len(), 0, "and nothing is left loose");
 
     let (code, report, err) = run(&ws, &["fsck"]);
@@ -379,7 +408,6 @@ fn an_abandoned_objects_lock_is_stolen_rather_than_wedging() {
 #[test]
 fn a_commit_that_cannot_repack_says_so_rather_than_going_quiet() {
     let (_scratch, ws) = with_history("repack-skipped");
-    seed_loose(&ws, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
     plant_objects_lock(&ws, u64::from(std::process::id()));
 
     write(
@@ -397,8 +425,5 @@ fn a_commit_that_cannot_repack_says_so_rather_than_going_quiet() {
         Value::String("lock-contended".to_string()),
         "and the payload says why rather than going quiet: {payload}"
     );
-    assert!(
-        loose(&ws).len() > napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD,
-        "the store really is still loose"
-    );
+    assert!(!loose(&ws).is_empty(), "the store really is still loose");
 }

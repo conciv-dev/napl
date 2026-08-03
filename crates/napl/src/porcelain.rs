@@ -1149,14 +1149,19 @@ fn pack_finding(finding: napl_store::store_io::PackFinding) -> crate::maintenanc
     crate::maintenance::FsckFinding::PackDamaged { pack, detail }
 }
 
-/// Repack the store when its loose-object count crosses the compiled-in bound.
+/// Repack the store whenever it holds a loose object.
 ///
 /// Called after a successful commit's critical section and outside every lock:
 /// the pointer has already moved, so a repack here never lengthens the bounded
 /// section and never blocks a writer. It packs the same reachable closure `gc
 /// --apply` packs, so the pack it writes is byte-identical to gc's.
+///
+/// There is no threshold. Every successful commit and every successful removal
+/// runs it, so the store a reader sees is always one pack, its index, and HEAD,
+/// and loose objects live only inside the window between a publication and the
+/// commit that lands it.
 pub fn repack_if_loose(store: &Store) -> Result<RepackAttempt> {
-    if disk::loose_object_count(store)? <= crate::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD {
+    if disk::loose_object_count(store)? == 0 {
         return Ok(RepackAttempt::NotNeeded);
     }
     let reachable = match store.head()? {
@@ -1187,7 +1192,7 @@ pub const LOCK_CONTENDED: &str = "lock-contended";
 /// watching a store grow deserves the reason, and a lock another repack holds is
 /// a reason rather than an absence.
 pub enum RepackAttempt {
-    /// The store is under the bound, or has nothing to pack.
+    /// The store holds no loose object, or has nothing to pack.
     NotNeeded,
     /// A repack was due and stood aside, naming why.
     Skipped(&'static str),

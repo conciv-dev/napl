@@ -34,19 +34,38 @@ use crate::store_view::ObjectSource;
 /// object points *at* it, so a purely forward walk would sweep every head the
 /// repository ever had. Any snapshot whose event this walk already reached is
 /// therefore itself a root, and the closure runs to a fixpoint.
+///
+/// A recorded receipt is named the same indirect way. A transition names its
+/// receipt by the semantic identity, which covers the semantic body alone so two
+/// receipts differing only in reported telemetry name the same transition; the
+/// object the store holds is the fuller one, provenance included, and no
+/// reachable object carries its name. That is still an edge, derivable from the
+/// receipt's own bytes, and an edge is a reason to keep: history's usage and
+/// every price a reader can ask for live in exactly those objects, so sweeping
+/// them would turn reported telemetry into a silent absence. Any receipt whose
+/// semantic identity this walk reached is therefore a root too.
 pub fn reachable_from_head(source: &dyn ObjectSource, head: &str) -> Result<BTreeSet<String>> {
     let mut reached: BTreeSet<String> = BTreeSet::new();
     close_over(source, &[head.to_string()], &mut reached)?;
 
     let snapshots = snapshot_events(source)?;
+    let receipts = receipt_semantic_names(source)?;
     loop {
-        let roots: Vec<String> = snapshots
+        let mut roots: Vec<String> = snapshots
             .iter()
             .filter(|(snapshot, event)| {
                 !reached.contains(*snapshot) && reached.contains(*event)
             })
             .map(|(snapshot, _)| snapshot.clone())
             .collect();
+        roots.extend(
+            receipts
+                .iter()
+                .filter(|(receipt, semantic)| {
+                    !reached.contains(*receipt) && reached.contains(*semantic)
+                })
+                .map(|(receipt, _)| receipt.clone()),
+        );
         if roots.is_empty() {
             return Ok(reached);
         }
@@ -107,6 +126,35 @@ fn collect_hashes(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Every stored receipt paired with the semantic identity a transition names it
+/// by, sorted by receipt.
+///
+/// A receipt whose bytes do not parse contributes no pairing, exactly as an
+/// unverifiable object contributes no edges: this walk keeps what it can name and
+/// leaves damage for fsck to report.
+fn receipt_semantic_names(source: &dyn ObjectSource) -> Result<BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for name in source.names()? {
+        let Some(bytes) = source.envelope(&name)? else {
+            continue;
+        };
+        let Ok(verified) = verify_object(&name, &bytes) else {
+            continue;
+        };
+        if verified.kind != ObjectKind::Receipt {
+            continue;
+        }
+        let Ok(receipt) = crate::receipt::parse_receipt(&verified.payload) else {
+            continue;
+        };
+        let semantic = crate::receipt::receipt_semantic_hash(&receipt);
+        if semantic != name {
+            out.insert(name, semantic);
+        }
+    }
+    Ok(out)
+}
+
 /// Every stored snapshot paired with the event it records, sorted by snapshot.
 fn snapshot_events(source: &dyn ObjectSource) -> Result<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
@@ -143,15 +191,6 @@ pub fn gc_json(swept: &[String], kept: usize) -> Value {
         "swept": swept,
     })
 }
-
-/// The compiled-in loose-object bound that trips an automatic repack.
-///
-/// A count, never a clock: when the repack fires is a function of store content
-/// alone, so the same store crossing the same bound repacks at the same commit
-/// on every machine. It sits beside the evidence bounds as a compiled-in number
-/// nobody configures, and packing early costs nothing because the pack a
-/// crossing writes is byte-identical to the one `gc --apply` would write.
-pub const LOOSE_OBJECT_REPACK_THRESHOLD: usize = 1024;
 
 /// The canonical JSON body of a repack report: the pack written, the objects it
 /// holds, and the files removed behind it.
