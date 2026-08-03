@@ -1,0 +1,2022 @@
+napl-store blob v1 104406
+# NAPL: the deterministic compiler
+
+This prompt describes the entire NAPL toolchain, rebuilt as one small Cargo
+workspace of exactly three crates. It replaces the legacy 76-crate
+implementation completely; git history holds the original. This prompt is
+the governing contract: the workspace's `.napl` prompts and the committed
+code are the two truths, and no external document outranks them.
+
+## Layout: this module generates two crates on top of the ported store
+
+The workspace layout is fixed: the records directory `.napl/` lives at the
+repository root; generated code installs under `crates/`; a module's
+prompt file lives inside the crate directory that receives its code, and
+the crate is the folder: every module whose `.napl` file sits in
+`crates/<name>/` compiles into the `<name>` crate as its own source
+module, so one crate may be described by several prompt files
+(`crates/napl/napl.napl` and `crates/napl/commands.napl` both build
+`crates/napl/`). Module discovery finds prompts by walking the workspace
+for `*.napl` files, and the workspace root is the nearest ancestor
+directory containing `.napl`. A subtree that contains its own `.napl`
+directory is a separate workspace: discovery never descends into it, the
+way git never descends into a nested repository. Hidden directories and
+`node_modules` are never descended into.
+
+The proven store already exists as a hand-ported crate at
+`crates/napl-store/` (same envelope format `napl-store <kind> v1
+<len>\n<payload>`, SHA-256 names, canonical JSON payloads, same object
+kinds, same `.napl/store/` on-disk layout with HEAD compare-and-swap,
+module-keyed locks, and dead-holder steal, ported code and tests from the
+legacy store crates). Use its public API through a path dependency; do not
+reimplement, wrap thinly, or fork any of its types or logic. The four new
+object kinds the compiler needs (`transition`, `receipt`, `surface`,
+`target-def`) already exist in it additively.
+
+::: test
+name: the ported store hashes objects exactly as the original store crates did
+given: { vectors: ported_store_hash_test_corpus }
+expect: { all_pass_unmodified: true }
+:::
+
+::: test
+name: identical payload under two object kinds gets two different names
+given: { payload: "X", kind_a: blob, kind_b: snapshot }
+expect: { equal: false }
+:::
+
+This module's generated output is as many crates as the design needs, side
+by side in the module's owned directory. Keep it a small, clearly separated
+workspace (this replaces a 76-crate explosion; do not recreate one), with
+`napl-store` staying its own untouched crate. The natural split, which you
+may adjust if the design genuinely wants another boundary:
+
+1. **`napl-core/`** (lib): the pure compiler. Parsing `.napl` files (YAML
+   frontmatter: module, deps, targets, tests; markdown body), discovery and
+   dependency graph, canonical path grammar, the identity vocabulary,
+   per-module artifact slices, wave planning, tree-sitter surface extraction
+   for Rust and TypeScript targets, the surface grammar, placement rules
+   and entry-file projection derivation, receipt verification logic, the commit
+   decision table as pure functions, blame line-ancestry replay, lint
+   diagnosis, cost calculation, evidence validation. No filesystem writes,
+   no locks, no clocks, no environment reads: everything enters as
+   arguments and leaves as values.
+2. **`napl-cli/`** (bin `napl`): every command, each a thin composition of
+   napl-core derivations and napl-store reads plus the one guarded write
+   path. No private logic in the binary beyond argument parsing and
+   formatting.
+
+The crates depend on `napl-store` by path, `serde_json`, `sha2`,
+`tree-sitter`, `tree-sitter-rust`, `tree-sitter-typescript`, `clap`
+(builder API only, driving the command line contract below), and nothing
+that talks to a network, spawns a process, or reads clocks; those
+declarations live in the user-owned manifests, not in any module's
+output. Ensure `cargo test` passes for both crates and `napl-store` from
+their workspace before finishing. Generated code is authored against its
+final installed location, never a staging tree: acceptance runs at the
+final location, so green certifies the bytes where they live. The
+working-tree add forms are the operational spelling of this law: author
+and verify in place, then stage from where the bytes live; assembling a
+separate candidate directory is the exception, for staging bytes that
+are not the working tree, never the routine.
+
+When several modules share one crate, the crate's shared entry files are
+derived projections owned by no module: the crate root `lib.rs` module
+list is recomputed at commit from the union of the crate's committed
+module file sets, and the binary's command registry is recomputed from
+the command tables the crate's modules expose under one fixed convention
+(each module may expose `pub fn commands() -> &'static [CommandSpec]`
+from its own files; the dispatch loop iterates the derived registry and
+contains no per-command match arms of its own). A module's owned output
+therefore never includes the shared entry files, two modules can never
+claim the same path, and a commit that would write a projection-owned
+path is rejected as invalid-candidate.
+
+A prompt at the workspace root is legal and means the workspace root is
+the crate directory, exactly as git treats the directory it was
+initialized in: the placement root is the empty workspace-relative path,
+every workspace-relative path is inside it, and every join against it
+produces clean relative paths, never a fabricated leading separator. A
+cold workspace whose first prompt sits beside `.napl` therefore commits
+its first module with no configuration; placement never needs declaring
+because the prompt's location is the declaration.
+
+::: test
+name: a root-level prompt places at the workspace root and its module commits
+given: { workspace: fresh_init_root_prompt, candidate: valid_root_level }
+expect: { placement_root: "", owned_globs_relative: true, outcome: installed }
+:::
+
+::: test
+name: status for a root-level module reports a workspace-root plan with clean globs
+given: { workspace: fresh_init_root_prompt, flag: module_root }
+expect: { plan_placement_root: "", owned_globs_leading_separator: false }
+:::
+
+## The command line contract
+
+Every command the registry serves declares its full grammar in its
+`CommandSpec`: name, a one-line summary, the exact usage line, and the
+closed table of flags it accepts, each with arity and meaning. The
+dispatch loop owns two behaviors ahead of every command, so no command
+can get them wrong. First, help: `napl help` lists every registered
+command with its summary, `napl help <command>` and `--help` or `-h`
+anywhere in a command's arguments print that command's usage line, flag
+table, and summary, exit 0, and never invoke the command. Help speaks
+human by default and machine on request: when stdout is a terminal or
+`--human` is passed, help renders readable text from the registry,
+usage line, summary, flag table with meanings, and one worked example
+per command; when stdout is piped or `--json` is passed, help emits
+the canonical JSON registry exactly as today, byte-stable. Help is
+the only command with a human rendering; every other command speaks
+canonical JSON everywhere, and the two help renderings derive from
+the one registry so they can never disagree. Help is a pure
+read: no store access, no filesystem write, no state change of any kind,
+and this holds for every command including `init` and `watch`. Second,
+strict parsing: an argument beginning with `--` that the command's flag
+table does not name is a usage error, never ignored; the error goes to
+stderr as canonical JSON naming the unknown flag, listing the command's
+valid flags, and suggesting the nearest declared flag by edit distance
+when one is close, and the command does not execute. Exit 2 is the
+pinned usage-error code for the whole binary: unknown command, unknown
+flag, missing required flag or positional, malformed flag value. A
+usage error always restates the command's exact usage line, so the
+error itself teaches the grammar.
+
+The parser behind this contract is clap's builder API, constructed at
+dispatch from the CommandSpec registry, never derive macros and never
+per-command clap declarations: the registry stays the single source of
+grammar and clap is its execution engine. clap's own renderings are
+never emitted; every parse failure is caught and served as the
+canonical JSON usage error above, byte-shaped by this contract alone.
+`--flag value` and `--flag=value` parse identically; no command
+declares short flags today, so clustering is outside the contract
+until one does. The registry pre-pass, not clap, is what refuses an
+undeclared flag, because the canonical JSON payload with its
+nearest-name suggestion is pinned by this contract; clap normalizes
+spellings and values behind it. `napl completions <shell>` emits a completion script for
+`bash`, `zsh`, or `fish`, generated from the same registry, a pure
+read on stdout; an unknown shell name is a usage error.
+
+The commands whose meaning requires a committed head are exactly
+`diff`, `blame`, and `notes add`; in a workspace that has none they
+answer with a prerequisite error, never an empty success shape: the
+payload names what is missing and the exact sequence that creates it,
+from `napl init` through writing a prompt beside `.napl`, `add`, and
+`commit`. `log` and `show` keep their committed contracts and answer
+empty honestly. `napl blame` on a path no committed module owns, and
+`napl diff` for a target under which no committed module owns output,
+say so: the payload carries `tracked: false` and a reason naming the
+absent baseline, never an empty patch or empty ancestry that reads as
+success. Diff's operand is a target name and its usage line spells it
+`<target-name>`; an operand that is not one (a module name, a file
+path) is a usage error naming the target names that exist, so the
+argument teaches its own vocabulary. The `napl notes add` refusal for a working path
+that is not an object name states how an object name is obtained,
+naming `napl log` and `napl show` with a one-line example.
+
+::: test
+name: flag equals value and separated value parse identically
+given: { workspace: fixture_two_modules, invocations: ["status --module leaf", "status --module=leaf"] }
+expect: { outputs_byte_identical: true }
+:::
+
+::: test
+name: completions emits a script for a known shell and refuses an unknown one
+given: { workspace: fixture_two_modules, invocations: ["completions zsh", "completions tcsh"] }
+expect: { zsh_exit_code: 0, zsh_output_nonempty: true, tcsh_exit_code: 2, store_bytes_unchanged: true }
+:::
+
+::: test
+name: blame on an unowned path and diff on an outputless target say untracked
+given: { workspace: fixture_two_modules, blame_path: file_no_module_owns, diff_target: target_without_outputs }
+expect: { tracked: false, reason_names_baseline: true, exit_code: 0 }
+:::
+
+::: test
+name: status reports code-side drift and stale references beside prompt freshness
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched }
+expect: { module_drift: true, stale_reference_count: 1, prompt_side_fresh: true }
+:::
+
+::: test
+name: a headless workspace answers baseline commands with the prerequisite sequence
+given: { workspace: fresh_init_no_commits, invocation: "blame some/file.rs" }
+expect: { error_names_missing_head: true, sequence_named: [init, prompt, add, commit] }
+:::
+
+::: test
+name: init with a help flag prints usage and mutates nothing
+given: { directory: empty, invocation: "init --help" }
+expect: { exit_code: 0, created: [], usage_printed: true }
+:::
+
+::: test
+name: an unknown flag is a usage error naming the flag and suggesting the nearest
+given: { workspace: fixture_two_modules, invocation: "add cand --modul m" }
+expect: { exit_code: 2, error_names_unknown: "--modul", suggested: "--module", executed: false }
+:::
+
+::: test
+name: help lists every registered command and per-command help states exact usage
+given: { workspace: fixture_two_modules, invocations: ["help", "help add"] }
+expect: { all_commands_listed: true, add_usage_line_present: true, exit_code: 0, store_bytes_unchanged: true }
+:::
+
+::: test
+name: help renders human text under the human flag and identical json when piped
+given: { workspace: fixture_two_modules, invocations: ["help --human", "help --json"] }
+expect: { human_not_json: true, human_carries_example: true, json_byte_stable: true }
+:::
+
+Manifests are user-owned glue seams, not records: `Cargo.toml` at the
+workspace root and in every crate belongs to the user, edited by hand
+like any Rust project, tracked by git, consumed by cargo, and NEVER
+owned, installed, validated, or rewritten by the toolchain. A candidate
+containing a manifest path is rejected as invalid-candidate; no module's
+owned output includes one; nothing in the store records manifest bytes.
+The toolchain's only relationship to manifests is diagnosis: `status`
+reports, as observations never as writes, a module placed in a crate the
+workspace manifest does not list, or a crate directory missing a
+manifest. Every manifest diagnostic names the exact workspace-relative
+manifest path it means and says the file is the user's to edit, so the
+manifest is never a thing status alludes to without locating. A dependency needed by generated code is added by editing the
+manifest, and the build battery is what proves it correct.
+
+::: test
+name: a candidate containing a manifest path is rejected
+given: { workspace: fixture_two_modules, candidate: contains_cargo_toml }
+expect: { outcome: invalid_candidate, manifest_bytes_unchanged: true }
+:::
+
+## The two principles
+
+P1 ownership: the toolchain owns `.napl` source, the derived layer, the
+store, and the mappings between them; every owned fact is provable from
+content alone. It contains no LLM invocation, no provider identifier, no
+model selection, no completion parsing, no process execution (the only
+process is `napl` itself), no clock reads in any semantic path, no
+randomness in any semantic path. Generation happens outside: the user's
+agent session reads the plan from `napl status`, the specification through
+the query surface, writes candidate code, and calls `napl add` then
+`napl commit`.
+
+::: test
+name: the binaries spawn no process and name no provider
+given: { crate_source: self }
+expect: { spawns_processes: false, provider_identifiers: [] }
+:::
+
+P2 footprint scoping: every operation declares a read set (content
+identities consumed), a semantic write set (owned records changed), and its
+derived projections plus physical install paths. Two operations conflict
+when semantic write sets overlap or one's accepted write changes a content
+identity in the other's read set. Derived projections (the crate-root
+lib.rs module list, the command registry) are never conflict-bearing:
+they are recomputed exactly once from the winning merged head inside
+commit and rebase. Manifests are outside footprints entirely: user-owned
+seams no operation reads as identity or writes at all.
+
+## Identity
+
+Expose `pub const CONTRACT_VERSION: u32 = 4` in napl-core (bumped from 1
+by the body-directive grammar, which changes how the same source bytes
+are interpreted, from 2 by the relaxed module-name rule below, which
+accepts sources contract 2 rejected, and from 3 by the capture verbs,
+whose three refusal outcomes join the closed terminal-outcome table). Per module and
+target: `surfaceHash` (hash of the recorded public surface), `inputKey`
+(hash of the canonical closure manifest over normalized source hash, direct
+dependencies' surfaceHashes, placement facts, entry-point version, target
+name plus target-definition hash, CONTRACT_VERSION), `baseStateKey` (the
+module's committed owned-output state hash), `sliceHash` (hash of the
+module's canonical compile slice). Whole-compile `artifactHash` includes
+scope and serves determinism tests only, never a commit precondition. Event
+identity is `H(content hash + sorted parent hashes)`; ordinals and
+timestamps are display metadata, never identity. Semantic identifiers are
+content hashes, never a timestamp, pid, hostname, random value, model, or
+provider. Telemetry lives in provenance records linking to semantic objects
+by hash.
+
+::: test
+name: "a module's inputKey covers source, direct dep surfaces, placement, target identity, and contract version"
+given: { workspace: fixture_two_modules, module: consumer }
+expect: { input_key_components: [source_hash, direct_dep_surface_hashes, placement_facts, target_name, target_definition_hash, entry_point_version, contract_version] }
+:::
+
+::: test
+name: changing a leaf's surface changes the direct dependent's inputKey only
+given: { workspace: fixture_chain_three, edit: rename_public_item_in_leaf }
+expect: { changed_input_keys: [middle], unchanged_input_keys: [top] }
+:::
+
+::: test
+name: a leaf edit absorbed by an unchanged intermediate surface leaves higher dependents' inputKeys unchanged
+given: { workspace: fixture_chain_three, edit: private_body_change_in_leaf }
+expect: { changed_input_keys: [], unchanged_input_keys: [middle, top] }
+:::
+
+::: test
+name: telemetry differences never change transition identity
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipts: [with_usage, without_usage] }
+expect: { transition_identities_equal: true }
+:::
+
+::: test
+name: history nodes are causal hashes over content plus sorted parents
+given: { workspace: fixture_two_modules, commits: 2 }
+expect: { event_id_components: [content_hash, sorted_parent_ids], ordinal_in_identity: false, timestamp_in_identity: false }
+:::
+
+## Module names
+
+A module name is any non-empty single-line scalar. The empty string is the only
+value rejected, surfaced as `mapping-integrity`. No character class, case, or
+identifier shape is required: `todo-app`, `todo_app`, and non-ascii names are all
+legal. The same rule governs every name position the parser reads, the `module`
+frontmatter value, each `deps` entry, and each declared root, so all three accept
+exactly the set the module rule accepts. This relaxation replaces the contract 2
+identifier constraint and rides the CONTRACT_VERSION bump to 3, the sanctioned
+identity transition. As with the 1-to-2 bump, every module's inputKey recomputes
+because CONTRACT_VERSION is one of its components; no source or surface changes,
+only the version does.
+
+Because a name is unrestricted, it is never used raw as a filesystem path segment
+or a store key. napl-core exposes one injective, reversible encoding used at every
+such site: each byte outside `[A-Za-z0-9._-]` is percent-encoded as `%XX` with
+uppercase hex, and a name that is exactly `.` or `..` has its dots percent-encoded
+too, so an encoded segment is never `/`, `\`, empty, `.`, or `..` and can never
+traverse or alias a directory. A name already matching `[A-Za-z0-9._-]` and not
+equal to `.` or `..` encodes to itself, so existing records keep their on-disk
+names: `todo-app` stays `todo-app`. Every writer that keys a record or scratch
+path by module name, the mapl, ir, attribution, and prompt-at-gen documents, the
+staging and relocation scratch directories, and the store root map, uses the
+encoded segment; decoding recovers the exact name. On a case-insensitive
+filesystem two names differing only in ascii case can still share one segment;
+that collision is the author's concern, distinct from the traversal safety above.
+
+Wherever a module name is serialized into a record it is written as a quoted,
+escaped scalar, never interpolated raw, so a name containing YAML or JSON
+metacharacters reparses to the identical name.
+
+::: test
+name: a non-identifier module name is accepted
+given: { workspace: fixture_single_module, module_name: "todo-app" }
+expect: { outcome: ok }
+:::
+
+::: test
+name: an empty module name is rejected as mapping-integrity
+given: { workspace: fixture_single_module, module_name: "" }
+expect: { outcome: mapping_integrity }
+:::
+
+::: test
+name: deps entries and declared roots accept the same names as the module rule
+given: { module_name: "todo-app", dep_name: "a-b", root_name: "x.y" }
+expect: { all_accepted: true }
+:::
+
+::: test
+name: the name encoding is injective reversible and never traverses
+given: { names: ["todo-app", "a/b", "..", "café", "a b"] }
+expect: { decode_roundtrip_equal: true, no_segment_in: ["/", "\\", "", ".", ".."], safe_subset_unchanged: ["todo-app"] }
+:::
+
+::: test
+name: a name with yaml metacharacters is written quoted and reparses identically
+given: { module_name: "a: {b} #c" }
+expect: { record_reparse_equal: true, written_as_quoted_scalar: true }
+:::
+
+## The compile derivation
+
+Compilation is a pure derivation and NOT a command: parse the graph,
+compute per-module slices for the changed frontier, derive
+dependency-ordered waves. Never persisted, and never spelled on the CLI —
+it is the internal engine of `status`, `add`, `commit`, `watch`, and the
+lsp. Per module the slice carries: normalized source body and hash, direct
+dependency surfaces and surfaceHashes, placement and allowed-output
+constraints including the surface grammar, the owned-output base and
+baseStateKey, inputKey, sliceHash, wave position, receipt requirements. It
+contains no provider, model, prompt assembly, credentials, timestamps,
+retry policy, pricing, or test results. `napl status --module <name>`
+reports the module's PLAN from this derivation — owned globs, placement
+root, projection ownership, receipt requirements, wave position — the
+invariant requirements only, a pure function of the working tree's
+prompts; candidate-dependent validation belongs to `add`, never the plan.
+
+Pending is never a bare boolean. A pending module names its reason
+from a closed vocabulary: `never-committed`, `source-changed`,
+`dependency-surface-moved`, `placement-changed`, `target-changed`,
+`contract-version-changed`; the reason is derived by comparing the
+current derivation's inputKey components against the identities the
+committed state records, the same facts the store already holds,
+never a guess. And because an undrifted working tree stages exactly
+the committed bytes, a pending module with no drift additionally
+says the landing would re-stamp identical bytes, so whether a
+pending module needs a real regeneration or a no-op landing is read
+off status, never discovered by staging and comparing tree hashes.
+
+::: test
+name: a pending module names dependency-surface-moved as its reason
+given: { workspace: fixture_chain_three, intervening_commit: leaf_surface_change, flag: module_middle }
+expect: { pending: true, pending_reason: dependency_surface_moved }
+:::
+
+::: test
+name: a pending undrifted module says the landing re-stamps identical bytes
+given: { workspace: fixture_chain_three, intervening_commit: leaf_surface_change, flag: module_middle }
+expect: { pending: true, drift: false, reland_identical_bytes: true }
+:::
+
+::: test
+name: a never committed module reads pending with its reason
+given: { workspace: fixture_two_modules, module: pending_never_committed, flag: module_pending }
+expect: { pending: true, pending_reason: never_committed }
+:::
+
+::: test
+name: a prompt edit reads pending as source-changed
+given: { workspace: fixture_two_modules, working_tree_edit: prompt_body_touched, flag: module_edited }
+expect: { pending: true, pending_reason: source_changed }
+:::
+
+::: test
+name: status reports a module plan derived from the working tree
+given: { workspace: fixture_two_modules, flag: module_leaf }
+expect: { plan_fields: [owned_globs, placement_root, receipt_requirements, wave_position], candidate_dependent_fields: absent }
+:::
+
+::: test
+name: status module answers live state and the derived projection beside the plan
+given: { workspace: fixture_two_modules, flag: module_leaf, working_tree_edit: leaf_output_touched }
+expect: { state_fields: [attribution, drift, pending, stale_references, tracked], drift: true, projection_path_present: true, projection_content_present: true }
+:::
+
+::: test
+name: show lists attached notes inline and log counts them
+given: { workspace: fixture_two_modules, history: [commit, note_attached] }
+expect: { show_notes_listed: 1, show_note_text_present: true, log_note_count: 1 }
+:::
+
+## Body directives
+
+The prompt body grammar reserves directive blocks, `directiveVersion 1`,
+and recognizing them is part of the identity contract: text that older
+binaries read as inert prose can be a compile error under this grammar, so
+this recognition rides a CONTRACT_VERSION bump, the sanctioned identity
+transition. The directives are `test` and the docs family stated below.
+For `test`, an opener is a line that is exactly `::: test`; the closer
+is a line that is exactly `:::`; nothing nests inside a test block. An
+unknown `::: <word>` opener is a compile error, never prose, so future
+directive names are non-breaking. Test blocks are body text: they count
+in normalized body lines and attribution ranges may cover them. Docs
+fences are the one exception, display content excluded from the
+semantic body, and their own section states that law in full.
+
+Block content is one case in an exact value grammar mapping 1:1 onto
+canonical JSON, so two binaries cannot disagree on a value: one mapping
+with keys `name` (required, non-empty, single line), `given` (optional,
+mapping), `expect` (required, mapping). Block mappings and sequences
+indent by exactly two spaces; flow `{}` and `[]` forms are allowed.
+Strings are double-quoted with JSON escapes, or plain scalars ended by a
+structural character (`:`, `,`, `{`, `}`, `[`, `]`, `#`) or end of line
+with no leading or trailing space. Numbers are JSON number syntax;
+`true`, `false`, `null` are keywords; every other plain scalar is a
+string. Nothing else from YAML exists here: no comments, no duplicate
+mapping keys, no anchors, aliases, tags, block scalars, multiline
+scalars, multi-document markers, octal or hex, timestamps, or merge keys.
+A case needing prose belongs in prose. Diagnostics are compile errors
+naming the exact body line, judged in this precedence: unclosed block,
+unknown directive name, nested opener, content outside the value grammar,
+missing or empty name, missing expect, duplicate case name within the
+module across both positions after NFC normalization and whitespace trim.
+Frontmatter `tests:` remains legal; a module's case set is the union of
+both positions; extraction of cases from body bytes is deterministic —
+same bytes, same cases.
+
+::: test
+name: an unclosed test directive block is a compile error naming its opener line
+given: { body: directive_without_closer }
+expect: { outcome: compile_error, line_named: opener }
+:::
+
+::: test
+name: "an unknown directive name is a compile error, never prose"
+given: { body: unknown_directive_opener }
+expect: { outcome: compile_error, treated_as_prose: false }
+:::
+
+::: test
+name: a duplicate case name across frontmatter and body errors
+given: { frontmatter_case: alpha, body_directive_case: alpha }
+expect: { outcome: compile_error, diagnostic: duplicate_case_name }
+:::
+
+::: test
+name: directive case extraction is deterministic
+given: { body: fixture_with_two_directives, runs: 2 }
+expect: { cases: 2, bytes_equal: true }
+:::
+
+### The docs directive
+
+A prompt section may carry `::: docs` fences. The body of a docs fence
+is display prose for human documentation: plain markdown plus the
+language's own directive vocabulary, never a renderer's component
+syntax, so any consumer that can render markdown and the named
+directives can render a prompt, and no prompt ever names a website's
+component.
+
+The docs vocabulary is language-owned and deliberately tiny: `docs`
+for prose, `example` for runnable content, `note` and `warning` as
+admonitions. An example body is validated: napl source in it must pass
+check and CLI invocations in it must parse under the live command
+grammar, so a published example cannot rot. An example fence may
+carry a `lang` attribute naming what its body is, `lang="napl"` for
+prompt source and `lang="cli"` for command invocations; when `lang`
+is present it selects the validator, and when it is absent the
+validator is chosen by inspection as before, so every existing fence
+keeps its meaning. A fenced code block inside the example keeps the
+validator its own info string names; the declared `lang` covers only
+content that carries no annotation of its own, so a `lang` can never
+switch off a validation the block already asked for. A `lang` the
+language does not know is refused
+naming the line, because a validated vocabulary with an unvalidated
+discriminator would let examples rot behind a typo. Directives named `x-`
+followed by anything are the extension namespace: carried verbatim,
+never validated, a renderer's private experiment and a candidate for
+promotion. A renderer meeting an unknown directive renders its body as
+a plain block, never an error, so old renderers survive new
+vocabulary; check keeps refusing unknown names, so tolerance is a
+renderer rule, never a check rule.
+
+Directive names follow the micromark grammar: alphanumeric plus `-`
+and `_`, never ending in `-` or `_`, so `x-tabs` is a name and a bare
+`x-` is not. Attributes are HTML-like braces per the same grammar,
+the `:::example{name="..."}` spelling: `{a}`, `{a=b}`, `{a="b"}`, and
+`{a='b'}` are equivalent, `.class` shorthands accumulate, and a later
+`#id` overrides an earlier one.
+
+Fence lines are unambiguous by shape: an opening line names its
+directive, a closing line is bare colons. The parser keeps a fence
+stack, and a closing line of N colons closes the innermost open fence
+whose opening count is at most N, the same discipline code fences
+use. But directive fences DO NOT NEST: a directive fence opened
+inside another open directive fence is a compile error naming its
+line, because no contract parses children, and a nested fence riding
+verbatim serializes as broken directive syntax in every downstream
+rendering of the prose. The lesson was paid for: fences are ordered
+siblings, prose then example then prose, and order is meaning. A
+future contract that parses children lifts this refusal explicitly;
+until then refusing at the door beats emitting garbage from it. Code
+fences suspend the stack, so a code block may show `:::` lines and
+directive syntax freely; directive syntax shown as prose must sit in
+a code fence for the same reason. Where micromark lets an unclosed
+container run silently to the end of its parent, check refuses it
+naming the opening line: deliberate strictness, not incompatibility.
+
+Where that strictness trips differs by fence kind, because the prose
+fences, docs, note, and warning, hold fully functioning markdown and
+prose owns headings. A `# ` or `## ` line inside an open example or
+test fence still refuses immediately as an unclosed fence, nothing
+but directive content belongs there. Inside an open prose fence the
+same line is prose, a heading the document renders like any other
+markdown, and the unclosed refusal for a prose fence fires where the
+fence provably cannot close: at the end of the body, naming the
+opening line. The trade is error locality for expressive prose, and
+it is the right trade exactly for the fences whose whole purpose is
+prose.
+
+::: test
+name: a heading inside a prose fence is prose not an unclosed fence
+given: { body_with: "a docs fence, a note fence, and a warning fence each holding `## Sub` lines before their closers" }
+expect: { compiles: true, heading_lines_inside_prose_bodies: true, semantic_body_excludes_them: true }
+:::
+
+::: test
+name: a heading inside an example or test fence still refuses immediately
+given: { body_with: "an example fence holding a `# ` line" }
+expect: { compile_error: true, error_names_opener_line: true }
+:::
+
+::: test
+name: an unclosed docs fence refuses at the end of the body naming its opener
+given: { body_with: "a docs fence never closed, followed by section headings to EOF" }
+expect: { compile_error: true, error_names_opener_line: true, later_sections_not_swallowed_silently: true }
+:::
+
+::: test
+name: the preamble title and description come from its markdown
+given: { preamble_body: "# Reading the store\n\nOne verb reads everything.\n" }
+expect: { title: "Reading the store", description: "One verb reads everything.", from_attrs: false }
+:::
+
+::: test
+name: docs fences accept no attributes
+given: { body_with: "a docs fence opened with a title attribute" }
+expect: { compile_error: true, error_names_attribute: title }
+:::
+
+Fences are ordered siblings within their section, and order is
+meaning: prose, then a warning, then more prose renders as that
+interleaved flow, which is how a caveat lands mid-explanation without
+nesting. Adjacent example fences sharing a name and differing by a
+variant attribute are one example in several spellings; how a
+renderer groups them is the renderer's business.
+
+The first docs fence of a module, when it sits before the module's
+first section heading, is the module preamble: its body introduces the
+module, and its markdown carries the module's document metadata the
+way prose always has. The preamble's first heading, whatever its
+level, is the module's display title; the first paragraph after that
+heading is its description; any renderer may use both for a page
+head, an index card, or a search snippet. There are no `title` or
+`description` attributes: metadata spelled outside the prose would be
+a second way to say what the markdown already says, and the docs
+fence accepts no attributes at all. A module without a preamble
+fence, or whose preamble carries no heading, simply has no display
+title beyond its name.
+
+Docs fences are display content, not contract. The semantic body of a
+prompt, the bytes that inputKey, attribution prompt hashes, and every
+freshness derivation consume, is the body with all docs fences
+removed, and attribution endpoints name lines of that semantic body,
+so inserting or growing a docs fence shifts no endpoint. Editing,
+adding, or deleting a docs fence therefore never re-keys a module,
+never marks code pending, and never moves an attribution endpoint. A
+prompt whose only change is inside docs fences produces the same
+inputKey and the same attribution verdicts, and the store records the
+new prompt bytes as a new object whose module state is unchanged.
+
+::: test
+name: "a docs-only edit changes prompt bytes but no key, pending, or endpoint"
+given: { edit: inside_docs_fence_only }
+expect: { input_key_changed: false, pending: [], endpoints_moved: 0, prompt_bytes_changed: true }
+:::
+
+::: test
+name: a docs fence containing a code fence containing three colons parses as one fence
+given: { body: docs_fence_with_code_fence_colons }
+expect: { docs_payloads: 1 }
+:::
+
+::: test
+name: a directive fence inside an open docs fence is a compile error naming its line
+given: { body: docs_fence_with_inner_example_same_count }
+expect: { compile_error: true, error_names_inner_fence_line: true }
+:::
+
+::: test
+name: a four-colon docs fence wrapping a three-colon example refuses the same way
+given: { body: four_colon_docs_wrapping_three_colon_example }
+expect: { compile_error: true, error_names_inner_fence_line: true }
+:::
+
+::: test
+name: a fence left open at section end is refused naming the opening line
+given: { body: docs_fence_without_closer }
+expect: { outcome: compile_error, line_named: opener }
+:::
+
+::: test
+name: an invalid directive name ending in a hyphen is refused naming the line
+given: { body: docs_fence_named_x_dash }
+expect: { outcome: compile_error }
+:::
+
+::: test
+name: an example lang attribute selects the validator
+given: { body: example_lang_napl_with_cli_looking_body }
+expect: { validated_as: napl_source }
+:::
+
+::: test
+name: an unknown example lang is refused naming the line
+given: { body: example_lang_unknown }
+expect: { outcome: compile_error }
+:::
+
+::: test
+name: a declared lang never switches off a validation a block asked for
+given: { body: example_lang_cli_containing_annotated_napl_block }
+expect: { napl_block_still_check_validated: true, unannotated_content_validated_as: cli }
+:::
+
+::: test
+name: a napl code block inside a docs fence that fails check is refused naming the block line
+given: { body: docs_fence_with_broken_napl_example }
+expect: { outcome: compile_error, line_named: example_block }
+:::
+
+::: test
+name: a CLI line inside an example fence must parse under the live command grammar
+given: { body: docs_example_with_ghost_cli_flag }
+expect: { outcome: compile_error }
+:::
+
+## Recorded surfaces
+
+At commit, extract the candidate's public API with tree-sitter (pinned
+grammars) and record it as a `surface` object; dependents' inputKeys pin
+recorded surfaceHashes, store facts, never demand scans. The surface
+grammar makes extraction sound by construction and violations reject as
+`mapping-integrity`: for Rust, public items must be named `pub`
+declarations at statically visible paths, no glob re-exports, no
+macro-generated `pub` items; a named `pub use` is allowed and is recorded
+as the unresolved written binding, never a resolved signature. For
+TypeScript: explicit named exports only, no `export *`. Extraction is
+syntactic, deterministic, and loud on malformed input. Loud means a
+payload, never silence: extraction over bytes that do not parse
+answers a parse failure naming the file and the first error's line,
+distinct from a genuinely empty surface, in every seat that extracts,
+the commit recorder, the `surface` read, and the query layer, so an
+empty item list always means parsed and nothing public. Re-extraction from
+committed output must reproduce the recorded surface byte-identically.
+
+The `surface` read is honest about absence the same way: a module with
+no committed state under the target answers `tracked: false` naming
+the absent baseline, never an empty item list that reads as a real
+surface with nothing public.
+
+::: test
+name: extraction over unparseable bytes answers parse-failed never an empty surface
+given: { source_bytes: syntactically_invalid_rust, extraction: rust_surface }
+expect: { outcome: parse_failed, error_names_line: true, served_as_empty_surface: false }
+:::
+
+::: test
+name: surface for an uncommitted module says untracked never an empty list
+given: { workspace: fixture_two_modules, module: pending_never_committed, read: surface_for_target }
+expect: { tracked: false, reason_names_baseline: true, empty_item_list_served: false }
+:::
+
+::: test
+name: a candidate with a glob re-export is rejected as mapping-integrity
+given: { workspace: fixture_two_modules, candidate: contains_glob_reexport }
+expect: { outcome: mapping_integrity, published_semantic_state: false }
+:::
+
+::: test
+name: a named pub use is recorded in the surface as the written binding
+given: { workspace: fixture_two_modules, candidate: valid_with_named_reexport }
+expect: { surface_contains_written_binding: true, surface_contains_resolved_signature: false }
+:::
+
+::: test
+name: recorded surface re-extraction from committed output is byte-identical
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer }
+expect: { reextraction_equal: true }
+:::
+
+## add, then commit
+
+Git parity is the mental model: `add` stages, `commit` installs. The
+receipt is an internal record between them, never a user-facing noun.
+`napl commit` with no arguments installs every staged record in
+dependency-wave order, rebasing where the decision table allows, one
+outcome reported per record; `--staged <record>` installs one. A
+multi-module add followed by a bare commit is therefore one command
+each, with the sequencing and retry the table already defines owned by
+the tool, never hand-looped; and when an earlier record in the same
+invocation moves the head so that a later one returns write-conflict
+or stale-input against it, bare commit re-derives that record against
+the new head, exactly what re-running add would produce, and retries
+it once, so modules sharing one crate land in one invocation instead
+of hand-ordered pairs. A retry that fails again returns its outcome
+honestly. A bare commit that finds nothing staged says so instead of
+dressing emptiness as success: the payload names that zero records
+were staged, and when any module carries working-tree drift it names
+each drifted module beside the exact `napl add` invocation that
+would stage it, so the empty commit is the teacher, never the trap.
+Commit sweeps the staged record it installed, so a later
+bare commit never re-attempts history; `napl gc` reports staged
+records among the unreachable, and `napl gc --apply` sweeps them:
+they are disposable litter by the git-state law, re-creatable by
+re-running add, and no one should ever hand-edit `.napl` to be rid of
+them.
+
+`napl add` stages a module state from any of three sources, and the
+working tree is the default one, exactly as in git:
+
+- `napl add <path> [<path>...]` names working-tree files. Each path
+  resolves to its owning module through the owned globs (unique by
+  commit invariant, so no `--module` is needed), and the staged state
+  is that module's committed output with exactly the named files
+  overlaid from the working tree. Paths owned by different modules
+  stage one record per module in one invocation. A path no module owns
+  is a usage error naming the owned globs that do exist.
+- `napl add --module <name>` stages the module's whole owned tree as
+  it sits in the working tree.
+- `napl add <candidate-dir> --module <name>` stages explicit candidate
+  bytes, for the rare case where the bytes to stage are not the
+  working tree.
+
+A module's own prompt path is the one path add accepts that no owned
+glob names, and it is accepted for exactly one purpose: recording a
+docs edit. The committed prompt is the whole prompt file, frontmatter
+included, so the judgment is one pure comparison of two files with
+three outcomes. When the files differ only inside docs fences, so the
+frontmatter and the semantic body are both byte-identical,
+`napl add <prompt-path>` stages a docs record: the new prompt bytes
+and nothing else, no candidate tree, no attribution work, no usage.
+When the semantic body moved, the invocation refuses and names the
+first semantic line that moved, teaching `napl add --module` as the
+path for real changes, because a docs record that smuggled a semantic
+edit would be an unreviewed module change. When the frontmatter
+moved, the invocation refuses naming the frontmatter line, under the
+same teaching, because frontmatter feeds the identities the module is
+keyed on and is never prose. The docs record names the base state it
+was drafted against, and commit fails it on mismatch rather than
+recalculating, the same base-naming rule every state transition obeys.
+Commit installs it by writing the new prompt object and re-pointing
+the module's prompt at it while every derived fact holds: same
+inputKey, same attribution map, same endpoints, same pending state,
+and the transition says `docs-only` so history never confuses prose
+with semantics. The two doors supersede each other rather than stack:
+a module record already carries the working-tree prompt, so staging a
+docs record beside it is refused as already-carried, staging a module
+record sweeps a staged docs record for the same module, and a second
+docs add replaces the first, so at most one record can ever speak for
+a module's prompt and no ordering of ordinary commands can wedge the
+staging area. `napl status` reports docs drift per module by the same
+judgment, silent for work a staged record already carries, so status
+and the empty-commit teacher can never disagree. The teacher includes
+docs drift: a bare commit finding only docs-drifted prompts names
+each one, keyed by prompt path, beside the `napl add <prompt-path>`
+that would record it.
+
+::: test
+name: a docs-only prompt edit stages and commits as a docs record leaving module state untouched
+given: { edit: inside_docs_fence_only, then: [add_prompt_path, commit] }
+expect: { transition: docs_only, input_key_changed: false, endpoints_moved: 0, pending: [], prompt_object_updated: true }
+:::
+
+::: test
+name: add of a prompt path with semantic drift refuses naming the first semantic line
+given: { edit: outside_docs_fence, then: [add_prompt_path] }
+expect: { outcome: refused, line_named: first_semantic_change, teaches: add_module }
+:::
+
+::: test
+name: a bare commit names docs-drifted prompts beside the add that records them
+given: { edit: inside_docs_fence_only, then: [commit] }
+expect: { installed: 0, docs_drifted_named: true, teaches: add_prompt_path }
+:::
+
+::: test
+name: a frontmatter edit refuses the docs door naming the frontmatter line
+given: { edit: frontmatter_only, then: [add_prompt_path] }
+expect: { outcome: refused, frontmatter_line_named: true, teaches: add_module }
+:::
+
+::: test
+name: a docs record names its base and commit fails it on mismatch
+given: { staged: docs_record, then: [module_state_moves, commit] }
+expect: { outcome: write_conflict, semantic_state_published: false }
+:::
+
+::: test
+name: a second docs add replaces the first so older prose can never win
+given: { then: [add_prompt_path, edit_docs_again, add_prompt_path, commit] }
+expect: { records_installed: 1, prompt_object: latest_bytes }
+:::
+
+::: test
+name: a module add supersedes a staged docs record and a docs add refuses beside a staged module record
+given: { then: [add_prompt_path, add_module] }
+expect: { docs_record_swept: true, reverse_order_refused: already_carried, commit_never_wedges: true }
+:::
+
+::: test
+name: status reports docs drift by the same judgment and stays silent for staged work
+given: { edit: inside_docs_fence_only }
+expect: { status_docs_drift: true, after_add: { status_docs_drift: false } }
+:::
+
+All three forms feed one pipeline with `[--attribution <map>]
+[--usage <envelope>]`: ingest the staged bytes into immutable content
+addressed blobs (reject links, devices, duplicate normalized paths,
+absolute or parent-escaping paths, oversized entries or totals; all
+later steps read ingested blobs, never the source files); parse every
+staged file the target claims as source with the target's pinned
+tree-sitter grammar, and refuse as `invalid-candidate` when any parse
+tree carries an error node, naming the file, the first error's line,
+and the malformed region, because a surface extracted from a broken
+tree is not a fact worth recording; the gate is syntax only, judged by
+the same grammar the surface extractor uses, and everything past
+syntax, types, borrows, semantics, stays the acceptance battery's job;
+commit re-runs the same gate when it recomputes the staged record, so
+bytes that do not parse can never install through any door; compute
+the slice and validate against it; resolve attribution as below; validate
+and attach usage evidence when supplied; then write the staged record —
+the internal receipt: identities generated against, base snapshot
+hashes, candidate tree hash, output manifest, attribution, optional
+reported fields. Validation failures surface at add time with the same
+outcome classes commit uses. Staged records are transient coordination
+state, disposable litter by the git-state law: never promoted to
+history, safely deletable, re-creatable by re-running add.
+
+Attribution transports instead of being demanded. Add computes the
+byte diff between the module's committed output and the staged bytes,
+and the prompt's committed body and its pending body, and transports
+every committed attribution claim through those diffs
+deterministically: a range the diff proves untouched survives
+verbatim, a range below an insertion or deletion shifts by its size,
+and a claim landing in a rewritten or ambiguous region does not
+transport, because the transport never guesses; a range it cannot
+prove through the diff is asked for, never invented. When every claim
+transports, add stages with the transported map and no `--attribution`
+flag is needed: the paperwork updates itself as a consequence of the
+diff already being content-addressed on both sides. When any claim
+fails to transport, add refuses as `invalid-candidate` listing exactly
+the claims that need affirmation, each beside the observed bound or
+region it was checked against, and `--attribution` supplies
+affirmations for the listed claims only, layered over the transported
+remainder. Any attribution refusal, transport or explicit, names the
+observed bound (the actual line count or surviving range) next to the
+rejected claim, so a wrong range never costs a manual count. Each
+listed claim also carries its index in the recorded map and its note
+verbatim, so an affirmation is written against named prose, never
+positional trust or a separate query join.
+
+::: test
+name: a transport refusal lists each claim with its map index and note
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, add: module_form_without_attribution }
+expect: { listed_claims: 1, claim_index_present: true, claim_note_verbatim: true }
+:::
+
+A module's first add has no committed map to transport, and it demands
+no hand-authored one either: absent `--attribution`, add stages the
+trivial whole map, every staged file claimed in full by the whole
+prompt body, recorded as whole-file claims and honestly coarse. The
+cold path to a verified first commit is therefore write the prompt,
+write the code, `add --module`, `commit`, with attribution present and
+fresh, never `absent`, and `--no-verify` never required to get started.
+A claim, in any map, may be spelled whole: naming a file with no
+numbers claims all of it, and naming a prompt range as whole claims
+the whole body; bounds are derived at validation time from the staged
+blob and the pending body, so no line count is ever transcribed by
+hand and a whole-file claim survives any growth of its file.
+
+Two more spellings close the remaining gaps: `napl add <path>
+--module <name>` stages a path under a module explicitly, for the file
+that is new in a crate several modules share, where neither the
+committed manifest nor the globs can disambiguate it alone; and
+`napl add --check` with any form runs the entire pipeline, transport
+verdict and refusal listing included, and writes nothing, not even a
+staged record, the dry run that answers before anything lands. The
+check verdict says exactly what it judged and what it did not: the
+payload enumerates the validations that ran (placement, ingest rules,
+the parse gate, attribution transport, evidence) and names what stays
+unjudged, everything past syntax, the acceptance battery's job, so
+`would-stage` means the record is sound and the syntax parses, never
+that the code is correct. A transport refusal
+reports each endpoint's verdict separately: a claim whose prompt side
+failed but whose code side transported serves the transported code
+range beside the failed prompt range, and the affirmation supplies
+only the side that actually needs a human, never both because one
+refused. An unparseable or wrong-shaped `--attribution` file is
+answered like a bad ref payload: the refusal carries the complete map
+contract, every field and one complete valid example, never a bare
+"not parseable". The map reader speaks the same value grammar as body
+directives, so block and flow spellings of one map are one map:
+`lines: [4, 9]` and its two-line block form parse identically. A map
+that parses but yields no entries, or that fails at any construct, is
+refused naming the exact line and the construct that stopped the
+reader, beside the full contract, never a bare count of zero. The
+contract is also taught before any failure: `help add` and
+`add --help` serve the same complete map contract and worked example
+the refusal carries, so the map is learnable from help instead of
+from trial and error.
+
+::: test
+name: flow and block spellings of one attribution map parse identically
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, maps: [flow_sequences, block_sequences] }
+expect: { parsed_entries_equal: true, both_stage: true }
+:::
+
+::: test
+name: a map failing mid-parse names the line and construct beside the contract
+given: { workspace: fixture_two_modules, attribution_file: bad_construct_on_line_3 }
+expect: { error_names_line: 3, error_names_construct: true, error_carries_valid_example: true }
+:::
+
+::: test
+name: add help carries the complete attribution map contract and example
+given: { workspace: fixture_two_modules, invocation: "help add" }
+expect: { map_fields_listed: true, map_example_present: true, exit_code: 0, store_bytes_unchanged: true }
+:::
+
+::: test
+name: a first add with no flag stages the whole map and commits verified
+given: { workspace: fresh_init_root_prompt, candidate: valid_root_level, attribution_flag: absent }
+expect: { add_outcome: staged, map_kind: whole_file_claims, commit_outcome: success, attribution: fresh, no_verify_used: false }
+:::
+
+::: test
+name: a whole spelling claims the entire file and survives file growth
+given: { workspace: fixture_two_modules, map_entry: whole_file_no_numbers, then: file_grows }
+expect: { claim_valid: true, bounds_derived: true, retranscription_needed: false }
+:::
+
+::: test
+name: add check reports the full verdict and writes nothing
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, add: module_form_with_check }
+expect: { verdict_listed_claims: 1, staged_records: 0, staging_dir_untouched: true, store_bytes_unchanged: true }
+:::
+
+::: test
+name: an explicit module stages a new path in a shared crate
+given: { workspace: fixture_shared_crate_two_modules, working_tree: new_uncommitted_file_in_shared_glob, add_path_with_module: true }
+expect: { add_outcome: staged, module_as_named: true }
+:::
+
+::: test
+name: add of one working-tree path stages the committed state with that file overlaid
+given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched, add_paths: [edited_file] }
+expect: { add_outcome: staged, staged_state: committed_plus_overlay, unnamed_files_at_committed_bytes: true }
+:::
+
+::: test
+name: paths owned by two modules stage one record per module
+given: { workspace: fixture_two_modules, working_tree_edit: both_modules_touched, add_paths: [file_of_leaf, file_of_consumer] }
+expect: { staged_records: 2, modules: [consumer, leaf] }
+:::
+
+::: test
+name: a path no module owns is a usage error naming the owned globs
+given: { workspace: fixture_two_modules, add_paths: [unowned_file] }
+expect: { exit_code: 2, error_names_owned_globs: true, staged_records: 0 }
+:::
+
+::: test
+name: a pure line-shift edit transports the whole map and needs no attribution flag
+given: { workspace: fixture_two_modules, working_tree_edit: insert_lines_above_attributed_range, add: module_form_without_attribution }
+expect: { add_outcome: staged, map_transported: true, ranges_shifted: true, attribution_flag_needed: false }
+:::
+
+::: test
+name: a claim in a rewritten region refuses listing that claim with its observed bound
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, add: module_form_without_attribution }
+expect: { outcome: invalid_candidate, listed_claims: 1, observed_bound_present: true, untouched_claims_not_listed: true }
+:::
+
+::: test
+name: affirmations layer over the transported remainder and stage
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_attributed_region, add: module_form_with_affirmation_for_listed_claim }
+expect: { add_outcome: staged, transported_claims_kept: true, affirmed_claim_recorded: true }
+:::
+
+::: test
+name: add stages a valid candidate and commit installs it
+given: { workspace: fixture_two_modules, candidate: valid_with_attribution }
+expect: { add_outcome: staged, commit_outcome: success }
+:::
+
+::: test
+name: an explicit candidate whose transport is incomplete and unaffirmed fails loudly
+given: { workspace: fixture_two_modules, candidate: rewritten_region_without_affirmation }
+expect: { outcome: invalid_candidate, listed_claims_present: true }
+:::
+
+::: test
+name: a candidate with a parent-escaping path is rejected as invalid-candidate
+given: { workspace: fixture_two_modules, candidate: contains_dotdot_path }
+expect: { outcome: invalid_candidate, published_semantic_state: false }
+:::
+
+::: test
+name: tampering a staged blob after ingestion never mixes into the install
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, tamper: candidate_file_after_ingest }
+expect: { outcome_in: [installed_from_immutable_blobs, store_integrity], mixed_content: false }
+:::
+
+`napl commit --staged <record>` is the one guarded
+transaction over what add staged. Pipeline: verify the staged record
+(recompute sliceHash, inputKey, baseStateKey at the recorded bases,
+reject mismatches, enforce evidence bounds); extract and record the
+surface; derive the complete transition (three-part footprint, member-set
+delta, shared projections recomputed from the merged head); stage all
+materialization outside any lock; then one bounded critical section under
+the pointer lock performing only the footprint recheck and the pointer
+and directory swaps, bounded by the transition's file count, never
+hashing content inside the lock.
+
+::: test
+name: a crash between staged materialization and pointer swap leaves a deterministic recovery plan
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, crash_after: staging }
+expect: { store_readable: true, recovery_plan_deterministic: true, semantic_state_unchanged: true }
+:::
+
+::: test
+name: a receipt whose recomputed slice hash disagrees is rejected as invalid-receipt
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: tampered_slice_hash }
+expect: { outcome: invalid_receipt, published_semantic_state: false }
+:::
+
+The decision table, judged per arriving transition against the current
+head: identities reproduce with head unmoved installs; head moved with
+identities reproducing and footprints disjoint rebases then installs
+(projections re-derived, never reused); inputKey failure returns
+`stale-input`; baseStateKey failure returns `base-output-changed`; semantic
+write overlap returns `write-conflict`; lock contention returns
+`lock-contended`. Terminal outcomes, never retried unchanged:
+`invalid-candidate`, `invalid-receipt`, `mapping-integrity`,
+`resource-limit`, `unsupported-version`, `store-integrity`, `io-error`.
+Every outcome is a canonical machine-readable JSON payload naming whether
+blobs or provenance were published; no outcome publishes semantic state
+partially. Exit codes: 0 success, 10 through 13 for the four returned
+concurrency outcomes in table order, 20 through 26 for the seven terminal
+outcomes in the order above. Staged records carry `receiptVersion`, the
+per-module identities generated against, base snapshot hashes, the
+candidate tree hash, the output manifest, then optional reported fields;
+the compiler recomputes everything derivable and rejects on mismatch;
+absent telemetry is `unavailable`, never zero. `napl notes add --to
+<transition>` attaches later provenance without touching semantic state.
+
+::: test
+name: commit installs a valid candidate against an unmoved head
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, head: unmoved }
+expect: { outcome: installed, head_advanced: true, surface_recorded: true }
+:::
+
+::: test
+name: a bare commit installs every staged record in wave order
+given: { workspace: fixture_two_modules, staged: [record_for_leaf, record_for_consumer], commit_args: none }
+expect: { outcomes: [success, success], order: wave_order, hand_sequencing_needed: false }
+:::
+
+::: test
+name: bare commit re-derives and lands records for modules sharing one crate
+given: { workspace: fixture_shared_crate_two_modules, staged: [record_for_first, record_for_second], commit_args: none }
+expect: { outcomes: [success, success], retried_after_head_move: 1, hand_sequencing_needed: false }
+:::
+
+::: test
+name: commit sweeps the record it installed
+given: { workspace: fixture_two_modules, staged: [record_for_leaf], commit: bare_then_bare_again }
+expect: { first_outcomes: [success], second_outcomes: [], reattempted_history: 0 }
+:::
+
+::: test
+name: a bare commit with nothing staged names the drifted modules and their add commands
+given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched, staged: none, commit_args: none }
+expect: { installed: 0, nothing_staged_named: true, drifted_modules_named: [consumer], add_command_named: true }
+:::
+
+::: test
+name: a per-side transport refusal serves the surviving side's transported range
+given: { workspace: fixture_two_modules, working_tree_edit: rewrite_prompt_section_only, add: module_form_with_check }
+expect: { prompt_side: refused, code_side: transported, transported_code_range_served: true, affirmation_needed_sides: [prompt] }
+:::
+
+::: test
+name: check enumerates the parse gate and refuses a file that does not parse
+given: { workspace: fixture_two_modules, working_tree: syntactically_invalid_owned_file, add: module_form_with_check }
+expect: { validations_enumerated: true, parse_gate_listed: true, outcome: invalid_candidate, error_names_file_and_line: true, staged_records: 0 }
+:::
+
+::: test
+name: add refuses a candidate whose source does not parse naming file and line
+given: { workspace: fixture_two_modules, candidate: syntactically_invalid_rust }
+expect: { outcome: invalid_candidate, error_names_file_and_line: true, published_semantic_state: false }
+:::
+
+::: test
+name: commit recomputation refuses staged bytes that do not parse
+given: { workspace: fixture_two_modules, staged: record_with_tampered_unparseable_blob }
+expect: { outcome_in: [invalid_candidate, store_integrity], installed: false }
+:::
+
+::: test
+name: a bad attribution file answers with the complete map contract and example
+given: { workspace: fixture_two_modules, attribution_file: empty_object, add: module_form_with_attribution }
+expect: { error_lists_all_fields: true, error_carries_valid_example: true }
+:::
+
+::: test
+name: the plan labels projections and names a legal first output
+given: { workspace: fresh_init_root_prompt, flag: module_root }
+expect: { projection_labeled_tool_derived: true, legal_first_output_named: true }
+:::
+
+::: test
+name: gc apply sweeps staged records and touches nothing reachable
+given: { workspace: fixture_two_modules, staged: [stale_record], gc: apply }
+expect: { staging_empty: true, reachable_objects_untouched: true, store_healthy: true }
+:::
+
+::: test
+name: commit against a moved head with disjoint footprints rebases and installs
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: to_unrelated_module }
+expect: { outcome: installed, rebased: true }
+:::
+
+::: test
+name: commit whose direct dep surface moved underneath returns stale-input
+given: { workspace: fixture_chain_three, candidate: valid_for_middle, intervening_commit: leaf_surface_change }
+expect: { outcome: stale_input, head_advanced: false }
+:::
+
+::: test
+name: commit whose own outputs moved underneath returns base-output-changed
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, intervening_commit: same_module_other_candidate }
+expect: { outcome: base_output_changed }
+:::
+
+::: test
+name: two concurrent disjoint commits both land and neither touches a manifest
+given: { workspace: fixture_two_modules, concurrent_candidates: [module_a, module_b], orders: [ab, ba] }
+expect: { both_installed: true, manifest_bytes_unchanged: true }
+:::
+
+::: test
+name: "absent telemetry reads as unavailable, never zero"
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: without_usage }
+expect: { usage: unavailable }
+:::
+
+Attribution rides the staged record; there is no other write path for it.
+`napl add --attribution <map>` carries the module's mapping of prompt body
+line ranges to generated file line ranges with notes; add validates every
+claim before staging: each file path inside the module's owned globs,
+each code line range present in the candidate tree, each prompt line
+range present in the current normalized prompt body; a mapping that lies
+is `invalid-candidate`. An entry may own no file at all: contract-level
+prose — a law — that governs the module rather than any single path;
+validation accepts a file-less entry (its prompt range must still exist)
+and the query layer serves it flagged as law. An add whose transport is
+incomplete and whose affirmations do not cover the listed claims fails
+loudly as `invalid-candidate`, naming exactly which claims are missing;
+`napl add --no-verify` is the explicit escape hatch that stages anyway
+and records the module's attribution as stale on install. Any prompt
+edit, code transition, or move that changes what a recorded mapping
+points at marks it stale the same way; nothing ever repairs a mapping
+automatically. `napl status` reports attribution freshness per
+module (`fresh`, `stale`, `absent`) and, for stale or absent, emits a
+machine-readable directive naming the exact fix: commit with a fresh
+attribution for that module. Relocation recomputes only the path prefix
+of a mapping, never its line content. The lsp serves a stale mapping
+marked stale rather than hiding it; absent answers empty.
+
+An attribution entry is a reference, and a reference has a direction:
+prompt-to-code, a prompt body line range naming generated file line
+ranges, or code-to-prompt, a generated file line range naming a prompt
+body line range. Every entry recorded before directions existed reads as
+prompt-to-code; migration is a reading, never a rewrite of stored
+records. Validation is identical for both directions and referential
+only, the same claims checked the same way, and nothing about a
+direction implies the sentence describes the code: a reference is a
+claim with provenance and freshness, and the record vocabulary never
+says more.
+
+A reference carries a provenance block, recorded by the compiler at
+staging time from what the caller supplied: recording model identity,
+timestamp, tool version, and an optional usage-envelope reference
+through the existing evidence seam. Every absent field is `unavailable`,
+never zero, never invented, and provenance is display and pricing
+metadata that never enters any identity, exactly as telemetry already
+behaves. The query layer and the lsp serve the provenance block with the
+entry.
+
+Staleness covers both ends of a reference, and working-tree drift is one
+of the ways an end changes: a reference whose code side no longer
+matches the committed bytes, or whose prompt side changed in the working
+tree, reads stale on both endpoints, computed at read time from the
+records and the working tree, never stored as a transition. A hand edit
+to generated source is drift like any other: legal, visible through the
+same status and diff machinery, healable by restore or by re-recording
+the reference; nothing repairs a reference automatically and nothing
+polices the edit that staled it.
+
+::: test
+name: a code-to-prompt entry stages and is served with its direction
+given: { workspace: fixture_two_modules, candidate: valid_with_code_to_prompt_reference }
+expect: { add_outcome: staged, served_direction: code_to_prompt }
+:::
+
+::: test
+name: entries recorded before directions read as prompt-to-code unchanged
+given: { workspace: fixture_two_modules, history: [pre_direction_attribution] }
+expect: { served_direction: prompt_to_code, stored_records_rewritten: false }
+:::
+
+::: test
+name: provenance is served with the entry and absent fields read unavailable
+given: { workspace: fixture_two_modules, candidate: reference_without_usage_envelope }
+expect: { provenance_served: true, usage: unavailable, cost_component: unavailable }
+:::
+
+::: test
+name: a hand edit to the code side reads stale on both endpoints
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched }
+expect: { reference_status: stale, stale_endpoints: [prompt, code], stored_transition: false }
+:::
+
+::: test
+name: a working-tree prompt edit reads stale on both endpoints
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_prompt_line_touched }
+expect: { reference_status: stale, stale_endpoints: [prompt, code], stored_transition: false }
+:::
+
+::: test
+name: a code-to-prompt reference naming a missing prompt range is invalid-candidate
+given: { workspace: fixture_two_modules, candidate: code_to_prompt_reference_to_missing_range }
+expect: { outcome: invalid_candidate, published_semantic_state: false }
+:::
+
+## edit and write: the capture verbs
+
+`napl edit` and `napl write` are the deterministic capture layer in
+front of the same guarded door. They carry the familiar tool
+signatures: `napl edit <path> --old-string <bytes> --new-string <bytes>
+[--replace-all]` replaces an exact occurrence in a file, and
+`napl write <path>` writes stdin as the file's full content; its usage
+line says the content comes from stdin, and an empty stdin refuses as
+a usage error naming `--empty`, the explicit flag that authorizes
+writing a zero-byte file, so a forgotten pipe can never silently
+truncate. Either
+side is editable, a prompt or a generated file, by a human or an LLM;
+a hand edit through an ordinary editor stays equally legal, and the
+verbs add capture, never exclusivity. The verbs never synthesize or
+rewrite prose beyond the bytes given, never invoke a model, never
+decide placement, never repair a reference, and never bypass the
+guard: `add` and `commit` remain exactly what they are.
+
+Each call, deterministically and in this order: validate, apply,
+capture. When the target is a prompt file, the result of the edit is
+validated first by the same reader `check` and `add` use; a result
+that fails validation refuses as `prompt-invalid` and applies nothing.
+An `--old-string` that matches nowhere, matches more than once
+without `--replace-all`, or equals `--new-string` refuses as
+`edit-mismatch` and applies nothing, so a no-op edit can never mint a
+record. Only a call that will succeed touches the working tree, so
+every refusal leaves every file byte-identical.
+
+A call may carry one reference: `--ref <json>`, a single object naming
+a direction and both endpoints, prompt body line range and generated
+file line range, in either direction per the reference contract above.
+The contract is taught, never reverse engineered: the verbs' usage
+lines and flag meanings name the object's fields, and the FIRST
+validation failure of a ref payload answers with the complete
+contract in one refusal, every field, the closed list of valid
+`direction` values, and one complete valid example, never one missing
+field per attempt.
+The reference is validated referentially only, exactly as strong as
+attribution validation and no stronger: the file path inside the
+owning module's placement, both line ranges present in the
+post-edit bytes of their files. A reference naming a missing line or
+a path outside placement refuses as `reference-unresolvable` and
+applies nothing. A valid reference-bearing call stages a
+reference-only record and commits it through the guarded transaction
+in the same invocation: the transition carries the reference entry and
+its provenance, no output-tree change and no surface change, and every
+rule of the decision table, journaled atomicity, and recovery applies
+to it unchanged. The success payload carries the recorded reference
+object verbatim and its transition hash, and says plainly that the
+edited file remains working-tree drift until its module is committed:
+recording a reference and advancing the committed baseline are
+different acts, and the payload spells the sequence that performs the
+second, `napl add` for the module then `napl commit`, so nobody reads
+`recorded: true` as committed and nobody feeds a bare commit nothing.
+A plain apply teaches the same way: a written or edited file is
+working-tree drift until staged and committed, and the success
+payload of both verbs names both verbs in order. `napl show <transition>` lists the
+transition's reference entries inline exactly as it lists notes. A
+call without `--ref` is a plain edit: apply, no
+record, no store touch. Any existing reference whose endpoint the edit
+moved needs no marking, because both-ends staleness is already
+computed at read time from the working tree; the verbs store nothing
+about it.
+
+A reference the verb records is evidence, and evidence serves itself.
+The record carries the content hash of each endpoint's post-edit
+bytes, the file as the verb wrote it and the normalized prompt body it
+validated against. Freshness reads those hashes first: a verb-recorded
+reference whose endpoint bytes still match the working tree reads
+fresh, and it goes stale only when the tree moves off the bytes the
+record names, never merely because the committed baseline lags the
+edit, so `recorded: true` is never followed by a stale count the verb
+itself caused. At the next add, transport seeds from the same
+evidence: a committed claim refusing in a rewritten region is affirmed
+automatically when a reference transition recorded since the module's
+committed output covers that region and its endpoint hashes match the
+staged bytes, because the tool that applied the edit owns its diff;
+the affirmation is the record, and no hand-authored map is ever
+demanded for a range a capture verb already recorded. A recorded
+reference whose hashes no longer match affirms nothing and is listed
+in the refusal like any other claim, so the shortcut never guesses.
+
+::: test
+name: a verb-recorded reference reads fresh until the tree moves off its bytes
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, then: status_module }
+expect: { stale_reference_count: 0, drift: true }
+:::
+
+::: test
+name: add after a referenced edit self-affirms the rewritten region and stages without a map
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, add: module_form_without_attribution }
+expect: { add_outcome: staged, affirmed_from_reference_record: true, attribution_flag_needed: false }
+:::
+
+::: test
+name: a recorded reference whose bytes moved again affirms nothing
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, then: hand_edit_same_region, add: module_form_without_attribution }
+expect: { outcome: invalid_candidate, listed_claims_present: true, affirmed_from_reference_record: false }
+:::
+
+Provenance rides the session window: `--session <id>` names the
+usage-proxy session whose log lines are this call's evidence, and when
+the flag is absent the verb reads the `NAPL_SESSION` environment
+variable, so a call made under `napl agent` carries its window with no
+extra argument. The recorded usage reference is the window itself,
+media type, workspace-relative log path, session id, and the line span
+observed at staging, priced lazily by `napl cost` at read time, never
+aggregated at record time. Model identity and timestamp come from the
+window's log lines, or read `unavailable` when there is no window;
+the verbs read no clock, so the same call over the same working tree,
+store state, and log bytes produces byte-identical records. Absent is
+`unavailable`, never zero, never invented, and provenance never
+enters identity.
+
+The three refusals join the closed terminal-outcome table under the
+contract bump to 4, pinned exit codes continuing the table order:
+`edit-mismatch` 27, `reference-unresolvable` 28, `prompt-invalid` 29.
+None reuses `mapping-integrity`, and each is a canonical
+machine-readable JSON payload naming what failed and that nothing was
+applied or published.
+
+::: test
+name: an edit with a valid code-to-prompt reference stages and commits in one call
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref }
+expect: { outcome: installed, served_direction: code_to_prompt, output_tree_changed: false }
+:::
+
+::: test
+name: the same edit call twice produces byte-identical records
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, runs_from_same_base: 2 }
+expect: { records_byte_identical: true }
+:::
+
+::: test
+name: a reference to a missing line refuses as reference-unresolvable and applies nothing
+given: { workspace: fixture_two_modules, edit: ref_names_missing_line }
+expect: { outcome: reference_unresolvable, exit_code: 28, files_byte_identical: true }
+:::
+
+::: test
+name: a prompt edit that breaks the prompt refuses as prompt-invalid and applies nothing
+given: { workspace: fixture_two_modules, edit: prompt_edit_breaking_directive }
+expect: { outcome: prompt_invalid, exit_code: 29, files_byte_identical: true }
+:::
+
+::: test
+name: an ambiguous old-string without replace-all refuses as edit-mismatch
+given: { workspace: fixture_two_modules, edit: old_string_matches_twice }
+expect: { outcome: edit_mismatch, exit_code: 27, files_byte_identical: true }
+:::
+
+::: test
+name: the first bad ref payload answers with the whole contract at once
+given: { workspace: fixture_two_modules, edit: ref_payload_bare_string }
+expect: { error_lists_all_fields: true, error_lists_direction_values: true, error_carries_valid_example: true, files_byte_identical: true }
+:::
+
+::: test
+name: a recorded edit serves its reference in the payload and in show
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref }
+expect: { payload_reference_verbatim: true, payload_names_drift_until_commit: true, show_lists_reference: true }
+:::
+
+::: test
+name: a prose-only edit needs no reference and touches no store state
+given: { workspace: fixture_two_modules, edit: plain_prompt_edit_valid }
+expect: { applied: true, store_bytes_unchanged: true }
+:::
+
+::: test
+name: verb success payloads spell the add then commit sequence
+given: { workspace: fixture_two_modules, invocations: [plain_write_owned_file, referenced_code_edit_with_ref] }
+expect: { write_payload_names: [add, commit], edit_payload_names: [add, commit] }
+:::
+
+::: test
+name: write with empty stdin refuses naming the empty flag and writes nothing
+given: { workspace: fixture_two_modules, write: target_with_empty_stdin }
+expect: { exit_code: 2, error_names_flag: "--empty", files_byte_identical: true }
+:::
+
+::: test
+name: an edit touching a referenced line reads stale on both endpoints afterward
+given: { workspace: fixture_two_modules, edit: plain_edit_on_referenced_code_line }
+expect: { reference_status: stale, stale_endpoints: [prompt, code] }
+:::
+
+::: test
+name: a session window from the environment is recorded as the usage reference
+given: { workspace: fixture_two_modules, env: { NAPL_SESSION: s1 }, log: proxy_log_with_s1_lines, edit: referenced_code_edit_with_ref }
+expect: { provenance_usage_session: s1, usage_span_recorded: true, aggregated_at_record: false }
+:::
+
+::: test
+name: an edit with no session window records provenance unavailable
+given: { workspace: fixture_two_modules, edit: referenced_code_edit_with_ref, env: {} }
+expect: { provenance_model: unavailable, provenance_usage: unavailable }
+:::
+
+## The rest of the porcelain
+
+`napl status` observational classification, zero mutation, and it
+judges both ends: per module it reports `drift: true` when the
+committed output differs from the working tree, and the module's stale
+reference count, the same derivations diff and the lsp already serve,
+so status can never read clean while the query surface reads stale.
+A module fresh on the prompt side and drifted on the code side says
+so in one payload. `napl status --module <name>` answers with the
+module's live state beside its plan, tracked or pending, drift, stale
+reference count, attribution status, in the same payload as the owned
+globs and wave position, so the command named status never answers
+with a plan alone; and the payload carries the derived entry-file
+projection, path and exact content, so the line a new file needs in a
+shared entry file is read from the tool, never composed by hand.
+Every projection path the plan mentions is labeled what it is,
+tool-derived and never user-supplied, and the plan names one concrete
+legal first output path (the module name under the target's source
+dir), so the obvious wrong first move, hand-writing the entry file,
+is warned against before it is made. The add refusal for a module
+whose owned tree holds nothing stageable says the same thing: which
+paths present are projections, and what the first legal file would
+be.
+`napl log` entries carry each transition's note count and reference
+count, and the log payload names `napl show <transition>` as where
+the full note and reference text is served, so provenance is one
+named hop away, never a secret; `napl show <transition>` lists its
+attached notes inline, hash and text, so a note attached is a note
+findable without plumbing.
+
+::: test
+name: log counts references and names show as the inspection verb
+given: { workspace: fixture_two_modules, history: [commit, referenced_edit] }
+expect: { log_reference_count: 1, show_named_in_payload: true }
+:::
+
+`napl log`
+per-module or store-wide history. `napl show <object>` inspect one object.
+`napl diff` drift between committed outputs and working tree as a canonical
+byte-stable patch. `napl blame <path>` derived ancestry: surviving lines
+trace through accepted patches by canonical replay; rewritten regions blame
+the rewriting transition, honestly coarse. Blame reads committed
+bytes only, and says so when it matters: a blamed path whose working
+tree drifts from the committed output carries a drift notice naming
+`napl diff` as where the uncommitted change lives, so ancestry over
+the committed bytes is never mistaken for the present file.
+
+::: test
+name: blame over a drifted path names the drift and points at diff
+given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched, blame_path: drifted_file }
+expect: { drift_noticed: true, diff_named: true, ancestry_served: true }
+:::
+
+`napl lint` unreachable modules
+under an explicit `roots` declaration; when roots are absent the refusal
+is loud, exit 2 with canonical JSON naming the missing prerequisite and
+the exact declaration that would satisfy it, never an empty findings
+list under exit 0; unconsumed surface entries (diagnosis only), module staleness;
+findings are proposals with cascade previews; `napl lint --fix` applies
+only complete deterministic mapping-safe edits through the guarded commit
+path and never removes lines. `napl lint <target-name>` is the
+source-language scan, a different question needing no roots: it parses
+every committed module's owned working-tree file under that target
+with the pinned grammar and reports one finding per file that fails,
+naming the file and the first error's line. Every lint payload names
+the scope it judged, graph or source syntax, so an empty findings
+list is never read wider than the scan that produced it. Source
+syntax findings are facts, not proposals: a target scan carrying any
+finding exits 1, so automation can never read broken source as
+success, and a clean scan exits 0; the graph scope keeps its
+advisory exit.
+
+::: test
+name: lint of a target exits nonzero on source findings and zero when clean
+given: { workspace: fixture_two_modules, runs: [clean_tree, syntactically_invalid_owned_file], lint: target_form }
+expect: { clean_exit_code: 0, broken_exit_code: 1, findings_when_broken: 1 }
+:::
+
+::: test
+name: lint of a target reports a parse finding per malformed working-tree file
+given: { workspace: fixture_two_modules, working_tree: syntactically_invalid_owned_file, lint: target_form }
+expect: { findings: 1, error_names_file_and_line: true, scope_named: source_syntax, roots_required: false }
+:::
+
+::: test
+name: lint of a target over a clean tree answers empty and names its scope
+given: { workspace: fixture_two_modules, lint: target_form }
+expect: { findings: 0, scope_named: source_syntax, exit_code: 0 }
+:::
+
+`napl cost` pure calculation over an explicit
+receipt set and a pinned pricing-table provenance object; unknown is
+unknown, never zero. Edits price the way generations price: records the
+capture verbs staged enter the same receipt set, their session-window
+usage references resolve at read time against the named log's bytes,
+summing the window's lines under the same pinned pricing table, and
+`napl cost --session <id>` reports one session's calls directly from
+the log. A record without a window prices `unavailable`; a window whose
+log file or session lines are absent prices `unavailable` and says
+which; a model the pricing table does not name prices unknown; nothing
+is ever silently zero and nothing is aggregated at record time. The
+same receipt set, log bytes, and pricing table produce byte-identical
+reports. `napl gc` stages sweeps outside locks, swaps pointers
+inside the bounded section, never blocks writers, never deletes anything
+reachable from a named head. `napl gc --apply` also repacks: the
+reachable closure lands in one pack beside its index under
+`objects/pack/` through the store's repack operation, loose files and
+older packs are removed after the pack is durable, and the payload
+names the pack written, the objects packed, and the files removed.
+The dry `napl gc` reports what a repack would write. Every read
+answers identically before and after a repack, fsck is healthy after
+exactly when it was healthy before, and publication keeps writing
+loose objects, so a store is always the sum of its packs plus its
+loose files. Nobody is required to know any of this: exactly as git
+packs itself, a successful commit whose store holds more loose
+objects than a compiled-in threshold runs the same repack
+automatically, after the critical section and outside every lock,
+and reports what it packed under a `repack` key in the commit
+payload; the threshold is a count, never a clock, so when the repack
+fires is a function of store content alone, and the pack it writes
+is byte-identical to the one gc would have written. A user who never
+types gc keeps a small store; gc remains the explicit verb for doing
+it now. Reachable means the transitive closure:
+from every named head, through every event in its chain, through every
+object any reachable object references by hash, output trees,
+surfaces, attribution records, prompt blobs, receipts, at every
+contract version history carries. `fsck`'s definition of a present
+object IS gc's definition of a kept one; a store that was healthy
+before a sweep is healthy after it, and blame replays the same
+ancestry after a sweep as before. An edge gc does not understand is a
+reason to keep, never to sweep.
+
+::: test
+name: gc apply on a workspace with history leaves fsck healthy and blame replaying
+given: { workspace: fixture_with_multi_commit_history, gc: apply }
+expect: { fsck_findings: 0, blame_replays_history: true, head_intact: true }
+:::
+
+::: test
+name: gc apply repacks the reachable closure into one pack and the store still answers
+given: { workspace: fixture_with_multi_commit_history, gc: apply }
+expect: { packs: 1, loose_reachable_remaining: 0, all_commands_answer_identically: true, fsck_findings: 0 }
+:::
+
+::: test
+name: a commit after a repack writes loose objects beside the pack
+given: { workspace: fixture_with_multi_commit_history, gc: apply, then: valid_commit }
+expect: { commit_outcome: installed, new_objects_loose: true, pack_untouched: true }
+:::
+
+::: test
+name: a commit crossing the loose threshold repacks automatically and says so
+given: { workspace: fixture_with_multi_commit_history, loose_objects: above_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: true, packs: 1, loose_reachable_remaining: 0 }
+:::
+
+::: test
+name: a commit below the loose threshold never repacks
+given: { workspace: fixture_with_multi_commit_history, loose_objects: below_threshold, then: valid_commit }
+expect: { commit_outcome: installed, repack_reported: false, packs_unchanged: true }
+:::
+
+::: test
+name: the automatic repack writes the byte-identical pack gc would have written
+given: { workspace: fixture_with_multi_commit_history, compare: [auto_repack_at_commit, explicit_gc_apply] }
+expect: { pack_bytes_equal: true, pack_names_equal: true }
+:::
+
+On 2026-08-03 the owner reversed the 2026-07-31 git-store ruling: the
+store's one home is the working tree, in every workspace, git or not.
+The end user's story decided it: adopting napl must mean committing
+files, never adopting hook managers, CI fetch wiring, or branch
+policies. The `napl store migrate` verb is retired, the git-backed
+provider is deleted with its module, and the tracked layout with its
+packfile mitigation is promoted from floor to the only shape. What
+the side-ref bought is repaid in kind: pull-request silence by the
+`.gitattributes` lines init writes, store objects and packs marked
+generated and undiffed; append-only not by construction but by fsck,
+which counts every reachable object and reports absence loudly; and
+merging by git's ordinary file semantics, safe because objects are
+content-addressed, identical on both sides or absent, never in
+conflict.
+
+A workspace inside a git repository that still carries a
+`refs/heads/napl-store` ref is a migrated legacy clone, and every
+store-writing verb refuses it with the road back, verbatim: check out
+the store branch's tree into `.napl/store/objects/`, commit it on the
+code branch, delete the ref locally and on every remote. The refusal
+names the exact commands and touches nothing; the reader performs
+them with ordinary git.
+
+::: test
+name: store-writing verbs refuse a workspace whose repository carries the legacy store ref and name the recipe
+given: { workspace: fixture_two_modules, git_repo: with_legacy_napl_store_ref, then: valid_commit_attempt }
+expect: { outcome: refused, nothing_written: true, recipe_names_checkout_commit_ref_delete: true }
+:::
+
+::: test
+name: a workspace whose legacy ref was materialized and deleted answers status and fsck clean
+given: { workspace: fixture_two_modules, history: [legacy_ref_materialized_in_tree, ref_deleted] }
+expect: { status_answers: true, fsck_findings: 0, objects_readable: true }
+:::
+
+`napl fsck` envelope hashes, kind validity,
+causal parent links. `napl restore` deterministic repair plans from
+persisted evidence; unambiguous moves install, ambiguity blocks; liveness
+and wall time never decide recovery. `napl mv <module> <dest>` relocation
+as a semantic operation: moves a module's installed files to a new
+placement, recomputes every placement-derived fact (derived entry-file
+projections, attribution file paths) from the destination, passes
+through the guarded commit path, and re-verifies there; failed
+verification at the destination installs nothing; manifests are the
+user's to update, and status diagnoses a placement the workspace
+manifest no longer lists. A move made outside `napl mv` is drift like any other:
+the store still holds the committed bytes, `napl restore` re-materializes
+the module at its recorded placement, and when the drifted content matches
+a committed state exactly the plan may instead adopt the new placement
+through the commit path; anything ambiguous blocks. `napl remove
+<module>` ends a module's tenancy as a semantic operation through the
+same guarded door: it publishes a new snapshot without the module's
+state, deletes the installed files the module owned, re-derives every
+projection that mentioned it (a crate's derived entry file stops
+naming the module the moment no committed state owns its files), and
+closes the module's attribution record. It refuses when another
+committed module depends on the one leaving, naming the dependents;
+it refuses an unknown module; and it refuses when the module's
+working tree diverges from its committed state, naming the drift,
+because what is removed is the committed module, never unseen edits.
+The prompt file is the user's, like the manifest: remove reports it
+as ready to delete and touches neither. Removal removes tenancy,
+never history: the store is append-only, every prior snapshot still
+holds the module's states and objects, and the read verbs answer
+about them exactly as before.
+
+::: test
+name: "removing a leaf module drops its state, deletes its files, and re-derives the entry projection"
+given: { workspace: fixture_two_modules, then: remove_leaf_module }
+expect: { outcome: installed, module_files_deleted: true, snapshot_lacks_module_state: true, entry_projection_re_derived: true, fsck_findings: 0 }
+:::
+
+::: test
+name: remove refuses a module another committed module depends on and names the dependents
+given: { workspace: fixture_two_modules_dependent, then: remove_the_dependency }
+expect: { outcome: refused, dependents_named: true, nothing_written: true }
+:::
+
+::: test
+name: remove refuses drift and a removed module's history stays readable
+given: { workspace: fixture_two_modules, runs: [remove_with_drifted_file, remove_clean_then_read_history] }
+expect: { drifted_outcome: refused, drift_named: true, history_tree_at_readable: true, prior_snapshots_hold_module: true }
+:::
+
+`napl cat-file <hash>`
+raw plumbing. `napl lsp` a language server over stdio for editor
+extensions: hover, definition, references, and code lens over the
+prompt-to-code mapping. Everything it serves derives from committed
+records (attribution entries, module surfaces, the ir) resolved against
+the workspace root; hover on a prompt line presents the attributed
+generated spans with their notes, hover on a generated line presents the
+owning prompt lines and note, definition jumps across the mapping in both
+directions, references enumerates every attributed span, code lens counts
+attributed files per prompt section. The server publishes diagnostics
+derived from reference staleness: for every stale reference it emits one
+diagnostic on each endpoint, the prompt span whose code moved and the
+code span whose prompt changed, so sync debt is visible where the edit
+happens, like a type error for documentation. Publication is a pure
+derivation from committed records plus the working tree at the moment
+the protocol asks, no background mutation, no clocks, no scanning loops
+beyond what the editor protocol requires; opening or changing a
+document refreshes that document's diagnostics and its counterparts'.
+Severity is warning, never error: drift is a legal state, marked, not
+policed. The diagnostic message states exactly what is known and
+nothing more: which end drifted, the reference's direction, recorded
+model or `unavailable`, referentially valid, and the healing verbs
+(re-record through `napl edit`, or restore); no wording implies the
+sentence describes the code. A fresh reference publishes nothing.
+Resolving is always a human or LLM re-affirming or re-pointing the
+reference through the capture verbs; the server proposes nothing and
+repairs nothing. Pure reads only: no mutation, no
+clocks, no background scanning. A request whose records are missing or
+unparseable answers empty rather than erroring or blocking, and missing
+or unparseable records degrade to no diagnostics, never an error; a stale
+mapping is served marked stale, consistent with the attribution contract;
+the server never hangs on a malformed or absent record. Record resolution is
+anchored per document: walk up from the document's filesystem path to the
+nearest ancestor directory containing `.napl` and read records there; the
+server's working directory and the client's rootUri carry no meaning.
+Every location the server emits that points at a module's prompt resolves
+to the prompt file's actual placement found by workspace prompt discovery,
+where the prompt sits inside the crate directory its code lands in; a
+module name is never joined against the workspace root to fabricate a
+prompt path, and a module whose prompt cannot be discovered answers empty.
+Crash safety: every persisted application step leaves markers such that
+recovery derives a deterministic plan from content alone. Evidence
+validators are a registry keyed by media type (Claude CLI JSON envelope
+ships first, and `application/x-napl-usage-proxy-jsonl-v1` validates
+usage-proxy logs: one canonical JSON object per line, required fields
+present, absent values the string `unavailable`, token counts
+non-negative integers when present, a line failing the shape is
+`invalid`); outcomes `validated`, `unsupported`, `invalid`,
+`validator-error`; invalid stays visible as failed. Evidence bounds are
+compiled-in constants; exceeding any is `resource-limit` before anything
+publishes.
+
+::: test
+name: a stale reference publishes one diagnostic on each endpoint
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched, lsp: [open_prompt, open_code] }
+expect: { prompt_diagnostics: 1, code_diagnostics: 1, severity: warning }
+:::
+
+::: test
+name: a fresh reference publishes nothing
+given: { workspace: fixture_two_modules, lsp: [open_prompt, open_code] }
+expect: { prompt_diagnostics: 0, code_diagnostics: 0 }
+:::
+
+::: test
+name: "the diagnostic message carries drifted end, direction, and provenance and nothing semantic"
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_prompt_line_touched, lsp: [open_code] }
+expect: { message_names_drifted_end: true, message_names_direction: true, message_model_or_unavailable: true, message_semantic_claims: 0 }
+:::
+
+::: test
+name: absent or unparseable records publish no diagnostics and answer empty
+given: { workspace: fixture_two_modules, records: attribution_file_corrupted, lsp: [open_prompt] }
+expect: { diagnostics: 0, error_responses: 0, server_alive: true }
+:::
+
+::: test
+name: committing the drifted code clears both endpoints' diagnostics on refresh
+given: { workspace: fixture_two_modules, working_tree_edit: referenced_code_line_touched, then: commit_module, lsp: [change_code_document] }
+expect: { prompt_diagnostics: 0, code_diagnostics: 0 }
+:::
+
+::: test
+name: diff renders drift between committed output and working tree as a canonical patch
+given: { workspace: fixture_two_modules, working_tree_edit: consumer_output_touched }
+expect: { diff_nonempty: true, canonical_patch: true, byte_stable: true }
+:::
+
+::: test
+name: "blame over a whole-file regeneration coarsens to the transition, line ancestry survives accepted patches"
+given: { workspace: fixture_two_modules, history: [patch_commit, full_rewrite_commit] }
+expect: { patched_lines_trace_to_patch: true, rewritten_region_blames_transition: true }
+:::
+
+::: test
+name: lint reports an unreachable module only under declared roots and refuses without them
+given: { workspace: fixture_orphan_module, roots: absent }
+expect: { unreachable_analysis: refused, exit_code: 2, reason_names_roots: true, findings_field_absent: true }
+:::
+
+::: test
+name: lint with declared roots proposes removal of the orphan with a cascade preview and never auto-applies
+given: { workspace: fixture_orphan_module, roots: [main_module] }
+expect: { findings: [unreachable_napl], auto_applied: false, cascade_preview: true }
+:::
+
+::: test
+name: lint --fix drops an unreferenced declared dependency through the guarded commit path
+given: { workspace: fixture_unused_dep, fix: drop_unused_dep }
+expect: { outcome: installed, transition_recorded: true, dep_removed: true }
+:::
+
+::: test
+name: a cost report over a receipt set containing verb-staged records includes the edits
+given: { workspace: fixture_two_modules, receipts: [generation_with_usage, edit_with_session_window], log: proxy_log_with_window_lines }
+expect: { report_rows: 2, edit_row_priced: true, same_pricing_table: true }
+:::
+
+::: test
+name: an edit without a window and a window with missing log lines both price unavailable naming why
+given: { workspace: fixture_two_modules, receipts: [edit_without_window, edit_with_window_to_missing_lines] }
+expect: { priced_unavailable: 2, reason_named_per_row: true, zeros: 0 }
+:::
+
+::: test
+name: a model absent from the pricing table prices unknown never zero
+given: { workspace: fixture_two_modules, receipts: [edit_with_unknown_model_window], log: proxy_log_unknown_model }
+expect: { priced_unknown: 1, zeros: 0 }
+:::
+
+::: test
+name: cost reports are byte-identical across runs over the same receipts log and table
+given: { workspace: fixture_two_modules, receipts: [generation_with_usage, edit_with_session_window], log: proxy_log_with_window_lines, runs: 2 }
+expect: { bytes_equal: true }
+:::
+
+::: test
+name: cost session reports one session's calls directly from the log
+given: { workspace: fixture_two_modules, log: proxy_log_two_sessions, session: s1 }
+expect: { rows_for_session: 2, rows_for_other_sessions: 0, priced_from_log: true }
+:::
+
+::: test
+name: a proxy log line failing the shape validates invalid and stays visible as failed
+given: { evidence: proxy_log_with_malformed_line, media_type: application_x_napl_usage_proxy_jsonl_v1 }
+expect: { outcome: invalid, visible_as_failed: true }
+:::
+
+::: test
+name: cost over one receipt set and pricing version is byte-identical across runs and unknown for unknown models
+given: { receipts: fixture_receipts, pricing_version: pinned, runs: 2, unknown_model_receipt: included }
+expect: { reports_equal: true, unknown_model_cost: unknown }
+:::
+
+::: test
+name: gc never deletes an object reachable from the current head and never blocks a concurrent commit
+given: { workspace: fixture_two_modules, concurrent: [gc, valid_commit] }
+expect: { reachable_deleted: false, commit_blocked: false, unreachable_swept: true }
+:::
+
+::: test
+name: fsck detects a corrupted object and a broken parent link
+given: { workspace: fixture_two_modules, corrupt: [flip_byte_in_object, remove_parent_event] }
+expect: { findings: [hash_mismatch, missing_parent], exit_nonzero: true }
+:::
+
+::: test
+name: restore applies an unambiguous move-repair plan and blocks on ambiguity
+given: { workspace: fixture_moved_output, ambiguity: [none, two_candidates] }
+expect: { unambiguous: installed, ambiguous: blocked }
+:::
+
+::: test
+name: hover on an attributed prompt line resolves its generated spans
+given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: within_entry } }
+expect: { spans_resolved: true, notes_included: true }
+:::
+
+::: test
+name: "hover on an unattributed line answers empty, not error"
+given: { attribution: fixture_attribution_small, position: { file: napl.napl, line: outside_entries } }
+expect: { result: empty, error: false }
+:::
+
+::: test
+name: missing attribution records degrade to empty responses
+given: { attribution: absent, request: hover }
+expect: { result: empty, error: false, blocked: false }
+:::
+
+::: test
+name: definition from a generated line targets the prompt at its discovered placement
+given: { attribution: fixture_attribution_small, prompt_placement: inside_crate_dir, request: definition, position: { file: generated_within_entry } }
+expect: { location_file: discovered_prompt_path, root_joined_module_name: false }
+:::
+
+::: test
+name: evidence failing its validator is invalid and distinguishable from unsupported
+given: { receipt_evidence: [valid_claude_json, malformed_claude_json, unknown_media_type] }
+expect: { outcomes: [validated, invalid, unsupported] }
+:::
+
+::: test
+name: a receipt exceeding evidence bounds is rejected as resource-limit with nothing published
+given: { workspace: fixture_two_modules, candidate: valid_for_consumer, receipt: oversized_evidence }
+expect: { outcome: resource_limit, published_semantic_state: false, published_provenance: false }
+:::
+
+## Determinism contract
+
+Every collection canonically ordered; every input explicit and content
+identified; serialization byte-pinned; ambient environment excluded
+(locale, timezone, machine identity, CPU count, enumeration order); reads
+never write; a state transition names its base and fails on mismatch per
+the decision table rather than recalculating. Same workspace compiled
+twice, from different absolute paths, under different discovery orders,
+locales, and timezones produces byte-identical artifacts. The test suite
+proves the vectors in the frontmatter with deterministic fixtures
+constructed in each crate's `tests/`.
+
+::: test
+name: compiling the same workspace twice yields byte-identical artifacts
+given: { workspace: fixture_two_modules, runs: 2 }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: artifact bytes are independent of discovery order
+given: { workspace: fixture_two_modules, discovery_orders: [sorted, reversed, shuffled_seed_7] }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: artifact bytes are independent of the absolute workspace path
+given: { workspace: fixture_two_modules, mounted_at: [rootA, rootB] }
+expect: { artifacts_equal: true }
+:::
+
+::: test
+name: canonical json sorts keys and is byte-stable
+given: { value: "{\"b\":1,\"a\":2}", encodings: 2 }
+expect: { bytes_equal: true, sorted_keys: true }
+:::

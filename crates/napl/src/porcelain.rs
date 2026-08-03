@@ -856,7 +856,8 @@ pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
         if !touched {
             continue;
         }
-        let Some(state_hash) = transition["newState"].as_str() else {
+        let Some(state_hash) = transition["newState"].as_str().filter(|hash| !hash.is_empty())
+        else {
             continue;
         };
         let state = read_module_state(&store, state_hash)?;
@@ -1095,7 +1096,7 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         .map(|record| record.relative)
         .collect();
     let repacked = if apply {
-        disk::repack(&store, &reachable, "gc")?
+        disk::repack(&store, &reachable, "gc")?.0
     } else {
         disk::plan_repack(&store, &reachable)?
     };
@@ -1118,104 +1119,6 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
     repack["applied"] = json!(apply);
     payload["repack"] = repack;
     Ok(payload)
-}
-
-/// The exact command the owner runs to take the migrated object files out of
-/// the working tree. It is theirs to run, not the toolchain's: removing them
-/// from the index is an ordinary git commit and never a store mutation.
-pub const STORE_MIGRATE_REMOVAL: &str = "git rm -r .napl/store/objects";
-
-/// `napl store migrate`: the one way `refs/heads/napl-store` comes to exist.
-///
-/// It walks the tracked store's loose objects and every pack into git blobs,
-/// re-hashing each envelope to the napl name it must keep, builds one fanout
-/// tree and one deterministic commit over them, and creates the branch there. It
-/// refuses outside a git repository and refuses when the branch already exists,
-/// and it touches no tracked file: the payload names the object files as ready
-/// to leave the working tree and the exact command that does it, because that
-/// removal is the owner's ordinary git commit.
-///
-/// After it, selection observes the branch and every later read and write goes
-/// through the git provider with no flag set anywhere.
-pub fn store_migrate(workspace: &Path) -> Result<(bool, Value)> {
-    let store = disk::open(workspace);
-    let Some(repository) = napl_store::git_store::enclosing_repository(workspace) else {
-        return Ok((
-            false,
-            migrate_refusal(
-                "not-a-git-repository",
-                "this workspace is not inside a git repository, so there is no object database to migrate into; the tracked layout with its packfile mitigation stays the floor",
-            ),
-        ));
-    };
-    let provider = napl_store::git_store::GitProvider::open(&repository, &store.root)
-        .map_err(disk::git_error)?;
-    if provider.tip().map_err(disk::git_error)?.is_some() {
-        return Ok((
-            false,
-            migrate_refusal(
-                "already-migrated",
-                "refs/heads/napl-store already exists, and migration is a one-shot verb that never rewrites a store branch",
-            ),
-        ));
-    }
-
-    let tracked = tracked_object_files(&store.root)?;
-    let outcome = provider
-        .convert_tracked_store(&store.root, crate::version::CONTRACT_VERSION)
-        .map_err(disk::git_error)?;
-
-    Ok((
-        true,
-        json!({
-            "branch": napl_store::git_store::STORE_BRANCH,
-            "commit": outcome.commit,
-            "contractVersion": crate::version::CONTRACT_VERSION,
-            "objects": outcome.objects,
-            "outcome": "migrated",
-            "readyToLeaveWorkingTree": {
-                "detail": "migration touched none of these: removing them from the index is your ordinary git commit, not a store mutation",
-                "files": tracked,
-                "removalCommand": STORE_MIGRATE_REMOVAL,
-                "root": format!("{}/objects", disk::STORE_DIR),
-            },
-            "snapshot": outcome.snapshot,
-        }),
-    ))
-}
-
-/// How many files the tracked object layout holds under the store root: every
-/// loose object file, every pack, and every pack index.
-fn tracked_object_files(root: &Path) -> Result<usize> {
-    let mut count = 0;
-    let mut stack = vec![root.join("objects")];
-    while let Some(directory) = stack.pop() {
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(disk::io(&directory, &e)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| disk::io(&directory, &e))?;
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
-/// A migration refusal: the reason named, nothing done, nothing written.
-fn migrate_refusal(reason: &str, detail: &str) -> Value {
-    json!({
-        "contractVersion": crate::version::CONTRACT_VERSION,
-        "detail": detail,
-        "outcome": "refused",
-        "reason": reason,
-    })
 }
 
 /// Verify envelope hashes, kind validity, causal parent links, and every pack's
@@ -1252,19 +1155,55 @@ fn pack_finding(finding: napl_store::store_io::PackFinding) -> crate::maintenanc
 /// the pointer has already moved, so a repack here never lengthens the bounded
 /// section and never blocks a writer. It packs the same reachable closure `gc
 /// --apply` packs, so the pack it writes is byte-identical to gc's.
-pub fn repack_if_loose(store: &Store) -> Result<Option<Value>> {
+pub fn repack_if_loose(store: &Store) -> Result<RepackAttempt> {
     if disk::loose_object_count(store)? <= crate::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD {
-        return Ok(None);
+        return Ok(RepackAttempt::NotNeeded);
     }
     let reachable = match store.head()? {
         Some(head) => reachable_from_head(store, &head)?,
-        None => return Ok(None),
+        None => return Ok(RepackAttempt::NotNeeded),
     };
-    let outcome = disk::repack(store, &reachable, "gc")?;
+    let (outcome, swept) = match disk::repack(store, &reachable, "gc") {
+        Ok(both) => both,
+        Err(err) if err.code == OutcomeCode::LockContended => {
+            return Ok(RepackAttempt::Skipped(LOCK_CONTENDED));
+        }
+        Err(err) => return Err(err),
+    };
     if outcome.pack.is_none() {
-        return Ok(None);
+        return Ok(RepackAttempt::NotNeeded);
     }
-    Ok(Some(crate::maintenance::repack_json(&outcome)))
+    let mut payload = crate::maintenance::repack_json(&outcome);
+    payload["swept"] = json!(swept as u64);
+    Ok(RepackAttempt::Done(payload))
+}
+
+/// Why an automatic repack that was due did not happen.
+pub const LOCK_CONTENDED: &str = "lock-contended";
+
+/// What the automatic repack did, so a payload never has to read silence.
+///
+/// A repack that was due and did not run says so under its own key: an operator
+/// watching a store grow deserves the reason, and a lock another repack holds is
+/// a reason rather than an absence.
+pub enum RepackAttempt {
+    /// The store is under the bound, or has nothing to pack.
+    NotNeeded,
+    /// A repack was due and stood aside, naming why.
+    Skipped(&'static str),
+    /// A repack ran, and this is what it did.
+    Done(Value),
+}
+
+impl RepackAttempt {
+    /// Record the attempt on a payload, under `repack` or `repackSkipped`.
+    pub fn record(self, payload: &mut Value) {
+        match self {
+            RepackAttempt::NotNeeded => {}
+            RepackAttempt::Skipped(reason) => payload["repackSkipped"] = json!(reason),
+            RepackAttempt::Done(report) => payload["repack"] = report,
+        }
+    }
 }
 
 /// Derive a repair plan for a target's committed outputs, and optionally apply

@@ -145,78 +145,161 @@ fn scaffolded_teaching_never_spells_a_bare_napl_q() {
 }
 
 /// A fresh git repository of this test's own, never this checkout: every case
-/// below reads and writes hooks, so nothing may depend on the repository the
-/// suite happens to run inside.
+/// below reads and writes repository files, so nothing may depend on the
+/// repository the suite happens to run inside.
+///
+/// It is laid out by hand rather than by a library, for the same reason the
+/// toolchain reads it by hand: what makes a directory a repository, as far as
+/// anything here is concerned, is the `.git` entry and the refs beneath it.
 fn git_repo(scratch: &common::Scratch, label: &str) -> PathBuf {
     let dir = scratch.root.join(label);
-    std::fs::create_dir_all(&dir).unwrap();
-    gix::init(&dir).expect("a repository is creatable");
+    std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     dir
 }
 
+/// What git itself resolves for a path under the written attributes.
+///
+/// The assertion that matters is not the text of a line but the behaviour it
+/// buys, so this asks git rather than a regex: an object's name is the hash of
+/// its exact bytes, and a path that resolves as text would be eol-converted on
+/// checkout and corrupted against its own name.
+fn check_attr(dir: &Path, attribute: &str, path: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["check-attr", attribute, "--", path])
+        .current_dir(dir)
+        .output()
+        .expect("git check-attr runs");
+    assert!(out.status.success(), "git check-attr failed for {path}");
+    String::from_utf8(out.stdout)
+        .expect("check-attr speaks utf8")
+        .rsplit(':')
+        .next()
+        .expect("check-attr prints a value")
+        .trim()
+        .to_string()
+}
+
 #[test]
-fn init_inside_a_git_repository_writes_the_pre_push_hook_and_teaches_the_protection_rules() {
-    let scratch = scratch("init-hook-absent");
+fn init_inside_a_git_repository_writes_the_gitattributes_store_lines_where_none_exists() {
+    let scratch = scratch("init-gitattributes-absent");
     let dir = git_repo(&scratch, "repo");
 
     let result = napl(&dir, &["init"]);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
 
-    let hook = dir.join(".git/hooks/pre-push");
-    assert!(hook.exists(), "the hook is written where none existed");
-    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(true));
+    let attributes = dir.join(".gitattributes");
+    assert!(
+        attributes.exists(),
+        "the file is written where none existed"
+    );
+    assert_eq!(payload["gitattributes"]["written"], json!(true));
 
-    let body = std::fs::read_to_string(&hook).unwrap();
+    let body = std::fs::read_to_string(&attributes).unwrap();
+    let lines: Vec<&str> = body.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 4, "four lines, no more: {body}");
     assert!(
-        body.contains("refs/heads/napl-store"),
-        "the hook pushes the store branch: {body}"
-    );
-    let pushes: Vec<&str> = body.lines().filter(|line| line.contains("git push")).collect();
-    assert_eq!(pushes.len(), 1, "the hook pushes exactly once: {body}");
-    assert!(
-        pushes[0].contains("refs/heads/napl-store"),
-        "and that push is the store branch: {body}"
+        lines[0].starts_with(".napl/store/objects/**"),
+        "one glob covers the objects and the packs beneath them: {body}"
     );
     assert!(
-        pushes[0].contains("exit 1"),
-        "a failed store push refuses the user's push: {body}"
+        lines[1].starts_with(".napl/store/HEAD"),
+        "the pointer is named beside them: {body}"
     );
-
-    let rules = serde_json::to_string(&payload["storeBranch"]["protection"]).unwrap();
-    assert!(rules.contains("no delete"), "the payload teaches no delete: {rules}");
-    assert!(
-        rules.contains("no force push"),
-        "and no force push: {rules}"
+    assert_eq!(
+        lines[2], ".napl/store/notes/** -text",
+        "the notes take never-text and nothing else: {body}"
+    );
+    assert_eq!(
+        lines[3], ".napl/attribution/*.yaml -text",
+        "and so do the attribution records: {body}"
     );
 }
 
 #[test]
-fn init_leaves_an_existing_pre_push_hook_alone_and_prints_the_line_to_add() {
-    let scratch = scratch("init-hook-present");
+fn the_written_attributes_make_every_store_path_resolve_as_never_text() {
+    let scratch = scratch("init-gitattributes-effect");
     let dir = git_repo(&scratch, "repo");
-    let hook = dir.join(".git/hooks/pre-push");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    let mine = "#!/bin/sh\necho mine\n";
-    std::fs::write(&hook, mine).unwrap();
+    assert_eq!(napl(&dir, &["init"]).exit_code, 0);
+
+    for path in [
+        ".napl/store/objects/aa/bbccddeeff",
+        ".napl/store/objects/pack/pack-aabbcc.naplpack",
+        ".napl/store/objects/pack/pack-aabbcc.idx",
+        ".napl/store/HEAD",
+        ".napl/store/notes/abcdef.json",
+        ".napl/attribution/leaf.yaml",
+    ] {
+        assert_eq!(
+            check_attr(&dir, "text", path),
+            "unset",
+            "an eol-converting checkout of {path} would rewrite bytes a name depends on"
+        );
+    }
+    for path in [
+        ".napl/store/objects/aa/bbccddeeff",
+        ".napl/store/objects/pack/pack-aabbcc.naplpack",
+        ".napl/store/HEAD",
+    ] {
+        assert_eq!(
+            check_attr(&dir, "diff", path),
+            "unset",
+            "and {path} stays out of the diff"
+        );
+    }
+    for path in [".napl/store/notes/abcdef.json", ".napl/attribution/leaf.yaml"] {
+        assert_ne!(
+            check_attr(&dir, "diff", path),
+            "unset",
+            "but {path} keeps its diff, because reading it is what it is for"
+        );
+    }
+    assert_eq!(
+        check_attr(&dir, "linguist-generated", ".napl/store/objects/aa/bbccddeeff"),
+        "set",
+        "the objects are marked generated"
+    );
+}
+
+#[test]
+fn init_leaves_an_existing_gitattributes_alone_and_prints_the_lines_to_add() {
+    let scratch = scratch("init-gitattributes-present");
+    let dir = git_repo(&scratch, "repo");
+    let attributes = dir.join(".gitattributes");
+    let mine = "*.md text\n";
+    std::fs::write(&attributes, mine).unwrap();
 
     let result = napl(&dir, &["init"]);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
 
     assert_eq!(
-        std::fs::read_to_string(&hook).unwrap(),
+        std::fs::read_to_string(&attributes).unwrap(),
         mine,
-        "the user's hook bytes are unchanged"
+        "the user's bytes are unchanged"
     );
-    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(false));
-    let line = payload["storeBranch"]["hook"]["hookLine"]
-        .as_str()
-        .expect("the payload prints the line to add");
+    assert_eq!(payload["gitattributes"]["written"], json!(false));
+    let lines = payload["gitattributes"]["lines"]
+        .as_array()
+        .expect("the payload prints the lines to add");
+    assert_eq!(lines.len(), 4, "every line is printed: {lines:?}");
+    let printed: Vec<&str> = lines.iter().map(|line| line.as_str().unwrap()).collect();
     assert!(
-        line.contains("refs/heads/napl-store"),
-        "and the line pushes the store branch: {line}"
+        printed[0].contains("-text") && printed[0].contains("linguist-generated"),
+        "the objects line marks them never-text and generated: {printed:?}"
     );
+    assert!(
+        printed[1].contains(".napl/store/HEAD") && printed[1].contains("binary"),
+        "the pointer line marks HEAD binary: {printed:?}"
+    );
+    for line in &printed[2..] {
+        assert!(
+            line.ends_with(" -text"),
+            "and the record lines take never-text alone, keeping their diffs: {printed:?}"
+        );
+    }
 }
 
 #[test]
@@ -234,13 +317,17 @@ fn init_outside_a_git_repository_scaffolds_no_hook_and_teaches_no_git_rules() {
         "no hook is written where there is no repository"
     );
     assert!(
-        payload.get("storeBranch").is_none(),
-        "and the payload carries no store-branch teaching"
+        !dir.join(".gitattributes").exists(),
+        "and no gitattributes either"
+    );
+    assert!(
+        payload.get("gitattributes").is_none(),
+        "the payload carries no git teaching at all"
     );
     let rendered = String::from_utf8(result.stdout.clone()).unwrap();
     assert!(
         !rendered.contains("napl-store"),
-        "nothing in the payload mentions the store branch: {rendered}"
+        "nothing in the payload mentions the retired store branch: {rendered}"
     );
 }
 
