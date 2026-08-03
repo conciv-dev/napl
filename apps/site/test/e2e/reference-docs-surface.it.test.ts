@@ -21,10 +21,17 @@ const QUERY_PAGE = `${E2E_ORIGIN}/docs/reference/query`
 const REFERENCE_INDEX = `${E2E_ORIGIN}/docs/reference`
 
 const THE_VERB_PARAGRAPH = /same expression language, same flags/
+const THE_CANONICAL_DOCUMENT_PARAGRAPH = /never asks you to learn a second read command/
 
 const QUERY_SOURCE_TITLE = /crates\/napl\/src\/query\.rs:\d+-\d+/
 const NARROWER_THAN_THE_WHOLE_FILE = /crates\/napl\/src\/query\.rs:(?!1-)\d+-\d+/
 const THE_WHOLE_FILE = /crates\/napl\/src\/query\.rs:1-\d+/
+
+const DOCUMENT_SOURCE_TITLE = /crates\/napl\/src\/document\.rs:\d+-\d+/
+const NARROWER_THAN_THE_WHOLE_DOCUMENT_FILE = /crates\/napl\/src\/document\.rs:(?!1-)\d+-\d+/
+const THE_WHOLE_DOCUMENT_FILE = /crates\/napl\/src\/document\.rs:1-\d+/
+
+const USAGE_PROXY_PAGE_PROSE = 'The first `napl agent` starts the capture sidecar'
 
 const DESKTOP_SEARCH_TRIGGER = /^Search/
 
@@ -115,6 +122,43 @@ describe('the source behind a paragraph of reference prose', () => {
 
     await page.close()
   })
+
+  it('sinks the whole-file claim below every narrower span for a paragraph with many of them', async () => {
+    const page = await openPage(QUERY_PAGE)
+    const paragraph = proseBlock(page, THE_CANONICAL_DOCUMENT_PARAGRAPH)
+    const popup = page.getByRole('dialog', {name: 'Source'})
+
+    await expect(async () => {
+      await page.mouse.move(0, 0)
+      await paragraph.hover()
+      await expect(popup).toBeVisible({timeout: ATTEMPT})
+    }).toPass({timeout: MOUNT})
+
+    const claims = popup.getByText(DOCUMENT_SOURCE_TITLE)
+    await expect(claims.first()).toHaveText(NARROWER_THAN_THE_WHOLE_DOCUMENT_FILE, {timeout: MOUNT})
+    await expect(claims.last()).toHaveText(THE_WHOLE_DOCUMENT_FILE, {timeout: MOUNT})
+    await expect(popup.getByText(THE_WHOLE_DOCUMENT_FILE)).toHaveCount(1, {timeout: MOUNT})
+
+    await page.close()
+  })
+
+  it('offers each claimed span a link out to the same lines on GitHub', async () => {
+    const page = await openPage(QUERY_PAGE)
+    const paragraph = proseBlock(page, THE_CANONICAL_DOCUMENT_PARAGRAPH)
+    const popup = page.getByRole('dialog', {name: 'Source'})
+
+    await expect(async () => {
+      await page.mouse.move(0, 0)
+      await paragraph.hover()
+      await expect(popup).toBeVisible({timeout: ATTEMPT})
+    }).toPass({timeout: MOUNT})
+
+    await expect(popup.getByRole('link', {name: 'Open crates/napl/src/document.rs on GitHub'}).first()).toBeVisible({
+      timeout: MOUNT,
+    })
+
+    await page.close()
+  })
 })
 
 describe('docs search over the generated reference', () => {
@@ -136,6 +180,33 @@ describe('docs search over the generated reference', () => {
 
     await expect(page).toHaveURL(/\/docs\/reference\/query$/, {timeout: MOUNT})
     await expect(page.getByRole('heading', {level: 1, name: 'Querying the store'})).toBeVisible({timeout: MOUNT})
+
+    await page.close()
+  })
+
+  it('reaches a second module page from a phrase only that page prose uses', async () => {
+    const page = await openPage(`${E2E_ORIGIN}/docs`)
+    const searchTrigger = page.getByRole('button', {name: DESKTOP_SEARCH_TRIGGER})
+    const searchDialog = page.getByRole('dialog', {name: 'Search'})
+
+    await expect(async () => {
+      await searchTrigger.click()
+      await expect(searchDialog).toBeVisible({timeout: ATTEMPT})
+    }).toPass({timeout: MOUNT})
+
+    await page.keyboard.type(USAGE_PROXY_PAGE_PROSE)
+
+    const result = searchDialog.getByRole('button', {name: /Reference Usage capture for any AI agent/})
+    await expect(result).toBeVisible({timeout: MOUNT})
+    await result.click()
+
+    await expect(page).toHaveURL(/\/docs\/reference\/usage_proxy$/, {timeout: MOUNT})
+    await expect(page.getByRole('heading', {level: 1, name: 'Usage capture for any AI agent'})).toBeVisible({
+      timeout: MOUNT,
+    })
+    await expect(
+      page.getByRole('article').getByRole('heading', {level: 2, name: 'One sidecar per workspace'}),
+    ).toBeVisible({timeout: MOUNT})
 
     await page.close()
   })
