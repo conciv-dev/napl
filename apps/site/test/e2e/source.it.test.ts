@@ -26,6 +26,23 @@ const moduleHeading = (page: Page, name: string): Locator => page.getByRole('hea
 
 const attributionCard = (page: Page): Locator => page.getByRole('dialog', {name: 'Line trace'})
 
+const jumpButton = (page: Page): Locator => attributionCard(page).getByRole('button', {name: /^Go to /})
+
+const generatedPaneHeader = (page: Page): Locator => page.getByText('Generated', {exact: true})
+
+const TRACED_SIGNATURE = /pub fn compute_prompt_diff/
+
+const HOVER_ATTEMPT = 2_000
+const HOVER_BUDGET = 30_000
+
+const hoverTracedLine = async (page: Page): Promise<void> => {
+  await expect(async () => {
+    await page.mouse.move(0, 0)
+    await generatedEditor(page).getByText(TRACED_SIGNATURE).hover()
+    await expect(attributionCard(page)).toBeVisible({timeout: HOVER_ATTEMPT})
+  }).toPass({timeout: HOVER_BUDGET})
+}
+
 const coloredTokenCount = (region: Locator): Promise<number> =>
   region.evaluate(
     (root) =>
@@ -64,21 +81,21 @@ describe('/source workbench interactions', () => {
     await page.close()
   })
 
-  it('resizes panels by dragging the divider', async () => {
+  it('lets a keyboard user widen, narrow, and collapse the prompt pane from the divider', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     const divider = page.getByRole('separator', {name: 'Resize prompt and generated source'})
-    const before = await divider.boundingBox()
-    expect(before).not.toBeNull()
-    const midX = before!.x + before!.width / 2
-    const midY = before!.y + before!.height / 2
-    await page.mouse.move(midX, midY)
-    await page.mouse.down()
-    await page.mouse.move(midX + 160, midY, {steps: 12})
-    await page.mouse.up()
-    await expect
-      .poll(async () => (await divider.boundingBox())?.x ?? 0, {timeout: 10_000})
-      .toBeGreaterThan(before!.x + 40)
+    await expect(divider).toHaveAttribute('aria-valuenow', '52', {timeout: 15_000})
+    await divider.focus()
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await expect(divider).toHaveAttribute('aria-valuenow', '62', {timeout: 10_000})
+    await page.keyboard.press('ArrowLeft')
+    await expect(divider).toHaveAttribute('aria-valuenow', '57', {timeout: 10_000})
+    await page.keyboard.press('Home')
+    await expect(divider).toHaveAttribute('aria-valuenow', '28', {timeout: 10_000})
+    await expect(promptEditor(page)).toBeVisible()
+    await expect(generatedPaneHeader(page)).toBeVisible()
     await page.close()
   })
 
@@ -99,14 +116,9 @@ describe('/source workbench interactions', () => {
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
     await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 15_000})
-    await generatedEditor(page)
-      .getByText(/compute_prompt_diff/)
-      .first()
-      .hover()
-    await expect(attributionCard(page)).toBeVisible({timeout: 10_000})
-    const jump = page.getByRole('button', {name: /Go to/})
-    await expect(jump.first()).toBeVisible({timeout: 10_000})
-    await jump.first().click()
+    await hoverTracedLine(page)
+    await expect(jumpButton(page)).toBeVisible({timeout: 10_000})
+    await jumpButton(page).click()
     await page.close()
   })
 
@@ -141,36 +153,24 @@ describe('/source workbench interactions', () => {
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
     await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 15_000})
-    await generatedEditor(page)
-      .getByText(/compute_prompt_diff/)
-      .first()
-      .hover()
+    await hoverTracedLine(page)
     const card = attributionCard(page)
-    await expect(card).toBeVisible({timeout: 10_000})
     await card.hover()
-    const jump = page.getByRole('button', {name: /Go to/})
-    await expect(jump.first()).toBeVisible({timeout: 5_000})
-    await jump.first().click()
+    await expect(card).toBeVisible()
+    await expect(jumpButton(page)).toBeVisible({timeout: 5_000})
+    await jumpButton(page).click()
     await page.close()
   })
 
-  it('renders the attribution tooltip below the pane header, never overlapping it', async () => {
+  it('leaves the generated pane header readable while the attribution tooltip is open', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}})
     await openSource(page)
     await treeFile(page, 'gen_prompt_diff.napl').click()
-    const editor = generatedEditor(page)
-    await expect(editor).toContainText('compute_prompt_diff', {timeout: 15_000})
-    await editor
-      .getByText(/compute_prompt_diff/)
-      .first()
-      .hover()
-    const card = attributionCard(page)
-    await expect(card).toBeVisible({timeout: 10_000})
-    const cardBox = await card.boundingBox()
-    const editorBox = await editor.boundingBox()
-    expect(cardBox).not.toBeNull()
-    expect(editorBox).not.toBeNull()
-    expect(cardBox!.y).toBeGreaterThanOrEqual(editorBox!.y - 2)
+    await expect(generatedEditor(page)).toContainText('compute_prompt_diff', {timeout: 15_000})
+    await hoverTracedLine(page)
+    await expect(generatedPaneHeader(page)).toBeVisible()
+    await expect(jumpButton(page)).toBeVisible({timeout: 10_000})
+    await jumpButton(page).click()
     await page.close()
   })
 

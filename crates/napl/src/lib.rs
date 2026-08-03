@@ -14,6 +14,7 @@ pub mod cost;
 pub mod decision;
 pub mod directive;
 pub mod disk;
+pub mod docs;
 pub mod document;
 pub mod error;
 pub mod evidence;
@@ -29,6 +30,7 @@ pub mod porcelain;
 pub mod promptbuild;
 pub mod query;
 pub mod receipt;
+pub mod serve;
 pub mod slice;
 pub mod source;
 pub mod staging;
@@ -49,5 +51,6 @@ pub fn registry() -> Vec<crate::cli::CommandSpec> {
     specs.extend_from_slice(crate::commandset::commands());
     specs.extend_from_slice(crate::init::commands());
     specs.extend_from_slice(crate::query::commands());
+    specs.extend_from_slice(crate::serve::commands());
     specs
 }

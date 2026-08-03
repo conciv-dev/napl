@@ -18,8 +18,13 @@ const KNOWN_GHOST_COMMANDS: ReadonlyArray<{file: string; command: string}> = [
   {file: 'docs/quickstart.mdx', command: 'gen'},
 ]
 
+const FORWARDING_COMMANDS: ReadonlyArray<string> = ['agent']
+
+const FORWARDS_VERBATIM = /forwarded verbatim/
+
 interface CommandSummary {
   name: string
+  usage: string
 }
 
 interface FlagSummary {
@@ -87,8 +92,26 @@ const spellingsIn = (file: string): Spelling[] => {
 
 const at = (spelling: Spelling): string => `${spelling.file}:${spelling.line}`
 
+const acceptedFlagNames = (flags: readonly FlagSummary[]): ReadonlySet<string> => {
+  const accepted = new Set<string>(ALWAYS_VALID_FLAGS)
+  for (const flag of flags) {
+    accepted.add(flag.name)
+    if (flag.short !== null) accepted.add(flag.short)
+  }
+  return accepted
+}
+
+const misspelledFlags = (spelling: Spelling, flags: readonly FlagSummary[]): string[] => {
+  const accepted = acceptedFlagNames(flags)
+  return spelling.flags
+    .map((spelled) => spelled.split('=')[0] ?? spelled)
+    .filter((name) => !accepted.has(name))
+    .map((name) => `${at(spelling)} napl ${spelling.command} ${name}`)
+}
+
 describe('documented napl commands exist in the binary', () => {
   let realCommands: ReadonlySet<string>
+  const usageByCommand = new Map<string, string>()
   const flagsByCommand = new Map<string, FlagSummary[]>()
   let spellings: Spelling[] = []
 
@@ -101,8 +124,10 @@ describe('documented napl commands exist in the binary', () => {
     }
     const parsed = JSON.parse(rootHelp) as {commands: CommandSummary[]}
     realCommands = new Set(parsed.commands.map((command) => command.name))
+    for (const command of parsed.commands) usageByCommand.set(command.name, command.usage)
     spellings = mdxFiles(contentDir).flatMap(spellingsIn)
-    for (const command of new Set(spellings.map((spelling) => spelling.command))) {
+    const spelled = new Set([...spellings.map((spelling) => spelling.command), ...FORWARDING_COMMANDS])
+    for (const command of spelled) {
       if (!realCommands.has(command)) continue
       const help = (await run(naplBin, [command, '--help'])).stdout
       flagsByCommand.set(command, (JSON.parse(help) as {flags: FlagSummary[]}).flags)
@@ -121,21 +146,20 @@ describe('documented napl commands exist in the binary', () => {
     expect(ghosts.map(key).toSorted()).toStrictEqual(KNOWN_GHOST_COMMANDS.map(key).toSorted())
   })
 
-  it('spells only flags the command actually accepts', () => {
-    const invalid: string[] = []
-    for (const spelling of spellings) {
-      const flags = flagsByCommand.get(spelling.command)
-      if (!flags) continue
-      const accepted = new Set<string>(ALWAYS_VALID_FLAGS)
-      for (const flag of flags) {
-        accepted.add(flag.name)
-        if (flag.short !== null) accepted.add(flag.short)
-      }
-      for (const spelled of spelling.flags) {
-        const name = spelled.split('=')[0] ?? spelled
-        if (!accepted.has(name)) invalid.push(`${at(spelling)} napl ${spelling.command} ${name}`)
-      }
+  it('exempts only the verbs the binary forwards verbatim, which own no flag table to check against', () => {
+    for (const command of FORWARDING_COMMANDS) {
+      expect(realCommands.has(command)).toBe(true)
+      expect(usageByCommand.get(command)).toMatch(FORWARDS_VERBATIM)
+      expect(flagsByCommand.get(command)).toStrictEqual([])
     }
+  })
+
+  it('spells only flags the command actually accepts, except after a verb that forwards them elsewhere', () => {
+    const invalid = spellings.flatMap((spelling) => {
+      const flags = flagsByCommand.get(spelling.command)
+      if (!flags || FORWARDING_COMMANDS.includes(spelling.command)) return []
+      return misspelledFlags(spelling, flags)
+    })
     expect(invalid).toStrictEqual([])
   })
 

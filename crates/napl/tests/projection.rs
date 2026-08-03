@@ -100,6 +100,7 @@ fn the_napl_crates_installed_lib_equals_its_derivation() {
             "commandset".to_string(),
             "init".to_string(),
             "query".to_string(),
+            "serve".to_string(),
         ],
     );
     let on_disk = std::fs::read(src.join("lib.rs")).unwrap();

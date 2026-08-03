@@ -1,10 +1,8 @@
 import {createFileRoute} from '@tanstack/react-router'
 import {source} from '@/lib/source'
 import {createSearchAPI} from 'fumadocs-core/search/server'
-import {structure, type StructuredData} from 'fumadocs-core/mdx-plugins'
+import type {StructuredData} from 'fumadocs-core/mdx-plugins'
 import {findPath, type Root as PageTreeRoot} from 'fumadocs-core/page-tree'
-import {referenceModules} from '@/lib/reference'
-import {referenceModuleMarkdown} from '@/lib/reference-markdown-export'
 
 type LazyStructuredData = StructuredData | (() => StructuredData | Promise<StructuredData>)
 
@@ -31,7 +29,7 @@ function mdxBreadcrumbs(pageTree: PageTreeRoot, url: string): string[] | undefin
 
 async function buildIndexes() {
   const pageTree = source.getPageTree()
-  const mdxIndexes = await Promise.all(
+  return Promise.all(
     source.getPages().map(async (page) => ({
       id: page.url,
       title: page.data.title,
@@ -41,20 +39,6 @@ async function buildIndexes() {
       structuredData: await resolveStructuredData(page.data.structuredData),
     })),
   )
-
-  const referenceIndexes = referenceModules().map((module) => {
-    const url = `/docs/reference/${module.name}`
-    return {
-      id: url,
-      title: module.title,
-      description: module.description ?? undefined,
-      breadcrumbs: ['Reference', module.title],
-      url,
-      structuredData: structure(referenceModuleMarkdown(module)),
-    }
-  })
-
-  return [...mdxIndexes, ...referenceIndexes]
 }
 
 const server = createSearchAPI('advanced', {

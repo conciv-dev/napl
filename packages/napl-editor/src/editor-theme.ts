@@ -7,7 +7,6 @@ const sharedSettings = {
   background: 'transparent',
   gutterBackground: 'transparent',
   gutterBorder: 'transparent',
-  fontFamily: 'inherit',
 } as const
 
 export const naplDarkTheme: Extension = githubDarkInit({

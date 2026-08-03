@@ -564,28 +564,63 @@ the `:::example{name="..."}` spelling: `{a}`, `{a=b}`, `{a="b"}`, and
 
 Fence lines are unambiguous by shape: an opening line names its
 directive, a closing line is bare colons. The parser keeps a fence
-stack. Nesting spells the remark-directive way, more colons outside:
-
-    ::::docs
-    prose
-    :::example{name="read the head"}
-    napl q '.head'
-    :::
-    ::::
-
-A closing line of N colons closes the innermost open fence whose
-opening count is at most N, the same discipline code fences use, so
-every document legal under remark-directive parses here with the same
-shape. Same-count nesting is additionally legal, because an opening
-line always carries a name and a closing line never does. In this
-contract only top-level fences carry docs payloads; an inner fence
-rides verbatim inside the outer body, unparsed, so a later contract
-may parse children without breaking any prompt written today. Code
+stack, and a closing line of N colons closes the innermost open fence
+whose opening count is at most N, the same discipline code fences
+use. But directive fences DO NOT NEST: a directive fence opened
+inside another open directive fence is a compile error naming its
+line, because no contract parses children, and a nested fence riding
+verbatim serializes as broken directive syntax in every downstream
+rendering of the prose. The lesson was paid for: fences are ordered
+siblings, prose then example then prose, and order is meaning. A
+future contract that parses children lifts this refusal explicitly;
+until then refusing at the door beats emitting garbage from it. Code
 fences suspend the stack, so a code block may show `:::` lines and
 directive syntax freely; directive syntax shown as prose must sit in
 a code fence for the same reason. Where micromark lets an unclosed
 container run silently to the end of its parent, check refuses it
 naming the opening line: deliberate strictness, not incompatibility.
+
+Where that strictness trips differs by fence kind, because the prose
+fences, docs, note, and warning, hold fully functioning markdown and
+prose owns headings. A `# ` or `## ` line inside an open example or
+test fence still refuses immediately as an unclosed fence, nothing
+but directive content belongs there. Inside an open prose fence the
+same line is prose, a heading the document renders like any other
+markdown, and the unclosed refusal for a prose fence fires where the
+fence provably cannot close: at the end of the body, naming the
+opening line. The trade is error locality for expressive prose, and
+it is the right trade exactly for the fences whose whole purpose is
+prose.
+
+::: test
+name: a heading inside a prose fence is prose not an unclosed fence
+given: { body_with: "a docs fence, a note fence, and a warning fence each holding `## Sub` lines before their closers" }
+expect: { compiles: true, heading_lines_inside_prose_bodies: true, semantic_body_excludes_them: true }
+:::
+
+::: test
+name: a heading inside an example or test fence still refuses immediately
+given: { body_with: "an example fence holding a `# ` line" }
+expect: { compile_error: true, error_names_opener_line: true }
+:::
+
+::: test
+name: an unclosed docs fence refuses at the end of the body naming its opener
+given: { body_with: "a docs fence never closed, followed by section headings to EOF" }
+expect: { compile_error: true, error_names_opener_line: true, later_sections_not_swallowed_silently: true }
+:::
+
+::: test
+name: the preamble title and description come from its markdown
+given: { preamble_body: "# Reading the store\n\nOne verb reads everything.\n" }
+expect: { title: "Reading the store", description: "One verb reads everything.", from_attrs: false }
+:::
+
+::: test
+name: docs fences accept no attributes
+given: { body_with: "a docs fence opened with a title attribute" }
+expect: { compile_error: true, error_names_attribute: title }
+:::
 
 Fences are ordered siblings within their section, and order is
 meaning: prose, then a warning, then more prose renders as that
@@ -596,10 +631,16 @@ renderer groups them is the renderer's business.
 
 The first docs fence of a module, when it sits before the module's
 first section heading, is the module preamble: its body introduces the
-module and its attributes may carry `title` and `description`,
-document metadata any renderer may use for a page head, an index card,
-or a search snippet. A module without a preamble fence simply has no
-display title beyond its name.
+module, and its markdown carries the module's document metadata the
+way prose always has. The preamble's first heading, whatever its
+level, is the module's display title; the first paragraph after that
+heading is its description; any renderer may use both for a page
+head, an index card, or a search snippet. There are no `title` or
+`description` attributes: metadata spelled outside the prose would be
+a second way to say what the markdown already says, and the docs
+fence accepts no attributes at all. A module without a preamble
+fence, or whose preamble carries no heading, simply has no display
+title beyond its name.
 
 Docs fences are display content, not contract. The semantic body of a
 prompt, the bytes that inputKey, attribution prompt hashes, and every
@@ -625,15 +666,15 @@ expect: { docs_payloads: 1 }
 :::
 
 ::: test
-name: a same-count example fence inside a docs fence rides verbatim in one payload
+name: a directive fence inside an open docs fence is a compile error naming its line
 given: { body: docs_fence_with_inner_example_same_count }
-expect: { docs_payloads: 1, inner_fence_verbatim: true }
+expect: { compile_error: true, error_names_inner_fence_line: true }
 :::
 
 ::: test
-name: a four-colon docs fence closes around a three-colon example per remark
+name: a four-colon docs fence wrapping a three-colon example refuses the same way
 given: { body: four_colon_docs_wrapping_three_colon_example }
-expect: { docs_payloads: 1, inner_fence_verbatim: true }
+expect: { compile_error: true, error_names_inner_fence_line: true }
 :::
 
 ::: test

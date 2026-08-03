@@ -291,7 +291,7 @@ fn committed_body(store: &Store, state: Option<&ModuleState>) -> Result<Option<S
 /// prompt object is absent from the store, is not a prompt file, or carries a
 /// fence the split cannot close cannot be read: all of them serve empty docs
 /// rather than guessing from the working tree.
-fn committed_docs(
+pub(crate) fn committed_docs(
     store: &Store,
     state: Option<&ModuleState>,
 ) -> Result<(Vec<DocsFence>, Option<DocsFence>)> {

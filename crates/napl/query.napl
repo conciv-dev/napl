@@ -3,13 +3,31 @@ module: query
 deps: [napl]
 targets: [rust]
 ---
-:::docs{title="Querying the store" description="Read everything napl knows with one verb."}
+:::docs
+# Querying the store
+
+Read everything napl knows with one verb.
+
 Everything napl knows lives in one canonical JSON document: modules,
 sections, owned files, attribution, test cases, history. `napl q`
 evaluates a jq expression against that document, and `napl prompt`
 builds agent context from the same tree. There is no other read
 surface to learn.
+
+If you know jq, you already know `napl q`. The only new thing to
+learn is the document's shape, and the document will tell you that
+about itself:
+
 :::
+
+:::example{lang="cli" name="see the document's top level"}
+napl q 'keys'
+:::
+
+:::example{lang="cli" name="one module's whole entry"}
+napl q '.modules[] | select(.name == "query")'
+:::
+
 # query: the canonical document, napl q, and napl prompt
 
 The language answers every question through one query surface and builds
@@ -119,6 +137,66 @@ by path and name; history by transition sequence, transition hash as
 tiebreaker), no absolute paths anywhere (`promptPath` and file paths are
 workspace-relative), one trailing newline. The same committed state
 produces the same document bytes on any machine.
+
+:::docs
+## One document, everything
+
+napl never asks you to learn a second read command. Every fact the
+store holds is a path into one JSON document, and the same four top
+level keys hold all of it: `head` is the snapshot you are reading,
+`modules` is where nearly everything lives, `history` is every
+transition ever committed, `state` is the workspace's bookkeeping.
+
+:::
+
+:::example{lang="cli" name="every module and what it owns"}
+napl q '.modules[] | {name, files: .targets}'
+:::
+
+:::example{lang="cli" name="what is waiting to be committed"}
+napl q '.pending'
+:::
+
+:::docs
+
+Each module entry carries its sections, and a section is the unit
+this whole language runs on: a range of prompt lines, the code files
+that range claims, the test cases that pin it, and the provenance of
+whoever recorded it. Sections are SELF-CONTAINED REFS: one section
+value carries everything needed to retrieve its exact bytes later,
+which is what `napl prompt` consumes.
+
+:::
+
+:::example{lang="cli" name="one module's sections with their claims"}
+napl q '.modules[] | select(.name == "query") | .sections[] | {lines, files: [.files[].path], note}'
+:::
+
+:::note
+Attribution freshness is never invented. A section whose prompt or
+code moved reads `referenceStatus: "stale"` here with the exact
+endpoints, the same verdict the editor squiggle shows. If the
+document says fresh, the pairing was proven, not assumed.
+:::
+
+:::docs
+
+## Reading history and what it cost
+
+Every committed transition is a history entry, and entries recorded
+with usage evidence carry what the work cost in tokens: `usage` holds
+`model`, `input`, `output`, and `cacheRead`, or null when nothing was
+recorded, never a fake zero.
+
+:::
+
+:::example{lang="cli" name="the last five transitions"}
+napl q '.history[-5:] | map({module, outcome})'
+:::
+
+:::example{lang="cli" name="total recorded output tokens, whole store"}
+napl q '[.history[].usage.output // 0] | add'
+:::
 
 ::: test
 name: q with no arguments emits the canonical document byte-stably
@@ -255,22 +333,56 @@ canonical JSON back through an expression works by construction:
 `napl status | napl q '.pending' -`.
 
 :::docs
+## The verb
+
 `napl q` is jq over the store: same expression language, same flags,
 same reflexes. The expression is required; `.` spells the whole
-document explicitly.
+document explicitly, because a bare command that dumps everything is
+a context bomb, not a convenience.
+
 :::
 
-:::example{name="read the head"}
+:::example{lang="cli" name="read the head"}
 napl q '.head'
 :::
 
-:::example{name="list every module"}
+:::example{lang="cli" name="list every module"}
 napl q '.modules[].name'
 :::
 
-:::note
-Piping works by construction: any napl command's JSON output feeds
-back through an expression, as in `napl status | napl q '.pending' -`.
+:::docs
+
+## Flags a jq hand expects
+
+`-r` emits raw string contents without quotes, so a result diffs
+clean against the file it came from and shell pipelines never need a
+dequoting round trip. `-c` is accepted as a harmless synonym of the
+default, because output is already one compact value per line.
+
+:::
+
+:::example{lang="cli" name="a module name, unquoted, script-ready"}
+napl q -r '.modules[0].name'
+:::
+
+:::docs
+
+Errors are canonical JSON on stderr with pinned exit codes: 2 for
+usage, 3 for a broken or impure expression, 4 for unparseable input,
+5 for a runtime error. Impure builtins (`now`, `env`, `input`,
+anything doing I/O or randomness) are refused at compile time, so an
+expression is a pure function of its input, every time.
+
+## Piping
+
+Any napl command's JSON output feeds back through an expression: `-`
+reads stdin, a path reads a JSON file, and streams apply the
+expression per value exactly as jq does.
+
+:::
+
+:::example{lang="cli" name="filter another command's output"}
+napl status | napl q '.pending' -
 :::
 
 ::: test
@@ -327,6 +439,181 @@ given: { workspace: fixture_two_modules }
 expect: { outline_present: true, outline_entry_fields: [level, line, text], lines_body_normalized: true }
 :::
 
+## The docs envelope: napl q --output=markdown
+
+`napl q --output=markdown` renders the canonical document's docs as
+markdown, packaged in one JSON envelope, because every docs consumer
+(a site, a README generator, an editor) wants the same three things at
+once: prose as markdown, sections with stable identities, and the code
+each section attributes. Assembling those client-side from the raw
+document means re-deriving serialization the language already owns,
+and every past attempt to regex prose into markdown outside the
+toolchain produced escaping defects the emitter cannot, because the
+emitter walks recorded structure, the fence split and the outline,
+never text.
+
+The flag composes with the document form only; with `-` or a file
+input it is exit 2, usage, teaching that markdown rendering is a
+reading of the store, not a jq transformation. The expression stays
+required and selects modules: it is evaluated against the canonical
+document first, and its result must be the document itself, one module
+value, or an array of module values; any other result is exit 2 naming
+the three accepted shapes. `napl q . --output=markdown` renders every
+module.
+
+The envelope is `{docsVersion: 1, head, modules}` under the same
+canonical serialization law as the document: sorted keys, total array
+orderings, no absolute paths, one trailing newline, byte-stable across
+machines. Each envelope module carries `name`, `promptPath`, `title`
+(the text of the first heading inside the module's preamble docs
+fence), `description` (the first paragraph after that heading), both
+served empty when the preamble or its parts are absent, `markdown`
+(the preamble fence rendered), and `sections`.
+
+Envelope sections regroup the document's one-section-per-file-ref
+shape into prose shape: entries sharing an identical line range merge
+into one envelope section whose `files` concatenate deduplicated by
+path and lines, whose `referenceStatus` is stale when any constituent
+is stale, and whose provenance keeps every constituent record. A
+case-only group, one with empty files, whose range sits strictly
+inside exactly one surviving section joins that section, and the join
+carries everything the group owned: cases append, files and staleness
+merge, nothing is dropped on the floor because a guarantee that
+arrives without its provenance reads fresher than the store knows it
+to be. Each envelope section carries `id`, the string
+`<module>-<start>-<end>` from its body-normalized line range, stable
+across heading renames because no heading text participates; `lines`;
+`markdown`, the section's docs fences rendered in order; `cases`
+verbatim from the document; and `files`, where each file ref carries
+the document's fields plus `excerpt`, the claimed span's bytes read
+from the committed blob at the ref's recorded head, the whole file
+when the claim is `whole`, verbatim to the byte.
+
+Each envelope section also serves its docs fence by fence, because a
+hover that answers every paragraph with the whole section's claims is
+answering a question nobody asked. `fences` is the ordered list of
+the section's rendered docs-family fences, each `{lines, markdown,
+sources}`, where `sources` resolves the fence's own position against
+EVERY attribution entry whose range contains it, not just the
+section it sits in, ordered by span length ascending, then path,
+then start line, so the narrowest claim about the prose under the
+cursor always speaks first. Each source carries the entry's files
+with their excerpts, exactly as section files do. The section's
+`markdown` remains the fences rendered in order, so a consumer that
+wants the page renders `markdown` and a consumer that wants
+granularity walks `fences`; the two are the same bytes in the same
+order by construction.
+
+Rendered markdown is CommonMark plus GFM, nothing else: no JSX, no
+raw HTML, no directive syntax survives into it. A docs fence body
+passes through as the prose it already is. A note or warning directive
+renders as a GFM alert blockquote, `> [!NOTE]` or `> [!WARNING]`. An
+example directive renders as a fenced code block whose info string is
+the example's lang plus `title="<name>"`, and the fence run is one
+backtick longer than the longest backtick run inside the body, so an
+example that itself contains fences nests without truncation.
+Guarantees stay data: the envelope serves cases, never a rendered
+table, because tables want anchors and interaction and those belong to
+whatever renders the envelope, not to the language.
+
+:::docs
+## Docs as data
+
+Everything on this page, the prose you are reading right now, came
+out of `napl q --output=markdown`. The envelope serializes every
+module's docs fences as CommonMark, each section with a stable id,
+its pinned test cases, and the exact code spans its attribution
+claims, which is what makes hovering any paragraph here reveal the
+source it describes.
+
+:::
+
+:::example{lang="cli" name="the whole envelope"}
+napl q '.' --output=markdown
+:::
+
+:::example{lang="cli" name="one module's docs, selected like anything else"}
+napl q '.modules[] | select(.name == "query")' --output=markdown
+:::
+
+:::note
+The markdown inside the envelope is pure CommonMark plus GFM. No
+HTML, no components, no directive syntax survives serialization: a
+renderer owns presentation, the language owns prose.
+:::
+
+::: test
+name: the docs envelope is byte-stable and canonically shaped
+given: { workspace: fixture_two_modules, invocation: "q . --output=markdown", runs: 2 }
+expect: { bytes_equal: true, top_level_keys: [docsVersion, head, modules], docs_version: 1 }
+:::
+
+::: test
+name: the expression selects which modules the envelope renders
+given: { workspace: fixture_two_modules, invocations: ["q '.modules[0]' --output=markdown", "q '.modules' --output=markdown"] }
+expect: { module_counts: [1, 2], exit_codes: [0, 0] }
+:::
+
+::: test
+name: a scalar expression result refuses markdown output naming the accepted shapes
+given: { workspace: fixture_two_modules, expr: ".head", flags: ["--output=markdown"] }
+expect: { exit_code: 2, error_names_shapes: [document, module, module_array] }
+:::
+
+::: test
+name: markdown output refuses stdin and file inputs
+given: { stdin: "{}", invocations: ["q . --output=markdown -", "q . --output=markdown some.json"] }
+expect: { exit_codes: [2, 2] }
+:::
+
+::: test
+name: envelope sections merge same-range entries and keep every provenance record
+given: { workspace: fixture_overlapping_attribution }
+expect: { same_range_entries_merged: true, files_deduped_by_path_and_lines: true, stale_when_any_constituent_stale: true, provenance_records_kept: all }
+:::
+
+::: test
+name: a contained case-only group joins its section carrying files and staleness
+given: { workspace: fixture_with_directive_case }
+expect: { case_only_group_joined: true, joined_cases_appended: true, joined_files_merged: true, joined_staleness_merged: true }
+:::
+
+::: test
+name: rendered markdown carries no jsx html or directive syntax
+given: { workspace: fixture_two_modules, invocation: "q . --output=markdown" }
+expect: { markdown_contains_jsx: false, markdown_contains_raw_html: false, markdown_contains_directive_fences: false }
+:::
+
+::: test
+name: an example containing fences renders inside a longer fence run
+given: { docs_body_with: "an example whose body holds a three-backtick fence" }
+expect: { outer_fence_run: 4, body_verbatim: true }
+:::
+
+::: test
+name: a file ref excerpt is the committed span byte for byte
+given: { workspace: fixture_two_modules }
+expect: { excerpt_equals_committed_blob_span: true, whole_claim_serves_whole_file: true }
+:::
+
+::: test
+name: a fence resolves every containing entry narrowest first
+given: { workspace: fixture_overlapping_attribution }
+expect: { fence_sources_ordered_by: [span_asc, path, start], narrowest_first: true, includes_entries_beyond_owning_section: true }
+:::
+
+::: test
+name: fence markdown concatenated in order equals the section markdown
+given: { workspace: fixture_two_modules }
+expect: { fences_concat_equals_section_markdown: true }
+:::
+
+::: test
+name: an example fence info string carries its lang before its title
+given: { workspace: fixture_two_modules }
+expect: { info_string_format: "<lang> title=\"<name>\"", lang_present_when_declared: true }
+:::
+
 ## napl prompt
 
 `napl prompt` (alias `napl p`) is the prompt builder: it reads refs from
@@ -360,6 +647,47 @@ attribution is stale refuse by default with that module's fix directive;
 `--allow-stale` proceeds and stamps `stale` into the affected provenance
 headers. Unresolvable refs (absent path, unavailable snapshot) error
 naming the ref's input line.
+
+:::docs
+## Building agent context
+
+`napl prompt` turns refs into context. You select sections or code
+spans with a `napl q` stage, pipe the refs in, and get back markdown
+with provenance headers, ready to paste into an agent session. The
+two verbs compose because sections are self-contained refs: what `q`
+selects, `prompt` can materialize, byte-exact, from the snapshot the
+ref names rather than whatever the tree looks like today.
+
+:::
+
+:::example{lang="cli" name="everything recorded about one topic"}
+napl q '.modules[] | select(.name == "query") | .sections[2]' | napl prompt
+:::
+
+:::docs
+
+Prompt refs yield specification prose; file refs yield code; one
+resolver serves both directions. Every chunk carries a provenance
+header naming `path:start-end`, its module, and the recorded note, so
+an agent reading the context knows where each line came from and a
+human auditing the session can follow it back.
+
+:::
+
+:::warning
+Refs into a module whose attribution is stale refuse by default:
+context built on an untrusted prompt-to-code pairing is worse than no
+context. `--allow-stale` proceeds and stamps `stale` into the
+affected headers, so the doubt travels with the text.
+:::
+
+:::docs
+
+The `law: true` sections of every touched module are appended once at
+the end by default, because agents that receive a spec without its
+laws re-derive them wrong; `--no-laws` opts out when the caller knows
+better.
+:::
 
 ::: test
 name: prompt materializes a prompt ref with a provenance header
@@ -442,6 +770,30 @@ Section-to-file association under a stale attribution behaves exactly as
 today: sections carry their cases, `associationStale: true` marks the
 pairing untrustworthy, and nothing pretends freshness. Reference
 staleness fields serve exactly as in the committed document.
+
+:::docs
+## The editing loop's reads
+
+Editors and tools that amend prompts get the same document with one
+flag: `--working-tree` rebuilds every prompt-derived fact from the
+files on disk instead of the committed blobs, which is the reading
+the language server and the save-edit-check loop want. Store facts
+stay committed; nothing invents a hash for bytes nobody committed,
+and every working-tree section says so explicitly instead of
+impersonating a committed ref.
+
+:::
+
+:::example{lang="cli" name="the pending shape of a prompt mid-edit"}
+napl q --working-tree '.modules[] | select(.name == "query") | .outline'
+:::
+
+:::note
+Honesty over convenience: a section whose range lands in a rewritten
+region serves `files: []` with `associationUnproven: true` rather
+than guessing a mapping from line arithmetic. An overlap that happens
+to exist in pending text is not a claim anyone made.
+:::
 
 `napl prompt --working-tree` resolves `promptPath` refs against the
 on-disk prompt file instead of a committed blob. A working-tree ref

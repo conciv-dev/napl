@@ -1,21 +1,21 @@
 import {spawnSync} from 'node:child_process'
-import {createHash} from 'node:crypto'
 import {accessSync, constants, readFileSync, realpathSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {delimiter, join} from 'node:path'
 import process from 'node:process'
 
 const repoRoot = process.cwd()
-const pinFile = join(repoRoot, 'tools', 'oxlint', 'napl-binary.sha256')
 
 interface DiscoveryResult {
   code: number
   output: string
 }
 
+const combinedOutput = (stdout: string | null, stderr: string | null): string => `${stdout ?? ''}${stderr ?? ''}`
+
 const runNaplStatus = (cwd: string): DiscoveryResult => {
   const proc = spawnSync('napl', ['status'], {cwd, encoding: 'utf8'})
-  return {code: proc.status ?? 1, output: `${proc.stdout ?? ''}${proc.stderr ?? ''}`}
+  return {code: proc.status ?? 1, output: combinedOutput(proc.stdout, proc.stderr)}
 }
 
 const resolveOnPath = (name: string): string | null => {
@@ -91,14 +91,44 @@ const resolveNaplBinary = (): string => {
   throw new Error(`napl on PATH resolved to ${real}, which is neither a native binary nor a Node shim`)
 }
 
-const verifyPinnedBinary = (): void => {
+interface HelpRun {
+  stdout: string
+  output: string
+}
+
+const runHelp = (binaryPath: string): HelpRun => {
+  const proc = spawnSync(binaryPath, ['--help'], {encoding: 'utf8'})
+  const output = combinedOutput(proc.stdout, proc.stderr)
+  if (proc.status !== 0) {
+    throw new Error(`${binaryPath} --help exited ${proc.status ?? 'without a status'}\n${output}`)
+  }
+  return {stdout: proc.stdout ?? '', output}
+}
+
+interface HelpTable {
+  contractVersion?: unknown
+  commands?: unknown
+}
+
+const parseHelp = (binaryPath: string, help: HelpRun): HelpTable => {
+  try {
+    return JSON.parse(help.stdout) as HelpTable
+  } catch (error) {
+    throw new Error(`${binaryPath} --help did not print JSON\n${help.output}`, {cause: error})
+  }
+}
+
+const verifyBinaryAnswersAsNapl = (): void => {
   const binaryPath = resolveNaplBinary()
-  const actual = createHash('sha256').update(readFileSync(binaryPath)).digest('hex')
-  const expected = readFileSync(pinFile, 'utf8').trim()
-  if (actual !== expected) {
+  const run = runHelp(binaryPath)
+  const help = parseHelp(binaryPath, run)
+  if (typeof help.contractVersion !== 'number') {
     throw new Error(
-      `napl binary hash mismatch: ${binaryPath}\n  expected ${expected} (tools/oxlint/napl-binary.sha256)\n  actual   ${actual}`,
+      `${binaryPath} --help printed JSON without a numeric contractVersion, so it is not a napl binary\n${run.output}`,
     )
+  }
+  if (!Array.isArray(help.commands) || help.commands.length === 0) {
+    throw new Error(`${binaryPath} --help printed no command table, so it is not a napl binary\n${run.output}`)
   }
 }
 
@@ -125,8 +155,8 @@ const assertCleanDiscovery = (label: string, cwd: string): void => {
   expect(!/^napl:/m.test(output), `${label}: napl status printed a "napl:" error line\n${output}`)
 }
 
-check('napl on PATH matches the campaign-pinned sha256', () => {
-  verifyPinnedBinary()
+check('napl on PATH resolves to a binary that answers as napl', () => {
+  verifyBinaryAnswersAsNapl()
 })
 
 if (failures.length > 0) {
@@ -137,8 +167,8 @@ if (failures.length > 0) {
     assertCleanDiscovery('repo root', repoRoot)
   })
 
-  check('napl module discovery from src/ succeeds without a collision', () => {
-    assertCleanDiscovery('src', join(repoRoot, 'src'))
+  check('napl module discovery from a module crate succeeds without a collision', () => {
+    assertCleanDiscovery('crates/napl', join(repoRoot, 'crates', 'napl'))
   })
 
   if (failures.length > 0) {

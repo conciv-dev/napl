@@ -29,6 +29,7 @@ import {
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../../..')
 const fakeClaudeDir = join(repoRoot, 'conformance/fake-claude')
+const fakeClaudeBinary = join(fakeClaudeDir, 'claude')
 
 export interface RecipeCommandStep {
   kind: 'command'
@@ -66,6 +67,10 @@ const resolveBinary = (): string => {
   if (existsSync(debug)) return debug
   return join(repoRoot, 'rust/target/release/napl')
 }
+
+export const hasNaplBinary = (): boolean => existsSync(resolveBinary())
+
+export const hasFakeClaudeBackend = (): boolean => existsSync(fakeClaudeBinary)
 
 const walk = (base: string, dir: string, out: RawTree): void => {
   for (const entry of readdirSync(dir, {withFileTypes: true})) {
@@ -139,7 +144,7 @@ export const recordFixture = (recipe: Recipe): ReplayFixture => {
   const binary = resolveBinary()
   if (!existsSync(binary)) throw new Error(`napl binary not found at ${binary}`)
   const binaryDigest = digestFile(binary)
-  const backendDigest = digestFile(join(fakeClaudeDir, 'claude'))
+  const backendDigest = digestFile(fakeClaudeBinary)
 
   const workdir = mkdtempSync(join(tmpdir(), 'napl-record-'))
   const harness = mkdtempSync(join(tmpdir(), 'napl-record-h-'))

@@ -362,6 +362,12 @@ pub enum PromptDrift {
 /// consumes. Prose is what is left, and prose is all a docs record may move. The
 /// judgment is a pure function of the two files, so `add`, the empty-commit
 /// teacher, `status` and the install recheck can never disagree about it.
+///
+/// The two sides are read differently on purpose. The working file is what the
+/// door is being asked to install, so the door judges it whole. The committed
+/// file is history, so it is only split: bytes recorded under a grammar that has
+/// since tightened still say what their semantic body was, and an edit that heals
+/// them is exactly the edit a docs record carries.
 pub fn judge_prompt(path: &str, committed: &str, working: &str) -> Result<PromptDrift> {
     if committed == working {
         return Ok(PromptDrift::Unchanged);
@@ -376,7 +382,7 @@ pub fn judge_prompt(path: &str, committed: &str, working: &str) -> Result<Prompt
             working: is,
         });
     }
-    let committed_body = crate::source::parse_source(path, committed)?.normalized_body;
+    let committed_body = crate::source::semantic_body(path, committed)?;
     let working_body = crate::source::parse_source(path, working)?.normalized_body;
     if committed_body != working_body {
         let (line, was, is) = first_difference(&committed_body, &working_body);

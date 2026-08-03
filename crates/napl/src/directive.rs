@@ -661,6 +661,12 @@ struct Frame {
 /// with it. Code blocks suspend the stack, both fenced and indented, so a block
 /// may show `:::` lines freely. Only top-level fences carry payloads; an inner
 /// fence rides verbatim inside the outer body, unparsed.
+///
+/// An unclosed fence is refused naming its opening line. Where that strictness
+/// trips differs by fence kind: a heading inside an open example fence refuses on
+/// sight, while inside an open prose fence, docs, note, or warning, it is prose
+/// and the refusal waits for the end of the body, which is where a prose fence
+/// provably cannot close.
 pub fn split_docs(normalized_body: &str) -> Result<BodySplit> {
     split_body(normalized_body).map_err(|diag| compile_error(&diag))
 }
@@ -696,7 +702,7 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
             continue;
         }
         if let Some(frame) = stack.last() {
-            if section_heading(trimmed) {
+            if section_heading(trimmed) && !holds_prose(&frame.name) {
                 return Err(Diag {
                     rank: 1,
                     line: frame.line,
@@ -762,15 +768,19 @@ fn split_body(body: &str) -> std::result::Result<BodySplit, Diag> {
         }
         let parsed = parse_opener(rest, lineno);
         if !top {
-            match parsed {
-                Ok((name, attrs)) => stack.push(Frame { name, attrs, count, line: lineno }),
-                Err(_) => {
-                    i += 1;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
+            let Ok((name, _)) = parsed else {
+                i += 1;
+                continue;
+            };
+            let open = stack.last().expect("a line below the top always has an open frame");
+            return Err(Diag {
+                rank: 3,
+                line: lineno,
+                msg: format!(
+                    "the `{name}` fence opened here nests inside the `{}` fence opened at body line {}, and directive fences do not nest",
+                    open.name, open.line
+                ),
+            });
         }
         let (name, attrs) = parsed?;
         if !is_docs_directive(&name) {
@@ -843,10 +853,23 @@ fn code_fence(text: &str) -> Option<(char, usize, &str)> {
     Some((fence_char, len, info))
 }
 
-/// True for the heading that ends a section, which is where an open fence has
-/// run out of room.
+/// True for the heading that ends a section, which is where an open fence that
+/// holds no prose has run out of room.
 fn section_heading(text: &str) -> bool {
     text.starts_with("# ") || text.starts_with("## ")
+}
+
+/// True for the prose fences, docs, note, and warning, the family whose whole
+/// purpose is prose, and where a heading is therefore a heading rather than the
+/// proof that a fence was left open.
+///
+/// Where strictness trips differs by fence kind. A `# ` or `## ` line inside an
+/// open example or test fence still refuses immediately, because nothing but
+/// directive content belongs there. Inside an open prose fence the same line is
+/// markdown the document renders, so the unclosed refusal fires where the fence
+/// provably cannot close: at the end of the body, naming the opening line.
+fn holds_prose(name: &str) -> bool {
+    matches!(name, "docs" | "note" | "warning")
 }
 
 /// The leading colon run of a fence line and the text after it.
