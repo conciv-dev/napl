@@ -262,10 +262,20 @@ fn cost_is_byte_identical_across_runs_and_unknown_for_an_unknown_model() {
     let result = commit_receipt(&ws, &receipt, &candidate);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    let receipt_name = payload["receipt"].as_str().unwrap();
+    let receipt_name = payload["receipt"].as_str().unwrap().to_string();
 
-    let first = napl(&ws, &["cost", receipt_name]).stdout;
-    let second = napl(&ws, &["cost", receipt_name]).stdout;
+    // The commit repacked, and the repack subsumes the sweep. The receipt object
+    // that carries the reported telemetry survives it: no reachable object spells
+    // its name, but a reachable transition names its semantic identity, and that
+    // is an edge.
+    assert_eq!(
+        napl(&ws, &["show", &receipt_name]).exit_code,
+        0,
+        "the commit's own receipt is still readable after the repack"
+    );
+
+    let first = napl(&ws, &["cost", &receipt_name]).stdout;
+    let second = napl(&ws, &["cost", &receipt_name]).stdout;
     assert_eq!(first, second, "cost reports are byte identical");
 
     let report: serde_json::Value = serde_json::from_slice(&first).unwrap();
@@ -312,14 +322,22 @@ fn fsck_is_clean_on_a_healthy_store_and_loud_on_a_corrupted_one() {
     let report: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert_eq!(report["healthy"], json!(true));
 
+    // The commit packed the transition, so the corruption goes in as the loose
+    // file that shadows it: a store is the sum of its packs and its loose files,
+    // and a loose file whose bytes miss its name is exactly the damage fsck is
+    // for.
     let transition = payload["transition"].as_str().unwrap();
     let path = ws
         .join(".napl/store/objects")
         .join(&transition[..2])
         .join(&transition[2..]);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let store = napl::disk::open(&ws);
+    let mut bytes = napl::store_view::ObjectSource::envelope(&store, transition)
+        .unwrap()
+        .expect("the transition is in the store");
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, &bytes).unwrap();
 
     let dirty = napl(&ws, &["fsck"]);

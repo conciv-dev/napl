@@ -111,6 +111,12 @@ fn gc_apply_on_a_workspace_with_history_leaves_fsck_healthy_and_blame_replaying(
 
 /// A sweep still sweeps. Keeping history reachable is not the same as keeping
 /// everything, and an object nothing reaches is still litter.
+///
+/// Every commit repacks, and the repack subsumes the sweep, so the litter a
+/// commit's own publication leaves is gone before gc ever runs. The litter this
+/// case sweeps is therefore written straight into the store, which is what a
+/// publication abandoned between its write and the commit that would have named
+/// it leaves behind.
 #[test]
 fn gc_still_sweeps_an_object_no_head_reaches() {
     let (_scratch, ws) = fresh("gc-sweeps");
@@ -121,17 +127,37 @@ fn gc_still_sweeps_an_object_no_head_reaches() {
     write(&ws.join("crates/base/src/api.rs"), "pub fn one() -> u32 { 1 }\n");
     add_and_commit(&ws, "base");
 
-    let orphan = ws.join("crates/base/src/api.rs");
-    write(&orphan, "pub fn one() -> u32 { 111 }\n");
-    let (code, _, err) = run(&ws, &["add", "--module", "base"]);
-    assert_eq!(code, 0, "{err}");
+    let orphan = plant_unreachable_object(&ws, "an abandoned publication\n");
 
     let (code, out, err) = run(&ws, &["gc"]);
     assert_eq!(code, 0, "{err}{out}");
-    assert!(
-        !json(&out)["swept"].as_array().unwrap().is_empty(),
+    assert_eq!(
+        json(&out)["swept"].as_array().unwrap(),
+        &vec![Value::String(orphan.clone())],
         "the plan sweeps what no head reaches: {out}"
     );
+
+    let (code, out, err) = run(&ws, &["gc", "--apply"]);
+    assert_eq!(code, 0, "{err}{out}");
+    assert!(
+        !ws.join(".napl/store/objects").join(&orphan[..2]).join(&orphan[2..]).exists(),
+        "and applying it removes the file: {out}"
+    );
+}
+
+/// Write one loose object nothing names, and answer with its name.
+fn plant_unreachable_object(ws: &Path, payload: &str) -> String {
+    use napl_store::store_hash::{envelope_bytes, object_name, ObjectKind};
+
+    let name = object_name(ObjectKind::Blob, payload.as_bytes());
+    let dir = ws.join(".napl/store/objects").join(&name[..2]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(&name[2..]),
+        envelope_bytes(ObjectKind::Blob, payload.as_bytes()),
+    )
+    .unwrap();
+    name
 }
 
 /// The plan labels every projection path for what it is and names one concrete
