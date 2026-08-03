@@ -144,10 +144,20 @@ fn the_same_transaction_over_the_same_base_yields_byte_identical_git_commits() {
         .expect("the commit is present");
     let held = object.into_commit();
     let commit = held.decode().expect("the commit decodes");
-    assert_eq!(commit.author.seconds(), 0, "the author time is the epoch");
-    assert_eq!(commit.committer.seconds(), 0, "so is the committer time");
-    assert_eq!(commit.author.name, "napl-store");
-    assert_eq!(commit.author.email, "store@napl");
+    let author = commit.author().expect("the author parses");
+    let committer = commit.committer().expect("the committer parses");
+    assert_eq!(
+        author.time().expect("the author time parses").seconds,
+        0,
+        "the author time is the epoch"
+    );
+    assert_eq!(
+        committer.time().expect("the committer time parses").seconds,
+        0,
+        "so is the committer time"
+    );
+    assert_eq!(author.name, "napl-store");
+    assert_eq!(author.email, "store@napl");
 }
 
 /// Every commit on the store branch, tip first, the direct evidence of how many
