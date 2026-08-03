@@ -1,8 +1,9 @@
 //! Packfiles end to end against the real binary.
 //!
-//! `gc --apply` repacks, every successful commit repacks itself and says so, two
-//! commits in a row each leave one pack and its index, and the pack the
-//! automatic path writes is the pack `gc` would have written.
+//! `gc --apply` repacks, every successful commit repacks itself and says so
+//! through the code door and the docs door alike, two commits in a row each
+//! leave one pack and its index, and the pack the automatic path writes is the
+//! pack `gc` would have written.
 
 mod common;
 
@@ -250,6 +251,49 @@ fn every_successful_commit_repacks_and_leaves_one_pack_its_index_and_no_reachabl
     let pack = repack["pack"].as_str().unwrap().to_string();
     assert_eq!(packs(&ws), vec![pack.clone()], "one pack holds the world");
     assert_eq!(loose(&ws).len(), 0, "and nothing reachable is left loose");
+    assert_eq!(
+        store_object_files(&ws),
+        vec![
+            format!("objects/pack/pack-{pack}.idx"),
+            format!("objects/pack/pack-{pack}.naplpack"),
+        ],
+        "the store a reader sees is the pack and its index"
+    );
+    assert!(ws.join(".napl/store/HEAD").is_file(), "beside HEAD");
+
+    let (code, report, err) = run(&ws, &["fsck"]);
+    assert_eq!(code, 0, "{err}{report}");
+    assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_docs_only_commit_repacks_and_leaves_one_pack_its_index_and_head() {
+    let (_scratch, ws) = with_history("docs-commit-repacks");
+    write(
+        &ws.join("crates/base/base.napl"),
+        "---\nmodule: base\ndeps: []\nroots: [base]\ntargets: [rust]\n---\n# base\n\nExpose a greeting.\n\n::: docs\nDisplay prose nobody hashes.\n:::\n",
+    );
+
+    let (code, out, err) = run(&ws, &["add", "crates/base/base.napl"]);
+    assert_eq!(code, 0, "staging the docs edit failed: {err}{out}");
+    let staged = json(&out);
+    assert_eq!(staged["records"][0]["kind"], Value::String("docs".to_string()), "{staged}");
+    let record = staged["record"].as_str().expect("a single record is named").to_string();
+
+    let (code, out, err) = run(&ws, &["commit", "--staged", &record]);
+    assert_eq!(code, 0, "the docs commit failed: {err}{out}");
+    let payload = json(&out);
+    assert_eq!(payload["outcome"], Value::String("success".to_string()), "{payload}");
+    assert_eq!(payload["kind"], Value::String("docs-only".to_string()), "{payload}");
+
+    let repack = payload["repack"].clone();
+    assert!(
+        repack["pack"].is_string(),
+        "the docs door packs through the same seam a code commit does: {payload}"
+    );
+    let pack = repack["pack"].as_str().unwrap().to_string();
+    assert_eq!(packs(&ws), vec![pack.clone()], "one pack holds the world");
+    assert_eq!(loose(&ws).len(), 0, "and nothing is left loose");
     assert_eq!(
         store_object_files(&ws),
         vec![
