@@ -145,78 +145,87 @@ fn scaffolded_teaching_never_spells_a_bare_napl_q() {
 }
 
 /// A fresh git repository of this test's own, never this checkout: every case
-/// below reads and writes hooks, so nothing may depend on the repository the
-/// suite happens to run inside.
+/// below reads and writes repository files, so nothing may depend on the
+/// repository the suite happens to run inside.
+///
+/// It is laid out by hand rather than by a library, for the same reason the
+/// toolchain reads it by hand: what makes a directory a repository, as far as
+/// anything here is concerned, is the `.git` entry and the refs beneath it.
 fn git_repo(scratch: &common::Scratch, label: &str) -> PathBuf {
     let dir = scratch.root.join(label);
-    std::fs::create_dir_all(&dir).unwrap();
-    gix::init(&dir).expect("a repository is creatable");
+    std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     dir
 }
 
 #[test]
-fn init_inside_a_git_repository_writes_the_pre_push_hook_and_teaches_the_protection_rules() {
-    let scratch = scratch("init-hook-absent");
+fn init_inside_a_git_repository_writes_the_gitattributes_store_lines_where_none_exists() {
+    let scratch = scratch("init-gitattributes-absent");
     let dir = git_repo(&scratch, "repo");
 
     let result = napl(&dir, &["init"]);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
 
-    let hook = dir.join(".git/hooks/pre-push");
-    assert!(hook.exists(), "the hook is written where none existed");
-    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(true));
+    let attributes = dir.join(".gitattributes");
+    assert!(
+        attributes.exists(),
+        "the file is written where none existed"
+    );
+    assert_eq!(payload["gitattributes"]["written"], json!(true));
 
-    let body = std::fs::read_to_string(&hook).unwrap();
-    assert!(
-        body.contains("refs/heads/napl-store"),
-        "the hook pushes the store branch: {body}"
+    let body = std::fs::read_to_string(&attributes).unwrap();
+    let marked: Vec<&str> = body
+        .lines()
+        .filter(|line| line.contains("linguist-generated") && line.contains("-diff"))
+        .collect();
+    assert_eq!(
+        marked.len(),
+        2,
+        "objects and the packs beside them are both marked: {body}"
     );
-    let pushes: Vec<&str> = body.lines().filter(|line| line.contains("git push")).collect();
-    assert_eq!(pushes.len(), 1, "the hook pushes exactly once: {body}");
     assert!(
-        pushes[0].contains("refs/heads/napl-store"),
-        "and that push is the store branch: {body}"
+        marked.iter().any(|line| line.starts_with(".napl/store/objects/**")),
+        "the loose objects are marked: {body}"
     );
     assert!(
-        pushes[0].contains("exit 1"),
-        "a failed store push refuses the user's push: {body}"
-    );
-
-    let rules = serde_json::to_string(&payload["storeBranch"]["protection"]).unwrap();
-    assert!(rules.contains("no delete"), "the payload teaches no delete: {rules}");
-    assert!(
-        rules.contains("no force push"),
-        "and no force push: {rules}"
+        marked
+            .iter()
+            .any(|line| line.starts_with(".napl/store/objects/pack/**")),
+        "and the pack path is marked: {body}"
     );
 }
 
 #[test]
-fn init_leaves_an_existing_pre_push_hook_alone_and_prints_the_line_to_add() {
-    let scratch = scratch("init-hook-present");
+fn init_leaves_an_existing_gitattributes_alone_and_prints_the_lines_to_add() {
+    let scratch = scratch("init-gitattributes-present");
     let dir = git_repo(&scratch, "repo");
-    let hook = dir.join(".git/hooks/pre-push");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    let mine = "#!/bin/sh\necho mine\n";
-    std::fs::write(&hook, mine).unwrap();
+    let attributes = dir.join(".gitattributes");
+    let mine = "*.md text\n";
+    std::fs::write(&attributes, mine).unwrap();
 
     let result = napl(&dir, &["init"]);
     assert_eq!(result.exit_code, 0);
     let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
 
     assert_eq!(
-        std::fs::read_to_string(&hook).unwrap(),
+        std::fs::read_to_string(&attributes).unwrap(),
         mine,
-        "the user's hook bytes are unchanged"
+        "the user's bytes are unchanged"
     );
-    assert_eq!(payload["storeBranch"]["hook"]["written"], json!(false));
-    let line = payload["storeBranch"]["hook"]["hookLine"]
-        .as_str()
-        .expect("the payload prints the line to add");
-    assert!(
-        line.contains("refs/heads/napl-store"),
-        "and the line pushes the store branch: {line}"
-    );
+    assert_eq!(payload["gitattributes"]["written"], json!(false));
+    let lines = payload["gitattributes"]["lines"]
+        .as_array()
+        .expect("the payload prints the lines to add");
+    assert_eq!(lines.len(), 2, "both lines are printed: {lines:?}");
+    for line in lines {
+        let line = line.as_str().unwrap();
+        assert!(
+            line.contains(".napl/store/objects") && line.contains("linguist-generated"),
+            "and each names a store path and marks it generated: {line}"
+        );
+    }
 }
 
 #[test]
@@ -234,13 +243,17 @@ fn init_outside_a_git_repository_scaffolds_no_hook_and_teaches_no_git_rules() {
         "no hook is written where there is no repository"
     );
     assert!(
-        payload.get("storeBranch").is_none(),
-        "and the payload carries no store-branch teaching"
+        !dir.join(".gitattributes").exists(),
+        "and no gitattributes either"
+    );
+    assert!(
+        payload.get("gitattributes").is_none(),
+        "the payload carries no git teaching at all"
     );
     let rendered = String::from_utf8(result.stdout.clone()).unwrap();
     assert!(
         !rendered.contains("napl-store"),
-        "nothing in the payload mentions the store branch: {rendered}"
+        "nothing in the payload mentions the retired store branch: {rendered}"
     );
 }
 

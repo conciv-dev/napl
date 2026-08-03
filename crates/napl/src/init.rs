@@ -80,8 +80,8 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
         "scaffold": scaffold,
         "workspaceRoot": display_path(&dir),
     });
-    if let Some(travel) = scaffold_store_travel(&dir)? {
-        payload["storeBranch"] = travel;
+    if let Some(quiet) = scaffold_store_quiet(&dir)? {
+        payload["gitattributes"] = quiet;
     }
     Ok(CliResult {
         stdout: canonical_bytes(&payload),
@@ -89,87 +89,49 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
     })
 }
 
-/// The store's travel glue, scaffolded under the same never-clobber law the
-/// agent glue obeys.
+/// The store's diff glue, scaffolded under the same never-clobber law the agent
+/// glue obeys.
 ///
-/// A pre-push hook is written only when no pre-push hook exists; an existing one
-/// is left exactly as it is and the payload prints the one line its owner may
-/// add by hand. The hook pushes `napl-store` before the user's own push
-/// proceeds, and the ordering carries the safety: code can never land without
-/// its records, while a store push landing without its code is harmless surplus
-/// nothing references yet.
-///
-/// The payload also teaches the two protection rules the branch needs on the
-/// remote, no delete and no force push, because rewriting that branch is the
-/// only measured way to lose store objects.
-fn scaffold_store_travel(dir: &Path) -> Result<Option<Value>> {
-    let Some(hooks) = napl_store::git_store::hooks_directory(dir) else {
+/// The store travels the way the code does now, so there is nothing to install
+/// and nothing to teach about pushing: what is left is readability. A
+/// `.gitattributes` carrying the two store lines is written only when the
+/// workspace has none; an existing one is left exactly as it is and the payload
+/// prints the exact lines its owner may add by hand.
+fn scaffold_store_quiet(dir: &Path) -> Result<Option<Value>> {
+    if crate::git::enclosing_repository(dir).is_none() {
         return Ok(None);
-    };
-    let hook = hooks.join(PRE_PUSH_HOOK);
-    let exists = hook.exists();
+    }
+    let path = dir.join(GITATTRIBUTES_PATH);
+    let exists = path.exists();
     if !exists {
-        std::fs::create_dir_all(&hooks).map_err(|e| disk::io(&hooks, &e))?;
-        std::fs::write(&hook, PRE_PUSH_HOOK_BODY).map_err(|e| disk::io(&hook, &e))?;
-        make_executable(&hook)?;
+        std::fs::write(&path, GITATTRIBUTES_STORE_BODY).map_err(|e| disk::io(&path, &e))?;
     }
     Ok(Some(json!({
-        "branch": napl_store::git_store::STORE_BRANCH,
-        "hook": {
-            "detail": if exists {
-                "left exactly as it was; add the line below to it by hand so the store travels with your pushes"
-            } else {
-                "written because it was absent; it is yours from now on and no later command rewrites it"
-            },
-            "hookLine": PRE_PUSH_HOOK_LINE,
-            "path": format!(".git/hooks/{PRE_PUSH_HOOK}"),
-            "userOwned": true,
-            "written": !exists,
+        "detail": if exists {
+            "left exactly as it was; add the lines below to it by hand so store files stay quiet in diffs"
+        } else {
+            "written because it was absent; it is yours from now on and no later command rewrites it"
         },
-        "protection": {
-            "detail": "rewriting the store branch is the only measured way to lose store objects, so the remote must refuse both",
-            "rules": ["no delete", "no force push"],
-        },
-        "push": "git push --atomic origin <branch> napl-store is the belt for CI, when you want both in one operation",
+        "lines": GITATTRIBUTES_STORE_LINES,
+        "path": GITATTRIBUTES_PATH,
+        "userOwned": true,
+        "why": "store objects and packs are generated content: marking them keeps a pull request readable while the store rides along in it",
+        "written": !exists,
     })))
 }
 
-/// Give the written hook the executable bit git requires of it.
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(path, permissions).map_err(|e| disk::io(path, &e))
-}
+/// The file the store lines live in, and the two lines themselves: one for the
+/// loose objects, one for the packs beside them.
+const GITATTRIBUTES_PATH: &str = ".gitattributes";
+const GITATTRIBUTES_STORE_LINES: &[&str] = &[
+    ".napl/store/objects/** linguist-generated -diff",
+    ".napl/store/objects/pack/** linguist-generated -diff",
+];
 
-/// On a platform without a unix permission bit there is nothing to set: git
-/// decides executability from the filesystem, not from a mode this would write.
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-/// The hook file's name, and the one line a user with their own pre-push hook
-/// adds to it by hand.
-const PRE_PUSH_HOOK: &str = "pre-push";
-const PRE_PUSH_HOOK_LINE: &str =
-    "[ -n \"$NAPL_STORE_PUSHING\" ] || NAPL_STORE_PUSHING=1 git push \"$1\" refs/heads/napl-store || exit 1";
-
-/// The hook init writes when the repository has none.
-///
-/// It pushes the store branch first and refuses the user's push when that fails,
-/// so code can never land without its records. It exits quietly when the branch
-/// does not exist yet, and the guard variable keeps its own push from
-/// re-entering it.
-const PRE_PUSH_HOOK_BODY: &str = "\
-#!/bin/sh
-if [ -n \"$NAPL_STORE_PUSHING\" ]; then
-    exit 0
-fi
-if git show-ref --quiet --verify refs/heads/napl-store; then
-    NAPL_STORE_PUSHING=1 git push \"$1\" refs/heads/napl-store || exit 1
-fi
-exit 0
+/// The file init writes when the workspace has none.
+const GITATTRIBUTES_STORE_BODY: &str = "\
+.napl/store/objects/** linguist-generated -diff
+.napl/store/objects/pack/** linguist-generated -diff
 ";
 
 /// The agent-teaching glue, written wrangler-style: only what is absent, never

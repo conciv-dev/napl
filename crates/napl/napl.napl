@@ -1697,46 +1697,39 @@ given: { workspace: fixture_with_multi_commit_history, compare: [auto_repack_at_
 expect: { pack_bytes_equal: true, pack_names_equal: true }
 :::
 
-`napl store migrate` is the one-shot verb that moves a workspace's
-objects out of the working tree and into the repository's own object
-database. It refuses outside a git repository and refuses when the
-store branch already exists, and neither refusal writes anything;
-otherwise it walks every tracked object and every pack into blobs
-under one deterministic commit, creates the branch there, and reports
-the object files as ready to leave the working tree together with the
-exact command that removes them, because deleting them from the index
-is the owner's ordinary git commit and never a store mutation. The
-verb touches no tracked file itself. After it, the object backend is
-chosen by observation and never by configuration: a workspace root
-inside a git repository whose store branch exists reads and writes
-its objects through the git provider, every other workspace uses the
-tracked layout, and no flag, key, or environment variable is ever
-consulted. Only object storage moves. HEAD, staging, locks, markers,
-installed stamps, and attribution keep the disk paths they always
-had, because each is branch-local state one shared ref could never
-speak for, and the HEAD compare-and-swap with its decision table
-arbitrates under either backend exactly as it does today. A
-git-backed store is append-only by construction, so its loose count
-is zero, the automatic repack never fires, and a sweep reports
-without deleting; the packfile machinery stays as the tracked
-layout's own mitigation.
+On 2026-08-03 the owner reversed the 2026-07-31 git-store ruling: the
+store's one home is the working tree, in every workspace, git or not.
+The end user's story decided it: adopting napl must mean committing
+files, never adopting hook managers, CI fetch wiring, or branch
+policies. The `napl store migrate` verb is retired, the git-backed
+provider is deleted with its module, and the tracked layout with its
+packfile mitigation is promoted from floor to the only shape. What
+the side-ref bought is repaid in kind: pull-request silence by the
+`.gitattributes` lines init writes, store objects and packs marked
+generated and undiffed; append-only not by construction but by fsck,
+which counts every reachable object and reports absence loudly; and
+merging by git's ordinary file semantics, safe because objects are
+content-addressed, identical on both sides or absent, never in
+conflict.
+
+A workspace inside a git repository that still carries a
+`refs/heads/napl-store` ref is a migrated legacy clone, and every
+store-writing verb refuses it with the road back, verbatim: check out
+the store branch's tree into `.napl/store/objects/`, commit it on the
+code branch, delete the ref locally and on every remote. The refusal
+names the exact commands and touches nothing; the reader performs
+them with ordinary git.
 
 ::: test
-name: store migrate refuses outside a git repository and refuses a second time inside one
-given: { workspace: fixture_two_modules, runs: [gitless, migrated_then_again] }
-expect: { gitless_outcome: refused, second_outcome: refused, branch_created_once: true }
+name: store-writing verbs refuse a workspace whose repository carries the legacy store ref and name the recipe
+given: { workspace: fixture_two_modules, git_repo: with_legacy_napl_store_ref, then: valid_commit_attempt }
+expect: { outcome: refused, nothing_written: true, recipe_names_checkout_commit_ref_delete: true }
 :::
 
 ::: test
-name: a migrated workspace answers identically through the git provider and leaves the tracked files alone
-given: { workspace: fixture_two_modules, history: [commit], then: store_migrate }
-expect: { status_identical: true, fsck_findings: 0, tracked_object_files_untouched: true, objects_readable: true }
-:::
-
-::: test
-name: a commit into a migrated workspace lands its objects on the store branch and moves the tracked head
-given: { workspace: fixture_two_modules, then: [store_migrate, valid_commit] }
-expect: { commit_outcome: installed, new_objects_on_branch: true, head_is_the_tracked_file: true, loose_objects_added: 0 }
+name: a workspace whose legacy ref was materialized and deleted answers status and fsck clean
+given: { workspace: fixture_two_modules, history: [legacy_ref_materialized_in_tree, ref_deleted] }
+expect: { status_answers: true, fsck_findings: 0, objects_readable: true }
 :::
 
 `napl fsck` envelope hashes, kind validity,
@@ -1753,7 +1746,42 @@ manifest no longer lists. A move made outside `napl mv` is drift like any other:
 the store still holds the committed bytes, `napl restore` re-materializes
 the module at its recorded placement, and when the drifted content matches
 a committed state exactly the plan may instead adopt the new placement
-through the commit path; anything ambiguous blocks. `napl cat-file <hash>`
+through the commit path; anything ambiguous blocks. `napl remove
+<module>` ends a module's tenancy as a semantic operation through the
+same guarded door: it publishes a new snapshot without the module's
+state, deletes the installed files the module owned, re-derives every
+projection that mentioned it (a crate's derived entry file stops
+naming the module the moment no committed state owns its files), and
+closes the module's attribution record. It refuses when another
+committed module depends on the one leaving, naming the dependents;
+it refuses an unknown module; and it refuses when the module's
+working tree diverges from its committed state, naming the drift,
+because what is removed is the committed module, never unseen edits.
+The prompt file is the user's, like the manifest: remove reports it
+as ready to delete and touches neither. Removal removes tenancy,
+never history: the store is append-only, every prior snapshot still
+holds the module's states and objects, and the read verbs answer
+about them exactly as before.
+
+::: test
+name: "removing a leaf module drops its state, deletes its files, and re-derives the entry projection"
+given: { workspace: fixture_two_modules, then: remove_leaf_module }
+expect: { outcome: installed, module_files_deleted: true, snapshot_lacks_module_state: true, entry_projection_re_derived: true, fsck_findings: 0 }
+:::
+
+::: test
+name: remove refuses a module another committed module depends on and names the dependents
+given: { workspace: fixture_two_modules_dependent, then: remove_the_dependency }
+expect: { outcome: refused, dependents_named: true, nothing_written: true }
+:::
+
+::: test
+name: remove refuses drift and a removed module's history stays readable
+given: { workspace: fixture_two_modules, runs: [remove_with_drifted_file, remove_clean_then_read_history] }
+expect: { drifted_outcome: refused, drift_named: true, history_tree_at_readable: true, prior_snapshots_hold_module: true }
+:::
+
+`napl cat-file <hash>`
 raw plumbing. `napl lsp` a language server over stdio for editor
 extensions: hover, definition, references, and code lens over the
 prompt-to-code mapping. Everything it serves derives from committed

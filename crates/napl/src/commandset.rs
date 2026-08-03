@@ -92,6 +92,11 @@ const MV_FLAGS: &[FlagSpec] = &[
     WORKSPACE_FLAG,
 ];
 
+const REMOVE_FLAGS: &[FlagSpec] = &[
+    value("--target", "the target the module's tenancy is ended for, default rust"),
+    WORKSPACE_FLAG,
+];
+
 const EDIT_FLAGS: &[FlagSpec] = &[
     value("--new-string", "the replacement text"),
     value("--old-string", "the exact text to replace"),
@@ -270,6 +275,15 @@ pub fn commands() -> &'static [CommandSpec] {
             run: run_recover,
         },
         CommandSpec {
+            name: "remove",
+            example: "napl remove leaf",
+            summary: "end a module's tenancy: drop its state, delete its files, re-derive the projections",
+            usage: "napl remove <module> [--target <name>]",
+            flags: REMOVE_FLAGS,
+            passthrough: false,
+            run: run_remove,
+        },
+        CommandSpec {
             name: "restore",
             example: "napl restore rust --apply",
             summary: "derive, or with --apply install, a repair plan from persisted evidence",
@@ -295,15 +309,6 @@ pub fn commands() -> &'static [CommandSpec] {
             flags: STATUS_FLAGS,
             passthrough: false,
             run: run_status,
-        },
-        CommandSpec {
-            name: "store",
-            example: "napl store migrate",
-            summary: "one-shot store operations; `migrate` moves the tracked object files into the git-backed store",
-            usage: "napl store migrate",
-            flags: WORKSPACE_ONLY,
-            passthrough: false,
-            run: run_store,
         },
         CommandSpec {
             name: "surface",
@@ -618,19 +623,14 @@ fn run_gc(cwd: &Path, args: &[String]) -> Result<CliResult> {
 
 /// `napl store <operation>`: today exactly one operation, and an unknown one is
 /// a grammar failure like any other undeclared token.
-fn run_store(cwd: &Path, args: &[String]) -> Result<CliResult> {
+fn run_remove(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
-    let operation = positional(args, 1)
-        .map_err(|_| usage("napl store needs an operation, and the only one is migrate"))?;
-    if operation != "migrate" {
-        return Err(usage(&format!(
-            "unknown store operation {operation:?}: napl store performs migrate"
-        )));
-    }
-    let (migrated, value) = crate::porcelain::store_migrate(&workspace)?;
+    let module = positional(args, 1)?;
+    let target = flag(args, "--target")?.unwrap_or_else(|| "rust".to_string());
+    let report = crate::remove::remove_module(&workspace, &target, &module);
     Ok(CliResult {
-        stdout: canonical_bytes(&value),
-        exit_code: if migrated { 0 } else { USAGE_EXIT_CODE },
+        stdout: canonical_bytes(&report.payload),
+        exit_code: outcome_exit_code(report.outcome),
     })
 }
 
