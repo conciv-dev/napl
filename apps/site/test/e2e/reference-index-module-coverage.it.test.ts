@@ -1,55 +1,18 @@
-import {execFile} from 'node:child_process'
-import {resolve} from 'node:path'
-import {promisify} from 'node:util'
 import {afterAll, beforeAll, describe, inject, it} from 'vitest'
 import {expect} from 'playwright/test'
 import {chromium, type Browser} from 'playwright'
+import {documentedModules, escapeForName, undocumentedModules, type EnvelopeModule} from './reference-envelope-support'
 
 const E2E_ORIGIN = inject('e2eOrigin')
 
-const run = promisify(execFile)
-
-const repoRoot = resolve(import.meta.dirname, '../../../..')
-const naplBin = process.env.NAPL_BIN ?? resolve(repoRoot, 'target/debug/napl')
-
-const MISSING_BINARY =
-  `the napl binary could not be run as "${naplBin}". Set NAPL_BIN to an absolute path to a built ` +
-  'napl binary. This gate never skips: a reference index that has drifted from the envelope is ' +
-  'the exact failure it exists to catch.'
-
-interface EnvelopeSection {
-  markdown: string
-}
-
-interface EnvelopeModule {
-  name: string
-  title: string
-  markdown: string
-  sections: EnvelopeSection[]
-}
-
-const escapeForName = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-const carriesDocs = (module: EnvelopeModule): boolean =>
-  module.markdown.trim().length > 0 || module.sections.some((section) => section.markdown.trim().length > 0)
-
-const documentedModules = async (): Promise<EnvelopeModule[]> => {
-  let envelope: string
-  try {
-    envelope = (await run(naplBin, ['q', '.', '--output=markdown'], {cwd: repoRoot, maxBuffer: 64 * 1024 * 1024}))
-      .stdout
-  } catch (error) {
-    throw new Error(MISSING_BINARY, {cause: error})
-  }
-  return (JSON.parse(envelope) as {modules: EnvelopeModule[]}).modules.filter(carriesDocs)
-}
-
 let browser: Browser
 let documented: EnvelopeModule[] = []
+let undocumented: EnvelopeModule[] = []
 
 beforeAll(async () => {
   browser = await chromium.launch()
   documented = await documentedModules()
+  undocumented = await undocumentedModules()
 })
 
 afterAll(async () => {
@@ -99,6 +62,49 @@ describe('the reference index and the docs envelope agree on what is documented'
 
       await expect(page).toHaveURL(new RegExp(`/docs/reference/${escapeForName(module.name)}$`), {timeout: MOUNT})
       await expect(page.getByRole('heading', {level: 1, name: module.title})).toBeVisible({timeout: MOUNT})
+
+      await page.close()
+    }
+  })
+})
+
+describe('a module the envelope leaves undocumented is never offered as a reference page', () => {
+  it('has undocumented modules in the envelope to hold the index to', () => {
+    expect(undocumented.length).toBeGreaterThan(0)
+    expect(undocumented.map((module) => module.name)).not.toContain('')
+  })
+
+  it('gives an undocumented module no card on the index, under its module name or any title', async () => {
+    const page = await browser.newPage({viewport: {width: 1440, height: 1000}})
+    await page.goto(`${E2E_ORIGIN}/docs/reference`, {waitUntil: 'domcontentloaded', timeout: GOTO})
+
+    await expect(page.getByRole('heading', {level: 1, name: 'Reference'})).toBeVisible({timeout: MOUNT})
+
+    const cardTitles = page
+      .getByRole('article')
+      .getByRole('link')
+      .filter({has: page.getByRole('heading', {level: 3})})
+      .getByRole('heading', {level: 3})
+
+    for (const module of undocumented) {
+      await expect(cardTitles.filter({hasText: new RegExp(`^${escapeForName(module.name)}$`)})).toHaveCount(0, {
+        timeout: MOUNT,
+      })
+    }
+
+    await page.close()
+  })
+
+  it('answers a reader who guesses an undocumented module url with a not-found page', async () => {
+    for (const module of undocumented) {
+      const page = await browser.newPage({viewport: {width: 1440, height: 1000}})
+      const response = await page.goto(`${E2E_ORIGIN}/docs/reference/${module.name}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: GOTO,
+      })
+
+      expect(response?.status()).toBe(404)
+      await expect(page.getByText('Page Not Found')).toBeVisible({timeout: MOUNT})
 
       await page.close()
     }
