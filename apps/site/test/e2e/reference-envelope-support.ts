@@ -64,4 +64,6 @@ export const sectionHeadingsOf = (module: EnvelopeModule): string[] =>
     .map((line) => line.slice(3).trim())
 
 export const exampleTitlesOf = (module: EnvelopeModule): string[] =>
-  Array.from(renderedMarkdown(module).matchAll(/^```\S*\s+title="([^"]+)"/gm)).map((match) => match[1])
+  Array.from(renderedMarkdown(module).matchAll(/^```\S*\s+title="([^"]+)"/gm))
+    .map(([, title]) => title)
+    .filter((title): title is string => title !== undefined)
