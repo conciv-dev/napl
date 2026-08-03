@@ -582,3 +582,35 @@ fn collect_rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+#[test]
+fn a_head_that_is_not_a_snapshot_name_is_refused_and_teaches_the_merge_that_wrote_it() {
+    let (_scratch, ws, _) = committed("head-conflicted");
+    let pointer = ws.join(".napl/store/HEAD");
+    let snapshot = std::fs::read_to_string(&pointer).unwrap();
+    write(
+        &pointer,
+        "<<<<<<< HEAD\nabc123\n=======\ndef456\n>>>>>>> other\n",
+    );
+
+    let status = napl(&ws, &["status"]);
+    assert_ne!(status.exit_code, 0, "a pointer full of markers is not a head");
+    let payload: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(payload["outcome"], json!("store-integrity"));
+    let detail = payload["detail"].as_str().expect("the refusal explains");
+    assert!(
+        detail.contains("merge"),
+        "and it names the merge that most likely wrote it: {detail}"
+    );
+    assert!(
+        detail.contains("both sides"),
+        "teaching that either side resolves, because a merge's store holds both: {detail}"
+    );
+
+    write(&pointer, &snapshot);
+    assert_eq!(
+        napl(&ws, &["status"]).exit_code,
+        0,
+        "and choosing a side is the whole resolution"
+    );
+}

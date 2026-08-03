@@ -1096,7 +1096,7 @@ pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
         .map(|record| record.relative)
         .collect();
     let repacked = if apply {
-        disk::repack(&store, &reachable, "gc")?
+        disk::repack(&store, &reachable, "gc")?.0
     } else {
         disk::plan_repack(&store, &reachable)?
     };
@@ -1155,26 +1155,55 @@ fn pack_finding(finding: napl_store::store_io::PackFinding) -> crate::maintenanc
 /// the pointer has already moved, so a repack here never lengthens the bounded
 /// section and never blocks a writer. It packs the same reachable closure `gc
 /// --apply` packs, so the pack it writes is byte-identical to gc's.
-pub fn repack_if_loose(store: &Store) -> Result<Option<Value>> {
+pub fn repack_if_loose(store: &Store) -> Result<RepackAttempt> {
     if disk::loose_object_count(store)? <= crate::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD {
-        return Ok(None);
+        return Ok(RepackAttempt::NotNeeded);
     }
     let reachable = match store.head()? {
         Some(head) => reachable_from_head(store, &head)?,
-        None => return Ok(None),
+        None => return Ok(RepackAttempt::NotNeeded),
     };
-    let swept = disk::sweepable_loose_count(store, &reachable)?;
-    let outcome = match disk::repack(store, &reachable, "gc") {
-        Ok(outcome) => outcome,
-        Err(err) if err.code == OutcomeCode::LockContended => return Ok(None),
+    let (outcome, swept) = match disk::repack(store, &reachable, "gc") {
+        Ok(both) => both,
+        Err(err) if err.code == OutcomeCode::LockContended => {
+            return Ok(RepackAttempt::Skipped(LOCK_CONTENDED));
+        }
         Err(err) => return Err(err),
     };
     if outcome.pack.is_none() {
-        return Ok(None);
+        return Ok(RepackAttempt::NotNeeded);
     }
     let mut payload = crate::maintenance::repack_json(&outcome);
     payload["swept"] = json!(swept as u64);
-    Ok(Some(payload))
+    Ok(RepackAttempt::Done(payload))
+}
+
+/// Why an automatic repack that was due did not happen.
+pub const LOCK_CONTENDED: &str = "lock-contended";
+
+/// What the automatic repack did, so a payload never has to read silence.
+///
+/// A repack that was due and did not run says so under its own key: an operator
+/// watching a store grow deserves the reason, and a lock another repack holds is
+/// a reason rather than an absence.
+pub enum RepackAttempt {
+    /// The store is under the bound, or has nothing to pack.
+    NotNeeded,
+    /// A repack was due and stood aside, naming why.
+    Skipped(&'static str),
+    /// A repack ran, and this is what it did.
+    Done(Value),
+}
+
+impl RepackAttempt {
+    /// Record the attempt on a payload, under `repack` or `repackSkipped`.
+    pub fn record(self, payload: &mut Value) {
+        match self {
+            RepackAttempt::NotNeeded => {}
+            RepackAttempt::Skipped(reason) => payload["repackSkipped"] = json!(reason),
+            RepackAttempt::Done(report) => payload["repack"] = report,
+        }
+    }
 }
 
 /// Derive a repair plan for a target's committed outputs, and optionally apply

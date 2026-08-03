@@ -320,3 +320,85 @@ fn a_removal_crossing_the_loose_threshold_repacks_through_the_same_seam() {
     assert_eq!(code, 0, "{err}{report}");
     assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
 }
+
+/// A pid that certainly names no live process: a child run to completion.
+fn a_dead_pid() -> u64 {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a shell runs");
+    let pid = u64::from(child.id());
+    child.wait().expect("and exits");
+    pid
+}
+
+/// Write the objects lock by hand, as a holder with the given pid would have.
+fn plant_objects_lock(ws: &Path, pid: u64) {
+    let locks = ws.join(".napl/store/locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    write(
+        &locks.join("objects.lock"),
+        &format!(
+            "{{\"host\":\"\",\"pid\":{pid},\"purpose\":\"objects\",\"startTime\":0,\"token\":\"planted\"}}\n"
+        ),
+    );
+}
+
+#[test]
+fn the_objects_lock_excludes_a_second_repack() {
+    let (_scratch, ws) = with_history("objects-lock-excludes");
+    plant_objects_lock(&ws, u64::from(std::process::id()));
+
+    let (code, out, err) = run(&ws, &["gc", "--apply"]);
+    assert_ne!(
+        code, 0,
+        "a live holder means two repacks would rewrite the layout at once: {err}{out}"
+    );
+    assert_eq!(json(&out)["outcome"], Value::String("lock-contended".to_string()));
+}
+
+#[test]
+fn an_abandoned_objects_lock_is_stolen_rather_than_wedging() {
+    let (_scratch, ws) = with_history("objects-lock-stolen");
+    plant_objects_lock(&ws, a_dead_pid());
+
+    let (code, out, err) = run(&ws, &["gc", "--apply"]);
+    assert_eq!(
+        code, 0,
+        "the lock holds no invariant a crashed holder could corrupt: {err}{out}"
+    );
+    assert!(json(&out)["repack"]["pack"].is_string(), "and the repack ran: {out}");
+
+    let (code, report, err) = run(&ws, &["fsck"]);
+    assert_eq!(code, 0, "{err}{report}");
+    assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_commit_that_cannot_repack_says_so_rather_than_going_quiet() {
+    let (_scratch, ws) = with_history("repack-skipped");
+    seed_loose(&ws, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
+    plant_objects_lock(&ws, u64::from(std::process::id()));
+
+    write(
+        &ws.join("crates/base/src/api.rs"),
+        "pub fn one() -> u32 { 1 }\npub fn eight() -> u32 { 8 }\n",
+    );
+    let payload = add_and_commit(&ws, "base");
+    assert_eq!(payload["outcome"], Value::String("success".to_string()));
+    assert!(
+        payload.get("repack").is_none(),
+        "the repack did not run: {payload}"
+    );
+    assert_eq!(
+        payload["repackSkipped"],
+        Value::String("lock-contended".to_string()),
+        "and the payload says why rather than going quiet: {payload}"
+    );
+    assert!(
+        loose(&ws).len() > napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD,
+        "the store really is still loose"
+    );
+}

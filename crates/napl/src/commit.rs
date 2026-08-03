@@ -228,9 +228,7 @@ fn run(
     let mut payload =
         install(&store, workspace, &target, &root, &receipt, &sources, &candidate, &derived)?;
 
-    if let Some(repack) = crate::porcelain::repack_if_loose(&store)? {
-        payload["repack"] = repack;
-    }
+    crate::porcelain::repack_if_loose(&store)?.record(&mut payload);
     Ok(payload)
 }
 

@@ -116,26 +116,27 @@ pub fn loose_object_count(store: &Store) -> Result<usize> {
 /// the loose files no head reaches, and every older pack once the new one is
 /// durable.
 ///
-/// It runs under the store's object lock, held by nothing else: deleting loose
-/// files while another writer publishes is the one way a published object could
-/// vanish before the snapshot naming it lands, and the lock is the object
-/// layout's own, so a repack never contends with a pointer swap and never blocks
-/// a writer.
-pub fn repack(store: &Store, reachable: &BTreeSet<String>, owner: &str) -> Result<RepackOutcome> {
-    let guard = take_lock(store, OBJECTS_LOCK)?;
+/// It runs under the objects lock, which buys exactly one thing: two repacks, or
+/// a repack and a sweeping gc, never rewrite the layout at once. Publication
+/// takes no lock, so a publisher racing a repack can still lose a just-written
+/// loose object before any snapshot names it; that window is open by design and
+/// closes only when the store learns a waiting lock.
+///
+/// The count of what it swept is read inside the lock, so the number reported is
+/// the number of files this repack actually removed rather than one another
+/// writer could have moved under it.
+pub fn repack(
+    store: &Store,
+    reachable: &BTreeSet<String>,
+    owner: &str,
+) -> Result<(RepackOutcome, usize)> {
+    let guard = take_stealable_lock(store, OBJECTS_LOCK)?;
+    let counted = store_io::loose_object_names(&store.root)
+        .map_err(store_error)
+        .map(|loose| loose.iter().filter(|name| !reachable.contains(*name)).count());
     let outcome = store_io::repack(&store.root, reachable, owner).map_err(store_error);
     release_lock(guard)?;
-    outcome
-}
-
-/// How many loose objects a repack over `reachable` would sweep rather than
-/// pack: the ones no named head reaches, which the repack subsumes.
-pub fn sweepable_loose_count(store: &Store, reachable: &BTreeSet<String>) -> Result<usize> {
-    Ok(store_io::loose_object_names(&store.root)
-        .map_err(store_error)?
-        .iter()
-        .filter(|name| !reachable.contains(*name))
-        .count())
+    Ok((outcome?, counted?))
 }
 
 /// The pack a repack over `reachable` would write, without touching the store.
@@ -168,13 +169,55 @@ pub fn compare_and_set_head(store: &Store, expected: Option<&str>, next: &str) -
 /// neither a pid table nor a hostname may decide a semantic outcome, so a held
 /// lock is simply contended and the caller retries.
 pub fn take_lock(store: &Store, name: &str) -> Result<LockGuard> {
-    store_io::acquire_lock(&store.root, name, "", &|_| true).map_err(|e| match &e {
+    acquire(store, name, &|_| true)
+}
+
+/// Take a lock whose abandoned copy is stolen rather than waited on.
+///
+/// Reserved for the objects lock, and lawful only there: it holds no invariant a
+/// crashed holder could corrupt, because the pack it guards is staged under a
+/// temporary name and linked into place, so a holder that died mid-repack left
+/// nothing but a file nobody references. Asking whether the writer is still
+/// running therefore decides no semantic outcome, only whether a dead lock is a
+/// wedge, and it must not be one.
+pub fn take_stealable_lock(store: &Store, name: &str) -> Result<LockGuard> {
+    acquire(store, name, &process_is_alive)
+}
+
+fn acquire(store: &Store, name: &str, is_alive: &dyn Fn(u64) -> bool) -> Result<LockGuard> {
+    store_io::acquire_lock(&store.root, name, "", is_alive).map_err(|e| match &e {
         StoreIoError::Io(detail) if detail.starts_with("lock held:") => error(
             OutcomeCode::LockContended,
             format!("lock {name:?} is held by another operation"),
         ),
         _ => store_error(e),
     })
+}
+
+/// Whether the process that wrote a lock file is still running.
+///
+/// The null signal is the whole probe: it asks the kernel about the process and
+/// delivers nothing to it. A process this one may not signal is still a process,
+/// so a permission refusal reads as alive.
+#[cfg(unix)]
+fn process_is_alive(pid: u64) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Where the null signal does not exist, nothing is ever stolen. A wedge is the
+/// worse outcome, but guessing a holder dead is the unrecoverable one.
+#[cfg(not(unix))]
+fn process_is_alive(_pid: u64) -> bool {
+    true
 }
 
 /// Release a held lock.

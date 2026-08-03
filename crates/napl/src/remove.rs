@@ -97,7 +97,7 @@ fn run(workspace: &Path, target_name: &str, module: &str) -> Result<Value> {
     }
 
     let leaving = crate_root(&owned, &target);
-    let plan = plan_changes(&store, &target, &leaving, module, &state, &owned, &states)?;
+    let plan = plan_changes(&target, &leaving, module, &state, &owned);
 
     let transition = Transition {
         module: module.to_string(),
@@ -136,11 +136,10 @@ fn run(workspace: &Path, target_name: &str, module: &str) -> Result<Value> {
         module,
         &state_key,
         &transition_id,
+        &leaving,
         &plan,
     )?;
-    if let Some(repack) = crate::porcelain::repack_if_loose(&store)? {
-        payload["repack"] = repack;
-    }
+    crate::porcelain::repack_if_loose(&store)?.record(&mut payload);
     Ok(payload)
 }
 
@@ -196,9 +195,12 @@ fn committed_deps(
     if !has_object(store, object) {
         return Ok(None);
     }
-    let text = crate::staging::committed_prompt(store, object, module)?;
-    let parsed = crate::source::parse_source(&format!("{module}.napl"), &text)?;
-    Ok(Some(parsed.deps))
+    let Ok(text) = crate::staging::committed_prompt(store, object, module) else {
+        return Ok(None);
+    };
+    Ok(crate::source::parse_source(&format!("{module}.napl"), &text)
+        .ok()
+        .map(|parsed| parsed.deps))
 }
 
 /// The owned paths whose working-tree bytes no longer match what was committed.
@@ -224,31 +226,36 @@ fn crate_root(owned: &BTreeMap<String, String>, target: &TargetDef) -> String {
         .unwrap_or_default()
 }
 
-/// Everything the removal will write, derived before any lock is taken.
+/// What the removal knows before any lock is taken: which of the module's own
+/// files leave, and which projection paths its crate owns.
+///
+/// What those projections will *contain* is deliberately not here. Deriving an
+/// entry file from states read outside the lock is exactly the parity break the
+/// commit path does not have: another module could land in the same crate
+/// between the derivation and the swap, and the snapshot would then name a
+/// tenant the installed entry file never heard of. The content is derived inside
+/// the critical section, from the states the lock read.
 struct RemovalPlan {
-    objects: Vec<PendingObject>,
+    /// The module's own files, leaving.
     changes: Vec<TreeChange>,
-    /// Every path the install touches, deletions included, for the footprint and
-    /// the payload to report without either restating the other.
+    /// Every path the install touches, deletions and the entry file alike, for
+    /// the footprint and the payload to report without either restating the
+    /// other.
     touched: Vec<String>,
-    /// The projections this removal re-derives: the leaving crate's entry file,
-    /// and nothing belonging to a crate whose states did not move.
+    /// The projection paths the leaving crate owns, which are a function of the
+    /// target and the placement root and never of any state.
     projections: Vec<String>,
-    /// The crate the removal empties, present only when nothing is left in it.
-    vacated: Option<String>,
 }
 
-/// Derive the whole removal: what leaves, what the leaving crate's entry file
-/// becomes, and what the user is left holding.
+/// Derive what leaves: the module's own files, and its attribution record where
+/// one was ever recorded.
 fn plan_changes(
-    store: &Store,
     target: &TargetDef,
     leaving: &str,
     module: &str,
     state: &ModuleState,
     owned: &BTreeMap<String, String>,
-    states: &BTreeMap<(String, String), String>,
-) -> Result<RemovalPlan> {
+) -> RemovalPlan {
     let projections = projection_owned_paths(target, leaving);
     let mut changes: Vec<TreeChange> = Vec::new();
     for (path, hash) in owned {
@@ -261,30 +268,6 @@ fn plan_changes(
             mode: FILE_MODE,
         });
     }
-
-    let mut objects: Vec<PendingObject> = Vec::new();
-    let mut derived: Vec<String> = Vec::new();
-    let mut survivors = states.clone();
-    survivors.remove(&(target.name.clone(), module.to_string()));
-    let (path, bytes) = re_derive(store, target, leaving, &survivors)?;
-    let vacated = if bytes.is_empty() {
-        changes.push(TreeChange::Removed {
-            path: path.clone(),
-            hash: String::new(),
-            mode: FILE_MODE,
-        });
-        Some(leaving.to_string())
-    } else {
-        objects.push(blob_pending(&bytes));
-        changes.push(TreeChange::Added {
-            path: path.clone(),
-            hash: napl_store::store_hash::object_name(ObjectKind::Blob, &bytes),
-            mode: FILE_MODE,
-        });
-        None
-    };
-    derived.push(path);
-
     if state.attribution.is_some() {
         changes.push(TreeChange::Removed {
             path: crate::attribution::view_path(module),
@@ -294,16 +277,15 @@ fn plan_changes(
     }
 
     let mut touched: Vec<String> = changes.iter().map(|c| change_path(c).to_string()).collect();
+    touched.extend(projections.iter().cloned());
     touched.sort();
     touched.dedup();
 
-    Ok(RemovalPlan {
-        objects,
+    RemovalPlan {
         changes,
         touched,
-        projections: derived,
-        vacated,
-    })
+        projections,
+    }
 }
 
 /// The path a tree change names, regardless of its variant.
@@ -323,6 +305,7 @@ fn install(
     module: &str,
     state_key: &str,
     transition_id: &str,
+    leaving: &str,
     plan: &RemovalPlan,
 ) -> Result<Value> {
     let module_lock = disk::take_lock(store, &lock_key(&target.name, module))?;
@@ -340,6 +323,7 @@ fn install(
         module,
         state_key,
         transition_id,
+        leaving,
         plan,
     );
     disk::release_lock(pointer_lock)?;
@@ -355,6 +339,7 @@ fn locked_remove(
     module: &str,
     state_key: &str,
     transition_id: &str,
+    leaving: &str,
     plan: &RemovalPlan,
 ) -> Result<Value> {
     let head = store.head()?;
@@ -379,10 +364,28 @@ fn locked_remove(
         json_pending(ObjectKind::Event, &event_json(transition_id, &parents)),
         json_pending(ObjectKind::Snapshot, &snapshot_json(&event, &states)),
     ];
-    objects.extend(plan.objects.iter().cloned());
+
+    let mut changes = plan.changes.clone();
+    let (projection, bytes) = re_derive(store, target, leaving, &states)?;
+    let vacated = if bytes.is_empty() {
+        changes.push(TreeChange::Removed {
+            path: projection,
+            hash: String::new(),
+            mode: FILE_MODE,
+        });
+        Some(leaving.to_string())
+    } else {
+        objects.push(blob_pending(&bytes));
+        changes.push(TreeChange::Added {
+            path: projection,
+            hash: napl_store::store_hash::object_name(ObjectKind::Blob, &bytes),
+            mode: FILE_MODE,
+        });
+        None
+    };
     publish_all(store, &objects, transition_id)?;
 
-    let steps = plan_install_steps(&plan.changes);
+    let steps = plan_install_steps(&changes);
     let marker = CommitMarker {
         domain: module.to_string(),
         owner: transition_id.to_string(),
@@ -396,8 +399,7 @@ fn locked_remove(
     }
     disk::delete_marker(store, &snapshot)?;
 
-    let deleted: Vec<String> = plan
-        .changes
+    let deleted: Vec<String> = changes
         .iter()
         .filter_map(|change| match change {
             TreeChange::Removed { path, .. } => Some(path.clone()),
@@ -419,7 +421,7 @@ fn locked_remove(
         "module": module,
         "outcome": "success",
         "provenancePublished": true,
-        "readyToDelete": ready_to_delete(workspace, module, plan),
+        "readyToDelete": ready_to_delete(workspace, module, vacated),
         "semanticStatePublished": true,
         "target": target.name,
         "transition": transition_id,
@@ -429,7 +431,7 @@ fn locked_remove(
 /// What the user still owns after a removal, reported and never touched: the
 /// module's prompt file, the manifest that may now carry a dependency nothing
 /// needs, and, when the removal emptied a crate, the crate directory itself.
-fn ready_to_delete(workspace: &Path, module: &str, plan: &RemovalPlan) -> Value {
+fn ready_to_delete(workspace: &Path, module: &str, vacated: Option<String>) -> Value {
     let prompt = crate::workspace::discover_sources(workspace)
         .ok()
         .and_then(|sources| {
@@ -439,7 +441,7 @@ fn ready_to_delete(workspace: &Path, module: &str, plan: &RemovalPlan) -> Value 
                 .map(|source| source.path.clone())
         });
     json!({
-        "crate": plan.vacated,
+        "crate": vacated,
         "detail": "these are yours, like every manifest: removal reports them and touches neither",
         "manifest": "review the crate manifest for a dependency only the removed module needed",
         "prompt": prompt,
