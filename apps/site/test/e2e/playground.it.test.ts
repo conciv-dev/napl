@@ -27,16 +27,16 @@ const generatedEditor = (page: Page): Locator =>
 
 const machineReply = (page: Page): Locator => page.getByRole('region', {name: 'Machine reply'}).getByRole('textbox')
 
-const openQuickstart = async (page: Page): Promise<void> => {
-  await page.goto(`${E2E_ORIGIN}/docs/quickstart`, {waitUntil: 'domcontentloaded', timeout: GOTO})
-  await page.getByText(/right-hand tab is the code it generated/i).scrollIntoViewIfNeeded()
+const openGreetingExample = async (page: Page): Promise<void> => {
+  await page.goto(`${E2E_ORIGIN}/docs`, {waitUntil: 'domcontentloaded', timeout: GOTO})
+  await page.getByText(/The example above is live/i).scrollIntoViewIfNeeded()
   await expect(promptEditor(page)).toBeVisible({timeout: 30_000})
 }
 
-describe('/docs/quickstart greeting example', () => {
+describe('/docs greeting example', () => {
   it('switches the generated tab and shows the selected file source', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     await page.getByRole('tab', {name: 'src/greeting.ts', exact: true}).click()
     await expect(generatedEditor(page)).toContainText('export function greet', {timeout: 15_000})
     await page.close()
@@ -44,7 +44,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('moves tab selection with the arrow keys and swaps the editor content', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     const strip = page.getByRole('tablist', {name: 'Prompt and machine layer'})
     await strip.getByRole('tab', {name: `greeting.${PERSON}`, exact: true}).focus()
     await page.keyboard.press('ArrowRight')
@@ -59,7 +59,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('displays the person alias for the prompt and the robot alias for the machine reply', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     await expect(page.getByRole('tab', {name: `greeting.${PERSON}`, exact: true})).toBeVisible({timeout: 15_000})
     await expect(page.getByRole('tab', {name: `greeting.${ROBOT}`, exact: true})).toBeVisible({timeout: 15_000})
     await expect(page.getByRole('tab', {name: 'greeting.mapl', exact: true})).toHaveCount(0)
@@ -68,7 +68,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('activates the last generated tab and scrolls it fully into the strip', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     const lastTab = page.getByRole('tab', {name: 'vitest.config.ts', exact: true})
     await lastTab.click()
     await expect(lastTab).toBeInViewport({ratio: 0.99, timeout: 10_000})
@@ -77,7 +77,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('surfaces a frontmatter diagnostic in the status region when the prompt breaks', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     const editor = promptEditor(page)
     await editor.click()
     await page.keyboard.press(selectAll)
@@ -90,7 +90,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('opens the machine-layer reply tab and shows the mapl content', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     await page.getByRole('tab', {name: `greeting.${ROBOT}`, exact: true}).click()
     await expect(machineReply(page)).toContainText('kind', {timeout: 15_000})
     await page.close()
@@ -98,7 +98,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('links a prompt sentence to its generated file when the attribution jump is clicked', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     await expect(generatedEditor(page)).toContainText('"name"', {timeout: 15_000})
     await promptEditor(page)
       .getByText(/Expose/)
@@ -115,7 +115,7 @@ describe('/docs/quickstart greeting example', () => {
 
   it('keeps the interactive editor bounded within the viewport', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1200}})
-    await openQuickstart(page)
+    await openGreetingExample(page)
     const box = await promptEditor(page).boundingBox()
     expect(box).not.toBeNull()
     if (box) expect(box.height).toBeLessThanOrEqual(1200)

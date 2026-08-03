@@ -14,10 +14,6 @@ const MISSING_BINARY =
 
 const ALWAYS_VALID_FLAGS: ReadonlySet<string> = new Set(['--help', '-h', '--version', '-V'])
 
-const KNOWN_GHOST_COMMANDS: ReadonlyArray<{file: string; command: string}> = [
-  {file: 'docs/quickstart.mdx', command: 'gen'},
-]
-
 const FORWARDING_COMMANDS: ReadonlyArray<string> = ['agent']
 
 const FORWARDS_VERBATIM = /forwarded verbatim/
@@ -138,12 +134,11 @@ describe('documented napl commands exist in the binary', () => {
     expect(spellings.length).toBeGreaterThan(0)
   })
 
-  it('spells only real commands, apart from the ghosts S3 still has to rewrite', () => {
+  it('spells only real commands', () => {
     const ghosts = spellings
       .filter((spelling) => !realCommands.has(spelling.command))
-      .map((spelling) => ({file: spelling.file, command: spelling.command}))
-    const key = (ghost: {file: string; command: string}): string => `${ghost.file} :: napl ${ghost.command}`
-    expect(ghosts.map(key).toSorted()).toStrictEqual(KNOWN_GHOST_COMMANDS.map(key).toSorted())
+      .map((spelling) => `${spelling.file} :: napl ${spelling.command}`)
+    expect(ghosts.toSorted()).toStrictEqual([])
   })
 
   it('exempts only the verbs the binary forwards verbatim, which own no flag table to check against', () => {
