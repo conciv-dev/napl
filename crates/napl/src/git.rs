@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{error, CompilerError, OutcomeCode, Result};
+use serde_json::json;
+
+use crate::error::{error_with, CompilerError, OutcomeCode, Result};
 
 /// The ref a workspace migrated to the side-ref layout left behind.
 pub const LEGACY_STORE_REF: &str = "refs/heads/napl-store";
@@ -82,37 +84,102 @@ pub fn has_legacy_store_ref(workspace: &Path) -> bool {
         .any(|(_, name)| name.trim() == LEGACY_STORE_REF)
 }
 
+/// Whether the workspace's own object directory holds anything at all.
+///
+/// This is what separates a legacy clone from stale wiring: the ref alone says
+/// nothing, because a workspace that already performed the migration keeps the
+/// ref until someone deletes it. One file under the objects root, loose or
+/// packed, is enough to prove the store came home.
+pub fn store_has_objects(workspace: &Path) -> bool {
+    let root = workspace.join(crate::disk::STORE_DIR).join("objects");
+    let mut stack = vec![root];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Refuse a workspace whose repository still carries the legacy store ref, and
 /// hand back the road out of it.
 ///
-/// The refusal writes nothing. The recipe is three ordinary git steps the reader
-/// performs themselves, because materializing a tree, committing it, and
-/// deleting a ref are the user's operations on the user's repository and never
-/// the toolchain's.
+/// The refusal writes nothing, and which refusal it is depends on one further
+/// observation. A ref beside an empty object directory is a legacy clone whose
+/// objects are still on the branch, so the refusal is the whole migration. The
+/// same ref beside a store that already holds objects is only stale wiring, and
+/// saying "migrate" there would ask a reader to re-import what they already
+/// have; the refusal is the one step that is actually left, deleting the ref.
 pub fn guard_legacy_store_ref(workspace: &Path) -> Result<()> {
     if !has_legacy_store_ref(workspace) {
         return Ok(());
     }
-    Err(legacy_store_ref_refusal())
+    Err(if store_has_objects(workspace) {
+        stale_store_ref_refusal()
+    } else {
+        legacy_store_ref_refusal()
+    })
 }
 
 /// The refusal a legacy clone gets, naming every step of the road back.
 pub fn legacy_store_ref_refusal() -> CompilerError {
-    error(
+    error_with(
         OutcomeCode::MappingIntegrity,
         format!(
-            "this repository still carries {LEGACY_STORE_REF}, the retired side-ref store, and the store's one home is now the working tree: {}",
-            LEGACY_STORE_REF_RECIPE
+            "this repository still carries {LEGACY_STORE_REF}, the retired side-ref store, and its objects have not come home yet: {LEGACY_STORE_REF_RECIPE}"
         ),
+        json!({
+            "legacyStoreRef": {
+                "commands": LEGACY_STORE_REF_COMMANDS,
+                "recipe": LEGACY_STORE_REF_RECIPE,
+                "ref": LEGACY_STORE_REF,
+                "state": "objects-still-on-the-branch",
+            },
+        }),
+    )
+}
+
+/// The refusal stale wiring gets: the objects are already here, so the only part
+/// of the old layout still standing is the ref itself.
+pub fn stale_store_ref_refusal() -> CompilerError {
+    error_with(
+        OutcomeCode::MappingIntegrity,
+        format!(
+            "this repository still carries {LEGACY_STORE_REF}, but this workspace's store already holds its objects, so the ref is stale wiring and nothing needs migrating: {STALE_STORE_REF_RECIPE}"
+        ),
+        json!({
+            "legacyStoreRef": {
+                "commands": STALE_STORE_REF_COMMANDS,
+                "recipe": STALE_STORE_REF_RECIPE,
+                "ref": LEGACY_STORE_REF,
+                "state": "objects-already-in-the-working-tree",
+            },
+        }),
     )
 }
 
 /// The road back from the side-ref layout, in the order the reader runs it.
-pub const LEGACY_STORE_REF_RECIPE: &str = "check out the store branch's tree into .napl/store/objects/, commit it on the code branch, and delete the ref locally and on every remote";
+pub const LEGACY_STORE_REF_RECIPE: &str = "create the objects directory, check out the store branch's tree into it, commit it on the code branch, and delete the ref locally and on every remote after lifting any delete protection the old teaching installed";
 
-/// The exact commands the recipe names, for a payload that wants to print them.
+/// The exact commands the recipe names, in the order it names them.
 pub const LEGACY_STORE_REF_COMMANDS: &[&str] = &[
+    "mkdir -p .napl/store/objects",
     "git archive refs/heads/napl-store | tar -x -C .napl/store/objects",
     "git add .napl/store/objects && git commit -m 'the store comes home'",
     "git branch -D napl-store && git push origin --delete napl-store",
 ];
+
+/// What is left to do when the objects are already here.
+pub const STALE_STORE_REF_RECIPE: &str = "delete the ref locally and on every remote, after lifting any delete protection the old teaching installed, and nothing else";
+
+/// The one step, spelled out.
+pub const STALE_STORE_REF_COMMANDS: &[&str] =
+    &["git branch -D napl-store && git push origin --delete napl-store"];

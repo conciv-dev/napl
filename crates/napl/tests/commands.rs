@@ -159,6 +159,28 @@ fn git_repo(scratch: &common::Scratch, label: &str) -> PathBuf {
     dir
 }
 
+/// What git itself resolves for a path under the written attributes.
+///
+/// The assertion that matters is not the text of a line but the behaviour it
+/// buys, so this asks git rather than a regex: an object's name is the hash of
+/// its exact bytes, and a path that resolves as text would be eol-converted on
+/// checkout and corrupted against its own name.
+fn check_attr(dir: &Path, attribute: &str, path: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["check-attr", attribute, "--", path])
+        .current_dir(dir)
+        .output()
+        .expect("git check-attr runs");
+    assert!(out.status.success(), "git check-attr failed for {path}");
+    String::from_utf8(out.stdout)
+        .expect("check-attr speaks utf8")
+        .rsplit(':')
+        .next()
+        .expect("check-attr prints a value")
+        .trim()
+        .to_string()
+}
+
 #[test]
 fn init_inside_a_git_repository_writes_the_gitattributes_store_lines_where_none_exists() {
     let scratch = scratch("init-gitattributes-absent");
@@ -176,24 +198,45 @@ fn init_inside_a_git_repository_writes_the_gitattributes_store_lines_where_none_
     assert_eq!(payload["gitattributes"]["written"], json!(true));
 
     let body = std::fs::read_to_string(&attributes).unwrap();
-    let marked: Vec<&str> = body
-        .lines()
-        .filter(|line| line.contains("linguist-generated") && line.contains("-diff"))
-        .collect();
+    let lines: Vec<&str> = body.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "two lines, no more: {body}");
+    assert!(
+        lines[0].starts_with(".napl/store/objects/**"),
+        "one glob covers the objects and the packs beneath them: {body}"
+    );
+    assert!(
+        lines[1].starts_with(".napl/store/HEAD"),
+        "and the pointer is named beside them: {body}"
+    );
+}
+
+#[test]
+fn the_written_attributes_make_every_store_path_resolve_as_never_text() {
+    let scratch = scratch("init-gitattributes-effect");
+    let dir = git_repo(&scratch, "repo");
+    assert_eq!(napl(&dir, &["init"]).exit_code, 0);
+
+    for path in [
+        ".napl/store/objects/aa/bbccddeeff",
+        ".napl/store/objects/pack/pack-aabbcc.naplpack",
+        ".napl/store/objects/pack/pack-aabbcc.idx",
+        ".napl/store/HEAD",
+    ] {
+        assert_eq!(
+            check_attr(&dir, "text", path),
+            "unset",
+            "an eol-converting checkout of {path} would corrupt it against its own name"
+        );
+        assert_eq!(
+            check_attr(&dir, "diff", path),
+            "unset",
+            "and {path} stays out of the diff"
+        );
+    }
     assert_eq!(
-        marked.len(),
-        2,
-        "objects and the packs beside them are both marked: {body}"
-    );
-    assert!(
-        marked.iter().any(|line| line.starts_with(".napl/store/objects/**")),
-        "the loose objects are marked: {body}"
-    );
-    assert!(
-        marked
-            .iter()
-            .any(|line| line.starts_with(".napl/store/objects/pack/**")),
-        "and the pack path is marked: {body}"
+        check_attr(&dir, "linguist-generated", ".napl/store/objects/aa/bbccddeeff"),
+        "set",
+        "the objects are marked generated"
     );
 }
 
@@ -219,13 +262,15 @@ fn init_leaves_an_existing_gitattributes_alone_and_prints_the_lines_to_add() {
         .as_array()
         .expect("the payload prints the lines to add");
     assert_eq!(lines.len(), 2, "both lines are printed: {lines:?}");
-    for line in lines {
-        let line = line.as_str().unwrap();
-        assert!(
-            line.contains(".napl/store/objects") && line.contains("linguist-generated"),
-            "and each names a store path and marks it generated: {line}"
-        );
-    }
+    let printed: Vec<&str> = lines.iter().map(|line| line.as_str().unwrap()).collect();
+    assert!(
+        printed[0].contains("-text") && printed[0].contains("linguist-generated"),
+        "the objects line marks them never-text and generated: {printed:?}"
+    );
+    assert!(
+        printed[1].contains(".napl/store/HEAD") && printed[1].contains("binary"),
+        "and the pointer line marks HEAD binary: {printed:?}"
+    );
 }
 
 #[test]

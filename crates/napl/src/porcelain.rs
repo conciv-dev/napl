@@ -1163,11 +1163,18 @@ pub fn repack_if_loose(store: &Store) -> Result<Option<Value>> {
         Some(head) => reachable_from_head(store, &head)?,
         None => return Ok(None),
     };
-    let outcome = disk::repack(store, &reachable, "gc")?;
+    let swept = disk::sweepable_loose_count(store, &reachable)?;
+    let outcome = match disk::repack(store, &reachable, "gc") {
+        Ok(outcome) => outcome,
+        Err(err) if err.code == OutcomeCode::LockContended => return Ok(None),
+        Err(err) => return Err(err),
+    };
     if outcome.pack.is_none() {
         return Ok(None);
     }
-    Ok(Some(crate::maintenance::repack_json(&outcome)))
+    let mut payload = crate::maintenance::repack_json(&outcome);
+    payload["swept"] = json!(swept as u64);
+    Ok(Some(payload))
 }
 
 /// Derive a repair plan for a target's committed outputs, and optionally apply

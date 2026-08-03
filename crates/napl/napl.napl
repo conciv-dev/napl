@@ -1638,14 +1638,18 @@ reachable closure lands in one pack beside its index under
 `objects/pack/` through the store's repack operation, loose files and
 older packs are removed after the pack is durable, and the payload
 names the pack written, the objects packed, and the files removed.
-The dry `napl gc` reports what a repack would write. Every read
-answers identically before and after a repack, fsck is healthy after
+The dry `napl gc` reports what a repack would write. Every reachable
+read answers identically before and after a repack, unreachable
+objects are swept with the sweep it subsumes, fsck is healthy after
 exactly when it was healthy before, and publication keeps writing
 loose objects, so a store is always the sum of its packs plus its
-loose files. Nobody is required to know any of this: exactly as git
+loose files. A repack runs under the store lock, because deleting
+loose files while another writer publishes is the one way a
+published object could vanish before its snapshot lands. Nobody is
+required to know any of this: exactly as git
 packs itself, a successful commit whose store holds more loose
 objects than a compiled-in threshold runs the same repack
-automatically, after the critical section and outside every lock,
+automatically, after the critical section,
 and reports what it packed under a `repack` key in the commit
 payload; the threshold is a count, never a clock, so when the repack
 fires is a function of store content alone, and the pack it writes
@@ -1706,24 +1710,40 @@ provider is deleted with its module, and the tracked layout with its
 packfile mitigation is promoted from floor to the only shape. What
 the side-ref bought is repaid in kind: pull-request silence by the
 `.gitattributes` lines init writes, store objects and packs marked
-generated and undiffed; append-only not by construction but by fsck,
-which counts every reachable object and reports absence loudly; and
-merging by git's ordinary file semantics, safe because objects are
-content-addressed, identical on both sides or absent, never in
-conflict.
+generated, undiffed, and never text, because an eol-converting
+checkout would corrupt every envelope against its own name; append-only
+not by construction but by fsck, which counts every reachable object
+and reports absence loudly; and merging by git's ordinary file
+semantics, safe for objects because they are content-addressed,
+identical on both sides or absent, never in conflict. The one pointer
+that can conflict is `HEAD`, so init marks it binary as well: a merge
+never writes conflict markers into it, git holds it unmerged with one
+side's hash in place, and resolving is choosing which snapshot the
+merged branch is on, safe in either direction because a merge's store
+holds both sides' objects.
 
-A workspace inside a git repository that still carries a
-`refs/heads/napl-store` ref is a migrated legacy clone, and every
-store-writing verb refuses it with the road back, verbatim: check out
-the store branch's tree into `.napl/store/objects/`, commit it on the
-code branch, delete the ref locally and on every remote. The refusal
-names the exact commands and touches nothing; the reader performs
-them with ordinary git.
+A workspace inside a git repository that carries a
+`refs/heads/napl-store` ref while its `.napl/store/objects/` holds no
+objects is a migrated legacy clone, and every store-writing verb
+refuses it with the road back, verbatim: create the objects directory,
+check out the store branch's tree into it, commit it on the code
+branch, delete the ref locally and on every remote after lifting any
+delete protection the old teaching installed. The refusal names the
+exact commands and touches nothing; the reader performs them with
+ordinary git. The same ref beside a store that already holds objects
+is only stale wiring, and the refusal says exactly that: delete the
+ref, nothing else.
 
 ::: test
-name: store-writing verbs refuse a workspace whose repository carries the legacy store ref and name the recipe
-given: { workspace: fixture_two_modules, git_repo: with_legacy_napl_store_ref, then: valid_commit_attempt }
-expect: { outcome: refused, nothing_written: true, recipe_names_checkout_commit_ref_delete: true }
+name: "store-writing verbs refuse a legacy clone, ref present and objects absent, and name the recipe"
+given: { workspace: fixture_two_modules, git_repo: with_legacy_napl_store_ref, store_objects: absent, then: valid_commit_attempt }
+expect: { outcome: refused, nothing_written: true, recipe_names_mkdir_checkout_commit_ref_delete: true }
+:::
+
+::: test
+name: "a stale ref beside a store that holds objects refuses with delete-the-ref alone, never the migration"
+given: { workspace: fixture_two_modules, git_repo: with_legacy_napl_store_ref, store_objects: present, then: valid_commit_attempt }
+expect: { outcome: refused, teaches_ref_delete_only: true, migration_recipe_absent: true }
 :::
 
 ::: test

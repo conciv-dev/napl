@@ -255,6 +255,11 @@ fn a_commit_crossing_the_loose_threshold_repacks_automatically_and_says_so() {
     let repack = payload["repack"].clone();
     assert!(repack["pack"].is_string(), "the commit says what it packed: {payload}");
     assert!(repack["objectsPacked"].as_u64().unwrap() > 0);
+    assert!(
+        repack["swept"].as_u64().unwrap()
+            >= napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD as u64,
+        "and says what it swept beside it, because the repack subsumes the sweep: {payload}"
+    );
 
     assert_eq!(packs(&ws).len(), 1, "one pack");
     assert_eq!(loose(&ws).len(), 0, "and nothing reachable left loose");
@@ -286,4 +291,32 @@ fn the_automatic_repack_writes_the_byte_identical_pack_gc_would_have_written() {
         pack_bytes(&explicit, &gc_pack),
         "and the same bytes"
     );
+}
+
+#[test]
+fn a_removal_crossing_the_loose_threshold_repacks_through_the_same_seam() {
+    let (_scratch, ws) = with_history("removal-above-threshold");
+    write(
+        &ws.join("crates/spare/spare.napl"),
+        "---\nmodule: spare\ndeps: []\ntargets: [rust]\n---\n# spare\n\nA module with nothing depending on it.\n",
+    );
+    write(&ws.join("crates/spare/src/api.rs"), "pub fn spare() -> u32 { 0 }\n");
+    add_and_commit(&ws, "spare");
+
+    seed_loose(&ws, napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD + 1);
+    assert!(loose(&ws).len() > napl::maintenance::LOOSE_OBJECT_REPACK_THRESHOLD);
+
+    let (code, out, err) = run(&ws, &["remove", "spare"]);
+    assert_eq!(code, 0, "{err}{out}");
+    let payload = json(&out);
+    let repack = payload["repack"].clone();
+    assert!(
+        repack["pack"].is_string(),
+        "a removal crosses the same bound through the same seam: {payload}"
+    );
+    assert_eq!(loose(&ws).len(), 0, "and nothing is left loose");
+
+    let (code, report, err) = run(&ws, &["fsck"]);
+    assert_eq!(code, 0, "{err}{report}");
+    assert_eq!(json(&report)["findings"].as_array().unwrap().len(), 0);
 }

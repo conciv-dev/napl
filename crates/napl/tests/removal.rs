@@ -66,10 +66,12 @@ fn removing_a_leaf_drops_its_state_deletes_its_files_and_re_derives_the_projecti
         "its attribution record is closed"
     );
     assert!(
-        !std::fs::read_to_string(&projection)
-            .unwrap()
-            .contains("pub mod api;"),
-        "and the entry file stops naming it"
+        !deleted.iter().any(|path| path.contains("attribution")),
+        "a module that never recorded one has no attribution file to name: {deleted:?}"
+    );
+    assert!(
+        !projection.exists(),
+        "and the entry file, with nothing left to name, leaves with it"
     );
 
     let status: Value =
@@ -153,7 +155,6 @@ fn remove_refuses_drift_and_a_removed_modules_history_stays_readable() {
     );
     assert!(owned.exists(), "and the drifted file is untouched");
 
-    // Restore the committed bytes, and the same removal goes through.
     std::fs::write(&owned, LEAF_LIB).unwrap();
     let head_before = std::fs::read_to_string(ws.join(".napl/store/HEAD")).unwrap();
     let (code, payload) = remove(&ws, "leaf");
@@ -175,5 +176,101 @@ fn remove_refuses_drift_and_a_removed_modules_history_stays_readable() {
     assert!(
         rendered.contains("leaf"),
         "the prior snapshot still names the module: {rendered}"
+    );
+}
+
+#[test]
+fn an_uncommitted_deps_edit_never_talks_a_removal_past_the_dependents_refusal() {
+    let (scratch, ws) = workspace("remove-uncommitted-deps");
+    let leaf = rust_candidate(&scratch, "leaf", "leaf", LEAF_LIB);
+    commit_ok(&scratch, &ws, "leaf", "leaf", &leaf);
+    let consumer = rust_candidate(&scratch, "consumer", "consumer", CONSUMER_LIB);
+    commit_ok(&scratch, &ws, "consumer", "consumer", &consumer);
+
+    napl_source(&ws, "consumer", &[], "The consumer.");
+    let (code, payload) = remove(&ws, "leaf");
+    assert_ne!(
+        code, 0,
+        "the committed consumer still depends on leaf, whatever its prompt file now says"
+    );
+    let detail = payload["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("consumer"),
+        "and the dependent is still named: {detail}"
+    );
+
+    std::fs::remove_file(ws.join("crates/consumer/consumer.napl")).unwrap();
+    let (code, payload) = remove(&ws, "leaf");
+    assert_ne!(
+        code, 0,
+        "deleting the prompt file does not retract a committed dependency either"
+    );
+    assert!(payload["detail"].as_str().unwrap().contains("consumer"));
+}
+
+#[test]
+fn a_removal_touches_only_the_leaving_crates_entry_file() {
+    let (scratch, ws) = workspace("remove-other-crate");
+    let leaf = rust_candidate(&scratch, "leaf", "leaf", LEAF_LIB);
+    commit_ok(&scratch, &ws, "leaf", "leaf", &leaf);
+    let consumer = rust_candidate(&scratch, "consumer", "consumer", CONSUMER_LIB);
+    commit_ok(&scratch, &ws, "consumer", "consumer", &consumer);
+
+    let other = ws.join("crates/leaf/src/lib.rs");
+    let edited = "pub mod api;
+pub const MINE: u8 = 1;
+";
+    std::fs::write(&other, edited).unwrap();
+
+    let (code, payload) = remove(&ws, "consumer");
+    assert_eq!(code, 0, "{payload}");
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        edited,
+        "a crate whose states did not move keeps its working-tree entry file"
+    );
+
+    let projections: Vec<&str> = payload["derivedProjections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        projections,
+        vec!["crates/consumer/src/lib.rs"],
+        "and the payload names only the leaving crate's entry file"
+    );
+}
+
+#[test]
+fn removing_a_crates_last_module_reports_the_crate_it_emptied() {
+    let (scratch, ws) = workspace("remove-last-module");
+    let leaf = rust_candidate(&scratch, "leaf", "leaf", LEAF_LIB);
+    commit_ok(&scratch, &ws, "leaf", "leaf", &leaf);
+    let consumer = rust_candidate(&scratch, "consumer", "consumer", CONSUMER_LIB);
+    commit_ok(&scratch, &ws, "consumer", "consumer", &consumer);
+
+    let (code, payload) = remove(&ws, "consumer");
+    assert_eq!(code, 0, "{payload}");
+
+    let entry = ws.join("crates/consumer/src/lib.rs");
+    assert!(
+        !entry.exists(),
+        "an entry file with nothing left to name leaves rather than sitting empty"
+    );
+    assert_eq!(
+        payload["readyToDelete"]["crate"],
+        json!("crates/consumer"),
+        "and the emptied crate is reported as the user's to delete"
+    );
+    assert_eq!(
+        payload["readyToDelete"]["prompt"],
+        json!("crates/consumer/consumer.napl"),
+        "beside the prompt file, which removal never touches"
+    );
+    assert!(
+        ws.join("crates/consumer/consumer.napl").exists(),
+        "and it really is still there"
     );
 }

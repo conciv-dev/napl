@@ -621,8 +621,7 @@ fn run_gc(cwd: &Path, args: &[String]) -> Result<CliResult> {
     ok(&gc(&workspace, has_switch(args, "--apply"))?)
 }
 
-/// `napl store <operation>`: today exactly one operation, and an unknown one is
-/// a grammar failure like any other undeclared token.
+/// `napl remove <module>`: end one module's tenancy through the guarded door.
 fn run_remove(cwd: &Path, args: &[String]) -> Result<CliResult> {
     let workspace = resolve_workspace(cwd, args)?;
     let module = positional(args, 1)?;

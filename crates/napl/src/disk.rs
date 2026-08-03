@@ -31,6 +31,13 @@ pub const STORE_DIR: &str = ".napl/store";
 /// against that.
 pub const POINTER_LOCK: &str = "pointer";
 
+/// The lock guarding the object layout while a repack rewrites it.
+///
+/// Deliberately not the pointer lock: a repack moves no pointer and must not
+/// contend with the bounded critical section, so this names the one thing it
+/// does own, which files the object layout holds.
+pub const OBJECTS_LOCK: &str = "objects";
+
 /// A store rooted under one workspace.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Store {
@@ -70,9 +77,23 @@ impl ObjectSource for Store {
     ///
     /// Two code branches legitimately hold two different snapshots, so HEAD is
     /// branch-local state like every other file in the working tree and travels
-    /// with the checkout that wrote it.
+    /// with the checkout that wrote it. That is also the one file a merge can
+    /// conflict on, so a value that is not an object name is refused as store
+    /// integrity naming the likely cause: the `.gitattributes` line init writes
+    /// marks HEAD binary precisely so a merge holds it unmerged rather than
+    /// writing conflict markers into it, and resolving is choosing a side.
     fn head(&self) -> Result<Option<String>> {
-        store_io::read_head(&self.root).map_err(store_error)
+        let head = store_io::read_head(&self.root).map_err(store_error)?;
+        match &head {
+            Some(value) if !crate::canon::is_object_name(value) => Err(error(
+                OutcomeCode::StoreIntegrity,
+                format!(
+                    "{}/HEAD holds {value:?}, which is not a snapshot name; if a merge wrote it, choose the snapshot this branch is on and write that hash alone, because a merge's store holds both sides' objects and either side resolves",
+                    STORE_DIR
+                ),
+            )),
+            _ => Ok(head),
+        }
     }
 
     /// Every name the store holds: the loose files plus the packs. A packed
@@ -91,10 +112,30 @@ pub fn loose_object_count(store: &Store) -> Result<usize> {
     store_io::loose_object_count(&store.root).map_err(store_error)
 }
 
-/// Pack the reachable closure into one pack, deleting the loose files it packed
-/// and every older pack once the new one is durable.
+/// Pack the reachable closure into one pack, deleting the loose files it packed,
+/// the loose files no head reaches, and every older pack once the new one is
+/// durable.
+///
+/// It runs under the store's object lock, held by nothing else: deleting loose
+/// files while another writer publishes is the one way a published object could
+/// vanish before the snapshot naming it lands, and the lock is the object
+/// layout's own, so a repack never contends with a pointer swap and never blocks
+/// a writer.
 pub fn repack(store: &Store, reachable: &BTreeSet<String>, owner: &str) -> Result<RepackOutcome> {
-    store_io::repack(&store.root, reachable, owner).map_err(store_error)
+    let guard = take_lock(store, OBJECTS_LOCK)?;
+    let outcome = store_io::repack(&store.root, reachable, owner).map_err(store_error);
+    release_lock(guard)?;
+    outcome
+}
+
+/// How many loose objects a repack over `reachable` would sweep rather than
+/// pack: the ones no named head reaches, which the repack subsumes.
+pub fn sweepable_loose_count(store: &Store, reachable: &BTreeSet<String>) -> Result<usize> {
+    Ok(store_io::loose_object_names(&store.root)
+        .map_err(store_error)?
+        .iter()
+        .filter(|name| !reachable.contains(*name))
+        .count())
 }
 
 /// The pack a repack over `reachable` would write, without touching the store.

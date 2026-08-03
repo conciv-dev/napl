@@ -89,14 +89,21 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
     })
 }
 
-/// The store's diff glue, scaffolded under the same never-clobber law the agent
-/// glue obeys.
+/// The store's git manners, scaffolded under the same never-clobber law the
+/// agent glue obeys.
 ///
 /// The store travels the way the code does now, so there is nothing to install
-/// and nothing to teach about pushing: what is left is readability. A
-/// `.gitattributes` carrying the two store lines is written only when the
-/// workspace has none; an existing one is left exactly as it is and the payload
-/// prints the exact lines its owner may add by hand.
+/// and nothing to teach about pushing: what is left is telling git how to handle
+/// the bytes. A `.gitattributes` carrying the two store lines is written only
+/// when the workspace has none; an existing one is left exactly as it is and the
+/// payload prints the exact lines its owner may add by hand.
+///
+/// `-text` is the load-bearing word. An envelope's name is the hash of its exact
+/// bytes, so an eol-converting checkout on any platform would corrupt every
+/// object against its own name; marking the store never-text is what makes a
+/// clone safe everywhere. One glob covers the loose objects and the packs
+/// beneath them alike. `binary` on HEAD keeps a merge from ever writing conflict
+/// markers into the one pointer that can conflict.
 fn scaffold_store_quiet(dir: &Path) -> Result<Option<Value>> {
     if crate::git::enclosing_repository(dir).is_none() {
         return Ok(None);
@@ -108,30 +115,30 @@ fn scaffold_store_quiet(dir: &Path) -> Result<Option<Value>> {
     }
     Ok(Some(json!({
         "detail": if exists {
-            "left exactly as it was; add the lines below to it by hand so store files stay quiet in diffs"
+            "left exactly as it was; add the lines below to it by hand so the store survives a clone and stays quiet in diffs"
         } else {
             "written because it was absent; it is yours from now on and no later command rewrites it"
         },
         "lines": GITATTRIBUTES_STORE_LINES,
         "path": GITATTRIBUTES_PATH,
         "userOwned": true,
-        "why": "store objects and packs are generated content: marking them keeps a pull request readable while the store rides along in it",
+        "why": "an object's name is the hash of its exact bytes, so an eol-converting checkout would corrupt every one of them against its own name; marking the store never-text makes a clone safe on every platform, generated and undiffed keeps a pull request readable, and binary on HEAD keeps a merge from writing conflict markers into the pointer",
         "written": !exists,
     })))
 }
 
-/// The file the store lines live in, and the two lines themselves: one for the
-/// loose objects, one for the packs beside them.
+/// The file the store lines live in, and the two lines themselves: one glob over
+/// the objects and the packs beneath them, and the pointer beside them.
 const GITATTRIBUTES_PATH: &str = ".gitattributes";
 const GITATTRIBUTES_STORE_LINES: &[&str] = &[
-    ".napl/store/objects/** linguist-generated -diff",
-    ".napl/store/objects/pack/** linguist-generated -diff",
+    ".napl/store/objects/** -text -diff linguist-generated",
+    ".napl/store/HEAD binary",
 ];
 
 /// The file init writes when the workspace has none.
 const GITATTRIBUTES_STORE_BODY: &str = "\
-.napl/store/objects/** linguist-generated -diff
-.napl/store/objects/pack/** linguist-generated -diff
+.napl/store/objects/** -text -diff linguist-generated
+.napl/store/HEAD binary
 ";
 
 /// The agent-teaching glue, written wrangler-style: only what is absent, never
