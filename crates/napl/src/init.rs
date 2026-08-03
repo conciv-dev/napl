@@ -104,6 +104,11 @@ pub(crate) fn run_init(cwd: &Path, _args: &[String]) -> Result<CliResult> {
 /// clone safe everywhere. One glob covers the loose objects and the packs
 /// beneath them alike. `binary` on HEAD keeps a merge from ever writing conflict
 /// markers into the one pointer that can conflict.
+///
+/// The notes and the attribution records take `-text` and nothing else. They are
+/// records like the rest, so a checkout must not rewrite their bytes either, but
+/// their diffs stay exactly as git renders any other file's, because reading
+/// them is what those files are for.
 fn scaffold_store_quiet(dir: &Path) -> Result<Option<Value>> {
     if crate::git::enclosing_repository(dir).is_none() {
         return Ok(None);
@@ -122,23 +127,28 @@ fn scaffold_store_quiet(dir: &Path) -> Result<Option<Value>> {
         "lines": GITATTRIBUTES_STORE_LINES,
         "path": GITATTRIBUTES_PATH,
         "userOwned": true,
-        "why": "an object's name is the hash of its exact bytes, so an eol-converting checkout would corrupt every one of them against its own name; marking the store never-text makes a clone safe on every platform, generated and undiffed keeps a pull request readable, and binary on HEAD keeps a merge from writing conflict markers into the pointer",
+        "why": "an object's name is the hash of its exact bytes, so an eol-converting checkout would corrupt every one of them against its own name; marking the store never-text makes a clone safe on every platform, generated and undiffed keeps a pull request readable, binary on HEAD keeps a merge from writing conflict markers into the pointer, and the notes and attribution records take never-text alone because reading their diffs is what they are for",
         "written": !exists,
     })))
 }
 
-/// The file the store lines live in, and the two lines themselves: one glob over
-/// the objects and the packs beneath them, and the pointer beside them.
+/// The file the store lines live in, and the lines themselves: one glob over the
+/// objects and the packs beneath them, the pointer beside them, and the two
+/// record sets a reader is meant to read.
 const GITATTRIBUTES_PATH: &str = ".gitattributes";
 const GITATTRIBUTES_STORE_LINES: &[&str] = &[
     ".napl/store/objects/** -text -diff linguist-generated",
     ".napl/store/HEAD binary",
+    ".napl/store/notes/** -text",
+    ".napl/attribution/*.yaml -text",
 ];
 
 /// The file init writes when the workspace has none.
 const GITATTRIBUTES_STORE_BODY: &str = "\
 .napl/store/objects/** -text -diff linguist-generated
 .napl/store/HEAD binary
+.napl/store/notes/** -text
+.napl/attribution/*.yaml -text
 ";
 
 /// The agent-teaching glue, written wrangler-style: only what is absent, never

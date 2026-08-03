@@ -199,14 +199,22 @@ fn init_inside_a_git_repository_writes_the_gitattributes_store_lines_where_none_
 
     let body = std::fs::read_to_string(&attributes).unwrap();
     let lines: Vec<&str> = body.lines().filter(|line| !line.is_empty()).collect();
-    assert_eq!(lines.len(), 2, "two lines, no more: {body}");
+    assert_eq!(lines.len(), 4, "four lines, no more: {body}");
     assert!(
         lines[0].starts_with(".napl/store/objects/**"),
         "one glob covers the objects and the packs beneath them: {body}"
     );
     assert!(
         lines[1].starts_with(".napl/store/HEAD"),
-        "and the pointer is named beside them: {body}"
+        "the pointer is named beside them: {body}"
+    );
+    assert_eq!(
+        lines[2], ".napl/store/notes/** -text",
+        "the notes take never-text and nothing else: {body}"
+    );
+    assert_eq!(
+        lines[3], ".napl/attribution/*.yaml -text",
+        "and so do the attribution records: {body}"
     );
 }
 
@@ -221,16 +229,31 @@ fn the_written_attributes_make_every_store_path_resolve_as_never_text() {
         ".napl/store/objects/pack/pack-aabbcc.naplpack",
         ".napl/store/objects/pack/pack-aabbcc.idx",
         ".napl/store/HEAD",
+        ".napl/store/notes/abcdef.json",
+        ".napl/attribution/leaf.yaml",
     ] {
         assert_eq!(
             check_attr(&dir, "text", path),
             "unset",
-            "an eol-converting checkout of {path} would corrupt it against its own name"
+            "an eol-converting checkout of {path} would rewrite bytes a name depends on"
         );
+    }
+    for path in [
+        ".napl/store/objects/aa/bbccddeeff",
+        ".napl/store/objects/pack/pack-aabbcc.naplpack",
+        ".napl/store/HEAD",
+    ] {
         assert_eq!(
             check_attr(&dir, "diff", path),
             "unset",
             "and {path} stays out of the diff"
+        );
+    }
+    for path in [".napl/store/notes/abcdef.json", ".napl/attribution/leaf.yaml"] {
+        assert_ne!(
+            check_attr(&dir, "diff", path),
+            "unset",
+            "but {path} keeps its diff, because reading it is what it is for"
         );
     }
     assert_eq!(
@@ -261,7 +284,7 @@ fn init_leaves_an_existing_gitattributes_alone_and_prints_the_lines_to_add() {
     let lines = payload["gitattributes"]["lines"]
         .as_array()
         .expect("the payload prints the lines to add");
-    assert_eq!(lines.len(), 2, "both lines are printed: {lines:?}");
+    assert_eq!(lines.len(), 4, "every line is printed: {lines:?}");
     let printed: Vec<&str> = lines.iter().map(|line| line.as_str().unwrap()).collect();
     assert!(
         printed[0].contains("-text") && printed[0].contains("linguist-generated"),
@@ -269,8 +292,14 @@ fn init_leaves_an_existing_gitattributes_alone_and_prints_the_lines_to_add() {
     );
     assert!(
         printed[1].contains(".napl/store/HEAD") && printed[1].contains("binary"),
-        "and the pointer line marks HEAD binary: {printed:?}"
+        "the pointer line marks HEAD binary: {printed:?}"
     );
+    for line in &printed[2..] {
+        assert!(
+            line.ends_with(" -text"),
+            "and the record lines take never-text alone, keeping their diffs: {printed:?}"
+        );
+    }
 }
 
 #[test]
