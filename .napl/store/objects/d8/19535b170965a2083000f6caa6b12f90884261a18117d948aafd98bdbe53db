@@ -1,0 +1,230 @@
+napl-store blob v1 11527
+# The git-backed store
+
+On 2026-07-31 the owner approved building this module for local
+evaluation, which rules the gix dependency in, and then ruled the
+remaining gates: the provider still compiles behind its own cargo
+feature, and the napl binary enables that feature by default, because
+selection is a runtime observation and a binary that could not answer
+yes would have nothing to observe. Every measured claim comes from the
+2026-07-31 spike (scratchpad spike-git-store), whose scripts and
+outputs are the evidence. The packfile layout, its index, the repack
+operation, and the auto-repack threshold are not deleted: they stay
+as the disk provider's own mitigation, because the tracked layout
+remains the floor for workspaces that cannot or will not take this
+provider, and a floor with one pack file is bearable where a floor
+of thousands of loose files is not.
+
+## Goal
+
+A napl user's pull request shows no store objects: the thousands of
+content-addressed files leave the working tree, and what remains of
+the store in a diff is the one-line HEAD file and the attribution
+records, branch-local state a reviewer can actually read. The store
+still
+clones with the repository, travels on every push, merges without
+human judgment, and loses nothing the tracked-file design keeps. No
+new servers, no per-clone configuration, no command a user must
+learn. Object identity, the envelope format, the commit decision
+table, attribution, and every porcelain semantic are untouched: this
+is a storage backend swap behind the existing store trait.
+
+## Shape
+
+Committed objects move out of the working tree and into git's own
+object database, held together by one ordinary branch named
+`napl-store`.
+
+- Every committed napl object becomes a git blob whose bytes are the
+  envelope verbatim. The napl name stays the SHA-256 of those bytes;
+  git's oid is a second, never-user-visible name. The spike
+  round-tripped 1000 realistic envelopes through git blobs with zero
+  mismatches.
+- A two-level git tree mirrors the fanout, `<name[..2]>` directories
+  of `<name[2..]>` entries, mode 100644.
+- One git commit per napl store transaction, parent the previous
+  store commit, so store history is a real, inspectable commit
+  chain. The commit message is `napl-store: <snapshot-hash>` with
+  trailers `Napl-Snapshot: <hash>` and `Napl-Contract: <version>`.
+- napl HEAD stays exactly the tracked file it is today, because HEAD
+  is branch-local state: two code branches legitimately hold two
+  different snapshots, and git worktrees sharing one repository share
+  one `napl-store` ref, so the ref can anchor the object universe
+  but can never say which snapshot a given checkout is on. The
+  commit's `Napl-Snapshot` trailer is provenance, naming the
+  transaction that published it, never an arbiter.
+
+## Determinism
+
+The commit signature is the fixed identity `napl-store <store@napl>`
+and the fixed timestamp epoch 0 +0000: two workspaces performing the
+same transaction over the same base produce byte-identical git
+commits. Epoch dates in a branch listing are cosmetic and honest,
+display metadata that never enters identity, exactly as telemetry
+already behaves. The commit object is built explicitly, never through
+a convenience API that stamps wall-clock time; the spike measured
+gix's `repo.commit()` doing exactly that, so it is forbidden here.
+
+::: test
+name: the same transaction over the same base yields byte-identical git commits
+given: { workspaces: 2, transaction: same_over_same_base }
+expect: { git_commit_bytes_equal: true, timestamps_fixed: true }
+:::
+
+## Concurrency
+
+The HEAD compare-and-swap, lock file, dead-owner steal, and the
+whole decision table stay exactly as they are, arbitrating over the
+tracked HEAD file: the store branch arbitrates nothing. Moving
+`refs/heads/napl-store` is a git ref transaction with expected old
+value, and a lost race is not a judgment but a retry: the loser
+re-reads the tip, unions its tree over the new one, and moves the
+ref again, converging in bounded retries because objects are
+content-addressed and never conflict. Local coordination state that
+never travels, staging records, INSTALLED, markers, attempt files,
+stays as plain gitignored files exactly as today.
+
+::: test
+name: two concurrent transactions race the ref and the loser retries until both object sets land
+given: { concurrent_transactions: 2, same_base: true }
+expect: { ref_moves: 2, objects_from_both_reachable: true, store_consistent: true }
+:::
+
+## Append-only forever
+
+A store commit's tree holds the full object set at that moment;
+structural sharing makes unchanged fanout subtrees free. Every
+historical tree stays reachable from the commit chain, so git gc can
+never prune a store object, and a napl-level sweep would require
+rewriting branch history, which force-push protection forbids. The
+git-backed store is append-only by construction: the lost-blob scar
+becomes impossible, and gc keeps only its staging-litter cleanup and
+dry report.
+
+## Travel
+
+Branches fetch by default, so a plain clone arrives with the
+complete store; the spike measured this over file and git transports
+and measured the hidden-ref alternative failing it silently, which
+rejects hidden refs permanently. `napl init` installs a pre-push hook
+when `.git/hooks/pre-push` is absent, never overwriting an existing
+hook and printing the one line to add when one exists. The hook
+pushes `napl-store` before the user's push proceeds, and ordering
+carries the safety: code can never land without its records, and a
+store push landing without its code is harmless surplus nothing
+references yet. The atomic dual push
+`git push --atomic origin <branch> napl-store` is the belt for CI.
+The branch needs delete and force-push protection, the only measured
+way to lose objects; init teaches both rules.
+
+Two writers can only disagree about ref position, never content,
+because identical objects get identical names on both sides. The
+reconciliation is a union of the two fanout trees, computed directly
+over the two object maps and never through an index, so there is no
+working tree to touch and zero unmerged entries by construction, run
+automatically when the remote-tracking ref has diverged; no human
+ever resolves the store. The merge commit carries both tips as
+parents and republishes our own snapshot trailer, because a union
+changes which objects are reachable and never which snapshot is
+HEAD.
+
+::: test
+name: a union merge of two diverged store tips carries every object from both
+given: { diverged_tips: 2, shared_base: true }
+expect: { unmerged_entries: 0, objects_from_both_present: true, working_tree_untouched: true }
+:::
+
+## Reading and writing
+
+All in-process through the gix crate; spawning git is forbidden by
+the no-process law and condemned independently by measurement, 143
+milliseconds per added object against 0.4 in-process. Publication
+becomes write-blob plus a tree update, idempotent by content
+address, and read-back bytes must re-hash to the expected napl name
+or the read is refused, the same integrity law as today. The store
+trait gains a GitProvider beside DiskProvider and the in-memory
+provider, parity-tested three ways; DiskProvider remains the backend
+for gitless workspaces, and a workspace inside a git repository
+defaults to GitProvider after migration.
+
+The dependency is gix with its default features off and no feature
+added back: writing loose blobs and trees, building a commit object
+field by field, moving a ref under an expected old value, and
+reading refs and trees are all core surface, so the minimal set is
+the empty set. gix persists a loose object by flushing a temporary
+file and renaming it, and calls fsync on neither the file nor its
+directory, read out of the gix-odb source on 2026-07-31. Durability
+is therefore this provider's own obligation and it is paid at the
+provider boundary: every object written and every ref moved is
+forced to durable storage before the call returns.
+
+Publication writes the blob and records the object in a local,
+gitignored pending file until the next transaction folds it into a
+tree, so an object is readable the instant it is published, exactly
+as it is in the tracked layout. That file is coordination state that
+never travels, like the staging records and markers beside it.
+
+::: test
+name: the git provider answers identically to the disk and memory providers
+given: { fixture: PARITY, providers: [memory, disk, git] }
+expect: { providers_agree: true }
+:::
+
+::: test
+name: publishing an existing object through the git provider is an idempotent no-op
+given: { provider: git, publish: same_object_twice }
+expect: { second_outcome: idempotent_success, object_count_unchanged: true }
+:::
+
+## Migration
+
+The provider compiles behind the `git-store` cargo feature, which the
+napl binary enables by default, and the toolchain selects it by
+observation, never by configuration: a
+workspace whose root sits inside a git repository whose
+`refs/heads/napl-store` exists reads and writes through GitProvider,
+and every other workspace uses DiskProvider, so the branch's own
+existence is the switch and no flag, key, or environment variable is
+ever consulted. The branch comes to exist exactly one way: the
+one-shot verb `napl store migrate` walks the tracked objects and any
+pack into blobs, tree, and one commit, re-hashing every blob to its
+napl name, measured at 0.355 seconds per 1000 objects, creates the
+branch at that commit, and reports the tracked files as ready to
+leave the working tree; it refuses outside a git repository, refuses
+when the branch already exists, and touches no tracked file itself,
+because deleting them from the index is the owner's ordinary git
+commit, not a store mutation. A gitless workspace never migrates and
+keeps the tracked layout with its packfile mitigation forever.
+The tracked-file reader survives one release past migration for old
+checkouts.
+
+## The gates
+
+Every gate is now ruled. The owner ruled the gix dependency in on
+2026-07-31. The fsync obligation is paid: gix fsyncs nothing it
+writes, so the provider fsyncs every object and every ref at its own
+boundary, which is what lets the parity battery be called green. The
+GitHub reality spike ran the same day on a throwaway repository:
+GitHub accepted the atomic dual push of code and store in one
+operation, a plain clone arrived with the store branch, and the pull
+request for a change showed exactly the prompt and the code it
+governs with zero store paths. One cosmetic finding: GitHub offers
+its compare-and-pull-request banner for the store branch after every
+push, and the banner is dismissed and never acted on, because the
+store branch never takes a pull request. Organizations that forbid
+direct pushes on every branch are answered by not migrating: the
+tracked layout with its packfile mitigation remains the floor, which
+is why that machinery outlives this module's landing. With the gates
+ruled, the owner approved migration and provider selection by branch
+existence on 2026-07-31.
+
+The worktree question is answered by the HEAD ruling above: git
+worktrees share one `napl-store` ref and therefore one append-only
+object universe, which is safe because objects never conflict, while
+each worktree's checkout carries its own tracked HEAD file naming
+its own snapshot, so branch-local store state survives exactly as it
+does today.
+
+Open questions carried, none blocking: shallow and partial clone
+completeness, growth at one hundred thousand store commits, and
+archive and tarball consumers who lose the store by construction.
