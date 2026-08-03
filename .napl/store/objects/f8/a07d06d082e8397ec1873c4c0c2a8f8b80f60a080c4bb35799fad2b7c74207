@@ -1,0 +1,514 @@
+napl-store blob v1 18847
+//! The read commands and the maintenance commands.
+//!
+//! Every read resolves HEAD exactly once and then answers entirely from objects
+//! reachable from that snapshot. No read creates a directory, takes a lock, or
+//! writes a byte, so the whole read surface works on a read-only filesystem.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::blame::{blame, blame_json, Revision};
+use crate::compile::{compile, read_surface_items, state_of};
+use crate::cost::{cost_report, line_from_reported, CostLine};
+use crate::error::{error, OutcomeCode, Result};
+use crate::graph::Graph;
+use crate::lint::{lint, lint_json, LintInput, LintReport};
+use crate::maintenance::{
+    fsck, fsck_json, gc_json, plan_restore, plan_sweep, reachable_from_head, restore_json,
+    FileFact, RestorePlan,
+};
+use crate::objects::{
+    event_transition, read_module_state, snapshot_event, snapshot_states, walk_events, ModuleState,
+};
+use crate::receipt::normalize_reported;
+use crate::store_view::{
+    flatten_tree, get_blob, get_json, get_object, has_object, ObjectSource,
+};
+use crate::surface::surface_json;
+use crate::target::builtin_target;
+use crate::textdiff::render_drift;
+use napl_store::store_hash::ObjectKind;
+use serde_json::{json, Value};
+
+use crate::disk::{self, Store};
+use crate::workspace::{discover_sources, read_working_text};
+
+/// A snapshot-consistent status report for one target: observation, zero
+/// mutation.
+pub fn status(workspace: &Path, target: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let head = store.head()?;
+    let states = match &head {
+        Some(snapshot) => snapshot_states(&store, snapshot)?,
+        None => BTreeMap::new(),
+    };
+    let sources = discover_sources(workspace)?;
+    let artifact = compile(&store, &sources, target, None)?;
+    let pending: Vec<String> = artifact
+        .slices
+        .iter()
+        .map(|slice| slice.module.clone())
+        .collect();
+
+    let mut modules: Vec<Value> = Vec::new();
+    for ((state_target, module), state_hash) in &states {
+        if state_target != target {
+            continue;
+        }
+        let state = read_module_state(&store, state_hash)?;
+        modules.push(json!({
+            "baseStateKey": state_hash,
+            "inputKey": state.input_key,
+            "module": module,
+            "outputTree": state.output_tree,
+            "pending": pending.contains(module),
+            "sliceHash": state.slice_hash,
+            "surfaceHash": state.surface_hash,
+        }));
+    }
+    Ok(json!({
+        "contractVersion": crate::CONTRACT_VERSION,
+        "head": head,
+        "modules": modules,
+        "pending": pending,
+        "target": target,
+    }))
+}
+
+/// The causal history reachable from HEAD, optionally narrowed to one module.
+///
+/// The `ordinal` field is a presentation device computed from the causal graph
+/// at read time. It is never stored and never enters an identity.
+pub fn log(workspace: &Path, module: Option<&str>) -> Result<Value> {
+    let store = disk::open(workspace);
+    let Some(head) = store.head()? else {
+        return Ok(json!({
+            "contractVersion": crate::CONTRACT_VERSION,
+            "entries": [],
+            "head": Value::Null,
+        }));
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for (ordinal, event) in causal_order(&store, &head)?.iter().enumerate() {
+        let transition_id = event_transition(&store, event)?;
+        let transition = get_json(&store, &transition_id, ObjectKind::Transition)?;
+        if let Some(wanted) = module {
+            if transition["module"].as_str() != Some(wanted) {
+                continue;
+            }
+        }
+        entries.push(json!({
+            "event": event,
+            "module": transition["module"],
+            "newState": transition["newState"],
+            "ordinal": ordinal as u64,
+            "target": transition["target"],
+            "transition": transition_id,
+            "writeSet": transition["writeSet"],
+        }));
+    }
+    Ok(json!({
+        "contractVersion": crate::CONTRACT_VERSION,
+        "entries": entries,
+        "head": head,
+    }))
+}
+
+/// Describe any stored object: its kind and, for JSON kinds, its payload.
+pub fn show(workspace: &Path, hash: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let (kind, payload) = get_object(&store, hash)?;
+    let body = if kind == ObjectKind::Blob {
+        json!({ "bytes": payload.len() as u64 })
+    } else {
+        serde_json::from_slice(&payload).map_err(|e| {
+            error(
+                OutcomeCode::StoreIntegrity,
+                format!("object {hash} is not JSON: {e}"),
+            )
+        })?
+    };
+    Ok(json!({
+        "body": body,
+        "contractVersion": crate::CONTRACT_VERSION,
+        "hash": hash,
+        "kind": kind.as_wire(),
+    }))
+}
+
+/// The raw payload bytes of an object, with the envelope stripped.
+pub fn cat_file(workspace: &Path, hash: &str) -> Result<Vec<u8>> {
+    Ok(get_object(&disk::open(workspace), hash)?.1)
+}
+
+/// The recorded surface of a module as of HEAD.
+pub fn surface_of(workspace: &Path, target: &str, module: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let Some(state) = committed_state(&store, target, module)? else {
+        return Ok(surface_json(module, target, &[]));
+    };
+    let items = read_surface_items(&store, &state.surface_hash)?;
+    Ok(surface_json(module, target, &items))
+}
+
+/// Drift between committed outputs and the working tree, as a canonical patch.
+pub fn diff(workspace: &Path, target: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let committed = committed_text(&store, target)?;
+    let paths: Vec<String> = committed.keys().cloned().collect();
+    let working = read_working_text(workspace, &paths);
+    let patch = render_drift(&committed, &working);
+    Ok(json!({
+        "contractVersion": crate::CONTRACT_VERSION,
+        "patch": patch,
+        "target": target,
+    }))
+}
+
+/// Derived line ancestry for one committed path.
+pub fn blame_path(workspace: &Path, path: &str) -> Result<Value> {
+    let store = disk::open(workspace);
+    let Some(head) = store.head()? else {
+        return Ok(blame_json(path, &[]));
+    };
+    let mut revisions: Vec<Revision> = Vec::new();
+    for event in causal_order(&store, &head)? {
+        let transition_id = event_transition(&store, &event)?;
+        let transition = get_json(&store, &transition_id, ObjectKind::Transition)?;
+        let touched = transition["installPaths"]
+            .as_array()
+            .map(|paths| paths.iter().any(|p| p.as_str() == Some(path)))
+            .unwrap_or(false);
+        if !touched {
+            continue;
+        }
+        let Some(state_hash) = transition["newState"].as_str() else {
+            continue;
+        };
+        let state = read_module_state(&store, state_hash)?;
+        let files = flatten_tree(&store, &state.output_tree)?;
+        let Some((blob, _)) = files.get(path) else {
+            continue;
+        };
+        let bytes = get_blob(&store, blob)?;
+        revisions.push(Revision {
+            transition: transition_id,
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+        });
+    }
+    Ok(blame_json(path, &blame(&revisions)))
+}
+
+/// Diagnose a workspace.
+pub fn lint_workspace(workspace: &Path, target: &str) -> Result<(Graph, LintReport, Value)> {
+    let store = disk::open(workspace);
+    let sources = discover_sources(workspace)?;
+    let artifact = compile(&store, &sources, target, None)?;
+    let graph = crate::compile::graph_for(&sources, target)?;
+    let definition = builtin_target(target)?;
+    let states = match store.head()? {
+        Some(snapshot) => snapshot_states(&store, &snapshot)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut committed_input_keys: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut referenced_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut surface_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for module in graph.keys() {
+        let (state, _) = state_of(&store, &states, &definition, module)?;
+        committed_input_keys.insert(module.clone(), state.input_key.clone());
+        surface_names.insert(
+            module.clone(),
+            read_surface_items(&store, &state.surface_hash)?
+                .iter()
+                .filter_map(|item| item.path.rsplit("::").next().map(str::to_string))
+                .collect(),
+        );
+        referenced_names.insert(module.clone(), identifiers(&store, &state)?);
+    }
+    let current_input_keys: BTreeMap<String, String> = artifact
+        .slices
+        .iter()
+        .map(|slice| (slice.module.clone(), slice.input_key.clone()))
+        .collect();
+
+    let roots = declared_roots(&sources);
+    let report = lint(
+        &graph,
+        &LintInput {
+            roots,
+            committed_input_keys,
+            current_input_keys,
+            referenced_names,
+            surface_names,
+        },
+    );
+    let value = lint_json(&report);
+    Ok((graph, report, value))
+}
+
+/// Cost over an explicit receipt set: object names in the store, file paths, or
+/// both.
+pub fn cost(workspace: &Path, names: &[String], files: &[String]) -> Result<Value> {
+    let store = disk::open(workspace);
+    let mut lines: Vec<CostLine> = Vec::new();
+    for name in names {
+        let body = get_json(&store, name, ObjectKind::Receipt)?;
+        lines.push(line_from_reported(
+            name,
+            body["module"].as_str().unwrap_or_default(),
+            &normalize_reported(&body["reported"]),
+        )?);
+    }
+    for file in files {
+        let path = Path::new(file);
+        let bytes = std::fs::read(path).map_err(|e| disk::io(path, &e))?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            error(
+                OutcomeCode::InvalidReceipt,
+                format!("{file}: invalid JSON: {e}"),
+            )
+        })?;
+        let name = crate::canon::json_hash(ObjectKind::Receipt, &body);
+        lines.push(line_from_reported(
+            &name,
+            body["module"].as_str().unwrap_or_default(),
+            &normalize_reported(&body["reported"]),
+        )?);
+    }
+    Ok(cost_report(&lines))
+}
+
+/// Sweep every object no named head reaches.
+///
+/// The sweep set is computed outside the lock; only the deletions run under it,
+/// and a writer publishing concurrently is never blocked because publication
+/// takes no lock at all.
+pub fn gc(workspace: &Path, apply: bool) -> Result<Value> {
+    let store = disk::init(workspace)?;
+    let all: BTreeSet<String> = store.names()?.into_iter().collect();
+    let reachable = match store.head()? {
+        Some(head) => reachable_from_head(&store, &head)?,
+        None => BTreeSet::new(),
+    };
+    let swept = plan_sweep(&all, &reachable);
+    if apply {
+        for name in &swept {
+            disk::remove_object(&store, name)?;
+        }
+    }
+    Ok(gc_json(&swept, reachable.len()))
+}
+
+/// Verify envelope hashes, kind validity, and causal parent links.
+pub fn fsck_store(workspace: &Path) -> Result<(bool, Value)> {
+    let store = disk::open(workspace);
+    let findings = fsck(&store)?;
+    Ok((findings.is_empty(), fsck_json(&findings)))
+}
+
+/// Derive a repair plan for a target's committed outputs, and optionally apply
+/// it.
+pub fn restore(workspace: &Path, target: &str, apply: bool) -> Result<Value> {
+    let store = disk::open(workspace);
+    let expected: Vec<FileFact> = committed_manifest(&store, target)?
+        .into_iter()
+        .map(|(path, hash)| FileFact { path, hash })
+        .collect();
+    let roots: BTreeSet<String> = expected
+        .iter()
+        .filter_map(|fact| fact.path.split('/').next().map(str::to_string))
+        .collect();
+    let observed = observed_facts(workspace, &roots)?;
+    let plan = plan_restore(&expected, &observed);
+    if apply {
+        if let RestorePlan::Apply(steps) = &plan {
+            apply_restore(&store, workspace, steps)?;
+        }
+    }
+    Ok(restore_json(&plan))
+}
+
+/// Attach later provenance to a recorded transition without touching semantic
+/// state.
+pub fn add_note(workspace: &Path, transition: &str, note: &str) -> Result<Value> {
+    let store = disk::init(workspace)?;
+    get_json(&store, transition, ObjectKind::Transition)?;
+    let body = json!({ "note": note, "transition": transition });
+    let payload = crate::canon::canonical_bytes(&body);
+    let name = disk::publish(&store, ObjectKind::Blob, &payload, transition)?;
+
+    let index = store.root.join("notes").join(format!("{transition}.json"));
+    let mut names: BTreeSet<String> = match std::fs::read(&index) {
+        Ok(bytes) => serde_json::from_slice::<Vec<String>>(&bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(e) => return Err(disk::io(&index, &e)),
+    };
+    names.insert(name.clone());
+    let listed: Vec<Value> = names.iter().map(|n| json!(n)).collect();
+    crate::workspace::write_file(&index, &crate::canon::canonical_bytes(&Value::Array(listed)))?;
+    Ok(json!({
+        "note": name,
+        "outcome": "success",
+        "semanticStatePublished": false,
+        "transition": transition,
+    }))
+}
+
+/// The events reachable from a head, ordered oldest first by causal depth.
+pub fn causal_order(store: &Store, head: &str) -> Result<Vec<String>> {
+    let head_event = snapshot_event(store, head)?;
+    let events = walk_events(store, &head_event, None)?;
+    let mut depths: BTreeMap<String, usize> = BTreeMap::new();
+    for event in &events {
+        depth_of(store, event, &mut depths)?;
+    }
+    let mut ordered = events;
+    ordered.sort_by(|a, b| (depths[a], a).cmp(&(depths[b], b)));
+    Ok(ordered)
+}
+
+fn depth_of(store: &Store, event: &str, depths: &mut BTreeMap<String, usize>) -> Result<usize> {
+    if let Some(known) = depths.get(event) {
+        return Ok(*known);
+    }
+    let value = get_json(store, event, ObjectKind::Event)?;
+    let mut depth = 0usize;
+    for parent in value["parents"].as_array().cloned().unwrap_or_default() {
+        if let Some(parent) = parent.as_str() {
+            depth = depth.max(depth_of(store, parent, depths)? + 1);
+        }
+    }
+    depths.insert(event.to_string(), depth);
+    Ok(depth)
+}
+
+pub fn committed_state(store: &Store, target: &str, module: &str) -> Result<Option<ModuleState>> {
+    let Some(head) = store.head()? else {
+        return Ok(None);
+    };
+    let states = snapshot_states(store, &head)?;
+    match states.get(&(target.to_string(), module.to_string())) {
+        Some(hash) => Ok(Some(read_module_state(store, hash)?)),
+        None => Ok(None),
+    }
+}
+
+/// The committed `path -> blob` manifest of every module under a target.
+pub fn committed_manifest(store: &Store, target: &str) -> Result<BTreeMap<String, String>> {
+    let Some(head) = store.head()? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for ((state_target, _), hash) in snapshot_states(store, &head)? {
+        if state_target != target {
+            continue;
+        }
+        let state = read_module_state(store, &hash)?;
+        for (path, (blob, _)) in flatten_tree(store, &state.output_tree)? {
+            out.insert(path, blob);
+        }
+    }
+    Ok(out)
+}
+
+fn committed_text(store: &Store, target: &str) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (path, blob) in committed_manifest(store, target)? {
+        let bytes = get_blob(store, &blob)?;
+        out.insert(path, String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Ok(out)
+}
+
+/// Every identifier a module's committed output names.
+///
+/// This is a token scan, not name resolution: lint says a surface entry looks
+/// unconsumed, and says so as a proposal, precisely because it cannot prove it.
+fn identifiers(store: &Store, state: &ModuleState) -> Result<BTreeSet<String>> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    if !has_object(store, &state.output_tree) {
+        // A module that has never committed names nothing yet.
+        return Ok(out);
+    }
+    for (_, (blob, _)) in flatten_tree(store, &state.output_tree)? {
+        let bytes = get_blob(store, &blob)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        for token in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if !token.is_empty() {
+                out.insert(token.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn declared_roots(sources: &[crate::source::SourceModule]) -> Option<Vec<String>> {
+    let mut declared: Option<BTreeSet<String>> = None;
+    for source in sources {
+        if let Some(roots) = &source.roots {
+            declared
+                .get_or_insert_with(BTreeSet::new)
+                .extend(roots.iter().cloned());
+        }
+    }
+    declared.map(|set| set.into_iter().collect())
+}
+
+fn observed_facts(workspace: &Path, roots: &BTreeSet<String>) -> Result<Vec<FileFact>> {
+    let mut out: Vec<FileFact> = Vec::new();
+    for root in roots {
+        let dir = workspace.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in crate::workspace::scan_candidate(&dir)? {
+            if entry.kind != crate::candidate::EntryKind::File {
+                continue;
+            }
+            out.push(FileFact {
+                path: format!("{root}/{}", entry.path),
+                hash: napl_store::store_hash::object_name(ObjectKind::Blob, &entry.bytes),
+            });
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn apply_restore(
+    store: &Store,
+    workspace: &Path,
+    steps: &[crate::maintenance::RestoreStep],
+) -> Result<()> {
+    use crate::maintenance::RestoreStep;
+    for step in steps {
+        match step {
+            RestoreStep::Move { from, to } => {
+                let target = workspace.join(to);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| disk::io(parent, &e))?;
+                }
+                std::fs::rename(workspace.join(from), &target)
+                    .map_err(|e| disk::io(&target, &e))?;
+            }
+            RestoreStep::Write { path, hash } => {
+                let bytes = get_blob(store, hash)?;
+                crate::workspace::write_file(&workspace.join(path), &bytes)?;
+            }
+            RestoreStep::Remove { path } => {
+                let target = workspace.join(path);
+                match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(disk::io(&target, &e)),
+                }
+            }
+        }
+    }
+    Ok(())
+}

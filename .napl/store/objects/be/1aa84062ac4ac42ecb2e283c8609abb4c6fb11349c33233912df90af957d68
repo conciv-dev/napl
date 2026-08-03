@@ -1,0 +1,76 @@
+napl-store blob v1 3490
+# commands: init and watch
+
+Two porcelain additions to the `napl` binary, each a thin composition
+over the same napl-core derivations and napl-store reads the other
+commands use. They live in this module and compile into the same crate as
+the core toolchain. The query surface that used to live here belongs to
+the `query` module.
+
+## napl init
+
+`napl init` bootstraps a workspace: it creates the records directory
+`.napl/` with an empty store (`store/` skeleton, no HEAD, no objects) in
+the current directory when no ancestor workspace exists. Running it inside
+an existing workspace changes nothing and reports `already_initialized`;
+it never creates a nested workspace under another workspace and never
+touches an existing store's bytes. The result of init is exactly the
+state a fresh `napl compile` expects: head absent, no modules recorded.
+Like `git init`, the directory it runs in is the whole story: the
+success payload names that directory as the workspace root, there is
+nothing to configure, and a prompt written beside `.napl` is already
+inside placement. Init accepts no flags beyond the shared help flag;
+anything else is a usage error under the command line contract. The
+payload also teaches the first mile: a `nextSteps` field carries one
+complete minimal prompt, frontmatter fences with `module`, `deps`, and
+`targets` plus one body line, the fact that discovery finds prompts by
+the `.napl` extension, and the exact command sequence from writing that
+prompt through `add` and `commit`, so a cold user never reverse
+engineers the grammar one validation error at a time.
+
+::: test
+name: init in an empty directory creates the records skeleton with no head
+given: { directory: empty }
+expect: { created: [".napl/store"], head: absent, exit_zero: true, workspace_root_reported: true }
+:::
+
+::: test
+name: init teaches the first mile with a complete minimal prompt and the command sequence
+given: { directory: empty }
+expect: { next_steps_prompt_passes_check: true, extension_named: ".napl", sequence_named: [write_prompt, add, commit] }
+:::
+
+::: test
+name: init where a workspace already exists changes nothing and says so
+given: { directory: existing_workspace }
+expect: { changed_files: [], outcome: already_initialized, exit_zero: true }
+:::
+
+::: test
+name: init never overwrites an existing store
+given: { directory: existing_workspace_with_commits }
+expect: { store_bytes_unchanged: true }
+:::
+
+## napl watch
+
+`napl watch` is an I/O shell around the pure compile derivation: it
+observes the workspace's `*.napl` files and re-runs the derivation when
+their content changes, emitting each result to stdout as canonical JSON. It publishes nothing: no semantic writes, no store
+mutation, no locks held between runs. Change detection is by content
+hash, never by timestamp, so an editor save that leaves bytes identical
+produces no recompile. A malformed prompt is reported as a diagnostic in
+the output stream and the watcher keeps running. Stopping the process is
+the only way to end it, and stopping it loses nothing.
+
+::: test
+name: watch re-derives compile output when a prompt changes and writes nothing semantic
+given: { workspace: fixture_two_modules, edit: touch_leaf_prompt }
+expect: { recompiled: true, semantic_state_published: false }
+:::
+
+::: test
+name: watch survives a malformed prompt edit and reports it instead of dying
+given: { workspace: fixture_two_modules, edit: break_leaf_frontmatter }
+expect: { process_alive: true, diagnostic_reported: true }
+:::
