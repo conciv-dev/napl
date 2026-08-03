@@ -468,7 +468,7 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
     published.blobs = true;
     published.provenance = true;
 
-    let payload = install_docs(
+    let mut payload = install_docs(
         &store,
         &target_name,
         &module,
@@ -478,6 +478,7 @@ fn run_docs(workspace: &Path, record: &Path, published: &mut Published) -> Resul
         &object,
         &prompt_path,
     )?;
+    crate::porcelain::repack_if_loose(&store)?.record(&mut payload);
     Ok(payload)
 }
 
