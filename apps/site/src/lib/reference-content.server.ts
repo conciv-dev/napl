@@ -59,10 +59,23 @@ function modulePreamble(module: ReferenceModule): string {
   return rest.slice(skipBlankLines(rest, end)).join('\n').trim()
 }
 
+function fenceIdentity(fence: ReferenceFence): string {
+  return fence.lines ? fence.lines.join('-') : fence.markdown
+}
+
 export function wrappedReferenceFences(modules: readonly ReferenceModule[]): ReferenceFence[] {
-  return modules.flatMap((module) =>
-    module.sections.flatMap((section) => section.fences.filter((fence) => fence.markdown.trim().length > 0)),
-  )
+  return modules.flatMap((module) => {
+    const seen = new Set<string>()
+    return module.sections.flatMap((section) =>
+      section.fences.filter((fence) => {
+        if (fence.markdown.trim().length === 0) return false
+        const identity = fenceIdentity(fence)
+        if (seen.has(identity)) return false
+        seen.add(identity)
+        return true
+      }),
+    )
+  })
 }
 
 function sectionBody(module: ReferenceModule): string {
