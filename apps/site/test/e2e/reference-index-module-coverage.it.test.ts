@@ -7,12 +7,14 @@ const E2E_ORIGIN = inject('e2eOrigin')
 
 let browser: Browser
 let documented: EnvelopeModule[] = []
-let undocumented: EnvelopeModule[] = []
+let absent: string[] = []
+
+const NEVER_DOCUMENTED = 'not_a_module'
 
 beforeAll(async () => {
   browser = await chromium.launch()
   documented = await documentedModules()
-  undocumented = await undocumentedModules()
+  absent = [...(await undocumentedModules()).map((module) => module.name), NEVER_DOCUMENTED]
 })
 
 afterAll(async () => {
@@ -68,13 +70,14 @@ describe('the reference index and the docs envelope agree on what is documented'
   })
 })
 
-describe('a module the envelope leaves undocumented is never offered as a reference page', () => {
-  it('has undocumented modules in the envelope to hold the index to', () => {
-    expect(undocumented.length).toBeGreaterThan(0)
-    expect(undocumented.map((module) => module.name)).not.toContain('')
+describe('a name the envelope does not document is never offered as a reference page', () => {
+  it('holds the index to names no documented module answers to', () => {
+    expect(absent.length).toBeGreaterThan(0)
+    expect(absent).not.toContain('')
+    for (const name of absent) expect(documented.map((module) => module.name)).not.toContain(name)
   })
 
-  it('gives an undocumented module no card on the index, under its module name or any title', async () => {
+  it('gives such a name no card on the index, under that name or any title', async () => {
     const page = await browser.newPage({viewport: {width: 1440, height: 1000}})
     await page.goto(`${E2E_ORIGIN}/docs/reference`, {waitUntil: 'domcontentloaded', timeout: GOTO})
 
@@ -86,8 +89,8 @@ describe('a module the envelope leaves undocumented is never offered as a refere
       .filter({has: page.getByRole('heading', {level: 3})})
       .getByRole('heading', {level: 3})
 
-    for (const module of undocumented) {
-      await expect(cardTitles.filter({hasText: new RegExp(`^${escapeForName(module.name)}$`)})).toHaveCount(0, {
+    for (const name of absent) {
+      await expect(cardTitles.filter({hasText: new RegExp(`^${escapeForName(name)}$`)})).toHaveCount(0, {
         timeout: MOUNT,
       })
     }
@@ -95,10 +98,10 @@ describe('a module the envelope leaves undocumented is never offered as a refere
     await page.close()
   })
 
-  it('answers a reader who guesses an undocumented module url with a not-found page', async () => {
-    for (const module of undocumented) {
+  it('answers a reader who guesses an undocumented reference url with a not-found page', async () => {
+    for (const name of absent) {
       const page = await browser.newPage({viewport: {width: 1440, height: 1000}})
-      const response = await page.goto(`${E2E_ORIGIN}/docs/reference/${module.name}`, {
+      const response = await page.goto(`${E2E_ORIGIN}/docs/reference/${name}`, {
         waitUntil: 'domcontentloaded',
         timeout: GOTO,
       })

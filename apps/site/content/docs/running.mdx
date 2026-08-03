@@ -1,103 +1,62 @@
 ---
 title: Running it for real
-description: Watch mode for the edit loop, the agent-engine and backend model (and what claude anchors), and the CI setup that keeps generated code honest.
+description: The edit loop with watch, usage capture with napl agent, the local API server, and the CI setup that keeps a team honest.
 ---
 
-Once you've written a prompt or two, the question becomes operational: how do you run this
-in a tight edit loop, which coding agent actually does the work, and how do you keep a team
-honest in CI? This page covers all three, including the one piece of the setup that trips
-people up: why `claude` has to be on your `PATH` even when a different agent writes the code.
+Once you have written a prompt or two, the questions become operational: how tight is
+the edit loop, how do you know what an agent session cost, and what does CI need? This
+page covers all four surfaces, and none of them requires configuration: there is no
+config file anywhere in napl.
 
-## Watch mode
-
-For the inner loop, `napl watch` re-derives the compile output for just the module you
-saved, applying the same test and attribution gates on every run:
+## The edit loop
 
 ```bash
+napl status
+napl diff rust
 napl watch
-napl watch --workspace ../other-checkout
 ```
 
-Saving a `.napl` file re-derives the compile output for the affected module only. Watch is
-the incremental loop: nothing about the gates relaxes because you're in watch mode.
+`status` classifies what needs doing, observationally and with zero mutation. `diff`
+renders drift between committed outputs and the working tree. Drift is a legal state
+the diagnostics mark, never an error. `watch` re-derives the compile output whenever a
+prompt's content changes, so the inner loop is save, read, decide.
 
-## Agent engines and adapters
+## Usage capture
 
-There are two independent choices in `.napl/lock.json`, and it's worth keeping them apart:
-the **coding agent** that writes the target code, and the **backend** that makes the derived
-completions (IR, attribution, machine layer).
-
-### The coding agent is configurable
-
-The agent that scaffolds and writes your code is selected by the `agent` block. Three presets
-ship:
-
-```json title=".napl/lock.json"
-{
-  "model": "claude-sonnet-5",
-  "backend": "claude-cli",
-  "agent": { "preset": "claude" }
-}
+```bash
+napl agent -- claude
 ```
 
-| Preset   | Coding agent                          | Extra config                                  |
-| -------- | ------------------------------------- | --------------------------------------------- |
-| `claude` | the `claude` CLI in agentic mode      | none (the default)                            |
-| `codex`  | the `codex` CLI in headless mode      | `codex` must be on your `PATH`                |
-| `custom` | any CLI you name                      | `command:` array with `{task}`/`{dir}` slots  |
+Run any coding agent through `napl agent` and a local proxy records what each session
+costs: same responses, same streaming, no API key handling of its own. Sessions in
+five terminals share one sidecar, each tagged with its own id, and `napl cost` prices
+a session's calls afterward. The [usage_proxy reference](/docs/reference/usage_proxy)
+has the full story.
 
-A `custom` agent is any command template, for example
-`"command": ["mycli", "--task-file", "{task}", "--dir", "{dir}"]`. So the agent that _writes
-the code_ genuinely can be any tool you like.
+## The local API server
 
-### But claude anchors the derivations
+```bash
+napl serve --port 4700
+curl 'http://127.0.0.1:4700/q?expr=.head'
+```
 
-Here is the part to internalize: whichever agent writes the code, the **attribution, IR, and
-machine-layer derivations currently route through the `claude` CLI client**. That is why
-`napl gen` calls a hard check for `claude` on your `PATH` before it does anything, and then
-separately checks that your chosen agent (codex, or your custom command) is available too.
+`napl serve` exposes everything `napl q` can answer over local HTTP, byte-identical,
+plus a live event stream and an OpenAPI spec generated from the server itself. Editors,
+docs sites, and SDKs connect here instead of spawning processes. Localhost only, a
+reader by construction: no route writes anything.
 
-So today the honest statement is: **`claude` is required regardless of your agent preset.**
-Running codex as your coding agent works, but claude still has to be present to anchor the
-derivations. There is no API key involved either way: the `claude-cli` backend reuses your
-existing Claude Code login.
+## CI
 
-<Callout type="warn">
-  The `anthropic-api` backend (calling the Anthropic API directly with an
-  `ANTHROPIC_API_KEY`) is **not yet supported in the native Rust CLI**: `napl gen` exits
-  with a clear message if `lock.json` selects it. Use the default `claude-cli` backend. A
-  `lock.json` with no `backend` field is treated as `claude-cli`.
-</Callout>
+The store is ordinary tracked files, so CI is an ordinary checkout: no extra fetches,
+no credentials, no hooks. A workspace gate needs three commands:
 
-## CI setup
+```bash
+napl status
+napl fsck
+napl diff rust
+```
 
-The `.napl/` directory is committed by design: it's the durable record of every gen, and it
-is what makes CI able to check the prompt/code connection without regenerating anything. Three
-mechanisms make a team's discipline mechanical rather than cultural:
-
-1. **The status gate.** `napl status` exits `1` on any drift or unattributed module, so it
-   drops straight into a pipeline:
-
-   ```yaml title=".github/workflows/napl.yml"
-   - run: npm i -g napl-lang
-   - run: napl status   # exits 1 on DRIFT or unattributed, fails the build
-   ```
-
-   Because `.napl/` (including `map.json` and the recorded hashes) is in the repo, `status`
-   needs no agent and no network: it just compares the committed hashes against the files on
-   disk.
-
-2. **The pre-commit hook.** `napl init` installs a POSIX `pre-commit` hook that runs
-   `napl status` and blocks the commit on drift. It never overwrites an existing hook, and the
-   WIP escape hatch is the usual `git commit --no-verify`.
-
-3. **The lock rails.** The `0444` locks plus the `.claude/settings.json` deny rules mean an AI
-   agent working in the repo is mechanically stopped from editing generated files: the same
-   protection the lock rails give you.
-
-If your CI needs to _regenerate_ rather than just verify (for a target you don't commit, say)
-that job needs `claude` on its `PATH` and a Claude Code login available, per the adapter
-rules above. Most pipelines only need `napl status`, which needs neither.
-
-Next: the [file formats](/docs/file-formats) reference for the exhaustive detail behind
-everything above.
+`fsck` verifies every object against its own hash. A team decides what a red `diff`
+means for them: block the merge, or let the drift land marked and heal it through the
+capture verbs later. Both are legitimate; the point is the state is always visible and
+recorded.
