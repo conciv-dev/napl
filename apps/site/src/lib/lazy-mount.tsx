@@ -8,6 +8,8 @@ interface VisibilityStore {
   getServerSnapshot: () => boolean
 }
 
+const isIntersecting = (entry: IntersectionObserverEntry): boolean => entry.isIntersecting
+
 function createVisibilityStore(rootMargin: string, onAttach: (() => void) | undefined): VisibilityStore {
   let visible = false
   let attached = false
@@ -18,44 +20,51 @@ function createVisibilityStore(rootMargin: string, onAttach: (() => void) | unde
     for (const listener of listeners) listener()
   }
 
+  const stopObserving = (): void => {
+    observer?.disconnect()
+    observer = null
+  }
+
   const reveal = (): void => {
     if (visible) return
     visible = true
-    observer?.disconnect()
-    observer = null
+    stopObserving()
     notify()
+  }
+
+  const startObserving = (node: Element): void => {
+    if (typeof IntersectionObserver === 'undefined') {
+      reveal()
+      return
+    }
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(isIntersecting)) reveal()
+      },
+      {rootMargin},
+    )
+    observer.observe(node)
+  }
+
+  const announceAttach = (): void => {
+    if (attached) return
+    attached = true
+    onAttach?.()
   }
 
   return {
     attach(node) {
-      if (node && !attached) {
-        attached = true
-        onAttach?.()
-      }
+      if (node) announceAttach()
       if (visible) return
-      observer?.disconnect()
-      observer = null
+      stopObserving()
       if (!node) return
-      if (typeof IntersectionObserver === 'undefined') {
-        reveal()
-        return
-      }
-      observer = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((entry) => entry.isIntersecting)) reveal()
-        },
-        {rootMargin},
-      )
-      observer.observe(node)
+      startObserving(node)
     },
     subscribe(onChange) {
       listeners.add(onChange)
       return () => {
         listeners.delete(onChange)
-        if (listeners.size === 0) {
-          observer?.disconnect()
-          observer = null
-        }
+        if (listeners.size === 0) stopObserving()
       }
     },
     getSnapshot: () => visible,
