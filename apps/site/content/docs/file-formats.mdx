@@ -1,25 +1,28 @@
 ---
 title: File formats
-description: The complete reference for .napl prompts, the .mapl reply, the emoji aliases, and the .napl/ state directory.
+description: The complete reference for .napl prompts, the body directives, and the .napl/ records directory.
 ---
 
-This page is the exhaustive reference for every file NAPL reads and writes: the `.napl`
-prompt you author, the `.mapl` reply the toolchain generates, the emoji spellings of both,
-and the `.napl/` directory that holds the derived state. For the narrative behind these,
-see [Writing prompts that hold](/docs/writing-prompts).
+This page is the exhaustive reference for every file napl reads and writes: the `.napl`
+prompt you author, the directives inside its body, and the `.napl/` directory that holds
+the records. For the narrative behind these, see
+[Writing prompts that hold](/docs/writing-prompts).
 
 ## The `.napl` prompt
 
-A prompt is YAML frontmatter (machine-facing metadata) followed by markdown prose (the
-contract handed to the coding agent). Edit the example below and the validator runs as you
-type. Break the YAML or misspell a field and the squiggle appears.
+A prompt is YAML frontmatter (machine-facing metadata) followed by a markdown body (the
+contract). It is found by its extension: a `.napl` file inside the crate that receives
+its code is already in placement, and nothing registers it. Edit the example below and
+the validator runs as you type. Break the YAML or misspell a field and the squiggle
+appears.
 
 <NaplExample
   filename="auth/session.napl"
   code={`---
-module: auth/session
-deps: [auth/tokens]
-targets: [typescript]
+module: auth_session
+deps: [auth_tokens]
+roots: [session]
+targets: [rust]
 tests:
   - name: expired token rejected
     given: { token: expired }
@@ -33,99 +36,65 @@ SESSION_EXPIRED, never silently renewed.
 
 ### Frontmatter fields
 
-| Field     | Type       | Required | Description                                                                                          |
-| --------- | ---------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| `module`  | `string`   | yes      | The module's identity: a name, which may be path-like (`auth/session`). Not a file path.            |
-| `deps`    | `string[]` | no       | Dependency module names. Surfaced to the agent as `Declared dependencies: …` and enforced at gen.    |
-| `targets` | `string[]` | no       | Target languages to generate for, e.g. `typescript`, `react`, `rust`.                                |
-| `tests`   | `Test[]`   | no       | `given`/`expect` cases as data. They gate every generation.                                          |
-| `crate`   | `string`   | no       | Rust target only: modules sharing a `crate` value share one member crate with a toolchain-owned manifest. |
+| Field     | Type       | Required | Description                                                                     |
+| --------- | ---------- | -------- | ------------------------------------------------------------------------------- |
+| `module`  | `string`   | yes      | The module's identity: a name, not a file path. The prompt's location declares placement. |
+| `deps`    | `string[]` | no       | Dependency module names. The build graph and the commit wave order come from these. |
+| `roots`   | `string[]` | no       | The public names the module's surface exports.                                  |
+| `targets` | `string[]` | no       | Target languages, e.g. `rust`.                                                  |
+| `tests`   | `Test[]`   | no       | `given`/`expect` cases as data, pinned with the prompt.                          |
 
-Each `tests` entry is `{ name, given, expect }`, all data. Behavior that can't be expressed
-as a `given`/`expect` pair belongs in the prose contract, not the frontmatter.
+Each `tests` entry is `{ name, given, expect }`, all data. Behavior that can't be
+expressed as a `given`/`expect` pair belongs in the prose contract, not the frontmatter.
 
-`deps` declares the _where_ of a dependency; the imperative to _use_ it rather than
-reimplement it lives in the prose (see [load-bearing sentences](/docs/writing-prompts#deletable-sentences-and-load-bearing-sentences)).
+## Body directives
 
-## The `.mapl` reply
+The body is markdown prose plus fenced directives. A fence opens with `:::` and a name
+and closes with `:::` on its own line. An unknown directive name is a compile error,
+never silently treated as prose.
 
-`napl gen` writes a `.mapl` file per module: the machine layer's answer, regenerated on
-every compile. Its top level is `{ module, target, entries }`; each entry records the prompt
-lines it refers to and one of four kinds.
+### `::: test`
 
-```mapl title="greeting.mapl"
-- promptLines: [12, 14]
-  kind: assumption
-  message: Return type left unspecified
-  reasoning: >
-    The prose does not name the return type. Chose a plain string.
+A pinned case, equivalent to a frontmatter `tests` entry but living beside the prose it
+pins. A duplicate case name across frontmatter and body is a compile error. A `name`
+containing commas must be quoted.
+
+```napl title="a pinned case"
+::: test
+name: "an expired token is rejected, never renewed"
+given: { token: expired }
+expect: { error: SESSION_EXPIRED }
+:::
 ```
 
-### Entry fields
+### `::: docs`, `::: example`, `::: note`, `::: warning`
 
-| Field         | Type              | Description                                                          |
-| ------------- | ----------------- | -------------------------------------------------------------------- |
-| `promptLines` | `LineRange`       | The 1-based body line(s) the entry refers to (scalar `n` or `[a,b]`).|
-| `kind`        | see below         | One of `ambiguity`, `assumption`, `no-op`, `note`.                   |
-| `message`     | `string`          | Required, non-empty: the one-line summary.                          |
-| `reasoning`   | `string`          | Optional prose reasoning (defaults empty).                           |
-| `suggestion`  | `string \| null`  | Optional suggested rewording, chiefly for `ambiguity`.               |
+Documentation fences. They are prose about the module, excluded from the semantic body:
+editing them never re-keys the module, and `napl commit` records such an edit as a
+`docs-only` transition. The reference pages on this site, including
+[the compiler's own](/docs/reference/napl), are rendered from exactly these fences in
+the committed prompts. A `docs` fence carries markdown; an `example` fence carries a
+titled code block; `note` and `warning` render as callouts.
 
-### Kinds and severities
+## The `.napl/` records directory
 
-The kind maps to an editor diagnostic severity: this is how ambiguity becomes a first-class
-compile diagnostic:
+Committed by design: the durable record of every landing, and what lets `napl status`
+and `napl fsck` verify the prompt/code connection in CI from an ordinary checkout.
 
-| Kind         | Severity      | Meaning                                                                            |
-| ------------ | ------------- | ---------------------------------------------------------------------------------- |
-| `ambiguity`  | error         | Your words were unclear. Red squiggle on the exact words, usually with a rewording.|
-| `assumption` | warning       | A decision your prose left open; the model chose one.                              |
-| `no-op`      | warning       | The prompt changed but the code didn't: the entry must say why, or the gen fails. |
-| `note`       | information    | Hover-visible reasoning about why the code is shaped this way.                     |
+| Path                        | Contents                                                                  |
+| --------------------------- | -------------------------------------------------------------------------- |
+| `store/HEAD`                | The current head pointer. Marked `binary` in git so merges never write conflict markers into it. |
+| `store/objects/pack/`       | One content-addressed pack and its index. Every successful commit repacks, so the store a reader sees is always these two files plus `HEAD`. |
+| `store/notes/`              | Notes attached to recorded transitions.                                    |
+| `attribution/<module>.yaml` | Prompt-line to code-line claims. A record the toolchain writes; never hand-edit it. |
+| `staging/`                  | Records staged by `napl add`, consumed by `napl commit`. Transient.        |
 
-## Emoji aliases
+`napl init` writes the `.gitattributes` lines that keep the store quiet in diffs. Store
+objects are never text: they carry `-text -diff`, because a text-normalizing clone on
+Windows would corrupt them. Notes and attribution records keep their readable diffs,
+because reading them is those files' purpose.
 
-Each side of the dialogue has a canonical extension and emoji aliases. Both spellings in a
-pair are byte-identical to every tool (discovery, LSP, grammar, the VS Code extension):
-
-| Side    | Canonical | Alias   | Voice            |
-| ------- | --------- | ------- | ---------------- |
-| Human   | `.napl`   | `.🧑`   | what you write   |
-| Machine | `.mapl`   | `.🤖`   | its margin notes |
-
-The human alias is a single code point on purpose. ZWJ sequences (a base
-emoji joined to another with a zero-width joiner) are rejected so filenames stay
-filesystem-safe and round-trip cleanly across tools and shells. Override the human alias in
-`lock.json`:
-
-```json title=".napl/lock.json"
-{
-  "model": "claude-sonnet-5",
-  "promptAliases": [".🧑"]
-}
-```
-
-Each override entry starts with `.`, carries a single code point after the dot, and may
-not contain a ZWJ. **The mirror rule:** `napl gen` writes `.mapl` for a `.napl` prompt and
-`.🤖` for an emoji-spelled one. It mirrors your choice. Reading accepts both spellings on
-both sides.
-
-## The `.napl/` directory
-
-Committed by design: the durable record of every gen, and what lets `napl status` verify the
-prompt/code connection in CI without regenerating.
-
-| Path                        | Contents                                                             |
-| --------------------------- | -------------------------------------------------------------------- |
-| `src/<target>/`             | Generated code, per target. Locked `0444` after tests pass.          |
-| `map.json`                  | Per-module attribution of generated files and locked content hashes. |
-| `lock.json`                 | Pinned model id, backend, agent preset, alias overrides.             |
-| `ir/<module>.yaml`          | Derived contracts: signatures, types, tests. Best-effort.            |
-| `attribution/<module>.yaml` | Prompt-line to code-line span mappings. A hard gate at gen.          |
-| `mapl/<module>.mapl`        | The machine layer's reply.                                           |
-| `journal.jsonl`             | Append-only gen history: prompt diff and per-file patch per gen.     |
-
-Build artifacts (`node_modules`, `dist`, lockfiles, `*.tsbuildinfo`, Rust `target/`) are
-excluded from attribution and never locked.
+Build artifacts (`node_modules`, `dist`, lockfiles, Rust `target/`) are not records and
+never enter the store.
 
 Next: [Running it for real](/docs/running) for what reads and writes these files.

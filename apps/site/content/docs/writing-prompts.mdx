@@ -1,28 +1,31 @@
 ---
 title: Writing prompts that hold
-description: The prompt is source code, so it has to survive regeneration. Spec vs prose, tests as a gate, the machine's replies, and which sentences are load-bearing.
+description: The prompt is source code, so it has to survive being read cold. Spec vs prose, tests as data, the toolchain's feedback, and which sentences are load-bearing.
 ---
 
 A `.napl` prompt is not a chat message you send once. It is source code: it will be
-regenerated, diffed, and re-attributed every time it changes, and a fresh coding agent
-will read it cold each time with no memory of the last run. A prompt _holds_ when that
-agent produces the same behavior every time and the toolchain can prove the connection.
-This page is about writing prompts that hold: what to put where, what the toolchain
-checks, and which of your sentences are actually load-bearing.
+read cold, again and again, by people and coding agents with no memory of the last
+time, and the toolchain records and verifies what was built against it. A prompt
+_holds_ when a cold reading produces the same behavior every time and the toolchain
+can prove the connection. This page is about writing prompts that hold: what to put
+where, what the toolchain checks, and which of your sentences are actually
+load-bearing.
 
 ## The body is a contract, not a description
 
-The prose below the frontmatter is a specification handed to the agent. It should say
-what the code must _do_ (the public API, the behavior, the edge cases) and leave every
-implementation choice to the agent. Name the functions and the shapes; describe the
-rules; enumerate the corners. Don't describe an algorithm you don't care about, and don't
-paste code: that's an implementation choice masquerading as a spec.
+The prose below the frontmatter is a specification handed to whoever writes the code,
+human or agent. It should say what the code must _do_ (the public API, the behavior,
+the edge cases) and leave every implementation choice open. Name the functions and the
+shapes; describe the rules; enumerate the corners. Don't describe an algorithm you
+don't care about, and don't paste code: that's an implementation choice masquerading as
+a spec.
 
 <NaplExample
   filename="auth/session.napl"
   code={`---
-module: auth/session
-targets: [typescript]
+module: auth_session
+roots: [session]
+targets: [rust]
 tests:
   - name: expired token rejected
     given: { token: expired }
@@ -34,108 +37,101 @@ SESSION_EXPIRED, never silently renewed.
 `}
 />
 
-Every sentence here is a claim the agent must satisfy and the toolchain must be able to
-attribute to real lines of code. "Never silently renewed" is not decoration: it forbids
-a whole class of implementation. Vague sentences produce vague code and get flagged (see
-[the machine's replies](#the-machine-answers-back)); precise ones become the spec.
+Every sentence here is a claim the code must satisfy and the toolchain must be able to
+attribute to real lines. "Never silently renewed" is not decoration: it forbids a whole
+class of implementation. Attribution makes this literal: when the code lands, each
+claim in the prompt maps to the lines that honor it, and `napl blame` reads the map
+back from either side.
 
-## Tests are data, and they gate
+## Tests are data, and they travel
 
-Behavior that can be pinned as an input/output pair belongs in `tests:`, not in the prose.
-Each entry is a `name`, a `given`, and an `expect`: plain data, not code. The agent
-iterates until every case passes, or `gen` fails loudly after three attempts. This is what
-separates NAPL from "AI wrote some code": the tests are part of the source, they travel
-with the prompt, and no generation is accepted until they're green.
+Behavior that can be pinned as an input/output pair belongs in a test entry, not in the
+prose. Each is a `name`, a `given`, and an `expect`: plain data, not code. They live in
+the frontmatter under `tests:`, or as a `::: test` fence beside the exact sentence they
+pin, and they are realized as real tests in the code that lands. The tests are part of
+the source; they travel with the prompt and version with it.
 
 Prose and tests divide the work cleanly:
 
-- **Frontmatter tests** pin behavior expressible as data: a given input maps to an
-  expected output or error.
+- **Test entries** pin behavior expressible as data: a given input maps to an expected
+  output or error.
 - **Prose** carries everything the data can't: invariants, ordering guarantees, what is
   _forbidden_, why an edge case exists.
 
-If you find yourself writing "returns X for input Y" in the prose, move it to `tests:`
-where the toolchain can enforce it mechanically.
+If you find yourself writing "returns X for input Y" in the prose, move it to a test
+entry where it is pinned mechanically.
 
-## The machine answers back
+## The toolchain answers back
 
-`napl gen` writes a reply in the margin of your prompt: a `.mapl` file, regenerated on
-every compile. It is how the toolchain tells you your prompt was ambiguous, what it had to
-assume, and why the code is shaped the way it is:
+napl's feedback is diagnostics, not conversation, and each surface tells you a
+different thing about your prompt:
 
-- **ambiguity**: your words were unclear. Surfaces as a red squiggle on the exact words,
-  like a syntax error, usually with a suggested rewording.
-- **assumption**: a decision your prose left open. A warning you can either accept or
-  close by making the choice explicit.
-- **no-op**: the prompt changed but the code didn't. The entry must say why, or the gen
-  fails. A changed prompt that quietly reports "clean" is a bug the toolchain refuses to
-  ship.
-- **note**: hover-visible reasoning about why the code came out this way.
+- **`napl check`** answers before anything lands: what would stop this prompt from
+  being added. A parse error names the line; an unknown directive is a compile error,
+  never silently treated as prose.
+- **The guarded door refuses with a reason.** When `napl commit` won't install, the
+  payload names what is wrong and the exact next step. A refusal is the toolchain
+  telling you the prompt and the code do not yet agree.
+- **`napl status` and `napl diff`** mark drift: either side edited away from the
+  record. Drift is legal and visible, never an error and never silent.
+- **Attribution is the deep feedback.** If a sentence of yours claims no lines, or a
+  line answers to no sentence, the map says so. A prompt that is all mood and no claims
+  produces an attribution map that embarrasses it.
 
-```mapl title="greeting.mapl"
-- promptLines: [12, 14]
-  kind: assumption
-  message: Return type left unspecified
-  reasoning: >
-    The prose does not name the return type. Chose a plain string.
-```
-
-Reading these back is how you tighten a prompt: an `assumption` you didn't intend is a
-sentence you need to add. The full kind/severity table is in the
-[file formats reference](/docs/file-formats#the-mapl-reply).
+Reading these back is how you tighten a prompt: a refusal you didn't expect is a
+sentence you need to add or sharpen.
 
 ## Deletable sentences and load-bearing sentences
 
-The hardest part of prompt-writing is knowing which sentences carry weight. A sentence is
-**deletable** if the toolchain already enforces its content some other way. It is
-**load-bearing** if deleting it changes what the agent produces. The two look identical on
-the page; the difference only shows up on regeneration.
+The hardest part of prompt-writing is knowing which sentences carry weight. A sentence
+is **deletable** if the toolchain already enforces its content some other way. It is
+**load-bearing** if deleting it changes what a cold reader produces. The two look
+identical on the page; the difference only shows up on the next cold reading.
 
 The clearest case comes from dependencies. When one module builds on another, its
-frontmatter declares `deps:`, and the gen loop surfaces that to the agent as a
-`Declared dependencies: …` line automatically. So a prompt sentence that merely _restates_
-the dependency:
+frontmatter declares `deps:`, and the build graph carries the _where_ automatically. So
+a prompt sentence that merely _restates_ the dependency:
 
-> Add a path dependency on `../schemas_line_range` in your `Cargo.toml`; it is a workspace
-> sibling, not a crates.io dependency.
+> Add a path dependency on `../schemas_line_range` in your `Cargo.toml`; it is a
+> workspace sibling, not a crates.io dependency.
 
-That sentence is **redundant**. The `deps:` frontmatter already carries the _where_. It's deletable.
+That sentence is **redundant**. The `deps:` frontmatter already carries the wiring.
+It's deletable.
 
-But the sentence that tells the agent _how to relate_ to that dependency:
+But the sentence that tells the reader _how to relate_ to that dependency:
 
 > Use its public API. Do not reimplement its types or logic.
 
-That sentence is **spec**. It is the only thing standing between the agent and a local
-reimplementation. Delete it and a fresh agent, reading the prompt cold, will happily write
-its own copy of the sibling's types. This one is load-bearing.
-
+That sentence is **spec**. It is the only thing standing between a fresh reader and a
+local reimplementation. Delete it and an agent, reading the prompt cold, will happily
+write its own copy of the sibling's types. This one is load-bearing.
 
 ### The war story
 
-This distinction was not theoretical. While the toolchain was generating its own source, a
-pass over the prompts trimmed the redundant dependency prose, correctly in most cases. But on the
-`incremental` module the trim was too aggressive and deleted the whole imperative,
-_"Add a path dependency on each in your `Cargo.toml`… use their public API, and do not
-reimplement their logic or depend on any hand-written crate,"_ leaving only two bullets
-that _described_ the sibling types.
+This distinction was not theoretical. While the toolchain was generating its own
+source, a pass over the prompts trimmed the redundant dependency prose, correctly in
+most cases. But on the `incremental` module the trim was too aggressive and deleted the
+whole imperative, _"Add a path dependency on each in your `Cargo.toml`… use their
+public API, and do not reimplement their logic or depend on any hand-written crate,"_
+leaving only two bullets that _described_ the sibling types.
 
-On the next regeneration (journal gen #93), the agent did exactly what an unconstrained
-prompt invites: it **reimplemented** `LineRange` and `AttributionEntry` locally and emptied
-its `Cargo.toml` dependencies. The code compiled. The tests passed. Nothing was red, and
-the module had silently stopped composing on the rest of the toolchain. What caught it was
-the expected-no-op discipline: a prose trim should regenerate as a no-op, and this regen
-produced patches, so the run halted and the diff got read. The fix was to revert the
-regen and restore the imperative, in compact form, to the nine prompts that had lost it.
+On the next regeneration the agent did exactly what an unconstrained prompt invites: it
+**reimplemented** `LineRange` and `AttributionEntry` locally and emptied its
+`Cargo.toml` dependencies. The code compiled. The tests passed. Nothing was red, and
+the module had silently stopped composing on the rest of the toolchain. What caught it
+was the expected-no-op discipline: a prose trim should land as a no-op, and this one
+produced patches, so the run halted and the diff got read. The fix was to revert and
+restore the imperative, in compact form, to the nine prompts that had lost it.
 
-Here is the module as it stands, imperative intact: the prose that makes it hold is the
+Here is the module as it stood, imperative intact: the prose that makes it hold is the
 "do not reimplement its types or logic" line:
 
 <NaplExample module="incremental" filename="incremental.napl" />
 
 The reusable lesson: **a prompt that only _describes_ a dependency invites
-reimplementation; a prompt must _instruct_ the agent to depend on it.** When you trim a
-prompt, ask of every sentence: does the toolchain enforce this already, or is this the
-only place it's said? Keep the second kind.
+reimplementation; a prompt must _instruct_ the reader to depend on it.** When you trim
+a prompt, ask of every sentence: does the toolchain enforce this already, or is this
+the only place it's said? Keep the second kind.
 
-Next: [Running it for real](/docs/running): what the toolchain needs on your machine,
-and what it enforces once a prompt's output is locked.
+Next: [Running it for real](/docs/running): the edit loop, usage capture, and what CI
+checks once a prompt's output is recorded.
