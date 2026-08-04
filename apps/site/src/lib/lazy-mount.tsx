@@ -8,8 +8,9 @@ interface VisibilityStore {
   getServerSnapshot: () => boolean
 }
 
-function createVisibilityStore(rootMargin: string): VisibilityStore {
+function createVisibilityStore(rootMargin: string, onAttach: (() => void) | undefined): VisibilityStore {
   let visible = false
+  let attached = false
   let observer: IntersectionObserver | null = null
   const listeners = new Set<() => void>()
 
@@ -27,6 +28,10 @@ function createVisibilityStore(rootMargin: string): VisibilityStore {
 
   return {
     attach(node) {
+      if (node && !attached) {
+        attached = true
+        onAttach?.()
+      }
       if (visible) return
       observer?.disconnect()
       observer = null
@@ -64,6 +69,7 @@ export interface LazyMountProps {
   rootMargin?: string
   className?: string
   dataAttributes?: Record<string, string>
+  onAttach?: () => void
 }
 
 export function LazyMount({
@@ -72,8 +78,9 @@ export function LazyMount({
   rootMargin = '240px',
   className,
   dataAttributes,
+  onAttach,
 }: LazyMountProps): ReactElement {
-  const store = useStable(() => createVisibilityStore(rootMargin))
+  const store = useStable(() => createVisibilityStore(rootMargin, onAttach))
   const visible = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot)
 
   return (
