@@ -443,3 +443,4 @@ conventional code directory. The prompts are the source of truth. The Rust
 implementation generated from them lives under `src/.napl/` as a locked,
 committed artifact, and `src/equivalence/` replays the behavioral test corpus
 against those generated crates.
+
